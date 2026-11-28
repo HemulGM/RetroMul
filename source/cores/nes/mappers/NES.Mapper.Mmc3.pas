@@ -58,6 +58,8 @@ type
     procedure ClockFceuxIrq(Dot: Integer; Rendering: Boolean);
     property FceuxCompatibility: Boolean read FFceuxCompatibility;
     function IrqPending: Boolean; override;
+    property IrqEnabled: Boolean read FIrqEnabled;
+    function TryBackgroundSpan(FirstDot, Dots: Integer; PpuCycle: UInt64; HighTable, Apply: Boolean): Boolean;
     procedure PowerOn; override;
     procedure Reset; override;
   end;
@@ -619,6 +621,32 @@ begin
 
   if Mmc3A12RisingEdge(High, PpuCycle, FA12High, FA12LowSince) then
     ClockIrqCounter;
+end;
+
+function TMapperMmc3.TryBackgroundSpan(FirstDot, Dots: Integer; PpuCycle: UInt64; HighTable, Apply: Boolean): Boolean;
+begin
+  if FFceuxCompatibility then
+    Exit(True); // The caller excludes the two scanline IRQ dots.
+  if FIsMcAcc then
+    Exit(False); // This revision counts falling edges instead.
+
+  var WasHigh := FA12High;
+  var LowSince := FA12LowSince;
+  var Offset := 0;
+  repeat
+    var Dot := FirstDot + Offset;
+    if Mmc3A12RisingEdge(HighTable and ((Dot and 4) <> 0), PpuCycle + UInt64(Offset), WasHigh, LowSince) then
+      Exit(False);
+    if not HighTable then
+      Break;
+    Inc(Offset, 4 - (Dot and 3));
+  until Offset >= Dots;
+  if Apply then
+  begin
+    FA12High := WasHigh;
+    FA12LowSince := LowSince;
+  end;
+  Result := True;
 end;
 
 function TMapperMmc3.IrqPending: Boolean;

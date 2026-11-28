@@ -77,6 +77,7 @@ type
     FBusSequence: TBusSequence;
     FDmaOnStoreDummy: Boolean;
     FApplyLatchedReads: Boolean;
+    FFastBusSequence: Boolean;
     FLatchedReadIndex: Integer;
     FPollRequested: Boolean;
     FQueuedWriteCount: Integer;
@@ -147,7 +148,9 @@ type
     property SoundDataRead: TCpuSoundDataRead read FSoundDataRead write FSoundDataRead;
     procedure Reset;
     procedure Clock(DeferInterruptPoll: Boolean = False);
+    function RunMemoryInstruction(Peek: TCpuReadFunc): Integer;
     procedure PollInterrupts;
+    property FastBusSequence: Boolean read FFastBusSequence write FFastBusSequence;
     procedure TriggerNmi; inline;
     procedure TriggerIrq;
     procedure SetIrqLine(Active: Boolean); inline;
@@ -820,6 +823,75 @@ begin
   FIrqAfterInstruction := FIrqAfterInstruction or (FPendingIrq and not FPollInterruptDisable);
 end;
 
+function TCPU6502.RunMemoryInstruction(Peek: TCpuReadFunc): Integer;
+begin
+  Result := 0;
+  if (CyclesRemaining <> 0) or FJammed or FPendingNmi or FNmiAfterInstruction or FIrqAfterInstruction or
+    FPendingIrq or Assigned(FOpcodeDecoder) or Assigned(FSoundDataRead) or (Pc < $8000) or
+    (Pc > $FFFC) then
+    Exit;
+
+  var Opcode := Peek(Pc);
+  var Mode := BUS_MODES[Opcode];
+  var Address: Word;
+  var DummyAddress: Word;
+  var Base: Word;
+  case Mode of
+    bmImplied:
+      if (BUS_CYCLES[Opcode] <> 2) or
+        (Opcode in [$02, $12, $22, $32, $42, $52, $62, $72, $92, $B2, $D2, $F2]) then
+        Exit;
+    bmImmediate, bmZero, bmZeroX, bmZeroY, bmBranch, bmPush, bmPull, bmRti:
+      ; // Operand and dummy reads are PRG, stack or zero page.
+      bmAbsolute, bmAbsoluteX, bmAbsoluteY, bmIndirect, bmIndirectX, bmIndirectY:
+      begin
+        var Low := Peek(Pc + 1);
+        if Mode = bmIndirectX then
+        begin
+          Low := (Low + X) and $FF;
+          Base := Peek(Low) or (Word(Peek((Low + 1) and $FF)) shl 8);
+        end
+        else if Mode = bmIndirectY then
+          Base := Peek(Low) or (Word(Peek((Low + 1) and $FF)) shl 8)
+        else
+          Base := Low or (Word(Peek(Pc + 2)) shl 8);
+
+        if Opcode = $4C then
+          Address := 0
+        else if Mode = bmAbsoluteX then
+          Address := (Base + X) and $FFFF
+        else if Mode in [bmAbsoluteY, bmIndirectY] then
+          Address := (Base + Y) and $FFFF
+        else
+          Address := Base;
+
+        if Opcode in [$93, $9B, $9C, $9E, $9F] then
+          Exit;
+        if (Address >= $2000) and ((Address < $8000) or (BUS_WRITES[Opcode] <> 0)) then
+          Exit;
+        if Mode in [bmAbsoluteX, bmAbsoluteY, bmIndirectY] then
+        begin
+          DummyAddress := (Base and $FF00) or (Address and $FF);
+          if (DummyAddress >= $2000) and (DummyAddress < $8000) then
+            Exit;
+        end;
+      end;
+  else
+    Exit;
+  end;
+
+  // Only untimed RAM writes and ordinary PRG/RAM reads are admitted. All
+  // debugger-visible CPU state is at an instruction boundary on return.
+  FRead(Pc);
+  FDmaOnStoreDummy := False;
+  FPollRequested := False;
+  FInstructionActive := False;
+  ExecuteOpcode(Opcode);
+  Result := CyclesRemaining;
+  CyclesRemaining := 0;
+  TotalCycles := (UInt64(TotalCycles) + UInt32(Result)) and $FFFFFFFF;
+end;
+
 procedure TCPU6502.Clock(DeferInterruptPoll: Boolean);
 begin
   FPollRequested := False;
@@ -1145,6 +1217,19 @@ end;
 
 procedure TCPU6502.ClockBusSequence;
 begin
+  if FFastBusSequence and (CyclesRemaining = 1) and
+    (FBusSequence.Mode in [bmImmediate, bmImplied]) then
+  begin
+    // These instructions have a single read after the opcode fetch. The bus
+    // access still occurs on the current cycle, with the usual DMA arbitration.
+    var Address := (FBusSequence.OpcodePc + 1) and $FFFF;
+    FBusSequence.Addresses[0] := Address;
+    FBusSequence.Values[0] := FRead(Address);
+    FBusSequence.Count := 1;
+    ApplyBusSequence;
+    Exit;
+  end;
+
   var BusAddress := NextReadAddress;
   var Value: Byte;
   if Assigned(FSoundDataRead) and (CyclesRemaining = 1) and

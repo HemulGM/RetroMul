@@ -20,6 +20,8 @@ type
     function CpuRead(Address: UInt16; out Value: UInt8): Boolean; override;
     function CpuWrite(Address: UInt16; Value: UInt8): Boolean; override;
     function PpuRead(Address: UInt16; out Value: UInt8): Boolean; override;
+    function AllowsDirectPpuRead: Boolean; override;
+    function AllowsPpuReadCaching: Boolean; override;
     function PpuWrite(Address: UInt16; Value: UInt8): Boolean; override;
     function GetMirrorMode: TMirrorMode; override;
     procedure Reset; override;
@@ -81,6 +83,16 @@ begin
       Value := Value and RomValue;
     SelectBank(Value);
   end;
+end;
+
+function TMapperAxrom.AllowsDirectPpuRead: Boolean;
+begin
+  Result := ClassType = TMapperAxrom;
+end;
+
+function TMapperAxrom.AllowsPpuReadCaching: Boolean;
+begin
+  Result := ClassType = TMapperAxrom;
 end;
 
 function TMapperAxrom.PpuRead(Address: UInt16; out Value: UInt8): Boolean;

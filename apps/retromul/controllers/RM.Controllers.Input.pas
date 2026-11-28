@@ -186,7 +186,7 @@ begin
 
   var Level: Byte := 0;
   var Rumble: IEmulationRumbleOutput;
-  if (FState.Session.Emulation <> nil) and not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
+  if not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) and not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
     not FState.Browser.ViewingLibrary and (FState.Settings.View = nil) and (FState.Help.View = nil) and
     not RetroDialogVisible(FView) and FView.HostInputHasFocus and
     {$IFDEF ISMOBILE}not FState.Mobile.InBackground and {$ENDIF}
@@ -452,12 +452,23 @@ begin
   end;
   FState.Input.SuppressInputUntilRelease := True;
   FillChar(FState.Input.KeysDown, SizeOf(FState.Input.KeysDown), 0);
-  if FState.Session.Emulation <> nil then
+  if not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) then
     FState.Session.Emulation.ClearInput;
 end;
 
 procedure TInputController.PollHostInput;
 begin
+  if FState.Session.SnapshotBusy then
+  begin
+    if (FState.Input.Manager <> nil) and not FState.Input.PollingFailed and
+      RetroDialogVisible(FView) and (FView.HostInputHasFocus or FView.Active) then
+    begin
+      FState.Input.Manager.Enabled := True;
+      FState.Input.Manager.Poll;
+      PollRetroDialogInput(FView, FState.Input.Manager, True);
+    end;
+    Exit;
+  end;
   ValidateScreenTouch(RuntimeContext);
   if FView.HelpPageActive and not RetroDialogVisible(FView) then
   begin
@@ -633,7 +644,7 @@ begin
   // Do not consume system volume keys in gameplay, dialogs or capture.
   if HostKeyCode(Key, KeyChar) in [vkVolumeUp, vkVolumeDown, vkVolumeMute] then
     Exit;
-  if FState.Session.Reporting or FView.HelpPageActive then
+  if FState.Session.SnapshotBusy or FState.Session.Reporting or FView.HelpPageActive then
     Exit;
   if RetroDialogVisible(FView) then
     Exit;
@@ -792,6 +803,8 @@ begin
     Exit;
   end;
 
+  if FState.Session.SnapshotBusy then
+    Exit;
   if FView.HelpPageActive then
   begin
     if (Key = vkEscape) {$IFDEF ANDROID} or (Key = vkHardwareBack){$ENDIF} then
@@ -873,7 +886,7 @@ end;
 
 procedure TInputController.ForwardKeyState(Code: Word; Pressed: Boolean);
 begin
-  if FState.Session.Emulation = nil then
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) then
     Exit;
   if not PlatformInputHandler(FState.Input.SystemId).ForwardKey(RuntimeContext, Code, Pressed) then
     FState.Session.Emulation.SetKeyState(Code, Pressed);
@@ -883,7 +896,7 @@ procedure TInputController.GamepadChanged(Sender: TObject);
 begin
   FState.Input.GamepadInput.Buttons := FState.Input.Gamepad.Buttons;
   FState.Input.GamepadInput.Analog[0] := FState.Input.Gamepad.AnalogInput;
-  if FState.Session.Emulation <> nil then
+  if not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) then
     FState.Session.Emulation.SetGamepadInput(FView.CombinedGamepadInput);
 end;
 

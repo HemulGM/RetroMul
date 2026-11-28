@@ -352,18 +352,10 @@ begin
     else if ActiveGame and (Directory <> '') and not Host.State.Session.EmulationFaulted then
     begin
       FSnapshotPath := ResolveSnapshotPath(Directory, SNAPSHOT_AUTOSAVE);
-      if Supports(FCore, IEmulationSnapshotOperation, FOperation) then
-      begin
-        FOperation.BeginSnapshot(SNAPSHOT_AUTOSAVE, False);
-        FSnapshotStarted := TThread.GetTickCount64;
-        TimerSnapshot.Enabled := True;
-        LabelStatus.Text := Translate('Preparing autosave...');
-      end
-      else
-      begin
-        FCore.SaveSnapshot(SNAPSHOT_AUTOSAVE);
-        SetAttachment(FSnapshotPath);
-      end;
+      FOperation := Host.BeginAttachmentSnapshot(SNAPSHOT_AUTOSAVE);
+      FSnapshotStarted := TThread.GetTickCount64;
+      TimerSnapshot.Enabled := True;
+      LabelStatus.Text := Translate('Preparing autosave...');
     end;
   except
     on E: Exception do
@@ -498,7 +490,12 @@ begin
   if (FCore <> nil) and (FCore = FHost.State.Session.Emulation) and not FWasPaused and
     not FHost.State.Session.EmulationFaulted and not FHost.State.Session.UserPaused and
     not FHost.State.Session.AutoPaused and not FHost.State.Browser.ViewingLibrary then
-    FCore.Resume;
+  begin
+    if FHost.State.Session.SnapshotBusy then
+      FHost.State.Session.AutoPaused := True
+    else
+      FCore.Resume;
+  end;
   FCore := nil;
   FHost.State.Input.SuppressInputUntilRelease := True;
   FHost.SyncActivity;

@@ -5,7 +5,8 @@
 interface
 
 uses
-  RM.Controllers.Base, Core.Emulation, System.Classes, FMX.Types;
+  RM.Controllers.Base, Core.Emulation, System.Classes, System.SysUtils,
+  FMX.Types;
 
 type
   TSnapshotsController = class(TMainController)
@@ -15,9 +16,11 @@ type
     FFinishedAutosaveCore: IEmulationCore;
     FSnapshotTimer: TTimer;
     FSnapshotOwner: TComponent;
-    FSnapshotLoading, FSnapshotCancelled: Boolean;
+    FSnapshotLoading, FSnapshotCancelled, FSnapshotInteractive: Boolean;
     FSnapshotName: string;
-    function StartSnapshot(const Name: string; Loading: Boolean): Boolean;
+    FAfterSnapshot: TProc;
+    procedure StartSnapshot(const Name: string; Loading: Boolean; Interactive: Boolean = True);
+    function StartAutosaveOnExit: Boolean;
     procedure SnapshotTick(Sender: TObject);
     procedure RecordCompletedSnapshot;
   public
@@ -25,6 +28,7 @@ type
     function GameSnapshotDirectory: string;
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
+    function BeginAttachmentSnapshot(const Name: string): IEmulationSnapshotOperation;
     procedure LoadSnapshotPreview(const Name: string);
     procedure SaveStateClick(Sender: TObject);
     procedure LoadStateClick(Sender: TObject);
@@ -36,21 +40,140 @@ type
     function SaveScreenshot: string;
     procedure OpenScreenshotFolderClick(Sender: TObject);
     procedure AutosaveOnExit;
+    function DeferSessionTransition(Autosave: Boolean; const Completed: TProc): Boolean;
+    function DetachForDestruction: Boolean;
     procedure PollAutosave;
   end;
 
 implementation
 
 uses
-  System.SysUtils, System.UITypes, System.IOUtils, System.Math,
-  System.Generics.Collections, System.Generics.Defaults, FMX.Graphics,
-  FMX.Dialogs, FMX.Menus, Core.Storage, Core.SavePaths, FMX.Image, RM.Dialogs,
-  RM.Styles;
+  System.UITypes, System.IOUtils, System.Math, System.Generics.Collections,
+  System.Generics.Defaults, FMX.Graphics, FMX.Dialogs, FMX.Menus, Core.Storage,
+  Core.SavePaths, FMX.Image, RM.Dialogs, RM.Styles, System.SyncObjs;
+
+type
+  TSnapshotTask = class(TInterfacedObject, IEmulationSnapshotOperation)
+  private
+    FCore: IEmulationCore;
+    FNative: IEmulationSnapshotOperation;
+    FLock: TCriticalSection;
+    FBusy, FCancel: Boolean;
+    FDone, FTotal: UInt64;
+    FError: string;
+    procedure Execute(const Name: string; Loading: Boolean);
+  public
+    constructor Create(const Core: IEmulationCore);
+    destructor Destroy; override;
+    procedure BeginSnapshot(const Name: string; Loading: Boolean);
+    function SnapshotStatus(out Done, Total: UInt64; out Error: string): Boolean;
+    procedure CancelSnapshot;
+  end;
+
+constructor TSnapshotTask.Create(const Core: IEmulationCore);
+begin
+  inherited Create;
+  FCore := Core;
+  Supports(Core, IEmulationSnapshotOperation, FNative);
+  FLock := TCriticalSection.Create;
+end;
+
+destructor TSnapshotTask.Destroy;
+begin
+  FLock.Free;
+  inherited;
+end;
+
+procedure TSnapshotTask.BeginSnapshot(const Name: string; Loading: Boolean);
+begin
+  ValidateSnapshotName(Name);
+  var SnapshotName := Name;
+  // The executor owns the task and the core until the operation returns.
+  var KeepAlive: IEmulationSnapshotOperation := Self;
+  FBusy := True;
+  var Worker := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      Execute(SnapshotName, Loading);
+      KeepAlive := nil;
+    end);
+  Worker.Start;
+end;
+
+procedure TSnapshotTask.Execute(const Name: string; Loading: Boolean);
+begin
+  var ErrorText := '';
+  try
+    if FNative <> nil then
+    begin
+      FNative.BeginSnapshot(Name, Loading);
+      var CancelSent := False;
+      var Done, Total: UInt64;
+      while FNative.SnapshotStatus(Done, Total, ErrorText) do
+      begin
+        FLock.Acquire;
+        var Cancel: Boolean;
+        try
+          FDone := Done;
+          FTotal := Total;
+          Cancel := FCancel;
+        finally
+          FLock.Release;
+        end;
+        if Cancel and not CancelSent then
+        begin
+          CancelSent := True;
+          FNative.CancelSnapshot;
+        end;
+        TThread.Sleep(25);
+      end;
+    end
+    else if Loading then
+      FCore.LoadSnapshot(Name)
+    else
+      FCore.SaveSnapshot(Name);
+  except
+    on E: Exception do
+    begin
+      ErrorText := E.Message;
+      if ErrorText = '' then
+        ErrorText := E.ClassName;
+    end;
+  end;
+  FLock.Acquire;
+  try
+    FError := ErrorText;
+    FBusy := False;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSnapshotTask.SnapshotStatus(out Done, Total: UInt64; out Error: string): Boolean;
+begin
+  FLock.Acquire;
+  try
+    Result := FBusy;
+    Done := FDone;
+    Total := FTotal;
+    Error := FError;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TSnapshotTask.CancelSnapshot;
+begin
+  FLock.Acquire;
+  try
+    FCancel := True;
+  finally
+    FLock.Release;
+  end;
+end;
 
 destructor TSnapshotsController.Destroy;
 begin
-  if FSnapshotOperation <> nil then
-    FSnapshotOperation.CancelSnapshot;
   FSnapshotTimer.Free;
   if FSnapshotOwner <> nil then
     CloseRetroLoading(FSnapshotOwner);
@@ -60,39 +183,55 @@ begin
   inherited;
 end;
 
-function TSnapshotsController.StartSnapshot(const Name: string; Loading: Boolean): Boolean;
+procedure TSnapshotsController.StartSnapshot(const Name: string; Loading, Interactive: Boolean);
 begin
-  var Operation: IEmulationSnapshotOperation;
-  Result := Supports(FState.Session.Emulation, IEmulationSnapshotOperation, Operation);
-  if not Result then
-    Exit;
   if FSnapshotOperation <> nil then
     raise EInvalidOpException.Create(Translate('A snapshot operation is already running'));
-  Operation.BeginSnapshot(Name, Loading);
-  FSnapshotOperation := Operation;
-  FSnapshotCore := FState.Session.Emulation;
-  FSnapshotName := Name;
-  FSnapshotLoading := Loading;
-  FSnapshotCancelled := False;
-  // Controllers are freed after the form's owned components.
-  if FSnapshotOwner = nil then
-    FSnapshotOwner := TComponent.Create(nil);
+  var Core := FState.Session.Emulation;
+  if Core = nil then
+    raise Exception.Create(Translate('No game loaded'));
+  if not Core.SupportsSnapshots then
+    raise ENotSupportedException.Create(Translate('Snapshots are not implemented by this core'));
   if FSnapshotTimer = nil then
   begin
     FSnapshotTimer := TTimer.Create(nil);
     FSnapshotTimer.Interval := 50;
     FSnapshotTimer.OnTimer := SnapshotTick;
   end;
+
+  var Operation: IEmulationSnapshotOperation := TSnapshotTask.Create(Core);
+  Operation.BeginSnapshot(Name, Loading);
+  FSnapshotOperation := Operation;
+  FSnapshotCore := Core;
+  FSnapshotName := Name;
+  FSnapshotLoading := Loading;
+  FSnapshotInteractive := Interactive;
+  FSnapshotCancelled := False;
+  FState.Session.SnapshotBusy := True;
   FSnapshotTimer.Enabled := True;
-  var Text := Translate('Saving snapshot');
+  if csDestroying in FView.ComponentState then
+    Exit;
+
+  FView.SyncActivity;
+  if not Interactive then
+    Exit;
+  var Status := Translate('Saving snapshot');
   if Loading then
-    Text := Translate('Loading snapshot');
-  ShowRetroLoading(FSnapshotOwner, Text,
-    procedure
-    begin
-      FSnapshotCancelled := True;
-      Operation.CancelSnapshot;
-    end);
+    Status := Translate('Loading snapshot');
+  FView.SetStatus(Status);
+  // Some cores provide cooperative cancellation and progress. The other cores
+  // use the status bar so the window can still receive a close request.
+  if Supports(Core, IEmulationSnapshotOperation) then
+  begin
+    if FSnapshotOwner = nil then
+      FSnapshotOwner := TComponent.Create(nil);
+    ShowRetroLoading(FSnapshotOwner, Status,
+      procedure
+      begin
+        FSnapshotCancelled := True;
+        Operation.CancelSnapshot;
+      end);
+  end;
 end;
 
 procedure TSnapshotsController.SnapshotTick(Sender: TObject);
@@ -106,50 +245,70 @@ begin
     FSnapshotOperation.CancelSnapshot;
   if FSnapshotOperation.SnapshotStatus(Done, Total, Error) then
   begin
-    if SameSession and (Total > 0) then
+    if SameSession and FSnapshotInteractive and (Total > 0) then
       FView.SetStatus(Translate('Loading snapshot') + Format(' %d%%', [Done * 100 div Total]));
     Exit;
   end;
+
   FSnapshotTimer.Enabled := False;
   FSnapshotOperation := nil;
   FSnapshotCore := nil;
-  CloseRetroLoading(FSnapshotOwner);
-  if not SameSession then
-    Exit;
-  if (Error <> '') and not FSnapshotCancelled then
-    ShowRetroMessage(FView, Error)
-  else if FSnapshotLoading and not FSnapshotCancelled then
-  begin
-    FState.Session.EmulationFaulted := False;
-    if not FView.UpdateFrame then
-      FView.LoadSnapshotPreview(FSnapshotName);
-  end
-  else if (Error = '') and not FSnapshotCancelled then
-    RecordCompletedSnapshot;
-  FView.SyncActivity;
+  if FSnapshotOwner <> nil then
+    CloseRetroLoading(FSnapshotOwner);
+  FState.Session.SnapshotBusy := False;
+  var Completed := FAfterSnapshot;
+  FAfterSnapshot := nil;
+  try
+    if not SameSession then
+      Exit;
+    if Assigned(Completed) then
+      FView.SetStatus(FState.Session.Emulation.Name)
+    else
+    begin
+      FView.FormDeactivate(FView);
+      FView.FormActivate(FView);
+      FView.SetStatus(FState.Session.Emulation.Name);
+    end;
+    if FSnapshotCancelled then
+      Exit;
+    if Error <> '' then
+    begin
+      FState.Session.LastReportError := Error;
+      if SameText(FSnapshotName, SNAPSHOT_AUTOSAVE) and not FSnapshotLoading then
+        Error := Translate('Autosave failed: ') + TranslateCoreMessage(Error)
+      else
+        Error := TranslateCoreMessage(Error);
+      if FSnapshotInteractive then
+        ShowRetroMessage(FView, Error);
+    end
+    else if FSnapshotLoading then
+    begin
+      FFinishedAutosaveCore := nil;
+      FState.Session.EmulationFaulted := False;
+      if not Assigned(Completed) and not FView.UpdateFrame then
+        FView.LoadSnapshotPreview(FSnapshotName);
+    end
+    else
+      RecordCompletedSnapshot;
+  finally
+    if Assigned(Completed) then
+      Completed()
+    else
+      FView.SyncActivity;
+  end;
 end;
 
 function TSnapshotsController.GameSnapshotDirectory: string;
 begin
   Result := '';
   var Location: IEmulationSnapshotLocation;
-  if (FState.Session.Emulation <> nil) and Supports(FState.Session.Emulation, IEmulationSnapshotLocation, Location) then
+  if not FState.Session.SnapshotBusy and Supports(FState.Session.Emulation, IEmulationSnapshotLocation, Location) then
     Result := Location.GetSnapshotDirectory;
 end;
 
 procedure TSnapshotsController.SaveSnapshot(const Name: string);
 begin
-  if FState.Session.Emulation = nil then
-    raise Exception.Create(Translate('No game loaded'));
-
-  if not FState.Session.Emulation.SupportsSnapshots then
-    raise ENotSupportedException.Create(Translate('Snapshots are not implemented by this core'));
-
-  if not StartSnapshot(Name, False) then
-  begin
-    FState.Session.Emulation.SaveSnapshot(Name);
-    RecordCompletedSnapshot;
-  end;
+  StartSnapshot(Name, False);
 end;
 
 procedure TSnapshotsController.RecordCompletedSnapshot;
@@ -163,26 +322,19 @@ end;
 
 procedure TSnapshotsController.LoadSnapshot(const Name: string);
 begin
-  if FState.Session.Emulation = nil then
-    raise Exception.Create(Translate('No game loaded'));
+  StartSnapshot(Name, True);
+end;
 
-  if not FState.Session.Emulation.SupportsSnapshots then
-    raise ENotSupportedException.Create(Translate('Snapshots are not implemented by this core'));
-
-  if StartSnapshot(Name, True) then
-    Exit;
-  FState.Session.Emulation.LoadSnapshot(Name);
-  FFinishedAutosaveCore := nil;
-  FState.Session.EmulationFaulted := False;
-  FView.SyncActivity;
-  if not FView.UpdateFrame then
-    FView.LoadSnapshotPreview(Name);
+function TSnapshotsController.BeginAttachmentSnapshot(const Name: string): IEmulationSnapshotOperation;
+begin
+  StartSnapshot(Name, False, False);
+  Result := FSnapshotOperation;
 end;
 
 procedure TSnapshotsController.LoadSnapshotPreview(const Name: string);
 begin
   var Location: IEmulationSnapshotLocation;
-  if not Supports(FState.Session.Emulation, IEmulationSnapshotLocation, Location) then
+  if FState.Session.SnapshotBusy or not Supports(FState.Session.Emulation, IEmulationSnapshotLocation, Location) then
     Exit;
 
   var Directory := Location.GetSnapshotDirectory;
@@ -259,6 +411,8 @@ procedure TSnapshotsController.PrepareGameplayMenu(Sender: TObject);
 begin
   var Menu := TPopupMenu(Sender);
   Menu.Clear;
+  if FState.Session.SnapshotBusy and (Menu <> FState.Browser.ScreenshotMenu) then
+    Exit;
   try
     if Menu = FState.Browser.ScreenshotMenu then
     begin
@@ -429,36 +583,70 @@ begin
   end;
 end;
 
-procedure TSnapshotsController.AutosaveOnExit;
+function TSnapshotsController.StartAutosaveOnExit: Boolean;
 begin
-  // Do not replace an autosave with the pre-load machine while reconstruction runs.
-  if FSnapshotOperation <> nil then
-    Exit;
-  if FState.Autosave.OnExit and (FState.Session.Emulation <> nil) and
-    not FState.Session.PendingAutosaveChoice and not FState.Session.PreserveOpeningAutosave and
-    not FState.Session.EmulationFaulted and
-    FState.Session.Emulation.SupportsSnapshots then
+  Result := (FSnapshotOperation = nil) and FState.Autosave.OnExit and
+    (FState.Session.Emulation <> nil) and not FState.Session.PendingAutosaveChoice and
+    not FState.Session.PreserveOpeningAutosave and not FState.Session.EmulationFaulted and
+    FState.Session.Emulation.SupportsSnapshots;
+  if Result then
   try
-    FState.Session.Emulation.SaveSnapshot(SNAPSHOT_AUTOSAVE);
-    RecordCompletedSnapshot;
+    StartSnapshot(SNAPSHOT_AUTOSAVE, False);
   except
     on E: Exception do
     begin
-      // Autosaving is best effort. Back/close/replacement must still reach
-      // their cleanup even when the snapshot or its storage is unavailable.
+      Result := FSnapshotOperation <> nil;
       FState.Session.LastReportError := E.Message;
-      ShowRetroMessage(FView, Translate('Autosave failed: ') + TranslateCoreMessage(E.Message));
+      if not (csDestroying in FView.ComponentState) then
+        ShowRetroMessage(FView, Translate('Autosave failed: ') + TranslateCoreMessage(E.Message));
     end;
   end;
 end;
 
+procedure TSnapshotsController.AutosaveOnExit;
+begin
+  StartAutosaveOnExit;
+end;
+
+function TSnapshotsController.DeferSessionTransition(Autosave: Boolean; const Completed: TProc): Boolean;
+begin
+  Result := (FSnapshotOperation <> nil) or (Autosave and StartAutosaveOnExit);
+  if Result then
+    FAfterSnapshot := Completed;
+end;
+
+function TSnapshotsController.DetachForDestruction: Boolean;
+begin
+  Result := DeferSessionTransition(True, nil);
+  if not Result then
+    Exit;
+  FSnapshotTimer.Enabled := False;
+  var Operation := FSnapshotOperation;
+  var Core := FSnapshotCore;
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      var Done, Total: UInt64;
+      var Error: string;
+      while Operation.SnapshotStatus(Done, Total, Error) do
+        TThread.Sleep(50);
+      try
+        Core.Stop;
+      except
+        // Form destruction has already detached UI callbacks.
+      end;
+    end).Start;
+end;
+
 procedure TSnapshotsController.PollAutosave;
 begin
+  if FSnapshotOperation <> nil then
+    Exit;
   var Completion: IEmulationCompletion;
   var Finished := Supports(FState.Session.Emulation, IEmulationCompletion, Completion) and Completion.IsFinished;
   if not Finished then
     FFinishedAutosaveCore := nil;
-  if Finished and (FSnapshotOperation = nil) and (FFinishedAutosaveCore <> FState.Session.Emulation) and
+  if Finished and (FFinishedAutosaveCore <> FState.Session.Emulation) and
     (FState.Autosave.OnExit or FState.Autosave.Periodic) and
     not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
     not FState.Session.PendingAutosaveChoice and not FState.Session.PreserveOpeningAutosave then
@@ -474,8 +662,6 @@ begin
     end;
     Exit;
   end;
-  if FSnapshotOperation <> nil then
-    Exit;
   if not FState.Autosave.Periodic or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted or
     FState.Session.OpeningRom or FState.Session.PendingAutosaveChoice or FState.Browser.ViewingLibrary or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) or

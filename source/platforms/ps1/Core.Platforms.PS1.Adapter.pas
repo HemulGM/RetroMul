@@ -116,7 +116,7 @@ type
     property InputPorts: TCoreInputPorts read GetInputPorts write SetInputPorts;
   end;
 
-  TPS1CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IPS1ControllerInput, IEmulationRumbleOutput, IEmulationDiscControl, IEmulationAchievements)
+  TPS1CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IPS1ControllerInput, IEmulationRumbleOutput, IEmulationDiscControl, IEmulationAchievements, IEmulationAchievementDisc)
   private
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
@@ -144,6 +144,7 @@ type
     function GetDiscCount: Integer;
     function GetDiscName(Index: Integer): string;
     function GetDiscIndex: Integer;
+    function GetAchievementDiscLocation: string;
     procedure ChangeDisc(Index: Integer);
     procedure OpenDisc(const Location: string);
     procedure EjectDisc;
@@ -949,6 +950,13 @@ begin
   if (Index < 0) or (Index >= Length(FDiscNames)) then
     raise EArgumentOutOfRangeException.Create('Invalid disc index');
   Result := FDiscNames[Index];
+end;
+
+function TPS1CoreAdapter.GetAchievementDiscLocation: string;
+begin
+  if FDiscIndex < 0 then
+    Exit('');
+  Result := FDiscLocations[FDiscIndex];
 end;
 
 function TPS1CoreAdapter.GetDiscIndex: Integer;

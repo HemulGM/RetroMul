@@ -13,6 +13,8 @@ type
     FPrgOffsets: array[0..4] of Integer;
     FPrgIsRam: array[0..4] of Boolean;
     FChrRegisters: array[0..11] of Integer;
+    FChrMask: Integer;
+    FChrOffsets: array[Boolean, 0..7] of Integer;
     FCiram: array[0..$7FF] of Byte;
     FExRam: array[0..$3FF] of Byte;
     FPrgMode, FChrMode, FProtect1, FProtect2, FExMode, FNameMap, FFillTile, FFillColor, FChrUpper: Byte;
@@ -34,6 +36,7 @@ type
     procedure ResetScanlineCounter;
     procedure DetectScanline;
     procedure UpdatePrgOffsets;
+    procedure UpdateChrOffsets;
     procedure UpdatePulseOutput;
     procedure WritePulse(Address: Word; Value: Byte);
     procedure WritePcm(Value: Byte); inline;
@@ -41,8 +44,9 @@ type
     function ReadPrg(Address: UInt16): UInt8; inline;
     function SpriteFetch: Boolean;
     function CpuBank(Address: UInt16; out IsRam: Boolean): Integer;
-    function PatternOffset(Address: UInt16): Integer;
-    function SplitActive: Boolean;
+    function PatternOffset(Address: UInt16; Sprite: Boolean): Integer;
+    function WrapChrOffset(Offset: Integer): Integer; inline;
+    function SplitActive(Sprite: Boolean): Boolean; inline;
     function NameSource(Address: UInt16): Integer;
   public
     procedure SerializeState(State: TNesStateArchive); override;
@@ -58,10 +62,12 @@ type
     procedure SetSaveMemory(const Data: TByteArray); override;
     function ExpansionAudio: Double; override;
     procedure ObservePpuBusRead(Address: UInt16); override;
+    procedure RecordPpuBusRead(Address: UInt16); inline;
     procedure CpuIoRead(Address: UInt16; Value: UInt8); override;
     procedure CpuIoWrite(Address: UInt16; Value: UInt8); override;
     procedure RestoreLegacyScanline(Line: Integer; Mask: Byte);
     procedure SetPpuFetchKind(Sprite: Boolean; X, Y: Integer); override;
+    function CanCacheBackgroundRow: Boolean; inline;
     procedure SetPpuControl(Value: UInt8); override;
     function ControlPins(Address: UInt16; WriteAccess, M2High: Boolean): Byte;
     function IrqPending: Boolean; override;
@@ -69,6 +75,8 @@ type
     function CpuPeek(Address: UInt16; out Value: UInt8): Boolean; override;
     function CpuWrite(Address: UInt16; Value: UInt8): Boolean; override;
     function PpuRead(Address: UInt16; out Value: UInt8): Boolean; override;
+    function ReadPpuFetch(Address: UInt16; Sprite: Boolean; out Value: UInt8): Boolean;
+    procedure ReadPatternRow(Address: UInt16; Sprite: Boolean; out Low, High: UInt8);
     function PpuWrite(Address: UInt16; Value: UInt8): Boolean; override;
   end;
 
@@ -181,6 +189,7 @@ begin
   begin
     UpdatePulseOutput;
     UpdatePrgOffsets;
+    UpdateChrOffsets;
   end;
 end;
 
@@ -188,6 +197,9 @@ constructor TMapperMmc5.Create(const Prg, Chr: TByteArray; HasChrRam: Boolean; M
 begin
   inherited Create(Prg, Chr, HasChrRam, MirrorMode);
   FExRamBattery := Battery;
+  FChrMask := Length(FChrMemory) - 1;
+  if (Length(FChrMemory) and FChrMask) <> 0 then
+    FChrMask := -1;
   // Old iNES headers often lack reliable RAM sizes. Keep their compatible layout.
   ConfigurePrgRam(0, $10000);
   PowerOn;
@@ -216,6 +228,7 @@ begin
   FPrgRegisters[4] := $FF;
   FPrgMode := 3;
   FChrMode := 0;
+  UpdateChrOffsets;
   FProtect1 := 0;
   FProtect2 := 0;
   FExMode := 0;
@@ -432,7 +445,10 @@ begin
         UpdatePrgOffsets;
       end;
     $5101:
-      FChrMode := Value and 3;
+      begin
+        FChrMode := Value and 3;
+        UpdateChrOffsets;
+      end;
     $5102:
       FProtect1 := Value and 3;
     $5103:
@@ -458,6 +474,7 @@ begin
     $5120..$512B:
       begin
         FChrRegisters[Address - $5120] := Value or (Integer(FChrUpper) shl 8);
+        UpdateChrOffsets;
         FLastChrB := Address >= $5128;
       end;
     $5130:
@@ -497,31 +514,51 @@ begin
   end;
 end;
 
-function TMapperMmc5.SplitActive: Boolean;
+function TMapperMmc5.CanCacheBackgroundRow: Boolean;
+begin
+  Result := not FInFrame or (FExMode > 1) or ((FSplitControl and $80) = 0);
+end;
+
+function TMapperMmc5.SplitActive(Sprite: Boolean): Boolean;
 begin
   Result := False;
-  if SpriteFetch or not FInFrame or (FExMode > 1) or ((FSplitControl and $80) = 0) then
+  if ((FSplitControl and $80) = 0) or Sprite or not FInFrame or (FExMode > 1) then
     Exit;
 
   var Right := (FPixelX div 8) >= (FSplitControl and $1F);
   Result := Right = ((FSplitControl and $40) <> 0);
 end;
 
-function TMapperMmc5.PatternOffset(Address: UInt16): Integer;
+function TMapperMmc5.WrapChrOffset(Offset: Integer): Integer;
 begin
-  if SplitActive then
-    Exit(((Integer(FSplitBank) shl 12) + ((Address and $0FF8) or ((FPixelY + FSplitScroll) mod 240 and 7))) mod Length(FChrMemory));
+  if FChrMask >= 0 then
+    Result := Offset and FChrMask
+  else
+    Result := Offset mod Length(FChrMemory);
+end;
 
-  if (FExMode = 1) and FInFrame and not SpriteFetch then
-    Exit(((((FExRam[FExTile] and $3F) or (Integer(FChrUpper) shl 6)) shl 12) + (Address and $0FFF)) mod Length(FChrMemory));
+function TMapperMmc5.PatternOffset(Address: UInt16; Sprite: Boolean): Integer;
+begin
+  if SplitActive(Sprite) then
+    Exit(WrapChrOffset((Integer(FSplitBank) shl 12) + ((Address and $0FF8) or ((FPixelY + FSplitScroll) mod 240 and 7))));
 
-  var UseB := FLargeSprites and ((FInFrame and not SpriteFetch) or (not FInFrame and FLastChrB));
-  var Slot := Address shr 10;
+  if (FExMode = 1) and FInFrame and not Sprite then
+    Exit(WrapChrOffset((((FExRam[FExTile] and $3F) or (Integer(FChrUpper) shl 6)) shl 12) + (Address and $0FFF)));
+
+  var UseB := FLargeSprites and ((FInFrame and not Sprite) or (not FInFrame and FLastChrB));
+  Result := WrapChrOffset(FChrOffsets[UseB, Address shr 10] + (Address and $3FF));
+end;
+
+procedure TMapperMmc5.UpdateChrOffsets;
+begin
   var Span := 1 shl (3 - FChrMode);
-  var Index := (Slot div Span) * Span + Span - 1;
-  if UseB then
-    Index := 8 + (Index and 3);
-  Result := (FChrRegisters[Index] * Span * $400 + (Address and (Span * $400 - 1))) mod Length(FChrMemory);
+  for var Slot := 0 to 7 do
+  begin
+    var Index := Slot or (Span - 1);
+    var WithinBank := Slot and (Span - 1);
+    FChrOffsets[False, Slot] := (FChrRegisters[Index] * Span + WithinBank) shl 10;
+    FChrOffsets[True, Slot] := (FChrRegisters[8 + (Index and 3)] * Span + WithinBank) shl 10;
+  end;
 end;
 
 function TMapperMmc5.NameSource(Address: UInt16): Integer;
@@ -531,18 +568,23 @@ end;
 
 function TMapperMmc5.PpuRead(Address: UInt16; out Value: UInt8): Boolean;
 begin
+  Result := ReadPpuFetch(Address, SpriteFetch, Value);
+end;
+
+function TMapperMmc5.ReadPpuFetch(Address: UInt16; Sprite: Boolean; out Value: UInt8): Boolean;
+begin
   Result := Address < $3F00;
   if not Result then
     Exit;
 
   if Address < $2000 then
   begin
-    Value := FChrMemory[PatternOffset(Address)];
+    Value := FChrMemory[PatternOffset(Address, Sprite)];
     Exit;
   end;
 
   var Offset := Address and $3FF;
-  if SplitActive then
+  if SplitActive(Sprite) then
   begin
     var Row := (FPixelY + FSplitScroll) mod 240;
     var Column := (FPixelX div 8) and $1F;
@@ -553,7 +595,7 @@ begin
     Exit;
   end;
 
-  if (FExMode = 1) and FInFrame and not SpriteFetch then
+  if (FExMode = 1) and FInFrame and not Sprite then
     if Offset < $3C0 then
       FExTile := Offset
     else
@@ -562,9 +604,10 @@ begin
       Exit;
     end;
 
-  case NameSource(Address) of
+  var Source := NameSource(Address);
+  case Source of
     0, 1:
-      Value := FCiram[NameSource(Address) * $400 + Offset];
+      Value := FCiram[Source * $400 + Offset];
     2:
       if FExMode <= 1 then
         Value := FExRam[Offset]
@@ -578,6 +621,14 @@ begin
   end;
 end;
 
+procedure TMapperMmc5.ReadPatternRow(Address: UInt16; Sprite: Boolean; out Low, High: UInt8);
+begin
+  // The two planes of a tile row share the same CHR bank mapping.
+  var Offset := PatternOffset(Address, Sprite);
+  Low := FChrMemory[Offset];
+  High := FChrMemory[WrapChrOffset(Offset + 8)];
+end;
+
 function TMapperMmc5.PpuWrite(Address: UInt16; Value: UInt8): Boolean;
 begin
   Result := Address < $3F00;
@@ -587,7 +638,7 @@ begin
   if Address < $2000 then
   begin
     if FHasChrRam then
-      FChrMemory[PatternOffset(Address)] := Value;
+      FChrMemory[PatternOffset(Address, SpriteFetch)] := Value;
     Exit;
   end;
 
@@ -658,6 +709,11 @@ begin
 end;
 
 procedure TMapperMmc5.ObservePpuBusRead(Address: UInt16);
+begin
+  RecordPpuBusRead(Address);
+end;
+
+procedure TMapperMmc5.RecordPpuBusRead(Address: UInt16);
 begin
   FPpuIdleCycles := 0;
   // The read after the three matching nametable fetches clocks the counter.

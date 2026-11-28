@@ -54,7 +54,9 @@ procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDi
 // parameters on the UI thread, preserving filenames and side letters.
 function TranslateCoreMessage(const Text: string): string;
 
-procedure ShowRetroConfirmation(Owner: TComponent; const Text: string; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = '');
+procedure ShowRetroConfirmation(Owner: TComponent; const Text: string; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; HighPriority: Boolean = False);
+
+procedure CloseRetroConfirmation(Owner: TComponent);
 
 procedure ShowRetroChoice(Owner: TComponent; const Text: string; const OnResult: TProc<TRetroDialogChoice>; const AcceptText, AlternativeText, CancelText: string);
 
@@ -109,13 +111,14 @@ type
     procedure BeginModal;
     procedure EndModal;
     procedure ShowNext;
+    procedure RemoveRequests(Requester: TComponent; Kind: TRetroDialogKind);
     procedure Complete(Confirmed: Boolean; InvokeCallback: Boolean = True; Alternative: Boolean = False);
   protected
     procedure Notification(AComponent: TComponent; Operation: TOperation); override;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
-    procedure Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; const AlternativeText: string = ''; const OnAlternative: TProc = nil; const Platforms: TArray<string> = nil; const OnPlatform: TProc<Integer> = nil);
+    procedure Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; const AlternativeText: string = ''; const OnAlternative: TProc = nil; const Platforms: TArray<string> = nil; const OnPlatform: TProc<Integer> = nil; HighPriority: Boolean = False);
   end;
 
 function FindHost(Form: TCustomForm; CreateIfMissing: Boolean): TRetroDialogHost;
@@ -288,11 +291,19 @@ begin
     Host.Enqueue(Owner, TranslateCoreMessage(Text), Kind, nil);
 end;
 
-procedure ShowRetroConfirmation(Owner: TComponent; const Text: string; const OnResult: TProc<Boolean>; const AcceptText, CancelText: string);
+procedure ShowRetroConfirmation(Owner: TComponent; const Text: string; const OnResult: TProc<Boolean>; const AcceptText, CancelText: string; HighPriority: Boolean);
 begin
   var Host := FindHost(OwnerForm(Owner), True);
   if Host <> nil then
-    Host.Enqueue(Owner, Text, TRetroDialogKind.Confirmation, OnResult, AcceptText, CancelText);
+    Host.Enqueue(Owner, Text, TRetroDialogKind.Confirmation, OnResult, AcceptText, CancelText,
+      '', nil, nil, nil, HighPriority);
+end;
+
+procedure CloseRetroConfirmation(Owner: TComponent);
+begin
+  var Host := FindHost(OwnerForm(Owner), False);
+  if Host <> nil then
+    Host.RemoveRequests(Owner, TRetroDialogKind.Confirmation);
 end;
 
 procedure ShowRetroChoice(Owner: TComponent; const Text: string; const OnResult: TProc<TRetroDialogChoice>; const AcceptText, AlternativeText, CancelText: string);
@@ -354,14 +365,8 @@ end;
 procedure CloseRetroLoading(Owner: TComponent);
 begin
   var Host := FindHost(OwnerForm(Owner), False);
-  if Host = nil then
-    Exit;
-
-  for var i := Host.FQueue.Count - 1 downto 0 do
-    if (Host.FQueue[i].Requester = Owner) and (Host.FQueue[i].Kind = TRetroDialogKind.Loading) then
-      Host.FQueue.Delete(i);
-  if (Host.FActive <> nil) and (Host.FActive.Requester = Owner) and (Host.FActive.Kind = TRetroDialogKind.Loading) then
-    Host.Complete(False, False);
+  if Host <> nil then
+    Host.RemoveRequests(Owner, TRetroDialogKind.Loading);
 end;
 
 function RetroDialogVisible(Owner: TCustomForm): Boolean;
@@ -909,7 +914,16 @@ begin
   end;
 end;
 
-procedure TRetroDialogHost.Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText, CancelText, AlternativeText: string; const OnAlternative: TProc; const Platforms: TArray<string>; const OnPlatform: TProc<Integer>);
+procedure TRetroDialogHost.RemoveRequests(Requester: TComponent; Kind: TRetroDialogKind);
+begin
+  for var Index := FQueue.Count - 1 downto 0 do
+    if (FQueue[Index].Requester = Requester) and (FQueue[Index].Kind = Kind) then
+      FQueue.Delete(Index);
+  if (FActive <> nil) and (FActive.Requester = Requester) and (FActive.Kind = Kind) then
+    Complete(False, False);
+end;
+
+procedure TRetroDialogHost.Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText, CancelText, AlternativeText: string; const OnAlternative: TProc; const Platforms: TArray<string>; const OnPlatform: TProc<Integer>; HighPriority: Boolean);
 begin
   if not Assigned(OnResult) and not Assigned(OnPlatform) then
   begin
@@ -934,7 +948,17 @@ begin
   Request.OnPlatform := OnPlatform;
   if Requester <> nil then
     Requester.FreeNotification(Self);
-  FQueue.Add(Request);
+  if HighPriority then
+  begin
+    if FActive <> nil then
+    begin
+      FQueue.Insert(0, FActive);
+      FActive := nil;
+    end;
+    FQueue.Insert(0, Request);
+  end
+  else
+    FQueue.Add(Request);
   ShowNext;
 end;
 

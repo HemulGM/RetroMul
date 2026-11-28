@@ -23,6 +23,8 @@ type
     function CpuRead(Address: UInt16; out Value: UInt8): Boolean; override;
     function CpuWrite(Address: UInt16; Value: UInt8): Boolean; override;
     function PpuRead(Address: UInt16; out Value: UInt8): Boolean; override;
+    function AllowsDirectPpuRead: Boolean; override;
+    function AllowsPpuReadCaching: Boolean; override;
     function PpuWrite(Address: UInt16; Value: UInt8): Boolean; override;
     function GetMirrorMode: TMirrorMode; override;
     procedure Reset; override;
@@ -139,6 +141,16 @@ begin
   Result := (FPrgRamSize <> 0) and (Address >= $6000);
   if Result then
     FPrgRam[(Address and $1FFF) mod FPrgRamSize] := Value;
+end;
+
+function TMapperCnrom.AllowsDirectPpuRead: Boolean;
+begin
+  Result := ClassType = TMapperCnrom;
+end;
+
+function TMapperCnrom.AllowsPpuReadCaching: Boolean;
+begin
+  Result := ClassType = TMapperCnrom;
 end;
 
 function TMapperCnrom.PpuRead(Address: UInt16; out Value: UInt8): Boolean;

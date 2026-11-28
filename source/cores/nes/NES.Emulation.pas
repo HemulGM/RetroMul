@@ -159,7 +159,7 @@ implementation
 
 uses
   System.Diagnostics, System.Math, System.IOUtils, System.UITypes, NES.Consts,
-  Core.SavePaths, Core.PerformanceHints, PCM.Audio.Null;
+  Core.SavePaths, Core.Snapshots, Core.PerformanceHints, PCM.Audio.Null;
 
 constructor TNesEmulationThread.Create(const FileName: string; FourScoreEnabled: Boolean; RegionOverride: TRegionOverride; AudioEnabled: Boolean; AudioVolume: Single; const SaveDirectory, SnapshotRoot, InputConfigFile: string);
 begin
@@ -474,9 +474,14 @@ begin
       FLock.Leave;
     end;
     FWake.SetEvent;
-    while FSnapshotDone.WaitFor(50) <> wrSignaled do
-      if Finished then
-        raise ENesException.Create('Emulation stopped before completing the command');
+    case WaitForSnapshotCommand(Self, FSnapshotDone, FLock, FSnapshotPending, not (Tape or Disk)) of
+      wrTimeout:
+        raise ENesException.Create('Emulation did not start the snapshot in time');
+      wrSignaled:
+        ;
+    else
+      raise ENesException.Create('Emulation stopped before completing the command');
+    end;
 
     FLock.Enter;
     try

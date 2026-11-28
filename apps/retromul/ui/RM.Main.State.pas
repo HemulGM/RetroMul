@@ -36,6 +36,7 @@ type
     LastReportError, LastReportRom, LastReportFilename, LastReportPlatform: string;
     LastReportLaunch, LastReportLaunchState, ReportLaunchSource: string;
     OpeningRom: Boolean;
+    SnapshotBusy: Boolean;
     Reporting: Boolean;
     PendingAutosaveChoice: Boolean;
     PreserveOpeningAutosave: Boolean;
@@ -76,7 +77,7 @@ type
 
   TMainSettingsState = record
     View: TSettingsView;
-    ClientVisible, WasPaused, Closing: Boolean;
+    ClientVisible, WasPaused, Closing, ApplyPending: Boolean;
     LibraryVisible: Boolean;
   end;
 

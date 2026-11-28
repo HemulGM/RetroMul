@@ -109,6 +109,8 @@ end;
 
 function TRetroMulPlatformHost.GetCore: IEmulationCore;
 begin
+  if FState.Session.SnapshotBusy then
+    Exit(nil);
   Result := FState.Session.Emulation;
 end;
 
@@ -126,7 +128,7 @@ function TRetroMulPlatformHost.GetActivity: TPlatformActivity;
 begin
   Result := Default(TPlatformActivity);
   var Core := GetCore;
-  if FState.Session.OpeningRom then
+  if FState.Session.OpeningRom or FState.Session.SnapshotBusy then
     Result.Phase := TPlatformSessionPhase.Loading
   else if FState.Session.EmulationFaulted then
     Result.Phase := TPlatformSessionPhase.Failed
@@ -142,11 +144,10 @@ begin
   var DialogOpen := RetroDialogVisible(FView);
   Result.CanShowGameNotice := Result.GameplayVisible and not DialogOpen and
     (Result.Phase in [TPlatformSessionPhase.Running, TPlatformSessionPhase.Paused]);
-  Result.PeripheralInputBlocked := DialogOpen or FView.GameActionsPopup.IsOpen
-
-
-
-    {$IFDEF ISMOBILE} or FState.Mobile.InBackground{$ENDIF};
+  Result.PeripheralInputBlocked := DialogOpen or FView.GameActionsPopup.IsOpen;
+  {$IFDEF ISMOBILE}
+  Result.PeripheralInputBlocked := Result.PeripheralInputBlocked or FState.Mobile.InBackground;
+  {$ENDIF}
   Result.AcceptsGameInput := Result.GameplayVisible and FView.HostInputHasFocus and
     not FState.Session.Reporting and not Result.PeripheralInputBlocked and
     (Result.Phase = TPlatformSessionPhase.Running);

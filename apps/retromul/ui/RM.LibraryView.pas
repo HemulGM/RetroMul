@@ -373,7 +373,7 @@ type
     procedure ApplyPreferences;
     procedure ApplyScrapingPreferences;
     procedure RefreshAchievementPreferences;
-    procedure RecordAchievementUnlock(const Location, UserName: string; AchievementId: Cardinal);
+    procedure RecordAchievementUnlock(const Digest, UserName: string; AchievementId: Cardinal);
     procedure ApplyLanguage(const PreviousLanguage: string);
     procedure RecordSession(const FileName, SnapshotDirectory: string; const SystemId: string = ''; const DisplayName: string = ''; const Metadata: IRomMetadata = nil);
     procedure RefreshSnapshots;
@@ -2602,10 +2602,10 @@ begin
   end;
 end;
 
-procedure TLibraryView.RecordAchievementUnlock(const Location, UserName: string; AchievementId: Cardinal);
+procedure TLibraryView.RecordAchievementUnlock(const Digest, UserName: string; AchievementId: Cardinal);
 begin
   if not FAchievementsEnabled or (FAchievementDetailsKey = '') or (FSelected = nil) or
-    not SameText(FAchievementUser, UserName) or not SameFileName(FSelected.FileInfo.Location, Location) then
+    not SameText(FAchievementUser, UserName) or (Digest = '') or not SameText(FSelected.AchievementHash, Digest) then
     Exit;
   FAchievementNewUnlocks.Add(AchievementId);
   if LayoutAchievementsOverlay.Visible then

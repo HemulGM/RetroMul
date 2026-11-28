@@ -29,6 +29,10 @@ type
     FZapper: TZapper;
     FMiraclePiano: TMiraclePianoDevice;
     FCpuCycles: UInt64;
+    FCoreMode: TNesCoreMode;
+    FBatchPpuBlankDots: Boolean;
+    FCanRunMemoryInstructions, FInstructionUsesMmc3, FCanClockStandardNtsc: Boolean;
+    FMasterCpuDivisor: Integer;
     FPalPpuPhase: Integer;
     FVt369: TMapperOneBus;
     FSuborSb2000: TMapperSuborSb2000;
@@ -42,6 +46,8 @@ type
     FMapperIrqAfterCpuAccess: Boolean;
     FFdsProtectionConfigured, FFdsWriteProtected: Boolean;
     FMicrophone: IMicrophoneSource;
+    function RunMemoryInstruction: Boolean;
+    procedure ClockStandardNtsc;
     procedure SerializeState(Stream: TStream; Loading: Boolean; Version: Integer = NES_SNAPSHOT_VERSION; LegacyMapper: Integer = -1);
     procedure UpdateKaraokeMicrophone;
     procedure ResetMachine(ColdStart: Boolean);
@@ -113,7 +119,8 @@ uses
   NES.Mapper.GameDoctor, NES.Mapper.SuperGameMega, NES.Mapper.Discrete,
   NES.Mapper.ExtendedDiscrete, NES.Mapper.Mmc3Variants, NES.Mapper.Mmc5,
   NES.Mapper.Fcns, NES.Mapper.Rambo, NES.Consts, NES.Mapper.Vrc, NES.Mapper.Nrom,
-  NES.Mapper.MagicCard, Core.Snapshots;
+  NES.Mapper.MagicCard, NES.Mapper.Mmc1, NES.Mapper.Mmc3, NES.Mapper.Uxrom,
+  NES.Mapper.Cnrom, NES.Mapper.Axrom, Core.Snapshots;
 
 const
   SNAPSHOT_MAGIC: array[0..7] of AnsiChar = ('R', 'E', 'T', 'R', 'O', 'M', 'U', 'L');
@@ -674,6 +681,13 @@ end;
 
 procedure TNesConsole.ConfigureOptions(const Options: TNesOptions);
 begin
+  FCoreMode := Options.CoreMode;
+  var Fast := FCoreMode = TNesCoreMode.Fast;
+  FBus.FastMemory := Fast and FCanRunMemoryInstructions;
+  FBatchPpuBlankDots := Fast and FPpu.CanBatchBlankDots;
+  FPpu.SetFastTiming(Fast);
+  FCpu.FastBusSequence := Fast;
+  FApu.SetFastAudio(Fast);
   FPpu.RemoveSpriteLimit := Options.RemoveSpriteLimit;
   var Volumes: TNesChannelVolumes := Options.ChannelVolume;
   if DiskSystem <> nil then
@@ -747,6 +761,9 @@ begin
   end;
   FPpu.Reset;
   FPpu.ConnectMapper(FCartridge.Mapper);
+  var Fast := FCoreMode = TNesCoreMode.Fast;
+  FBatchPpuBlankDots := Fast and FPpu.CanBatchBlankDots;
+  FPpu.SetFastTiming(Fast);
   // Virtual method identity is fixed for the loaded board. Avoid calling the
   // base mapper's empty clock and constant IRQ/audio queries every CPU cycle.
   FMapperHasCpuClock := False;
@@ -767,6 +784,30 @@ begin
     FMapperUsesCpuAddress := FMapperHasCpuBus and (TMethod(BusCallback).Code <> @TMapperRambo.ClockCpuBus);
     FMapperHasIrq := TMethod(IrqCallback).Code <> @TMapper.IrqPending;
     FMapperHasAudio := TMethod(AudioCallback).Code <> @TMapper.ExpansionAudio;
+  end;
+  FCanClockStandardNtsc := False;
+  FCanRunMemoryInstructions := False;
+  FInstructionUsesMmc3 := False;
+  if (FCartridge.Mapper <> nil) and (FCartridge.Metadata.ConsoleType = 0) then
+  begin
+    var Board := FCartridge.Mapper.ClassType;
+    FInstructionUsesMmc3 := Board = TMapperMmc3;
+    // These exact classes have stable PRG reads and ordinary CPU RAM.
+    // The factory maps MMC1 variants with CPU timers to other mapper IDs.
+    FCanRunMemoryInstructions := (Board = TMapperNrom) or (Board = TMapperUxrom) or
+      (Board = TMapperCnrom) or (Board = TMapperAxrom) or FInstructionUsesMmc3 or
+      ((Board = TMapperMmc1) and (FCartridge.MapperId in [MAPPER_MMC1, MAPPER_MMC1A]));
+    FCanClockStandardNtsc := (FRegion = TNesRegion.NTSC) and
+      (FCanRunMemoryInstructions or (Board = TMapperMmc5));
+  end;
+  FBus.FastMemory := Fast and FCanRunMemoryInstructions;
+  case FRegion of
+    TNesRegion.PAL:
+      FMasterCpuDivisor := 16;
+    TNesRegion.Dendy:
+      FMasterCpuDivisor := 15;
+  else
+    FMasterCpuDivisor := 12;
   end;
   FHasUmDma := FCartridge.Mapper is TMapperUm6578;
   FSuborSb2000 := nil;
@@ -812,6 +853,50 @@ begin
   FPalPpuPhase := 0;
 end;
 
+procedure TNesConsole.ClockStandardNtsc;
+begin
+  if (FDmcDmaCycles <> 0) or FBus.IsDmaActive then
+  begin
+    Clock;
+    Exit;
+  end;
+
+  FBus.CpuCycle := FCpuCycles;
+  FDataRecorder.Clock(FCpuCycles * 12);
+  FPpu.ClockFast(2);
+  if FBus.StrobePending then
+    FBus.ClockIo;
+  if FMapperHasAudio then
+    FApu.SetExpansionAudio(FCartridge.Mapper.ExpansionAudio);
+  FApu.Clock;
+  FApu.ConsumeDmcAbort;
+  if FMapperHasCpuClock then
+    FCartridge.Mapper.ClockCpu;
+  FCpu.SetIrqLine(FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
+
+  // A newly due DMC request still arbitrates for this very CPU cycle.
+  if FApu.DmcDmaRequested and not FCpu.NextCycleIsWrite then
+  begin
+    FCpu.NotifyDmaHalt;
+    FDmcDmaCycles := 3 - Ord((FCpuCycles and 1) <> 0);
+    var Address := FCpu.NextReadAddress;
+    FBus.HaltedCpuAddress := Address;
+    FBus.DmaRead(Address);
+  end
+  else
+    FCpu.Clock(True);
+
+  FPpu.ClockFast(1);
+  if FMapperIrqAfterCpuAccess then
+    FCpu.SetIrqLine(FApu.IrqPending or FCartridge.Mapper.IrqPending);
+  if FPpu.ConsumeNmi then
+    FCpu.TriggerNmi;
+  FCpu.PollInterrupts;
+  if FPpu.FrameReady then
+    FBus.ClockCoinFrame;
+  Inc(FCpuCycles);
+end;
+
 procedure TNesConsole.Clock;
 begin
   if FSuborSb2000 <> nil then
@@ -833,17 +918,25 @@ begin
   var ClockApu := True;
   if FVt369 = nil then
   begin
-    FPpu.Clock;
-    FPpu.Clock;
+    var Dots := 2;
     // PAL divides the master clock by 16 for CPU and by 5 for PPU.
     if FRegion = TNesRegion.PAL then
     begin
       Inc(FPalPpuPhase);
       if FPalPpuPhase = 5 then
       begin
-        FPpu.Clock;
+        Inc(Dots);
         FPalPpuPhase := 0;
       end;
+    end;
+    if FBatchPpuBlankDots then
+      FPpu.ClockFast(Dots)
+    else
+    begin
+      FPpu.Clock;
+      FPpu.Clock;
+      if Dots = 3 then
+        FPpu.Clock;
     end;
   end
   else
@@ -941,7 +1034,10 @@ begin
   // Register access precedes interrupt sampling within phi2. Keep one PPU
   // dot between them, including when the access reads/clears PPUSTATUS.
   if FinalPpuDot then
-    FPpu.Clock;
+    if FBatchPpuBlankDots then
+      FPpu.ClockFast(1)
+    else
+      FPpu.Clock;
   if FMapperIrqAfterCpuAccess then
     FCpu.SetIrqLine(FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
   if FPpu.ConsumeNmi then
@@ -995,12 +1091,65 @@ begin
   TMapperKaraokeMicrophone(FCartridge.Mapper).SetMicrophoneLevel((Min(Peak, High(SmallInt)) * 63) div High(SmallInt));
 end;
 
+function TNesConsole.RunMemoryInstruction: Boolean;
+const
+  MaxCycles = 8;
+  MaxDots = MaxCycles * 3 + 2;
+begin
+  Result := False;
+  if (FDmcDmaCycles <> 0) or FBus.IsDmaActive or FBus.StrobePending then
+    Exit;
+  if FInstructionUsesMmc3 and (FCartridge.Mapper.IrqPending or
+    (TMapperMmc3(FCartridge.Mapper).IrqEnabled and not FPpu.CanRunMmc3Instruction(MaxDots))) then
+    Exit;
+  if not FApu.CanRunInstruction(MaxCycles) or not FPpu.CanRunInstruction(MaxDots) then
+    Exit;
+  var Cycles := FCpu.RunMemoryInstruction(FBus.PeekInstructionByte);
+  if Cycles = 0 then
+    Exit;
+
+  var Dots := Cycles * 3;
+  if FRegion = TNesRegion.PAL then
+  begin
+    var Phase := FPalPpuPhase + Cycles;
+    Inc(Dots, Phase div 5);
+    FPalPpuPhase := Phase mod 5;
+  end;
+  FPpu.ClockInstructionSpan(Dots);
+  FApu.SetExpansionAudio(0);
+  for var Cycle := 1 to Cycles do
+    FApu.Clock;
+  Inc(FCpuCycles, Cycles);
+  FBus.CpuCycle := FCpuCycles - 1;
+  FDataRecorder.Clock(FBus.CpuCycle * UInt64(FMasterCpuDivisor));
+  Result := True;
+end;
+
 procedure TNesConsole.RunFrame;
 begin
   UpdateKaraokeMicrophone;
   FPpu.FrameReady := False;
-  while not FPpu.FrameReady do
-    Clock;
+  if (FCoreMode = TNesCoreMode.Fast) and FCanClockStandardNtsc then
+  begin
+    if FCanRunMemoryInstructions then
+    begin
+      while not FPpu.FrameReady do
+        if (FCpu.CyclesRemaining <> 0) or not RunMemoryInstruction then
+          ClockStandardNtsc;
+    end
+    else
+      while not FPpu.FrameReady do
+        ClockStandardNtsc;
+  end
+  else if (FCoreMode = TNesCoreMode.Fast) and FCanRunMemoryInstructions then
+  begin
+    while not FPpu.FrameReady do
+      if (FCpu.CyclesRemaining <> 0) or not RunMemoryInstruction then
+        Clock;
+  end
+  else
+    while not FPpu.FrameReady do
+      Clock;
   FPpu.RebuildFrame;
   CheckCpuState;
 end;

@@ -11,12 +11,17 @@ const
   NES_MMC3_IRQ_REVISION_KEYS: array[TMmc3IrqRevision] of string =
     ('Auto', 'SharpBC', 'SharpA', 'NecBC', 'NecA');
 
+{$SCOPEDENUMS ON}
+
 type
+  TNesCoreMode = (CycleAccurate, Fast);
+
   TNesChannelVolumes = array[0..5] of Integer;
+
   // User preferences are deliberately separate from emulated register state.
   // Loading a snapshot must not undo the current mixer or display settings.
-
   TNesOptions = record
+    CoreMode: TNesCoreMode;
     RemoveSpriteLimit, SwapDutyCycles, SilenceUltrasonicTriangle, DisableNoiseMode: Boolean;
     CropLeft, CropRight, CropTop, CropBottom: Integer;
     PaletteFile: string;
@@ -78,6 +83,8 @@ end;
 procedure TNesOptions.Load(Ini: TCustomIniFile);
 begin
   Self := Defaults;
+  if SameText(Ini.ReadString('Core', 'Mode', 'CycleAccurate'), 'Fast') then
+    CoreMode := TNesCoreMode.Fast;
   RemoveSpriteLimit := Ini.ReadBool('Video', 'RemoveSpriteLimit', RemoveSpriteLimit);
   CropLeft := Ini.ReadInteger('Video', 'CropLeft', CropLeft);
   CropRight := Ini.ReadInteger('Video', 'CropRight', CropRight);
@@ -101,6 +108,10 @@ end;
 procedure TNesOptions.Save(Ini: TCustomIniFile);
 begin
   Normalize;
+  if CoreMode = TNesCoreMode.Fast then
+    Ini.WriteString('Core', 'Mode', 'Fast')
+  else
+    Ini.WriteString('Core', 'Mode', 'CycleAccurate');
   Ini.WriteBool('Video', 'RemoveSpriteLimit', RemoveSpriteLimit);
   Ini.WriteInteger('Video', 'CropLeft', CropLeft);
   Ini.WriteInteger('Video', 'CropRight', CropRight);

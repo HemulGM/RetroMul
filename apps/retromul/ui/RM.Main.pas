@@ -160,6 +160,8 @@ type
     procedure StopOnError; virtual;
     function UpdateFrame: Boolean; virtual;
     procedure AutosaveOnExit; virtual;
+    function DeferSessionTransition(Autosave: Boolean; const Completed: TProc): Boolean;
+    function BeginAttachmentSnapshot(const Name: string): IEmulationSnapshotOperation;
     procedure PollAutosave; virtual;
     procedure LibraryPlay(Sender: TObject); virtual;
     procedure LibraryBack(Sender: TObject); virtual;
@@ -293,6 +295,7 @@ begin
   Input := TInputController.Create(Form);
   Mobile := TMobileController.Create(Form);
   Session := TSessionController.Create(Form);
+  Browser.DiscActionHandler := Session.RunDiscAction;
 end;
 
 destructor TMainControllers.Destroy;
@@ -482,7 +485,7 @@ procedure TFormMain.OpenHelpClick(Sender: TObject);
 begin
   var ReturnTab := ScreenTabs.ActiveTab;
   if ((ReturnTab <> LibraryScreen) and (ReturnTab <> GameScreen)) or
-    State.Session.OpeningRom or State.Session.Reporting or (State.Help.View <> nil) then
+    State.Session.SnapshotBusy or State.Session.OpeningRom or State.Session.Reporting or (State.Help.View <> nil) then
     Exit;
 
   {$IFNDEF ISMOBILE}
@@ -732,7 +735,7 @@ begin
   if (Core <> nil) and (Core = State.Session.Emulation) and
     not State.Session.EmulationFaulted and not State.Session.UserPaused and not State.Session.AutoPaused then
   begin
-    if State.Preferences.PauseOnFocusLoss and not HostInputHasFocus then
+    if State.Session.SnapshotBusy or (State.Preferences.PauseOnFocusLoss and not HostInputHasFocus) then
       State.Session.AutoPaused := True
     else
       Core.Resume;
@@ -782,7 +785,7 @@ end;
 
 procedure TFormMain.ReportBugClick(Sender: TObject);
 begin
-  if State.Session.OpeningRom then
+  if State.Session.SnapshotBusy or State.Session.OpeningRom then
     Exit;
   if TMainControllers(FControllers).Feedback = nil then
   begin
@@ -811,7 +814,7 @@ begin
   if TMethod(Application.OnException).Data = Self then
     Application.OnException := State.Session.PreviousExceptionHandler;
   {$IFDEF MSWINDOWS}
-  if State.Window.WindowStateRestored and not State.Window.WindowStateSaved and
+  if not State.Session.SnapshotBusy and State.Window.WindowStateRestored and not State.Window.WindowStateSaved and
     not State.Window.WindowStateSaveAttempted then
   try
     SaveWindowState;
@@ -824,10 +827,11 @@ begin
   FreeAndNil(State.Input.Rumble);
   if TimerUpdate <> nil then
     TimerUpdate.Enabled := False;
-  try
-    AutosaveOnExit;
-  except
-    Application.HandleException(Self);
+  if TMainControllers(FControllers).Snapshots.DetachForDestruction then
+  begin
+    // The snapshot task owns this core until its background stop can run.
+    State.Session.Emulation := nil;
+    State.Session.DialogCore := nil;
   end;
   // Finish image workers while FMX codecs and all bitmap owners still exist.
   FMX.Graphics.TBitmap.ShutdownAsyncLoads;
@@ -1351,6 +1355,16 @@ end;
 procedure TFormMain.AutosaveOnExit;
 begin
   TMainControllers(FControllers).Snapshots.AutosaveOnExit;
+end;
+
+function TFormMain.DeferSessionTransition(Autosave: Boolean; const Completed: TProc): Boolean;
+begin
+  Result := TMainControllers(FControllers).Snapshots.DeferSessionTransition(Autosave, Completed);
+end;
+
+function TFormMain.BeginAttachmentSnapshot(const Name: string): IEmulationSnapshotOperation;
+begin
+  Result := TMainControllers(FControllers).Snapshots.BeginAttachmentSnapshot(Name);
 end;
 
 procedure TFormMain.PollAutosave;

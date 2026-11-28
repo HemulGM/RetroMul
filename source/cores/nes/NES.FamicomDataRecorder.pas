@@ -43,7 +43,7 @@ type
     function GetState: TTapeState;
   public
     property Storage: IStorage read FStorage write FStorage;
-    procedure Clock(MasterClock: UInt64);
+    procedure Clock(MasterClock: UInt64); inline;
     procedure Write(Value: Byte);
     function Read(UpdateActivity: Boolean = True): Byte;
     procedure Play(const FileName: string);

@@ -5,25 +5,31 @@
 interface
 
 uses
-  RM.BitmapShaders, RM.Platforms.Presentation, System.SysUtils, FMX.Types,
-  Core.Emulation, Core.EmulatorRegistry, RM.Controllers.Base, RM.Session.Runtime,
-  RA.Connection, RA.Protocol;
+  RM.BitmapShaders, RM.Platforms.Presentation, System.Classes, System.SysUtils,
+  FMX.Types, Core.Emulation, Core.EmulatorRegistry, RM.Controllers.Base,
+  RM.Session.Runtime, RA.Connection, RA.Protocol;
 
 type
   TSessionController = class(TMainController)
   private
     FLoadingCore: Boolean;
     FSelectingPlatform: Boolean;
-    FStopping: Boolean;
+    FStopping, FStopPending, FCloseAfterStop: Boolean;
+    FForceCloseTimer: TTimer;
+    FForceCloseOwner: TComponent;
+    FForceCloseOffered: Boolean;
     FLaunchPlatform: string;
     FLoadGeneration: Integer;
     FCancelLoad: TProc;
     FAchievementConnection: IRAConnection;
     FAchievementCredentials: TRACredentials;
     FAchievementGeneration: UInt64;
-    FAchievementRichPresence, FAchievementNotifications: Boolean;
+    FAchievementRichPresence, FAchievementNotifications, FAchievementRefreshPending: Boolean;
     FAchievementNoticeDuration: Integer;
-    procedure DisconnectAchievements;
+    FDiscProgress: TBytes;
+    FDiscProgressUser: string;
+    FDiscProgressGame: Cardinal;
+    procedure DisconnectAchievements(KeepDiscProgress: Boolean = False);
     procedure PollAchievements;
     procedure OpenAchievementSession;
     procedure ShowAchievementSessionError(const ReasonKey: string);
@@ -38,10 +44,15 @@ type
     procedure ChoosePlatform(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const Platforms: TArray<TCorePlatformOption>; const FailedPlatformId, LoadError: string; OfferAutosave: Boolean);
     procedure InstallCore(const NewEmulation: IEmulationCore; const FileName, DisplayName: string; StartPaused: Boolean);
     procedure StopCurrentCore;
+    procedure FinishStop;
+    procedure StartForceCloseTimer;
+    procedure ForceCloseTimerTick(Sender: TObject);
+    procedure ClearForceClosePrompt;
   public
     destructor Destroy; override;
     procedure DisconnectSession;
     procedure RefreshAchievements;
+    procedure RunDiscAction(const Action: TProc);
     procedure FormActivate(Sender: TObject);
     procedure FormDeactivate(Sender: TObject);
     procedure ApplicationException(Sender: TObject; E: Exception);
@@ -72,12 +83,18 @@ type
 implementation
 
 uses
-  System.Classes, System.SyncObjs, System.UITypes, System.Math, RM.Input,
-  System.IOUtils, System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.Graphics,
-  FMX.OpenDialog, Core.Storage, Core.EmulatorFactory, Core.InputConfig,
-  Core.Platforms, Core.CD.Physical, RM.Gamepad, RM.FrameUpload, RM.Dialogs,
-  RM.Styles, Core.SavePaths, Core.Emulation.Types, Core.PlatformServices,
-  NES.Types, RA.Account, RA.Console, RA.Hash, RA.Runtime, RA.Session;
+  System.SyncObjs, System.UITypes, RM.Input, System.IOUtils,
+  System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.Graphics, FMX.OpenDialog,
+  Core.Storage, Core.EmulatorFactory, Core.InputConfig, Core.Platforms,
+  Core.CD.Physical, RM.Gamepad, RM.FrameUpload, RM.Dialogs, RM.Styles,
+  Core.SavePaths, Core.Emulation.Types, Core.PlatformServices, NES.Types,
+  RA.Account, RA.Console, RA.Hash, RA.Runtime, RA.Session,
+  {$IFDEF MSWINDOWS}
+  Winapi.Windows,
+  {$ELSE}
+  Posix.Unistd,
+  {$ENDIF}
+  System.Math;
 
 function NewLoadCancellation(out CancelLoad: TProc): TProc;
 begin
@@ -99,6 +116,7 @@ end;
 
 destructor TSessionController.Destroy;
 begin
+  FForceCloseTimer.Free;
   if Assigned(FCancelLoad) then
     FCancelLoad();
   inherited;
@@ -124,8 +142,14 @@ begin
     end).Start;
 end;
 
-procedure TSessionController.DisconnectAchievements;
+procedure TSessionController.DisconnectAchievements(KeepDiscProgress: Boolean);
 begin
+  if not KeepDiscProgress then
+  begin
+    FDiscProgress := nil;
+    FDiscProgressUser := '';
+    FDiscProgressGame := 0;
+  end;
   Inc(FAchievementGeneration);
   FView.HideAchievementNotice;
   FAchievementCredentials := Default(TRACredentials);
@@ -163,11 +187,52 @@ end;
 
 procedure TSessionController.RefreshAchievements;
 begin
+  FAchievementRefreshPending := FState.Session.SnapshotBusy;
+  if FAchievementRefreshPending then
+    Exit;
   try
     OpenAchievementSession;
   except
     on E: Exception do
       ShowAchievementSessionError(AchievementSessionErrorReason(E));
+  end;
+end;
+
+procedure TSessionController.RunDiscAction(const Action: TProc);
+begin
+  var RunningCore := FState.Session.Emulation;
+  var Disc: IEmulationAchievementDisc;
+  var Core: IEmulationAchievements;
+  if not Supports(RunningCore, IEmulationAchievementDisc, Disc) or
+    not Supports(RunningCore, IEmulationAchievements, Core) then
+  begin
+    Action();
+    Exit;
+  end;
+
+  var Location := Disc.GetAchievementDiscLocation;
+  Inc(FAchievementGeneration);
+  Core.SetAchievementObserver(nil);
+  try
+    Action();
+  finally
+    if FState.Session.Emulation = RunningCore then
+    begin
+      // Failed requests and re-selecting the same disc preserve live progress.
+      if (FAchievementConnection <> nil) and (Disc.GetAchievementDiscLocation = Location) then
+        Core.SetAchievementObserver(FAchievementConnection)
+      else
+      begin
+        if FAchievementConnection <> nil then
+        begin
+          FDiscProgress := FAchievementConnection.CaptureProgress;
+          FDiscProgressGame := FAchievementConnection.GameData.ID;
+          FDiscProgressUser := FAchievementCredentials.UserName;
+        end;
+        DisconnectAchievements(True);
+        RefreshAchievements;
+      end;
+    end;
   end;
 end;
 
@@ -215,8 +280,20 @@ begin
   var Location := FState.Session.RomLocation;
   var Storage := FState.Session.Storage;
   var IsDisc := Media.IsDisc;
+  var CurrentDisc: IEmulationAchievementDisc;
+  if IsDisc and Supports(FState.Session.Emulation, IEmulationAchievementDisc, CurrentDisc) then
+  begin
+    Location := CurrentDisc.GetAchievementDiscLocation;
+    if Location = '' then
+      Exit;
+  end;
 
-  DisconnectAchievements;
+  var RestoreDiscProgress := (CurrentDisc <> nil) and SameText(FDiscProgressUser, Credentials.UserName);
+  var DiscProgressGame := FDiscProgressGame;
+  var DiscProgress: TBytes;
+  if RestoreDiscProgress then
+    DiscProgress := FDiscProgress;
+  DisconnectAchievements(RestoreDiscProgress);
   FAchievementCredentials := Credentials;
   var ROM: TBytes;
   var ArcadeDigest := '';
@@ -257,17 +334,19 @@ begin
     begin
       try
         if ArcadeDigest <> '' then
-          Connection := OpenRAHashedConnection(ConsoleId, ArcadeDigest, Credentials, RARetroMulUserAgent, SharePresence)
+          Connection := OpenRAHashedConnection(ConsoleId, ArcadeDigest, Credentials, RARetroMulUserAgent, SharePresence, Storage)
         else if HashFromFile then
         begin
           var Digest: string;
           if TryHashRAFile(Storage, SystemId, Location, Media, Digest) then
-            Connection := OpenRAHashedConnection(ConsoleId, Digest, Credentials, RARetroMulUserAgent, SharePresence)
+            Connection := OpenRAHashedConnection(ConsoleId, Digest, Credentials, RARetroMulUserAgent, SharePresence, Storage)
           else
             ReasonKey := 'ROM not recognized.';
         end
         else
-          Connection := OpenRAConnection(TRARomConsole(ConsoleId), ROM, Credentials, RARetroMulUserAgent, SharePresence);
+          Connection := OpenRAConnection(TRARomConsole(ConsoleId), ROM, Credentials, RARetroMulUserAgent, SharePresence, Storage);
+        if (Connection <> nil) and (Length(DiscProgress) > 0) and (Connection.GameData.ID = DiscProgressGame) then
+          Connection.RestoreProgress(DiscProgress);
       except
         on E: Exception do
           ReasonKey := AchievementSessionErrorReason(E);
@@ -280,6 +359,13 @@ begin
             ReleaseAchievementConnection(Connection);
             Exit;
           end;
+          if FState.Session.SnapshotBusy then
+          begin
+            FAchievementCredentials := Default(TRACredentials);
+            FAchievementRefreshPending := True;
+            ReleaseAchievementConnection(Connection);
+            Exit;
+          end;
           if Connection = nil then
           begin
             ShowAchievementSessionError(ReasonKey);
@@ -289,9 +375,24 @@ begin
           if Supports(FState.Session.Emulation, IEmulationAchievements, CurrentCore) then
           begin
             Connection.SetShareRichPresence(FAchievementRichPresence);
+            FDiscProgress := nil;
+            FDiscProgressGame := 0;
+            FDiscProgressUser := '';
             FAchievementConnection := Connection;
             Connection.CacheUnlockDates(FState.Session.Storage);
             CurrentCore.SetAchievementObserver(Connection);
+            if FAchievementNotifications then
+            begin
+              var HasAchievements := False;
+              for var GameSet in Connection.GameData.Sets do
+                if Length(GameSet.Achievements) > 0 then
+                begin
+                  HasAchievements := True;
+                  Break;
+                end;
+              if not HasAchievements then
+                ShowAchievementNotice(Translate('This game has no achievements.'));
+            end;
             Connection := nil;
           end
           else
@@ -327,7 +428,13 @@ begin
         if FAchievementConnection.TryGetCoreAchievement(Event.ID, Achievement) then
           ShowAchievementNotice(Achievement.Title, Translate('Achievement unlocked'), Achievement.BadgeURL);
       end;
-  FAchievementConnection.TakeError;
+  var ConnectionError := FAchievementConnection.TakeError;
+  if ConnectionError = RAPendingAwardsStorageError then
+  begin
+    FState.Session.LastReportError := ConnectionError;
+    if FAchievementNotifications then
+      ShowAchievementNotice(Translate(ConnectionError));
+  end;
   var Submissions := FAchievementConnection.TakeSubmissions;
   for var Submission in Submissions do
   begin
@@ -337,7 +444,7 @@ begin
       if not Submission.Award.AlreadyAwarded then
         FAchievementConnection.CacheUnlockDates(FState.Session.Storage, Submission.Event.ID);
       if FState.Browser.View <> nil then
-        FState.Browser.View.RecordAchievementUnlock(FState.Session.RomLocation,
+        FState.Browser.View.RecordAchievementUnlock(Submission.GameHash,
           FAchievementCredentials.UserName, Submission.Event.ID);
     end;
     if not FAchievementNotifications then
@@ -350,6 +457,7 @@ end;
 
 procedure TSessionController.DisconnectSession;
 begin
+  FAchievementRefreshPending := False;
   DisconnectAchievements;
   DetachSessionTouch(RuntimeContext);
   PlatformSessionHandler(FState.Input.SystemId).Disconnect(RuntimeContext);
@@ -357,7 +465,7 @@ end;
 
 procedure TSessionController.FormActivate(Sender: TObject);
 begin
-  if FState.Session.OpeningRom or FState.Session.Reporting then
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom or FState.Session.Reporting then
     Exit;
 
   if FState.Session.AutoPaused and FView.HostInputHasFocus and not FState.Session.UserPaused and not FState.Browser.ViewingLibrary and
@@ -379,6 +487,8 @@ procedure TSessionController.FormDeactivate(Sender: TObject);
 begin
   if FState.Input.Rumble <> nil then
     FState.Input.Rumble.Stop;
+  if FState.Session.SnapshotBusy then
+    Exit;
 
   {$IFNDEF ISMOBILE}
   if FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus and not FState.Browser.ViewingLibrary and not FState.Session.Reporting and
@@ -439,6 +549,11 @@ end;
 
 procedure TSessionController.DialogActivityChanged(Sender: TObject);
 begin
+  if FState.Session.SnapshotBusy then
+  begin
+    FView.SyncActivity;
+    Exit;
+  end;
   if RetroDialogVisible(FView) then
   begin
     FState.Session.DialogCore := FState.Session.Emulation;
@@ -481,6 +596,24 @@ end;
 
 procedure TSessionController.SyncActivity;
 begin
+  if FState.Session.SnapshotBusy then
+  begin
+    FView.TimerUpdate.Enabled := False;
+    // Keep polling host devices for the native snapshot's Cancel overlay.
+    if RetroDialogVisible(FView) and (FState.Input.Manager <> nil) then
+      FView.TimerUpdate.Enabled := True;
+    FView.ButtonReset.Enabled := False;
+    FView.GamePause.Enabled := False;
+    if FState.Browser.Tools[1] <> nil then
+      FState.Browser.Tools[1].Enabled := False;
+    if FState.Browser.ScreenshotTool <> nil then
+      FState.Browser.ScreenshotTool.Enabled := False;
+    Exit;
+  end;
+  if FState.Settings.ApplyPending then
+    FView.SettingsApplied(FView);
+  if FAchievementRefreshPending then
+    RefreshAchievements;
   UpdateVirtualButtons;
   if RetroDialogVisible(FView) and (FState.Session.Emulation <> nil) and not FState.Session.EmulationFaulted and
     (FState.Session.DialogCore <> FState.Session.Emulation) then
@@ -589,21 +722,30 @@ begin
   if not CanClose then
     Exit;
   {$IFDEF MSWINDOWS}
-  FState.Window.WindowStateSaveAttempted := True;
-  try
-    FView.SaveWindowState;
-  except
-    on E: Exception do
-    begin
-      FState.Window.WindowStateSaved := False;
-      FState.Session.LastReportError := E.Message;
-      ShowRetroMessage(FView, E.Message);
+  if not FState.Session.SnapshotBusy then
+  begin
+    FState.Window.WindowStateSaveAttempted := True;
+    try
+      FView.SaveWindowState;
+    except
+      on E: Exception do
+      begin
+        FState.Window.WindowStateSaved := False;
+        FState.Session.LastReportError := E.Message;
+        ShowRetroMessage(FView, E.Message);
+      end;
     end;
   end;
   {$ENDIF}
   // A preferences write must not bypass joining the emulation worker.
   try
     FView.Stop;
+    if FStopPending then
+    begin
+      FCloseAfterStop := True;
+      CanClose := False;
+      StartForceCloseTimer;
+    end;
   except
     on E: Exception do
     begin
@@ -611,6 +753,60 @@ begin
       FState.Session.LastReportError := E.Message;
       ShowRetroMessage(FView, E.Message);
     end;
+  end;
+end;
+
+procedure TSessionController.StartForceCloseTimer;
+const
+  SnapshotCloseGraceMS = 5000;
+begin
+  if FForceCloseOffered or not FState.Session.SnapshotBusy then
+    Exit;
+  if FForceCloseTimer = nil then
+  begin
+    FForceCloseTimer := TTimer.Create(nil);
+    FForceCloseTimer.Enabled := False;
+    FForceCloseTimer.Interval := SnapshotCloseGraceMS;
+    FForceCloseTimer.OnTimer := ForceCloseTimerTick;
+  end;
+  FForceCloseTimer.Enabled := True;
+end;
+
+procedure TSessionController.ForceCloseTimerTick(Sender: TObject);
+begin
+  FForceCloseTimer.Enabled := False;
+  if not (FCloseAfterStop and FStopPending and FState.Session.SnapshotBusy) then
+    Exit;
+  if FForceCloseOwner = nil then
+    FForceCloseOwner := TComponent.Create(FView);
+
+  FForceCloseOffered := True;
+  ShowRetroConfirmation(FForceCloseOwner,
+    Translate('The snapshot operation is still running. If you force RetroMul to close, unsaved progress may be lost.'),
+    procedure(Confirmed: Boolean)
+    begin
+      FForceCloseOffered := False;
+      if not Confirmed or not (FCloseAfterStop and FStopPending and FState.Session.SnapshotBusy) then
+        Exit;
+      // RTL finalization and destroying the form can both join the stuck core.
+      // Only the OS can end the process without those waits.
+      {$IFDEF MSWINDOWS}
+      if not Winapi.Windows.TerminateProcess(Winapi.Windows.GetCurrentProcess, 1) then
+        RaiseLastOSError;
+      {$ELSE}
+      Posix.Unistd._exit(1);
+      {$ENDIF}
+    end, 'Force close', 'Keep waiting', True);
+end;
+
+procedure TSessionController.ClearForceClosePrompt;
+begin
+  if FForceCloseTimer <> nil then
+    FForceCloseTimer.Enabled := False;
+  if FForceCloseOffered then
+  begin
+    FForceCloseOffered := False;
+    CloseRetroConfirmation(FForceCloseOwner);
   end;
 end;
 
@@ -636,7 +832,7 @@ end;
 
 procedure TSessionController.ButtonOpenOpticalDiscClick(Sender: TObject);
 begin
-  if FState.Session.OpeningRom then
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom then
     Exit;
 
   var Drives := OpticalCDDrives;
@@ -673,7 +869,7 @@ end;
 
 procedure TSessionController.SelectDocument(const FileName: string);
 begin
-  if FState.Session.OpeningRom then
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom then
     Exit;
 
   if (FState.Help.View <> nil) then
@@ -738,7 +934,7 @@ end;
 
 function TSessionController.CanAcceptRomDrop(const Data: TDragObject): Boolean;
 begin
-  Result := not (csDestroying in FView.ComponentState) and not FState.Session.OpeningRom and
+  Result := not (csDestroying in FView.ComponentState) and not FState.Session.SnapshotBusy and not FState.Session.OpeningRom and
     not FState.Help.Closing and (FState.Settings.View = nil) and
     (FView.ScreenTabs.ActiveTab <> FView.SettingsScreen) and not FView.HelpPageActive and (Length(Data.Files) = 1);
   if Result then
@@ -769,7 +965,7 @@ end;
 
 procedure TSessionController.LoadRom(const FileName: string; const DisplayName: string; StartPaused: Boolean; const SnapshotName, LibraryPlatformId: string);
 begin
-  if FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
+  if FState.Session.SnapshotBusy or FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
     Exit;
   Inc(FLoadGeneration);
   BeginGameLoading(FileName, DisplayName, StartPaused, SnapshotName, '', LibraryPlatformId, SnapshotName = '');
@@ -827,25 +1023,39 @@ end;
 
 procedure TSessionController.LaunchLoadedCore(const Core: IEmulationCore; const FileName, DisplayName, Snapshot, PlatformId: string; StartPaused: Boolean);
 begin
-  try
-    InstallCore(Core, FileName, DisplayName, StartPaused);
-    FLaunchPlatform := PlatformId;
-    if FLaunchPlatform = '' then
-      FLaunchPlatform := Core.SystemId;
-    if Snapshot <> '' then
-      FView.LoadSnapshot(Snapshot);
-  except
-    on E: Exception do
+  var NewCore := Core;
+  var Location := FileName;
+  var Title := DisplayName;
+  var SnapshotName := Snapshot;
+  var platform := PlatformId;
+  var Generation := FLoadGeneration;
+  var Install: TProc :=
+    procedure
     begin
-      FState.Session.LastReportError := E.Message;
-      ShowRetroMessage(FView, Translate('Unable to open game: ') + TranslateCoreMessage(E.Message));
+      if Generation <> FLoadGeneration then
+        Exit;
+      try
+        InstallCore(NewCore, Location, Title, StartPaused);
+        FLaunchPlatform := platform;
+        if FLaunchPlatform = '' then
+          FLaunchPlatform := NewCore.SystemId;
+        if SnapshotName <> '' then
+          FView.LoadSnapshot(SnapshotName);
+      except
+        on E: Exception do
+        begin
+          FState.Session.LastReportError := E.Message;
+          ShowRetroMessage(FView, Translate('Unable to open game: ') + TranslateCoreMessage(E.Message));
+        end;
+      end;
     end;
-  end;
+  if not FView.DeferSessionTransition(not FState.Session.PreserveOpeningAutosave, Install) then
+    Install();
 end;
 
 procedure TSessionController.ResetConsole(Hard: Boolean);
 begin
-  if (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
     FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice or FState.Browser.ViewingLibrary or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) then
     Exit;
@@ -875,7 +1085,7 @@ end;
 
 procedure TSessionController.HardRestart;
 begin
-  if (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
     FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
     Exit;
 
@@ -1081,11 +1291,7 @@ begin
   FView.ImageLogo.Visible := False;
   // Construct first: an invalid ROM leaves the current worker running.
   if FState.Session.Emulation <> nil then
-  begin
-    if not FState.Session.PreserveOpeningAutosave then
-      FView.AutosaveOnExit;
     StopCurrentCore;
-  end;
 
   if FState.Input.Gamepad <> nil then
     FState.Input.Gamepad.ReleaseAll;
@@ -1186,6 +1392,28 @@ begin
 end;
 
 procedure TSessionController.Stop;
+begin
+  if FStopping or FStopPending then
+    Exit;
+  CancelCoreLoading;
+  Inc(FLoadGeneration);
+  FStopPending := FView.DeferSessionTransition(True,
+    procedure
+    begin
+      FStopPending := False;
+      ClearForceClosePrompt;
+      FinishStop;
+      if FCloseAfterStop then
+      begin
+        FCloseAfterStop := False;
+        FView.Close;
+      end;
+    end);
+  if not FStopPending then
+    FinishStop;
+end;
+
+procedure TSessionController.FinishStop;
 var
   ErrorText: string;
 
@@ -1201,9 +1429,6 @@ begin
     Exit;
   FStopping := True;
   try
-    CancelCoreLoading;
-    Inc(FLoadGeneration);
-
     if FView.FullScreen then
     try
       FView.SwitchFullScreen;
@@ -1220,12 +1445,6 @@ begin
     end;
     if FState.Session.Emulation <> nil then
     begin
-      try
-        FView.AutosaveOnExit;
-      except
-        on E: Exception do
-          RememberError(E);
-      end;
       FView.TimerUpdate.Enabled := False;
       try
         StopCurrentCore;
@@ -1279,6 +1498,8 @@ procedure TSessionController.StopOnError;
 begin
   FState.Session.EmulationFaulted := True;
   FView.TimerUpdate.Enabled := False;
+  if FState.Session.SnapshotBusy then
+    Exit;
   if FState.Session.Emulation <> nil then
   try
     FState.Session.Emulation.Pause;
@@ -1293,6 +1514,20 @@ end;
 
 procedure TSessionController.TimerUpdateTimer(Sender: TObject);
 begin
+  if FState.Session.SnapshotBusy then
+  begin
+    if RetroDialogVisible(FView) and not FState.Input.PollingFailed then
+    try
+      FView.PollHostInput;
+    except
+      on E: Exception do
+      begin
+        FState.Input.PollingFailed := True;
+        FState.Session.LastReportError := E.Message;
+      end;
+    end;
+    Exit;
+  end;
   if (FState.Input.Manager <> nil) and not FState.Input.PollingFailed then
   try
     FView.PollHostInput;
@@ -1346,6 +1581,8 @@ end;
 function TSessionController.UpdateFrame: Boolean;
 begin
   Result := False;
+  if FState.Session.SnapshotBusy then
+    Exit;
   UpdateVirtualButtons;
   if FState.Session.Emulation = nil then
     Exit;
@@ -1414,7 +1651,7 @@ end;
 
 procedure TSessionController.SwitchPause;
 begin
-  if (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted then
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted then
     Exit;
 
   FState.Session.UserPaused := not (FState.Session.UserPaused or FState.Session.AutoPaused);
@@ -1453,7 +1690,7 @@ end;
 
 procedure TSessionController.InsertCoinClick(Sender: TObject);
 begin
-  if (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted or FState.Session.OpeningRom or FState.Browser.ViewingLibrary or
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted or FState.Session.OpeningRom or FState.Browser.ViewingLibrary or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) or not FState.Session.Emulation.HasCoinAcceptor then
     Exit;
 

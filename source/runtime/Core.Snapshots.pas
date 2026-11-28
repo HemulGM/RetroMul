@@ -77,6 +77,8 @@ type
     function Accepts(Value: Cardinal): Boolean;
   end;
 
+function WaitForSnapshotCommand(Worker: TThread; Done: TEvent; Lock: TCriticalSection; var Pending: Boolean; LimitStartWait: Boolean): TWaitResult;
+
 procedure RegisterSnapshotPolicy(const CoreId: string; const Policy: TSnapshotPolicy);
 
 function SnapshotPolicy(const CoreId: string): TSnapshotPolicy;
@@ -510,6 +512,44 @@ begin
     RestoreAchievementProgress(Progress);
 end;
 
+function WaitForSnapshotCommand(Worker: TThread; Done: TEvent; Lock: TCriticalSection; var Pending: Boolean; LimitStartWait: Boolean): TWaitResult;
+const
+  StartTimeout = 5000;
+begin
+  var Started := TThread.GetTickCount64;
+  repeat
+    Result := Done.WaitFor(50);
+    if Result = wrSignaled then
+      Exit;
+    if Worker.Finished then
+    begin
+      Lock.Enter;
+      try
+        Pending := False;
+      finally
+        Lock.Leave;
+      end;
+      Exit(wrAbandoned);
+    end;
+    if LimitStartWait and (TThread.GetTickCount64 - Started >= StartTimeout) then
+    begin
+      Lock.Enter;
+      try
+        // Cancel only before the worker takes ownership. An accepted load may
+        // already have changed guest state and must finish before we return.
+        if Pending then
+        begin
+          Pending := False;
+          Exit(wrTimeout);
+        end;
+        LimitStartWait := False;
+      finally
+        Lock.Leave;
+      end;
+    end;
+  until False;
+end;
+
 { TSnapshotQueue }
 
 constructor TSnapshotQueue.Create(ValidateNames: Boolean);
@@ -551,9 +591,14 @@ begin
     finally
       FLock.Leave;
     end;
-    while FDone.WaitFor(50) <> wrSignaled do
-      if Worker.Finished then
-        raise EInvalidOpException.Create('Emulation stopped before completing the snapshot');
+    case WaitForSnapshotCommand(Worker, FDone, FLock, FPending, FValidateNames) of
+      wrTimeout:
+        raise EInvalidOpException.Create('Emulation did not start the snapshot in time');
+      wrSignaled:
+        ;
+    else
+      raise EInvalidOpException.Create('Emulation stopped before completing the snapshot');
+    end;
 
     FLock.Enter;
     try
@@ -573,14 +618,21 @@ begin
   try
     if not FPending then
       Exit;
-
-    try
-      Action(FName, FLoading);
-    except
-      on E: Exception do
-        FError := E.Message;
-    end;
     FPending := False;
+  finally
+    FLock.Leave;
+  end;
+
+  var ErrorText := '';
+  try
+    Action(FName, FLoading);
+  except
+    on E: Exception do
+      ErrorText := E.Message;
+  end;
+  FLock.Enter;
+  try
+    FError := ErrorText;
     FDone.SetEvent;
   finally
     FLock.Leave;

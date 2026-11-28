@@ -59,6 +59,7 @@ type
     FStrobeDirty: Boolean;
     FCoinFrames: array[0..1] of Byte;
     FPendingCoins: array[0..1] of Integer;
+    FFastMemory: Boolean;
     function GetHasCoinAcceptor: Boolean;
     function HasVsCoinInputs: Boolean;
     procedure UpdateSuperGameCoin;
@@ -94,14 +95,17 @@ type
     function ClockUmDma: Boolean;
     procedure ClockIo; inline;
     function DebugCpuRead(Address: UInt16): UInt8;
+    function PeekInstructionByte(Address: Word): Byte;
     function PeekInternalRam(Address: Word): Byte;
     function PeekAchievementByte(Address: Word; out Value: Byte): Boolean;
     property InternalRamMask: Word read GetInternalRamMask;
     property CpuAddress: UInt16 read FCpuAddress write FCpuAddress;
     property CpuCycle: UInt64 read FCpuCycle write FCpuCycle;
     property DmaWritePending: Boolean read FDmaHaveData;
+    property StrobePending: Boolean read FStrobeDirty;
     property HaltedCpuAddress: UInt16 read FHaltedCpuAddress write FHaltedCpuAddress;
     property TimedIo: Boolean read FTimedIo write FTimedIo;
+    property FastMemory: Boolean read FFastMemory write FFastMemory;
     property DisconnectedPads: Byte read FDisconnectedPads write FDisconnectedPads;
     property FamilyTrainer: TFamilyTrainerMode read FFamilyTrainer write FFamilyTrainer;
     property FourScoreEnabled: Boolean read FFourScoreEnabled write FFourScoreEnabled;
@@ -370,6 +374,24 @@ end;
 function TNesBus.CpuRead(Address: UInt16): UInt8;
 begin
   FCpuAddress := Address;
+  if FFastMemory then
+  begin
+    // The console enables this only for standard cartridge and CPU buses.
+    // Mapper reads still see the previous external latch and all PRG side effects.
+    if Address < $2000 then
+      Result := FRam[Address and $7FF]
+    else if Address >= $8000 then
+    begin
+      if not FCartridge.Mapper.CpuReadOpenBus(Address, FDataBus, Result) then
+        Result := FDataBus;
+    end
+    else
+      Result := ReadDevice(Address);
+    FInternalDataBus := Result;
+    if Address <> $4015 then
+      FDataBus := Result;
+    Exit;
+  end;
   if ((Address = $4032) or (Address = $E445)) and (FCartridge <> nil) then
   begin
     var Disk := FCartridge.DiskSystem;
@@ -870,6 +892,15 @@ begin
   if (FSuborSb2000 <> nil) and FSuborSb2000.RamBoot then
     Exit($07FF);
   Result := FRamMask;
+end;
+
+function TNesBus.PeekInstructionByte(Address: Word): Byte;
+begin
+  if Address < $2000 then
+    Exit(PeekInternalRam(Address));
+  // Only ordinary cartridges and PRG addresses are admitted by the caller.
+  if not FCartridge.Mapper.CpuRead(Address, Result) then
+    Result := FDataBus;
 end;
 
 function TNesBus.PeekInternalRam(Address: Word): Byte;

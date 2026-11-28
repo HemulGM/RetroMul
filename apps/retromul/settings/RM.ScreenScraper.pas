@@ -92,6 +92,8 @@ const
   ApplicationCredentialsFile = 'ScreenScraper.Application.inc';
 
 type
+  EScraperCatalogError = class(Exception);
+
   EScraperHTTP = class(Exception)
     Code: Integer;
     constructor Create(Code: Integer);
@@ -187,6 +189,9 @@ procedure LoadLocalApplicationCredentials;
 
 begin
   var Directory := ExtractFileDir(ExpandFileName(ParamStr(0)));
+  // Android NativeActivity can start without a command-line executable path.
+  if Directory = '' then
+    Exit;
   var RelativeFile := TPath.Combine('credentials', ApplicationCredentialsFile);
   var FileName := TPath.Combine(Directory, RelativeFile);
   if not TFile.Exists(FileName) then
@@ -358,25 +363,32 @@ end;
 
 function LoadGameList(const Storage: IStorage; const FileName: string): IXMLDocument;
 begin
-  var Document := TXMLDocument.Create(nil);
-  Result := Document;
-  Document.DOMVendor := GetDOMVendor(sOmniXmlVendor);
-  if Storage.Exists(FileName) then
-  begin
-    var Input := Storage.OpenRead(FileName);
-    try
-      Result.LoadFromStream(Input);
-    finally
-      Input.Free;
+  try
+    var Document := TXMLDocument.Create(nil);
+    Result := Document;
+    Document.DOMVendor := GetDOMVendor(sOmniXmlVendor);
+    if Storage.Exists(FileName) then
+    begin
+      var Input := Storage.OpenRead(FileName);
+      try
+        Result.LoadFromStream(Input);
+      finally
+        Input.Free;
+      end;
+      if (Result.DocumentElement = nil) or (Result.DocumentElement.NodeName <> 'gameList') then
+        raise EScraperCatalogError.Create('Invalid gamelist.xml');
+    end
+    else
+    begin
+      Result.Active := True;
+      Result.Encoding := 'UTF-8';
+      Result.AddChild('gameList');
     end;
-    if (Result.DocumentElement = nil) or (Result.DocumentElement.NodeName <> 'gameList') then
-      raise EConvertError.Create('Invalid gamelist.xml');
-  end
-  else
-  begin
-    Result.Active := True;
-    Result.Encoding := 'UTF-8';
-    Result.AddChild('gameList');
+  except
+    on E: EAbort do
+      raise;
+    on E: Exception do
+      raise EScraperCatalogError.Create(E.Message);
   end;
 end;
 
@@ -391,6 +403,7 @@ begin
     var Location := ScraperNativePath(Job.Folder, NodeText(Candidate, 'path'));
     if (Location <> '') and
       {$IFDEF MSWINDOWS} SameText(ExpandFileName(Location), ExpandFileName(Job.Location))
+
 
       {$ELSE} (ExpandFileName(Location) = ExpandFileName(Job.Location)) {$ENDIF} then
       Exit(Candidate);
@@ -708,11 +721,18 @@ begin
     FillField(Node, 'thumbnail', Cover);
     var Output := TMemoryStream.Create;
     try
-      XML.SaveToStream(Output);
-      CheckCancelled;
-      if Cover <> '' then
-        FStorage.WriteAtomic(ScraperNativePath(Job.Folder, Cover), Data);
-      FStorage.WriteAtomic(Job.XMLFile, Output);
+      try
+        XML.SaveToStream(Output);
+        CheckCancelled;
+        if Cover <> '' then
+          FStorage.WriteAtomic(ScraperNativePath(Job.Folder, Cover), Data);
+        FStorage.WriteAtomic(Job.XMLFile, Output);
+      except
+        on E: EAbort do
+          raise;
+        on E: Exception do
+          raise EScraperCatalogError.Create(E.Message);
+      end;
     finally
       Output.Free;
     end;
@@ -764,6 +784,9 @@ begin
       // ScreenScraper can reject anonymous user-info requests while allowing
       // game lookups. Anonymous scraping obtains quota from the game response.
       var QuotaOnly := Length(FJobs) = 0;
+      if FOptions.Anonymous and not QuotaOnly and
+        ((FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0)) then
+        FStatus := TScraperStatus.Empty;
       if not FOptions.Anonymous or QuotaOnly then
       begin
         var AccountParams := '';
@@ -779,17 +802,39 @@ begin
           PublishStatus;
         end;
       end;
-      for var Job in FJobs do
-      begin
-        if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
-          Break;
-        var Update := Scrape(Job);
-        TMonitor.Enter(FUpdates);
-        try
-          FUpdates.Add(Update);
-        finally
-          TMonitor.Exit(FUpdates);
+      var BlockedCatalogs := THashSet<string>.Create;
+      try
+        for var Job in FJobs do
+        begin
+          CheckCancelled;
+          if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
+            Break;
+          if BlockedCatalogs.Contains(Job.XMLFile) then
+            Continue;
+          var Update: TScraperUpdate;
+          try
+            Update := Scrape(Job);
+          except
+            on E: EScraperCatalogError do
+            begin
+              BlockedCatalogs.Add(Job.XMLFile);
+              Continue;
+            end;
+          end;
+          TMonitor.Enter(FUpdates);
+          try
+            FUpdates.Add(Update);
+          finally
+            TMonitor.Exit(FUpdates);
+          end;
         end;
+        if BlockedCatalogs.Count > 0 then
+        begin
+          FStatus.Error := 'ScreenScraper or the ROM folder is unavailable.';
+          PublishStatus;
+        end;
+      finally
+        BlockedCatalogs.Free;
       end;
       if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
         FRetryAfter := 60 * 60 * 1000;

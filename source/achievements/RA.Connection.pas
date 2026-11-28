@@ -7,6 +7,9 @@ uses
   System.Generics.Collections, System.IniFiles, System.SyncObjs, System.SysUtils,
   RA.GameData, RA.Hash, RA.Http, RA.Protocol, RA.Runtime, RA.Session;
 
+const
+  RAPendingAwardsStorageError = 'Unable to save pending RetroAchievements awards.';
+
 type
   IRAConnection = interface(IEmulationAchievementObserver)
     ['{9585C936-518D-4182-BB26-D3EE91071410}']
@@ -41,18 +44,18 @@ procedure LoadRAUnlockDates(const Storage: IStorage; const Digest, UserName: str
 function LoadRABadgePNG(const Storage: IStorage; Client: TRAHttpClient; const URL: string): TBytes;
 
 // Call on a background worker, then attach the returned observer on the frontend thread.
-function OpenRAHashedConnection(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean): IRAConnection;
+function OpenRAHashedConnection(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean; const Storage: IStorage = nil): IRAConnection;
 
-function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean = True): IRAConnection; overload;
+function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean = True; const Storage: IStorage = nil): IRAConnection; overload;
 
-function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost): IRAConnection; overload;
+function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost; const Storage: IStorage = nil): IRAConnection; overload;
 
 implementation
 
 uses
-  System.Hash, System.IOUtils, System.JSON, Core.EmulatorRegistry,
-  Core.PlatformServices, Core.MediaArchive, Core.CD.Disc, PSP.Media, RA.Console,
-  RA.DiscHash, RA.Info, RA.MediaHash, RA.Memory;
+  System.Hash, System.IOUtils, System.JSON, System.StrUtils,
+  Core.EmulatorRegistry, Core.PlatformServices, Core.MediaArchive, Core.CD.Disc,
+  PSP.Media, RA.Console, RA.DiscHash, RA.Info, RA.MediaHash, RA.Memory;
 
 {$I RA.FBNeoSets.inc}
 
@@ -110,6 +113,29 @@ begin
   end;
 end;
 
+function FirstAchievementDisc(const Storage: IStorage; const SystemId, Location: string): string;
+begin
+  if not SameText(ExtractFileExt(Storage.Describe(Location).Name), '.m3u') then
+    Exit(Location);
+  var Input := Storage.OpenRead(Location);
+  try
+    var Playlist := ReadCDPlaylist(Input, Storage, Location, SystemId);
+    Result := Playlist[0];
+  finally
+    Input.Free;
+  end;
+end;
+
+function OpenAchievementDisc(const Storage: IStorage; const Location: string): TCDDisc;
+begin
+  var Input := Storage.OpenRead(Location);
+  try
+    Result := TCDDisc.Create(Input, Storage, Location, True);
+  finally
+    Input.Free;
+  end;
+end;
+
 function HashDiscMedia(const Storage: IStorage; const SystemId, Location: string; ConsoleId: Cardinal; out Digest: string): Boolean;
 begin
   var Console: TRADiscConsole;
@@ -133,23 +159,7 @@ begin
   else
     Exit(False);
   end;
-  var DiscLocation := Location;
-  var Stream := Storage.OpenRead(DiscLocation);
-  var Disc: TCDDisc;
-  try
-    if SameText(ExtractFileExt(Storage.Describe(Location).Name), '.m3u') then
-    begin
-      var Playlist := ReadCDPlaylist(Stream, Storage, Location, SystemId);
-      if Length(Playlist) = 0 then
-        Exit(False);
-      DiscLocation := Playlist[0];
-      FreeAndNil(Stream);
-      Stream := Storage.OpenRead(DiscLocation);
-    end;
-    Disc := TCDDisc.Create(Stream, Storage, DiscLocation, True);
-  finally
-    Stream.Free;
-  end;
+  var Disc := OpenAchievementDisc(Storage, FirstAchievementDisc(Storage, SystemId, Location));
   try
     Result := TryHashRADisc(Console,
       function(Selector: Cardinal; out Track: TRADiscTrack): Boolean
@@ -314,16 +324,38 @@ function CachedRAFileHash(const Storage: IStorage; Cache: TMemIniFile; const Sys
   function MediaStamp(const Companions: TArray<string>): string;
   begin
     Result := RAAchievementSourceStamp(Storage, Location);
-    if (Result = '') or (Length(Companions) = 0) then
+    if Result = '' then
       Exit;
-    for var Companion in Companions do
+    var Sources := Companions;
+    var CompoundDisc := False;
+    if Media.IsDisc and (Media.ConsoleId <> RAConsolePSP) then
+    begin
+      var DiscLocation := FirstAchievementDisc(Storage, SystemId, Location);
+      if DiscLocation <> Location then
+        Sources := Sources + [DiscLocation];
+      if MatchText(ExtractFileExt(Storage.Describe(DiscLocation).Name), ['.cue', '.gdi', '.mds']) then
+      begin
+        CompoundDisc := True;
+        var Disc := OpenAchievementDisc(Storage, DiscLocation);
+        try
+          Sources := Sources + Disc.CompanionLocations;
+        finally
+          Disc.Free;
+        end;
+      end;
+      CompoundDisc := CompoundDisc or (DiscLocation <> Location);
+    end;
+    for var Companion in Sources do
     begin
       var Stamp := RAAchievementSourceStamp(Storage, Companion);
       if Stamp = '' then
         Exit('');
       Result := Result + THashSHA2.GetHashString(Companion) + ':' + Stamp;
     end;
-    Result := 'v2:' + THashSHA2.GetHashString(Result) + ':';
+    if CompoundDisc then
+      Result := 'v3:' + THashSHA2.GetHashString(Result) + ':'
+    else if Length(Sources) > 0 then
+      Result := 'v2:' + THashSHA2.GetHashString(Result) + ':';
   end;
 
 begin
@@ -610,6 +642,8 @@ type
   TRAConnection = class(TInterfacedObject, IEmulationAchievementObserver, IRAConnection)
   private
     FHTTP: TRAHttpClient;
+    FStorage: IStorage;
+    FJournalPath: string;
     FSession: TRASession;
     FNetwork: TThread;
     FWake: TEvent;
@@ -620,11 +654,15 @@ type
     FConsoleId: Cardinal;
     FEmulationFailed: Boolean;
     procedure BeginSession(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const Post: TRAPost; ShareRichPresence: Boolean);
+    function PendingAwardFile(const GameHash: string; Id: Cardinal; Hardcore: Boolean): string;
+    function ReadPendingAwards: TArray<TRAPendingAward>;
+    procedure SavePendingAward(const Award: TRAPendingAward);
+    procedure AcknowledgeAward(const Submission: TRASubmission);
     procedure NetworkLoop;
     procedure ReportError(const Message: string);
   public
-    constructor Create(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean); overload;
-    constructor Create(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost); overload;
+    constructor Create(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean; const Storage: IStorage); overload;
+    constructor Create(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost; const Storage: IStorage); overload;
     destructor Destroy; override;
     procedure Frame(const ReadMemory: TEmulationAchievementRead);
     procedure Reset;
@@ -639,16 +677,18 @@ type
     procedure SetShareRichPresence(Value: Boolean);
   end;
 
-constructor TRAConnection.Create(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean);
+constructor TRAConnection.Create(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean; const Storage: IStorage);
 begin
   inherited Create;
+  FStorage := Storage;
   FHTTP := TRAHttpClient.Create(UserAgent);
   BeginSession(ConsoleId, Digest, Credentials, nil, ShareRichPresence);
 end;
 
-constructor TRAConnection.Create(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost);
+constructor TRAConnection.Create(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost; const Storage: IStorage);
 begin
   inherited Create;
+  FStorage := Storage;
   var Digest: string;
   if not TryHashRARom(Console, ROM, Digest) then
     raise ERARomNotRecognized.Create('Could not identify the ROM for RetroAchievements');
@@ -656,6 +696,8 @@ begin
 end;
 
 procedure TRAConnection.BeginSession(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const Post: TRAPost; ShareRichPresence: Boolean);
+const
+  AllowEmptySets = True;
 begin
   if Digest = '' then
     raise ERARomNotRecognized.Create('Could not identify the media for RetroAchievements');
@@ -668,10 +710,18 @@ begin
   FSubmissions := TList<TRASubmission>.Create;
   if FHTTP <> nil then
     FSession := TRASession.CreateHosted(FHTTP.PostTo, Credentials, FGameHash, FConsoleId,
-      False, nil, ShareRichPresence, False, nil, GetRADefaultAPIHost, GetRADefaultImageHost)
+      False, nil, ShareRichPresence, False, nil, GetRADefaultAPIHost, GetRADefaultImageHost,
+      AllowEmptySets)
   else
     FSession := TRASession.Create(Post, Credentials, FGameHash, FConsoleId,
-      False, nil, ShareRichPresence);
+      False, nil, ShareRichPresence, False, nil, AllowEmptySets);
+  if FStorage <> nil then
+  begin
+    var AccountKey := FSession.GetHost.ToLowerInvariant + '|' + FUserName.ToLowerInvariant;
+    FJournalPath := TPath.Combine(FStorage.Root, 'retroachievements' + PathDelim +
+      'pending' + PathDelim + THashSHA2.GetHashString(AccountKey));
+    FSession.SetPendingAwards(ReadPendingAwards, SavePendingAward);
+  end;
   FNetwork := TThread.CreateAnonymousThread(NetworkLoop);
   FNetwork.FreeOnTerminate := False;
   FNetwork.Start;
@@ -695,6 +745,86 @@ begin
   inherited;
 end;
 
+function ValidAwardHash(const GameHash: string): Boolean;
+begin
+  if Length(GameHash) <> 32 then
+    Exit(False);
+  for var Character in GameHash do
+    if not CharInSet(Character, ['0'..'9', 'a'..'f', 'A'..'F']) then
+      Exit(False);
+  Result := True;
+end;
+
+function TRAConnection.PendingAwardFile(const GameHash: string; Id: Cardinal; Hardcore: Boolean): string;
+begin
+  Result := TPath.Combine(FJournalPath, GameHash.ToLowerInvariant + '_' + UIntToStr(Id) +
+    '_' + Ord(Hardcore).ToString + '.award');
+end;
+
+function TRAConnection.ReadPendingAwards: TArray<TRAPendingAward>;
+begin
+  var Awards := TList<TRAPendingAward>.Create;
+  try
+    try
+      for var Path in FStorage.Files(FJournalPath) do
+      begin
+        if not SameText(ExtractFileExt(Path), '.award') then
+          Continue;
+        var Fields := ChangeFileExt(ExtractFileName(Path), '').Split(['_']);
+        var Award := Default(TRAPendingAward);
+        if (Length(Fields) <> 3) or not ValidAwardHash(Fields[0]) or
+          not TryStrToUInt(Fields[1], Award.AchievementId) or (Award.AchievementId = 0) or
+          ((Fields[2] <> '0') and (Fields[2] <> '1')) then
+          Continue;
+        try
+          if (FStorage.Describe(Path).Size > 20) or
+            not TryStrToInt64(FStorage.ReadText(Path), Award.EarnedAt) or (Award.EarnedAt <= 0) then
+            Continue;
+          Award.GameHash := Fields[0];
+          Award.Hardcore := Fields[2] = '1';
+          Awards.Add(Award);
+        except
+          on E: Exception do
+            ReportError(RAPendingAwardsStorageError);
+        end;
+      end;
+    except
+      on E: Exception do
+        ReportError(RAPendingAwardsStorageError);
+    end;
+    Result := Awards.ToArray;
+  finally
+    Awards.Free;
+  end;
+end;
+
+procedure TRAConnection.SavePendingAward(const Award: TRAPendingAward);
+begin
+  if not ValidAwardHash(Award.GameHash) then
+    Exit;
+  try
+    var Path := PendingAwardFile(Award.GameHash, Award.AchievementId, Award.Hardcore);
+    if not FStorage.Exists(Path) then
+      FStorage.WriteBytes(Path, TEncoding.UTF8.GetBytes(IntToStr(Award.EarnedAt)));
+  except
+    on E: Exception do
+      ReportError(RAPendingAwardsStorageError);
+  end;
+end;
+
+procedure TRAConnection.AcknowledgeAward(const Submission: TRASubmission);
+begin
+  if (FStorage = nil) or (Submission.Event.Kind <> TRARuntimeEventKind.AchievementTriggered) or
+    (Submission.State <> TRASubmissionState.Confirmed) or not ValidAwardHash(Submission.GameHash) then
+    Exit;
+  try
+    FStorage.Delete(PendingAwardFile(Submission.GameHash, Submission.Event.ID, Submission.Hardcore));
+  except
+    on E: Exception do
+      ReportError(RAPendingAwardsStorageError);
+  end;
+end;
+
 procedure TRAConnection.NetworkLoop;
 var
   Submission: TRASubmission;
@@ -704,11 +834,15 @@ begin
     try
       if FSession.PumpNetwork(Submission) then
       begin
-        FLock.Acquire;
-        try
-          FSubmissions.Add(Submission);
-        finally
-          FLock.Release;
+        AcknowledgeAward(Submission);
+        if SameText(Submission.GameHash, FGameHash) or (Submission.State = TRASubmissionState.Rejected) then
+        begin
+          FLock.Acquire;
+          try
+            FSubmissions.Add(Submission);
+          finally
+            FLock.Release;
+          end;
         end;
         Continue;
       end;
@@ -866,7 +1000,7 @@ begin
   end;
 end;
 
-function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean): IRAConnection;
+function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean; const Storage: IStorage): IRAConnection;
 begin
   var Digest: string;
   var Stream := TBytesStream.Create(ROM);
@@ -876,17 +1010,17 @@ begin
   finally
     Stream.Free;
   end;
-  Result := TRAConnection.Create(Ord(Console), Digest, Credentials, UserAgent, ShareRichPresence);
+  Result := TRAConnection.Create(Ord(Console), Digest, Credentials, UserAgent, ShareRichPresence, Storage);
 end;
 
-function OpenRAHashedConnection(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean): IRAConnection;
+function OpenRAHashedConnection(ConsoleId: Cardinal; const Digest: string; const Credentials: TRACredentials; const UserAgent: string; ShareRichPresence: Boolean; const Storage: IStorage): IRAConnection;
 begin
-  Result := TRAConnection.Create(ConsoleId, Digest, Credentials, UserAgent, ShareRichPresence);
+  Result := TRAConnection.Create(ConsoleId, Digest, Credentials, UserAgent, ShareRichPresence, Storage);
 end;
 
-function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost): IRAConnection;
+function OpenRAConnection(Console: TRARomConsole; const ROM: TBytes; const Credentials: TRACredentials; const Post: TRAPost; const Storage: IStorage): IRAConnection;
 begin
-  Result := TRAConnection.Create(Console, ROM, Credentials, Post);
+  Result := TRAConnection.Create(Console, ROM, Credentials, Post, Storage);
 end;
 
 end.

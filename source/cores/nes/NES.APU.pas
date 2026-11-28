@@ -107,6 +107,8 @@ type
     FHp440Input: Double;
     FLp14Output: Double;
     FAntiAlias: TPCMLowPass;
+    FFastAudio: Boolean;
+    FFastLowPassCoefficient: Double;
     FMixKey: Integer;
     FMixValue: Double;
     FMixValid: Boolean;
@@ -141,6 +143,7 @@ type
     procedure SetRegion(Value: TNesRegion);
     procedure Reset;
     procedure SetSampleRate(Value: Integer);
+    procedure SetFastAudio(Value: Boolean);
     procedure ConfigureMixer(const Volumes: array of Integer; SwapDutyCycles, SilenceUltrasonicTriangle, DisableNoiseMode: Boolean);
     property Um6578Mode: Boolean read FUm6578Mode write FUm6578Mode;
     property InternalAudioMuted: Boolean read FInternalAudioMuted write FInternalAudioMuted;
@@ -155,6 +158,7 @@ type
     function IrqPending: Boolean; inline;
     procedure Clock;
     function DmcDmaRequested: Boolean; inline;
+    function CanRunInstruction(MaxCycles: Integer): Boolean;
     function ConsumeDmcAbort: Boolean; inline;
     function DmcDmaAddress: UInt16;
     procedure CompleteDmcDma(Value: UInt8);
@@ -421,6 +425,16 @@ begin
   Dt := 1.0 / CpuFrequency(FRegion);
   Rc := 1.0 / (2.0 * Pi * Min(14000.0, FSampleRate * 0.3));
   FLp14Coefficient := Dt / (Rc + Dt);
+  Rc := 1.0 / (2.0 * Pi * Min(10000.0, FSampleRate * 0.23));
+  FFastLowPassCoefficient := Dt / (Rc + Dt);
+end;
+
+procedure TApu.SetFastAudio(Value: Boolean);
+begin
+  if FFastAudio = Value then
+    Exit;
+  FFastAudio := Value;
+  FAntiAlias.Reset;
 end;
 
 function TApu.LengthFromIndex(Index: UInt8): Integer;
@@ -881,6 +895,17 @@ begin
   FDmcAbortRequested := False;
 end;
 
+function TApu.CanRunInstruction(MaxCycles: Integer): Boolean;
+begin
+  // An occupied buffer can raise a DMC request only when the output
+  // unit reloads. The conservative timer bound also covers its delays.
+  Result := not FDmcAbortRequested and (FDmcDisableDelay = 0) and
+    ((FDmc.BytesRemaining = 0) or (not FDmc.BufferEmpty and (FDmc.Timer >= MaxCycles))) and
+    not IrqPending and (FFrameResetDelay = 0) and
+    (FFrameIrqInhibit or FFrameMode5 or
+    (FFrameCounter + UInt32(MaxCycles) < FRAME_STEPS[FRegion, 3] - 1));
+end;
+
 function TApu.DmcDmaRequested: Boolean;
 begin
   Result := FDmc.BufferEmpty and (FDmc.BytesRemaining > 0) and (FDmcDmaDelay = 0);
@@ -1097,10 +1122,24 @@ begin
 
   // An output-rate low-pass cannot remove frequencies that have already
   // folded into the audible band. Keep its history at the APU clock rate.
-  var InternalSample: Double := 0;
-  if not FInternalAudioMuted then
-    InternalSample := MixSample;
-  FLp14Output := FLp14Output + FLp14Coefficient * (FAntiAlias.Process(InternalSample + FExpansionAudio * FChannelGain[5]) - FLp14Output);
+  if FFastAudio then
+  begin
+    var MixerOutput: Double := FExpansionAudio * FChannelGain[5];
+    if not FInternalAudioMuted then
+    begin
+      if not FMixValid or FMixDirty then
+        MixSample;
+      MixerOutput := MixerOutput + FMixValue;
+    end;
+    FLp14Output := FLp14Output + FFastLowPassCoefficient * (MixerOutput - FLp14Output);
+  end
+  else
+  begin
+    var InternalSample: Double := 0;
+    if not FInternalAudioMuted then
+      InternalSample := MixSample;
+    FLp14Output := FLp14Output + FLp14Coefficient * (FAntiAlias.Process(InternalSample + FExpansionAudio * FChannelGain[5]) - FLp14Output);
+  end;
   FSampleTimer := FSampleTimer + 1.0;
   while FSampleTimer >= FSampleStep do
   begin

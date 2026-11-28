@@ -37,10 +37,20 @@ type
 
   TRARichPresenceOverride = reference to function(out MessageText: string): Boolean;
 
+  TRAPendingAward = record
+    AchievementId: Cardinal;
+    GameHash: string;
+    Hardcore: Boolean;
+    EarnedAt: Int64;
+  end;
+
+  TRASavePendingAward = reference to procedure(const Award: TRAPendingAward);
+
   TRASubmissionState = (Confirmed, Rejected, RetryScheduled);
 
   TRASubmission = record
     Event: TRARuntimeEvent;
+    GameHash: string;
     State: TRASubmissionState;
     ErrorMessage, ServerCode: string;
     HTTPStatus, ResultCode: Integer;
@@ -246,6 +256,7 @@ type
       TPending = record
         Event: TRARuntimeEvent;
         CreatedAt, Generation: UInt64;
+        RestoredAwardTime: Int64;
         GameHash: string;
         Hardcore: Boolean;
         Attempts: Cardinal;
@@ -384,6 +395,7 @@ type
     FAwarded: TDictionary<Cardinal, TUnlockState>;
     FSubsetCompletion: TArray<TSubsetCompletion>;
     FPending: TList<TPending>;
+    FSavePendingAward: TRASavePendingAward;
     FDelayedSubmissionCount: Integer;
     FReportedDisconnected: Boolean;
     FUnsupportedAchievements, FUnsupportedLeaderboards: TArray<Cardinal>;
@@ -420,6 +432,7 @@ type
     procedure PumpQuery;
     function BeginLogin(const Form: string; const Completed: TRAClientLoginCompleted): IRALogin;
     function PumpLogin: Boolean;
+    procedure AddPendingSubmission(const Pending: TPending);
     procedure ClearPendingSubmissions;
     procedure ClearAccount;
     function TakePendingLoadCallback: TRAGameLoaded;
@@ -443,8 +456,8 @@ type
     procedure MarkGameUnloaded;
     procedure SetUnknownGame(const TriedHashes: string; ConsoleID: Cardinal);
     procedure InitializeSession(const Post: TRAPost; const Credentials: TRACredentials; AllowCasualLeaderboards: Boolean; const Clock: TRAClock; ShareRichPresence: Boolean; const UnixClock: TRAUnixClock);
-    procedure LoadInitialGame(const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; Hardcore: Boolean);
-    function FetchGame(const Hash: string; ConsoleID: Cardinal; const Credentials: TRACredentials; Generation, HostRevision: UInt64; const Host: string; ClientGameID: Cardinal = 0): TRAGameData;
+    procedure LoadInitialGame(const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; Hardcore, AllowEmptySets: Boolean);
+    function FetchGame(const Hash: string; ConsoleID: Cardinal; const Credentials: TRACredentials; Generation, HostRevision: UInt64; const Host: string; ClientGameID: Cardinal = 0; AllowEmptySets: Boolean = False): TRAGameData;
     procedure FetchPendingGame(var Load: TPendingLoad; var Loaded: TRAGameLoadResult; const Credentials: TRACredentials; const Host: string);
     function TryQueueClientIdentifiedLoad(const Load: TPendingLoad): Boolean;
     function QueueGameLoad(var Load: TPendingLoad): IRAGameLoad;
@@ -508,10 +521,10 @@ type
     function GetUnsupportedLeaderboards: TArray<Cardinal>; virtual;
   public
     // Opening and pumping the network belong to a single network worker.
-    constructor Create(const Post: TRAPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean = False; const Clock: TRAClock = nil; ShareRichPresence: Boolean = True; Hardcore: Boolean = False; const UnixClock: TRAUnixClock = nil); overload;
+    constructor Create(const Post: TRAPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean = False; const Clock: TRAClock = nil; ShareRichPresence: Boolean = True; Hardcore: Boolean = False; const UnixClock: TRAUnixClock = nil; AllowEmptySets: Boolean = False); overload;
     constructor Create(const Post: TRAPost; const Credentials: TRACredentials; AllowCasualLeaderboards: Boolean = False; const Clock: TRAClock = nil; ShareRichPresence: Boolean = True; const UnixClock: TRAUnixClock = nil); overload;
     constructor CreateHosted(const Post: TRAHostedPost; const Credentials: TRACredentials; AllowCasualLeaderboards: Boolean = False; const Clock: TRAClock = nil; ShareRichPresence: Boolean = True; const UnixClock: TRAUnixClock = nil; const Host: string = ''; const ImageHost: string = ''); overload;
-    constructor CreateHosted(const Post: TRAHostedPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean = False; const Clock: TRAClock = nil; ShareRichPresence: Boolean = True; Hardcore: Boolean = False; const UnixClock: TRAUnixClock = nil; const Host: string = ''; const ImageHost: string = ''); overload;
+    constructor CreateHosted(const Post: TRAHostedPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean = False; const Clock: TRAClock = nil; ShareRichPresence: Boolean = True; Hardcore: Boolean = False; const UnixClock: TRAUnixClock = nil; const Host: string = ''; const ImageHost: string = ''; AllowEmptySets: Boolean = False); overload;
     // The caller owns data associated with this session.
     function GetUserData: Pointer;
     procedure SetUserData(Value: Pointer);
@@ -562,6 +575,9 @@ type
     // An overlapping or reentrant call returns False and leaves work queued.
     function PumpNetwork(out Submission: TRASubmission): Boolean; virtual;
     function PendingCount: Integer; virtual;
+    // Install before the frame and network workers start. The callback journals
+    // new achievement awards synchronously. It must not call back into the session.
+    procedure SetPendingAwards(const Awards: TArray<TRAPendingAward>; const Save: TRASavePendingAward);
     // May be polled while emulation is paused or no game is loaded.
     function TryPollConnectionEvent(out Event: TRARuntimeEvent): Boolean; virtual;
     // EvaluateFrame also drains indicator events. Poll separately while emulation is paused.
@@ -1297,11 +1313,11 @@ begin
   InitializeSession(Post, Credentials, AllowCasualLeaderboards, Clock, ShareRichPresence, UnixClock);
 end;
 
-constructor TRASession.Create(const Post: TRAPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean; const Clock: TRAClock; ShareRichPresence, Hardcore: Boolean; const UnixClock: TRAUnixClock);
+constructor TRASession.Create(const Post: TRAPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean; const Clock: TRAClock; ShareRichPresence, Hardcore: Boolean; const UnixClock: TRAUnixClock; AllowEmptySets: Boolean);
 begin
   inherited Create;
   InitializeSession(Post, Credentials, AllowCasualLeaderboards, Clock, ShareRichPresence, UnixClock);
-  LoadInitialGame(Credentials, GameHash, ConsoleID, Hardcore);
+  LoadInitialGame(Credentials, GameHash, ConsoleID, Hardcore, AllowEmptySets);
 end;
 
 constructor TRASession.CreateHosted(const Post: TRAHostedPost; const Credentials: TRACredentials; AllowCasualLeaderboards: Boolean; const Clock: TRAClock; ShareRichPresence: Boolean; const UnixClock: TRAUnixClock; const Host, ImageHost: string);
@@ -1313,14 +1329,14 @@ begin
   InitializeSession(nil, Credentials, AllowCasualLeaderboards, Clock, ShareRichPresence, UnixClock);
 end;
 
-constructor TRASession.CreateHosted(const Post: TRAHostedPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean; const Clock: TRAClock; ShareRichPresence, Hardcore: Boolean; const UnixClock: TRAUnixClock; const Host, ImageHost: string);
+constructor TRASession.CreateHosted(const Post: TRAHostedPost; const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; AllowCasualLeaderboards: Boolean; const Clock: TRAClock; ShareRichPresence, Hardcore: Boolean; const UnixClock: TRAUnixClock; const Host, ImageHost: string; AllowEmptySets: Boolean);
 begin
   inherited Create;
   FHost := NormalizeRAHost(Host);
   FImageHost := ImageHost;
   FHostedPost := Post;
   InitializeSession(nil, Credentials, AllowCasualLeaderboards, Clock, ShareRichPresence, UnixClock);
-  LoadInitialGame(Credentials, GameHash, ConsoleID, Hardcore);
+  LoadInitialGame(Credentials, GameHash, ConsoleID, Hardcore, AllowEmptySets);
 end;
 
 function TRASession.GetHost: string;
@@ -1450,14 +1466,14 @@ begin
   end;
 end;
 
-procedure TRASession.LoadInitialGame(const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; Hardcore: Boolean);
+procedure TRASession.LoadInitialGame(const Credentials: TRACredentials; const GameHash: string; ConsoleID: Cardinal; Hardcore, AllowEmptySets: Boolean);
 var
   Game: TRAGameData;
   Started: TRAStartSession;
 begin
   FHardcoreEnabled := Hardcore;
   try
-    Game := FetchGame(GameHash, ConsoleID, Credentials, FGameGeneration, FHostRevision, FHost);
+    Game := FetchGame(GameHash, ConsoleID, Credentials, FGameGeneration, FHostRevision, FHost, 0, AllowEmptySets);
   except
     on Error: ERAServerError do
     begin
@@ -1473,7 +1489,7 @@ begin
   FGameLoaded := True;
 end;
 
-function TRASession.FetchGame(const Hash: string; ConsoleID: Cardinal; const Credentials: TRACredentials; Generation, HostRevision: UInt64; const Host: string; ClientGameID: Cardinal): TRAGameData;
+function TRASession.FetchGame(const Hash: string; ConsoleID: Cardinal; const Credentials: TRACredentials; Generation, HostRevision: UInt64; const Host: string; ClientGameID: Cardinal; AllowEmptySets: Boolean): TRAGameData;
 var
   Response: TJSONObject;
   Handler: TRAGameSetsResponseHandler;
@@ -1496,7 +1512,7 @@ begin
         [Result.ID, Result.ConsoleID, ConsoleID]);
       raise ERAProtocolError.Create('RetroAchievements returned a different console');
     end;
-    if Length(Result.Sets) = 0 then
+    if not AllowEmptySets and (Length(Result.Sets) = 0) then
       raise ERANoAchievementSets.Create('RetroAchievements response contained no achievement sets');
     Log(TRAClientLogLevel.Info, 'Identified game: %u "%s" (%s)', [Result.ID, Result.Title, Hash]);
 
@@ -1555,8 +1571,11 @@ begin
   FreeAndNil(FRuntime);
   FRuntime := TRARuntime.Create;
   FGame := SelectGameAchievements(Game);
-  FGame.ImageName := TruncateRAUTF8(FGame.Sets[0].ImageName, MaxSubsetBadgeNameBytes);
-  FGame.ImageURL := FGame.Sets[0].ImageURL;
+  if Length(FGame.Sets) > 0 then
+  begin
+    FGame.ImageName := TruncateRAUTF8(FGame.Sets[0].ImageName, MaxSubsetBadgeNameBytes);
+    FGame.ImageURL := FGame.Sets[0].ImageURL;
+  end;
   FIndicators.SetGame(FGame);
   FSubsetCompletion := nil;
   SetLength(FSubsetCompletion, Length(FGame.Sets));
@@ -2466,6 +2485,44 @@ begin
       if Assigned(Completed) then
         Completed(Status, Version);
     end);
+end;
+
+procedure TRASession.SetPendingAwards(const Awards: TArray<TRAPendingAward>; const Save: TRASavePendingAward);
+begin
+  FLock.Acquire;
+  try
+    FSavePendingAward := Save;
+    for var Award in Awards do
+    begin
+      var Pending := Default(TPending);
+      Pending.Event.Kind := TRARuntimeEventKind.AchievementTriggered;
+      Pending.Event.ID := Award.AchievementId;
+      Pending.GameHash := Award.GameHash;
+      Pending.Hardcore := Award.Hardcore;
+      Pending.RestoredAwardTime := Award.EarnedAt;
+      FPending.Add(Pending);
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TRASession.AddPendingSubmission(const Pending: TPending);
+begin
+  if Assigned(FSavePendingAward) and (Pending.Event.Kind = TRARuntimeEventKind.AchievementTriggered) then
+  begin
+    for var Queued in FPending do
+      if (Queued.Event.Kind = TRARuntimeEventKind.AchievementTriggered) and (Queued.Event.ID = Pending.Event.ID) and
+        (Queued.Hardcore = Pending.Hardcore) and SameText(Queued.GameHash, Pending.GameHash) then
+        Exit;
+    var Award: TRAPendingAward;
+    Award.AchievementId := Pending.Event.ID;
+    Award.GameHash := Pending.GameHash;
+    Award.Hardcore := Pending.Hardcore;
+    Award.EarnedAt := UnixTime;
+    FSavePendingAward(Award);
+  end;
+  FPending.Add(Pending);
 end;
 
 procedure TRASession.ClearPendingSubmissions;
@@ -3975,7 +4032,7 @@ begin
       if not HasFilters then
       begin
         for var Index := 0 to CandidateCount - 1 do
-          FPending.Add(Candidates[Index].Pending);
+          AddPendingSubmission(Candidates[Index].Pending);
         CandidateCount := 0;
       end;
       AppendSubsetCompletionEvents(Result);
@@ -4009,7 +4066,7 @@ begin
       if (AccountGeneration = FAccountGeneration) and (HostRevision = FHostRevision) then
         for var Index := 0 to CandidateCount - 1 do
           if Candidates[Index].Submit then
-            FPending.Add(Candidates[Index].Pending);
+            AddPendingSubmission(Candidates[Index].Pending);
     finally
       FLock.Release;
     end;
@@ -5506,10 +5563,13 @@ begin
     Exit(False);
 
   Submission.Event := Pending.Event;
+  Submission.GameHash := Pending.GameHash;
   Submission.Hardcore := Pending.Hardcore;
   Submission.State := TRASubmissionState.Confirmed;
   Age := 0;
-  if Now >= Pending.CreatedAt then
+  if Pending.RestoredAwardTime > 0 then
+    Age := Cardinal(EnsureRange(UnixTime - Pending.RestoredAwardTime, Int64(0), Int64(High(Cardinal))))
+  else if Now >= Pending.CreatedAt then
     Age := Cardinal(Min((Now - Pending.CreatedAt) div MillisecondsPerSecond, UInt64(High(Cardinal))));
   if Pending.Event.Kind = TRARuntimeEventKind.LeaderboardTriggered then
   begin

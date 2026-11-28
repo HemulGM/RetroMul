@@ -133,7 +133,7 @@ begin
 
   if FView.FullScreen then
     FView.SwitchFullScreen;
-  if (FState.Settings.View <> nil) or FState.Session.OpeningRom then
+  if FState.Session.SnapshotBusy or (FState.Settings.View <> nil) or FState.Session.OpeningRom then
     Exit;
 
   FState.Settings.LibraryVisible := (FState.Browser.View <> nil) and FState.Browser.View.Visible;
@@ -181,6 +181,9 @@ end;
 
 procedure TSettingsController.SettingsApplied(Sender: TObject);
 begin
+  FState.Settings.ApplyPending := FState.Session.SnapshotBusy;
+  if FState.Settings.ApplyPending then
+    Exit;
   if FState.Session.Emulation <> nil then
   begin
     var Config := FState.Session.Emulation.Config;
@@ -252,18 +255,22 @@ begin
         not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
         not FState.Browser.ViewingLibrary and (FState.Help.View = nil) then
       begin
-        // A dialog opened by Apply inherited the settings pause. Transfer the
-        // running state to it so dismissal can resume the session later.
-        if RetroDialogVisible(FView) and (FState.Session.DialogCore = FState.Session.Emulation) then
-          FState.Session.DialogWasPaused := False;
-        {$IFNDEF ISMOBILE}
-        if FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus and not RetroDialogVisible(FView) then
+        if FState.Session.SnapshotBusy then
           FState.Session.AutoPaused := True
         else
-        {$ENDIF}
-          if not RetroDialogVisible(FView)
-          {$IFDEF ISMOBILE} and not FState.Mobile.InBackground{$ENDIF} then
-          FState.Session.Emulation.Resume;
+        begin
+          // A dialog opened by Apply inherited the settings pause.
+          if RetroDialogVisible(FView) and (FState.Session.DialogCore = FState.Session.Emulation) then
+            FState.Session.DialogWasPaused := False;
+          {$IFNDEF ISMOBILE}
+          if FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus and not RetroDialogVisible(FView) then
+            FState.Session.AutoPaused := True
+          else
+          {$ENDIF}
+            if not RetroDialogVisible(FView)
+            {$IFDEF ISMOBILE} and not FState.Mobile.InBackground{$ENDIF} then
+            FState.Session.Emulation.Resume;
+        end;
       end;
       FView.SyncActivity;
 
@@ -284,7 +291,8 @@ begin
     Exit;
   end;
 
-  if (FState.Session.Emulation = nil) or FState.Browser.ViewingLibrary or (FState.Settings.View <> nil) or FState.Session.OpeningRom or FState.Help.Closing then
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Browser.ViewingLibrary or
+    (FState.Settings.View <> nil) or FState.Session.OpeningRom or FState.Help.Closing then
     Exit;
 
   FState.Help.WasPaused := FState.Session.Emulation.IsPaused or FState.Session.UserPaused or FState.Session.AutoPaused;
@@ -340,7 +348,12 @@ begin
         not FState.Session.AutoPaused and
         not FState.Session.EmulationFaulted and
         FView.HostInputHasFocus then
-        FState.Session.Emulation.Resume;
+      begin
+        if FState.Session.SnapshotBusy then
+          FState.Session.AutoPaused := True
+        else
+          FState.Session.Emulation.Resume;
+      end;
       FState.Input.SuppressInputUntilRelease := True;
       FillChar(FState.Input.KeysDown, SizeOf(FState.Input.KeysDown), 0);
       if OpenSettings then

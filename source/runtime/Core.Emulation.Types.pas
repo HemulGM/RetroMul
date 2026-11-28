@@ -210,6 +210,12 @@ type
     property ConsoleId: Cardinal read GetConsoleId;
   end;
 
+  // Frontend-thread view of a core's currently mounted achievement media.
+  IEmulationAchievementDisc = interface
+    ['{EEF2BFDB-0F3B-4A8D-A538-1FE57CC71963}']
+    function GetAchievementDiscLocation: string;
+  end;
+
   IEmulationAchievements = interface
     ['{0044A383-D20C-424A-9E10-7719C0304C41}']
     function AchievementROM: TBytes;

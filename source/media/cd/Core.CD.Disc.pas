@@ -43,12 +43,14 @@ type
   TCDDisc = class
   private
     FTracks: TArray<TCDTrack>;
+    FCompanionLocations: TArray<string>;
     FLeadOut: Integer;
     FIdentity: TBytes;
     FCompressedHash: TBytes;
     FIdentityPending: Boolean;
     FHighDensity, FOverburn: Boolean;
     FSBIInvalidCRC: TArray<Integer>;
+    function OpenCompanion(const Storage: IStorage; const Location, Name: string): TStream;
     procedure LoadGDI(Stream: TStream; const Storage: IStorage; const Location: string);
     procedure LoadCDI(const Storage: IStorage; const Location: string);
     procedure LoadSBI(const Storage: IStorage; const Location, SourceName: string);
@@ -92,6 +94,7 @@ type
     function Identity: TBytes;
     // GD-ROM layout: a high-density area from LBA 45000.
     property HighDensity: Boolean read FHighDensity;
+    property CompanionLocations: TArray<string> read FCompanionLocations;
   end;
 
 // UTF-8 playlist; paths are relative to its location. Nested playlists are rejected.
@@ -353,6 +356,21 @@ begin
     Reader.Free;
     Entries.Free;
   end;
+end;
+
+function TCDDisc.OpenCompanion(const Storage: IStorage; const Location, Name: string): TStream;
+begin
+  var Path := CDSibling(Storage, Location, Name);
+  var Known := False;
+  for var Companion in FCompanionLocations do
+    if Companion = Path then
+    begin
+      Known := True;
+      Break;
+    end;
+  if not Known then
+    FCompanionLocations := FCompanionLocations + [Path];
+  Result := Storage.OpenRead(Path);
 end;
 
 function CueTime(const Text: string): Integer;
@@ -778,7 +796,7 @@ begin
         raise EReadError.Create('Unsupported CUE TRACK type: ' + Kind);
 
       FTracks[Current].SourceName := FileName;
-      FTracks[Current].Stream := Storage.OpenRead(CDSibling(Storage, Location, FileName));
+      FTracks[Current].Stream := OpenCompanion(Storage, Location, FileName);
       FTracks[Current].ByteSize := FTracks[Current].Stream.Size;
 
       // CUE BINARY audio, like PCM WAV, stores little-endian samples.
@@ -1025,7 +1043,7 @@ begin
     Item.SectorSize := SectorSize;
     Item.LittleEndian := True;
     Item.SourceName := FileName;
-    Item.Stream := Storage.OpenRead(CDSibling(Storage, Location, FileName));
+    Item.Stream := OpenCompanion(Storage, Location, FileName);
     Item.ByteSize := Item.Stream.Size;
     SetLength(FTracks, Length(FTracks) + 1);
     FTracks[High(FTracks)] := Item;
@@ -1379,7 +1397,7 @@ begin
         raise EReadError.Create('Misaligned MDS track offset');
       Item.FileSector := Integer(Offset div Size);
       Item.SourceName := TrackFileName(Block);
-      Item.Stream := Storage.OpenRead(CDSibling(Storage, Location, Item.SourceName));
+      Item.Stream := OpenCompanion(Storage, Location, Item.SourceName);
       FTracks[I] := Item;
       FTracks[I].ByteSize := FTracks[I].Stream.Size;
       if FTracks[I].ByteSize > Int64(800) * 1024 * 1024 then

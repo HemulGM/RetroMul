@@ -5,17 +5,22 @@
 interface
 
 uses
-  System.Classes, System.UITypes, FMX.Menus, RM.Controllers.Base;
+  System.Classes, System.SysUtils, System.UITypes, FMX.Menus,
+  RM.Controllers.Base;
 
 type
+  TDiscActionHandler = procedure(const Action: TProc) of object;
+
   TBrowserController = class(TMainController)
   private
     FMenuParent: TMenuItem;
+    FDiscActionHandler: TDiscActionHandler;
     FMenuPointerDown, FMenuDragged: Boolean;
     FMenuPointerY, FMenuScrollY: Single;
     procedure CoreGameActionClick(Sender: TObject);
     procedure DiscMenuClick(Sender: TObject);
     procedure OpenDiscClick(Sender: TObject);
+    procedure RunDiscAction(const Action: TProc);
     procedure MobileMenuDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
     procedure MobileMenuMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
     procedure MobileMenuUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
@@ -25,6 +30,7 @@ type
     procedure MobileMenuBack(Sender: TObject);
     procedure MobileMenuActivity(Sender: TObject);
   public
+    property DiscActionHandler: TDiscActionHandler read FDiscActionHandler write FDiscActionHandler;
     procedure InitializeScreenshotTool;
     procedure InitializeMobileGameMenu;
     procedure PrepareGameActionsMenu(Sender: TObject);
@@ -45,9 +51,9 @@ type
 implementation
 
 uses
-  RM.Input.Runtime, System.SysUtils, System.Types, System.Math, FMX.Types,
-  FMX.Controls, FMX.StdCtrls, FMX.Objects, FMX.Layouts, RM.Main, RM.Toolbar,
-  RM.LibraryView, RM.Dialogs, RM.Styles, RM.Icons, Core.Emulation, Core.Storage;
+  RM.Input.Runtime, System.Types, System.Math, FMX.Types, FMX.Controls,
+  FMX.StdCtrls, FMX.Objects, FMX.Layouts, RM.Main, RM.Toolbar, RM.LibraryView,
+  RM.Dialogs, RM.Styles, RM.Icons, Core.Emulation, Core.Storage;
 
 procedure TBrowserController.InitializeScreenshotTool;
 begin
@@ -309,13 +315,13 @@ begin
   var Menu := FView.GameActionsMenu;
   FMenuParent := nil;
   Menu.Clear;
-  var Ready := (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom
+  var Ready := not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom
     and not FState.Session.EmulationFaulted;
   var Snapshots := Ready and FState.Session.Emulation.SupportsSnapshots;
   {$IFDEF ISMOBILE}
   Add(Menu, 'Back to library', FView.LibraryBack, not FState.Session.OpeningRom);
   var Paused := FState.Session.UserPaused or
-    ((FState.Session.Emulation <> nil) and FState.Session.Emulation.IsPaused);
+    (Ready and FState.Session.Emulation.IsPaused);
   var PauseText := 'Pause';
   if Paused then
     PauseText := 'Resume';
@@ -384,7 +390,7 @@ end;
 procedure TBrowserController.CoreGameActionClick(Sender: TObject);
 begin
   var Actions: IEmulationGameActions;
-  if FState.Session.OpeningRom or FState.Session.EmulationFaulted or
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom or FState.Session.EmulationFaulted or
     not Supports(FState.Session.Emulation, IEmulationGameActions, Actions) then
     Exit;
   var Id := TMenuItem(Sender).TagString;
@@ -404,18 +410,31 @@ begin
     end;
 end;
 
+procedure TBrowserController.RunDiscAction(const Action: TProc);
+begin
+  if Assigned(FDiscActionHandler) then
+    FDiscActionHandler(Action)
+  else
+    Action();
+end;
+
 procedure TBrowserController.DiscMenuClick(Sender: TObject);
 begin
   var Discs: IEmulationDiscControl;
-  if FState.Session.OpeningRom or FState.Session.EmulationFaulted or
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom or FState.Session.EmulationFaulted or
     not Supports(FState.Session.Emulation, IEmulationDiscControl, Discs) then
     Exit;
   try
     FState.Session.Emulation.ClearInput;
-    if TMenuItem(Sender).Tag < 0 then
-      Discs.EjectDisc
-    else
-      Discs.ChangeDisc(TMenuItem(Sender).Tag);
+    var Index := TMenuItem(Sender).Tag;
+    RunDiscAction(
+      procedure
+      begin
+        if Index < 0 then
+          Discs.EjectDisc
+        else
+          Discs.ChangeDisc(Index);
+      end);
     FView.SyncActivity;
   except
     on E: Exception do
@@ -426,7 +445,7 @@ end;
 procedure TBrowserController.OpenDiscClick(Sender: TObject);
 begin
   var Discs: IEmulationDiscControl;
-  if FState.Session.OpeningRom or FState.Session.EmulationFaulted or
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom or FState.Session.EmulationFaulted or
     not Supports(FState.Session.Emulation, IEmulationDiscControl, Discs) then
     Exit;
   var Core := FState.Session.Emulation;
@@ -444,8 +463,15 @@ begin
           try
             if Selection.Error <> '' then
               raise Exception.Create(Selection.Error);
-            if not Selection.Cancelled and (FState.Session.Emulation = Core) then
-              Discs.OpenDisc(Selection.Location);
+            if not Selection.Cancelled and not FState.Session.SnapshotBusy and (FState.Session.Emulation = Core) then
+            begin
+              var Location := Selection.Location;
+              RunDiscAction(
+                procedure
+                begin
+                  Discs.OpenDisc(Location);
+                end);
+            end;
           except
             on E: Exception do
               ShowRetroMessage(FView, E.Message);
@@ -525,7 +551,7 @@ end;
 
 procedure TBrowserController.LibraryPlay(Sender: TObject);
 begin
-  if (FState.Browser.View.Selected = nil) or FState.Session.OpeningRom then
+  if FState.Session.SnapshotBusy or (FState.Browser.View.Selected = nil) or FState.Session.OpeningRom then
     Exit;
 
   FState.Session.ReportLaunchSource := 'library';
@@ -543,9 +569,10 @@ procedure TBrowserController.LibraryBack(Sender: TObject);
 var
   PauseError: string;
 begin
-  if FState.Browser.View = nil then
+  if (FState.Browser.View = nil) or FState.Session.SnapshotBusy then
     Exit;
 
+  var LeavingGame := not FState.Browser.ViewingLibrary;
   FView.FormDeactivate(FView);
   if FState.Session.Emulation <> nil then
   begin
@@ -560,8 +587,6 @@ begin
         FState.Session.EmulationFaulted := True;
       end;
     end;
-    if not FState.Browser.ViewingLibrary then
-      FView.AutosaveOnExit;
   end;
   FView.LayoutClient.Visible := False;
   FView.ScreenTabs.ActiveTab := FView.LibraryScreen;
@@ -586,11 +611,13 @@ begin
   FView.SyncActivity;
   if PauseError <> '' then
     ShowRetroMessage(FView, TranslateCoreMessage(PauseError));
+  if LeavingGame then
+    FView.AutosaveOnExit;
 end;
 
 procedure TBrowserController.UpdateGameChrome;
 begin
-  if csDestroying in FView.ComponentState then
+  if FState.Session.SnapshotBusy or (csDestroying in FView.ComponentState) then
     Exit;
   if (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted then
     FView.StatusDot.Fill.Color := $FFFF6B6B
@@ -689,7 +716,7 @@ begin
   {$ELSE}
 
   FView.LabelStatus.Text := Text;
-  if FState.Session.Emulation <> nil then
+  if not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) then
     FView.LabelStatus.Text := FState.Session.RomDisplayName;
   FView.UpdateGameChrome;
   if FState.Browser.View <> nil then

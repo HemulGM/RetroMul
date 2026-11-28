@@ -1566,6 +1566,41 @@ object LibraryView: TLibraryView
         end
       end
     end
+    object PanelLibraryScan: TPanel
+      Align = Bottom
+      HitTest = False
+      Padding.Left = 8.000000000000000000
+      Padding.Right = 8.000000000000000000
+      Margins.Top = 4.000000000000000000
+      Size.Width = 497.000000000000000000
+      Size.Height = 34.000000000000000000
+      Size.PlatformDefault = False
+      Visible = False
+      object LayoutLibraryScanIndicator: TLayout
+        Align = Left
+        Margins.Right = 8.000000000000000000
+        Position.X = 8.000000000000000000
+        Size.Width = 24.000000000000000000
+        Size.Height = 34.000000000000000000
+        Size.PlatformDefault = False
+        object AniIndicatorLibraryScan: TAniIndicator
+          Align = Center
+          StyleLookup = 'aniindicatorstyle_circular_small'
+          HitTest = False
+          Size.Width = 16.000000000000000000
+          Size.Height = 16.000000000000000000
+          Size.PlatformDefault = False
+        end
+      end
+      object LabelLibraryScan: TLabel
+        Align = Client
+        Size.Width = 449.000000000000000000
+        Size.Height = 34.000000000000000000
+        Size.PlatformDefault = False
+        TextSettings.WordWrap = False
+        Text = 'Scanning library for metadata...'
+      end
+    end
   end
   object LayoutGamepadLibrary: TLayout
     Align = Contents
@@ -3309,6 +3344,9 @@ object LibraryView: TLibraryView
     Padding.Top = 12.000000000000000000
     Padding.Right = 12.000000000000000000
     Padding.Bottom = 12.000000000000000000
+    Size.Width = 1101.000000000000000000
+    Size.Height = 691.000000000000000000
+    Size.PlatformDefault = False
     Visible = False
     object PathAchievementUnlockedTemplate: TPath
       Data.Path = {
@@ -3332,8 +3370,8 @@ object LibraryView: TLibraryView
     object RectangleAchievementsBackdrop: TRectangle
       Align = Contents
       Fill.Color = xB8000000
-      Size.Width = 50.000000000000000000
-      Size.Height = 50.000000000000000000
+      Size.Width = 1101.000000000000000000
+      Size.Height = 691.000000000000000000
       Size.PlatformDefault = False
       Stroke.Kind = None
       OnClick = CloseAchievementsClick
@@ -3348,8 +3386,7 @@ object LibraryView: TLibraryView
       Size.Width = 680.000000000000000000
       Size.Height = 580.000000000000000000
       Size.PlatformDefault = False
-      Stroke.Color = xFF74768B
-      Stroke.Thickness = 1.500000000000000000
+      Stroke.Color = xFF404056
       XRadius = 14.000000000000000000
       YRadius = 14.000000000000000000
       object LayoutAchievementsHeader: TLayout
@@ -3415,10 +3452,13 @@ object LibraryView: TLibraryView
         Size.PlatformDefault = False
         ScrollAnimation = True
         OnViewportPositionChange = AchievementListScrolled
-        Viewport.Width = 50.000000000000000000
-        Viewport.Height = 50.000000000000000000
+        Viewport.Width = 648.000000000000000000
+        Viewport.Height = 480.000000000000000000
         object LayoutAchievementList: TLayout
           Align = Top
+          Size.Width = 648.000000000000000000
+          Size.Height = 50.000000000000000000
+          Size.PlatformDefault = False
           TabOrder = 0
         end
       end

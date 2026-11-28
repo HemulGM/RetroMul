@@ -25,6 +25,8 @@ object FormMain: TFormMain
     Enabled = False
     Interval = 4500
     OnTimer = TimerAchievementNoticeTimer
+    Left = 112
+    Top = 128
   end
   object TimerUpdate: TTimer
     Enabled = False
@@ -50,7 +52,7 @@ object FormMain: TFormMain
     Size.Height = 771.000000000000000000
     Size.PlatformDefault = False
     TabHeight = 48.000000000000000000
-    TabIndex = 2
+    TabIndex = 1
     TabOrder = 1
     TabStop = False
     TabPosition = None
@@ -81,7 +83,7 @@ object FormMain: TFormMain
       CustomIcon = <
         item
         end>
-      IsSelected = False
+      IsSelected = True
       Size.Width = 16.000000000000000000
       Size.Height = 16.000000000000000000
       Size.PlatformDefault = False
@@ -28822,7 +28824,7 @@ object FormMain: TFormMain
       CustomIcon = <
         item
         end>
-      IsSelected = True
+      IsSelected = False
       Size.Width = 16.000000000000000000
       Size.Height = 16.000000000000000000
       Size.PlatformDefault = False

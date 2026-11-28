@@ -10,6 +10,9 @@ uses
   {$ENDIF}
   RM.BitmapShaders, RM.BitmapShaderSurface;
 
+const
+  FRAME_SCALE_STRETCH = -1;
+
 // Align the final blit in physical canvas pixels, including fractional parent
 // offsets and DPI. PixelSize is also the exact shader render-target size.
 function AlignBitmapOutput(const Bounds: TRectF; const Matrix: TMatrix; Scale: Single; out PixelSize: TSize): TRectF;
@@ -179,7 +182,7 @@ var
   Options: TBitmapShaderSettings;
 begin
   FFrameScale := Ini.ReadInteger('Video', 'FrameScale', 0);
-  if (FFrameScale < 0) or (FFrameScale > 10) then
+  if (FFrameScale < FRAME_SCALE_STRETCH) or (FFrameScale > 10) then
     FFrameScale := 0;
   Value := Ini.ReadString('Shaders', 'Mode', 'off');
   NextMode := TBitmapShaderMode.Original;
@@ -403,6 +406,9 @@ end;
 
 function TShaderBitmap.FrameBounds(Scale: Single): TRectF;
 begin
+  if FFrameScale = FRAME_SCALE_STRETCH then
+    Exit(LocalRect);
+
   var Fit := Min(Width / Bitmap.Width, Height / Bitmap.Height);
   if FFrameScale > 0 then
   begin
@@ -463,7 +469,7 @@ begin
     end;
     Exit;
   end;
-  if (FFrameScale > 0) or (FMode <> TBitmapShaderMode.Original) then
+  if (FFrameScale <> 0) or (FMode <> TBitmapShaderMode.Original) then
   begin
     var Size: TSize;
     Frame := AlignBitmapOutput(Frame, AbsoluteMatrix, Scale, Size);

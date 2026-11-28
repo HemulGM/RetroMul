@@ -82,6 +82,10 @@ type
     ComboBoxPlatform: TComboBox;
     VertScrollBoxScroll: TVertScrollBox;
     LayoutGrid: TLayout;
+    PanelLibraryScan: TPanel;
+    LayoutLibraryScanIndicator: TLayout;
+    AniIndicatorLibraryScan: TAniIndicator;
+    LabelLibraryScan: TLabel;
     VertScrollBoxDetailScroll: TVertScrollBox;
     LayoutInspectorColumns, LayoutInspectorOverview, LayoutInspectorDetails: TLayout;
     LayoutInspectorSaves, LayoutPadPageSaves, LayoutInspectorDescription: TLayout;
@@ -281,6 +285,8 @@ type
     FOnOpenOpticalDisc: TNotifyEvent;
     procedure OpenOpticalDiscClick(Sender: TObject);
     procedure StartScraping;
+    procedure SetScrapingActive(const Value: Boolean);
+    procedure ScrapingFinished(Sender: TObject);
     procedure ScrapingTick(Sender: TObject);
     procedure ClearCards;
     procedure ScheduleAchievementScan;
@@ -1223,6 +1229,7 @@ begin
   ResetAchievementScan;
   if FScraper <> nil then
     FScraper.Terminate;
+  SetScrapingActive(False);
   FScrapePending := FScraperOptions.Enabled;
   FScrapeGames.Clear;
   FInspectorOpen := False;
@@ -1327,7 +1334,10 @@ begin
       FScrapePending := Options.Enabled;
       FScrapeRetryAt := 0;
       if FScraper <> nil then
+      begin
         FScraper.Terminate;
+        SetScrapingActive(False);
+      end;
       StartScraping;
     end;
   finally
@@ -1356,10 +1366,24 @@ begin
           Result := CompareText(Left.Location, Right.Location);
       end));
     FScraper := TScreenScraperWorker.Create(FStorage, FScraperOptions, Jobs.ToArray);
+    FScraper.OnTerminate := ScrapingFinished;
     FScraper.Start;
+    SetScrapingActive(True);
   finally
     Jobs.Free;
   end;
+end;
+
+procedure TLibraryView.SetScrapingActive(const Value: Boolean);
+begin
+  PanelLibraryScan.Visible := Value;
+  AniIndicatorLibraryScan.Enabled := Value;
+end;
+
+procedure TLibraryView.ScrapingFinished(Sender: TObject);
+begin
+  if not FClosing then
+    SetScrapingActive(False);
 end;
 
 procedure TLibraryView.ScrapingTick(Sender: TObject);

@@ -1206,7 +1206,10 @@ end;
 function TMDConsole.ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
 begin
   if Address < $10000 then
-    Exit(ReadAchievementMemoryBlock(Address, Buffer, Count, @FRAM, SizeOf(FRAM)));
+  begin
+    // RetroAchievements addresses use the Genesis Plus GX byte order within 68000 words.
+    Exit(ReadAchievementMemoryBlock(Address, Buffer, Count, @FRAM, SizeOf(FRAM), 1));
+  end;
   if FCD <> nil then
     Exit(FCD.ReadAchievementRAM(Address - $10000, Buffer, Count));
   if F32X <> nil then

@@ -24,14 +24,15 @@ implementation
 
 uses
   FMX.Types, System.SysUtils, System.Math, RM.Icons, NES.Options, Core.Storage,
-  RM.Dialogs;
+  RM.Dialogs, RM.Styles;
 
 procedure TNESSettings.Configuration(Context: TSettingsPageBuilder);
 begin
+  Context.Heading('GroupNesConfiguration', 'General');
   Context.AddChoice('RowNesCoreMode', 'Emulation mode',
-    'Fast batches CPU instructions and scanline work where the cartridge allows it, and uses simpler audio filtering.',
-    'Core', 'Mode', SettingChoices([Translate('Cycle-accurate'), Translate('Fast')],
-      ['CycleAccurate', 'Fast']), 'CycleAccurate');
+    NesEmulationModeDescription,
+    'Core', 'Mode', SettingChoices(['Cycle-accurate', 'Fast'], NES_CORE_MODE_KEYS),
+    NES_CORE_MODE_KEYS[NES_DEFAULT_CORE_MODE]);
   Context.Heading('GroupNesCartridge', 'Cartridge');
   Context.AddChoice('RowNesMmc3IrqRevision', 'MMC3 IRQ revision',
     'Choose the chip fitted to the cartridge. Applies to MMC3 submappers 0, 2 and 4 when reopening the game.',

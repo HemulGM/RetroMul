@@ -10,6 +10,7 @@ type
   public
     procedure PrepareSave(Draft: TMemIniFile); override;
   public
+    procedure Video(Context: TSettingsPageBuilder); override;
     procedure Audio(Context: TSettingsPageBuilder); override;
     procedure Expansion(Context: TSettingsPageBuilder); override;
     function PortOptions(Port: Integer): TSettingsPortOptions; override;
@@ -19,6 +20,13 @@ implementation
 
 uses
   System.SysUtils, System.Math, RM.Icons;
+
+procedure TMegaDriveSettings.Video(Context: TSettingsPageBuilder);
+begin
+  Context.AddBoolean('RowMDCramDots', 'CRAM dots',
+    'Show colored dots caused by palette writes during active display.',
+    'Video', 'CramDots', True);
+end;
 
 procedure TMegaDriveSettings.Audio(Context: TSettingsPageBuilder);
 begin

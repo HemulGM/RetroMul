@@ -10,13 +10,16 @@ uses
 type
   TWindowController = class(TMainController)
   private
-    FApplyingLibraryUi: Boolean;
+    FApplyingSystemUI: Boolean;
     {$IFDEF ISMOBILE}
-    FLibraryUiOwned: Boolean;
-    FLibraryPreviousFullscreen: Boolean;
+    FImmersiveUIActive: Boolean;
+    FPreviousFullscreen: Boolean;
+    FSafeAreaInsets: TRectF;
     {$IFDEF ANDROID}
-    FLibraryPreviousStatusVisible: Boolean;
+    FPreviousStatusVisible: Boolean;
     {$ENDIF}
+    function UsesFullDisplay: Boolean;
+    procedure ApplySafeAreaInsets;
     {$ENDIF}
     function LayoutContext: TWindowLayoutContext;
   public
@@ -39,8 +42,13 @@ implementation
 uses
   System.SysUtils, System.Classes, System.Math, System.UITypes, FMX.Types,
   FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles
+  {$IFDEF ISMOBILE}
+    , RM.Settings
+  {$ENDIF}
   {$IFDEF ANDROID}
-    , Androidapi.Helpers, Androidapi.JNI.App, Androidapi.JNI.Embarcadero
+    , Androidapi.Helpers, Androidapi.JNI.App, Androidapi.JNI.Embarcadero,
+    Androidapi.JNI.GraphicsContentViewText, Androidapi.JNI.Os,
+    FMX.Helpers.Android
   {$ENDIF}
   {$IFDEF MSWINDOWS}
     , Winapi.Windows, Winapi.MultiMon, FMX.Platform.Win, FMX.Helpers.Win
@@ -52,12 +60,60 @@ begin
   Result.Host := FPlatformHost;
 end;
 
+{$IFDEF ANDROID}
+procedure ApplyAndroidDisplayCutout(FullDisplay: Boolean);
+begin
+  if TJBuild_VERSION.JavaClass.SDK_INT < 28 then
+    Exit;
+  CallInUIThread(
+    procedure
+    begin
+      var Window := TAndroidHelper.Activity.getWindow;
+      var Attributes := Window.getAttributes;
+      var CutoutMode := TJWindowManager_LayoutParams.JavaClass.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+      if FullDisplay then
+        if TJBuild_VERSION.JavaClass.SDK_INT >= 30 then
+          CutoutMode := TJWindowManager_LayoutParams.JavaClass.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        else
+          CutoutMode := TJWindowManager_LayoutParams.JavaClass.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+      if Attributes.layoutInDisplayCutoutMode <> CutoutMode then
+      begin
+        Attributes.layoutInDisplayCutoutMode := CutoutMode;
+        Window.setAttributes(Attributes);
+      end;
+    end);
+end;
+{$ENDIF}
+
+{$IFDEF ISMOBILE}
+
+function TWindowController.UsesFullDisplay: Boolean;
+begin
+  var ActiveTab := FView.ScreenTabs.ActiveTab;
+  Result := (ActiveTab = FView.GameScreen) or (ActiveTab = FView.LibraryScreen) or
+    (ActiveTab = FView.SettingsScreen);
+end;
+
+procedure TWindowController.ApplySafeAreaInsets;
+begin
+  if (FView.ScreenTabs.ActiveTab = FView.SettingsScreen) and (FState.Settings.View <> nil) then
+    FState.Settings.View.SetSidebarInset(FSafeAreaInsets.Left);
+  var Insets := FSafeAreaInsets;
+  if UsesFullDisplay then
+    Insets := TRectF.Empty;
+  if FView.Padding.Rect = Insets then
+    Exit;
+  FView.Padding.Rect := Insets;
+  FView.FormResize(FView);
+end;
+{$ENDIF}
+
 procedure TWindowController.SyncLibrarySystemUI;
 begin
-  if FApplyingLibraryUi or (csDestroying in FView.ComponentState) then
+  if FApplyingSystemUI or (csDestroying in FView.ComponentState) then
     Exit;
   {$IFDEF ISMOBILE}
-  FApplyingLibraryUi := True;
+  FApplyingSystemUI := True;
   try
     // Browsing and application screens stay landscape. Gameplay follows the
     // user's system rotation preference (FMX maps all orientations to USER).
@@ -75,26 +131,27 @@ begin
       Application.FormFactor.Orientations := Orientations;
     if not FView.Visible or not FView.IsHandleAllocated then
       Exit;
-    var Wanted := FState.Browser.ViewingLibrary and (FState.Browser.View <> nil) and
+    var SettingsActive := FView.ScreenTabs.ActiveTab = FView.SettingsScreen;
+    var GamepadLibraryActive := FState.Browser.ViewingLibrary and (FState.Browser.View <> nil) and
       FState.Browser.View.GamepadMode and (FState.Settings.View = nil) and
       (FState.Help.View = nil) and not FView.HelpPageActive and not FState.Session.Reporting;
-    var Restoring := FLibraryUiOwned and not Wanted;
-    if Wanted and not FLibraryUiOwned then
+    var Wanted := SettingsActive or GamepadLibraryActive;
+    var Restoring := FImmersiveUIActive and not Wanted;
+    if Wanted and not FImmersiveUIActive then
     begin
-      FLibraryPreviousFullscreen := FView.FullScreen;
+      FPreviousFullscreen := FView.FullScreen;
       {$IFDEF ANDROID}
-      FLibraryPreviousStatusVisible := TJFMXNativeActivity.Wrap(TAndroidHelper.Activity).getFullScreenManager.getStatusBarVisibility;
+      FPreviousStatusVisible := TJFMXNativeActivity.Wrap(TAndroidHelper.Activity).getFullScreenManager.getStatusBarVisibility;
       {$ENDIF}
-      FLibraryUiOwned := True;
+      FImmersiveUIActive := True;
     end;
     // FullScreen updates the native system UI without recreating the form.
-    // Safe-area callbacks retain any remaining bar or display-cutout insets.
     if Wanted then
       FView.FullScreen := True
     else if Restoring then
     begin
-      FLibraryUiOwned := False;
-      FView.FullScreen := FLibraryPreviousFullscreen;
+      FImmersiveUIActive := False;
+      FView.FullScreen := FPreviousFullscreen;
     end;
     {$IFDEF ANDROID}
     var Manager := TJFMXNativeActivity.Wrap(TAndroidHelper.Activity).getFullScreenManager;
@@ -104,16 +161,18 @@ begin
         Manager.setStatusBarVisibility(False);
     end
     else if Restoring then
-      Manager.setStatusBarVisibility(FLibraryPreviousStatusVisible and not FView.FullScreen);
+      Manager.setStatusBarVisibility(FPreviousStatusVisible and not FView.FullScreen);
+    ApplyAndroidDisplayCutout(UsesFullDisplay);
     {$ENDIF}
     if Wanted or Restoring then
     begin
       var SafeArea: IFMXWindowSafeAreaService;
       if TPlatformServices.Current.SupportsPlatformService(IFMXWindowSafeAreaService, SafeArea) then
-        FView.Padding.Rect := SafeArea.GetSafeAreaInsets(FView);
+        FSafeAreaInsets := SafeArea.GetSafeAreaInsets(FView);
     end;
+    ApplySafeAreaInsets;
   finally
-    FApplyingLibraryUi := False;
+    FApplyingSystemUI := False;
   end;
   {$ENDIF}
 end;
@@ -123,34 +182,6 @@ begin
   if csDestroying in FView.ComponentState then
     Exit;
   SyncLibrarySystemUI;
-
-  {$IFDEF ISMOBILE}
-  if FState.Browser.ActionsTool <> nil then
-  begin
-    var Actions := FView.FindComponent('LayoutGameActions') as TLayout;
-    Actions.Width := 196;
-    FState.Browser.ActionsTool.Parent := Actions;
-    FState.Browser.ActionsTool.Align := TAlignLayout.Right;
-    FState.Browser.ActionsTool.Width := 60;
-    FState.Browser.ActionsTool.Margins.Rect := TRectF.Empty;
-    FView.GamePause.Parent := Actions;
-    FView.GamePause.Align := TAlignLayout.Right;
-    FView.GamePause.Width := 60;
-    FView.GamePause.Margins.Rect := TRectF.Create(0, 0, 8, 0);
-    FView.ButtonReset.Align := TAlignLayout.Right;
-    FView.ButtonReset.Width := 60;
-    FView.ButtonReset.Text := '';
-    FView.ButtonReset.Margins.Rect := TRectF.Create(0, 0, 8, 0);
-    if FView.ButtonReset.Children <> nil then
-      for var Child in FView.ButtonReset.Children do
-        if Child is TPath then
-        begin
-          TPath(Child).Align := TAlignLayout.Center;
-          TPath(Child).Margins.Rect := TRectF.Empty;
-        end;
-    FView.LabelStatus.Align := TAlignLayout.Client;
-  end;
-  {$ENDIF}
 
   if (FState.Browser.BackTool <> nil) and (FState.Browser.HelpTool <> nil) then
   begin
@@ -275,9 +306,7 @@ begin
   {$ENDIF}
   {$IFDEF ISMOBILE}
   PlatformWindowLayout(FState.Input.SystemId).Arrange(LayoutContext);
-  if FView.LayoutShowPanel.Visible then
-    FView.LayoutShowPanel.BringToFront;
-  if FView.GameActionsPopup.IsOpen then
+  if FView.LayoutMobileMenuOverlay.Visible then
     FView.UpdateGameChrome;
   {$ENDIF}
 end;
@@ -289,11 +318,14 @@ end;
 
 procedure TWindowController.FormSafeAreaChanged(Sender: TObject; const AInsets: TRectF);
 begin
-  FView.Padding.Left := AInsets.Left;
-  FView.Padding.Top := AInsets.Top;
-  FView.Padding.Right := AInsets.Right;
-  FView.Padding.Bottom := AInsets.Bottom;
+  {$IFDEF ISMOBILE}
+  FSafeAreaInsets := AInsets;
+  if not FApplyingSystemUI then
+    ApplySafeAreaInsets;
+  {$ELSE}
+  FView.Padding.Rect := AInsets;
   FView.FormResize(FView);
+  {$ENDIF}
 end;
 
 {$IFDEF MSWINDOWS}

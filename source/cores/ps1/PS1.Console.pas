@@ -50,7 +50,7 @@ type
     function CDROMAddress(Address: Cardinal; Index: Integer): Cardinal;
   public
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
-    constructor Create(const BIOS: TBytes; PAL: Boolean);
+    constructor Create(const BIOS: TBytes; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil);
     destructor Destroy; override;
     procedure Reset;
     function ReadIO(Address: Cardinal; Size: Integer; out Value: Cardinal): Boolean; override;
@@ -102,7 +102,7 @@ const
   StateMagic = $53315350; // 'PS1S'
   StateVersion = 1;
 
-constructor TPS1Console.Create(const BIOS: TBytes; PAL: Boolean);
+constructor TPS1Console.Create(const BIOS: TBytes; PAL, ParallelRaster: Boolean; const InitializeRasterThread: TProc);
 begin
   inherited Create;
   FPAL := PAL;
@@ -119,7 +119,7 @@ begin
   FTimers := TPS1Timers.Create(FScheduler, RequestIRQ);
   FSIO0 := TPS1SIO0.Create(FScheduler, RequestIRQ);
   FSIO1 := TPS1SIO1.Create;
-  FGPU := TPS1GPU.Create(FScheduler, RequestIRQ, PAL);
+  FGPU := TPS1GPU.Create(FScheduler, RequestIRQ, PAL, ParallelRaster, InitializeRasterThread);
   FCDROM := TPS1CDROM.Create(FScheduler, RequestIRQ);
   if PAL then
     FCDROM.Region := 'E';

@@ -6,16 +6,12 @@ uses
   System.SysUtils, System.Generics.Collections, System.IniFiles, FMXInput;
 
 {$SCOPEDENUMS ON}
-// Enum ordinals are persisted by the existing binding JSON. Append new controls;
-// never reorder these values. Face buttons describe physical positions.
 type
-  TGamepadButton = (South, East, West, North, LeftShoulder, RightShoulder,
-    LeftTrigger, RightTrigger, Select, Start, LeftStick, RightStick, Home,
-    Up, Down, Left, Right);
+  TGamepadButton = FMXInput.TGamepadButton;
 
-  TGamepadAxis = (LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger, DpadX, DpadY);
+  TGamepadAxis = FMXInput.TGamepadAxis;
 
-  TGamepadProfile = (Unknown, XInput, Android, Evdev, SonyHid, LogitechHid);
+  TGamepadProfile = (Unknown, XInput, Android, Evdev, SonyHid, LogitechHid, Apple);
 
   TGamepadBackend = class(TInputBackend)
   private
@@ -210,6 +206,8 @@ begin
   // Backend namespaces take precedence: Sony in XInput/evdev is already translated.
   if Device.Id.Contains(':xinput:') then
     Exit(TGamepadProfile.XInput);
+  if Device.Id.StartsWith('ios:gc:') then
+    Exit(TGamepadProfile.Apple);
   if Device.Id.StartsWith('android:') then
     Exit(TGamepadProfile.Android);
   if Device.Id.StartsWith('linux:') then
@@ -249,6 +247,9 @@ begin
   Profile := GamepadProfile(Device);
   if Profile = TGamepadProfile.Unknown then
     Exit(False);
+  if Profile = TGamepadProfile.Apple then
+    Exit(((Raw.Kind = TInputElementKind.Button) and (Raw.Code >= 0) and (Raw.Code <= Ord(High(TGamepadButton)))) or
+      ((Raw.Kind = TInputElementKind.Axis) and (Raw.Code >= 0) and (Raw.Code <= Ord(High(TGamepadAxis)))));
   if Raw.Kind = TInputElementKind.Hat then
   begin
     Value.Code := 0;

@@ -92,8 +92,11 @@ begin
 
   if Length(FPending) < FCount + Length(Samples) then
     SetLength(FPending, Max(FCount + Length(Samples), BlockFrames * 4));
-  for var I := 0 to High(Samples) do
-    FPending[FCount + I] := EnsureRange(Round(Samples[I] * Volume), -32768, 32767);
+  if Volume = 1.0 then
+    Move(Samples[0], FPending[FCount], Length(Samples) * SizeOf(SmallInt))
+  else
+    for var I := 0 to High(Samples) do
+      FPending[FCount + I] := EnsureRange(Round(Samples[I] * Volume), -32768, 32767);
   Inc(FCount, Length(Samples));
   Pump;
 end;

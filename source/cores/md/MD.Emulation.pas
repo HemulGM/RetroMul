@@ -30,6 +30,7 @@ type
     FInput, FInput2, FInput3, FInput4: TMDButtons;
     FPause, FReset, FAudioEnabled: Boolean;
     FVolume: Single;
+    FCramDots: Boolean;
     FCDAudioEnabled, F32XAudioEnabled, FMicrophoneEnabled: Boolean;
     FCDVolume, F32XVolume: Integer;
     FMicrophone: IMicrophoneSource;
@@ -45,7 +46,7 @@ type
     constructor Create(const Data: TBytes; const SavePath: string; const Storage: IStorage = nil; const DiscLocation: string = ''; const CartridgeExtension: string = '');
     destructor Destroy; override;
     procedure WakeSetEvent;
-    procedure Configure(const Input: TMDButtons; Paused, AudioEnabled: Boolean; Volume: Single; const Input2: TMDButtons = []; const Input3: TMDButtons = []; const Input4: TMDButtons = []);
+    procedure Configure(const Input: TMDButtons; Paused, AudioEnabled: Boolean; Volume: Single; const Input2: TMDButtons = []; const Input3: TMDButtons = []; const Input4: TMDButtons = []; CramDots: Boolean = True);
     procedure ConfigureExpansionVolume(CDVolume, Volume32X: Integer);
     procedure ConfigureExpansion(CDAudio, Audio32X, Microphone: Boolean; const Source: IMicrophoneSource; UseHostMicrophone: Boolean = False);
     procedure SaveSnapshot(const Name: string);
@@ -91,6 +92,7 @@ begin
   FSnapshots := TSnapshotQueue.Create;
   FLock := TCriticalSection.Create;
   FWake := TEvent.Create(nil, False, False, '');
+  FCramDots := True;
   FCDVolume := 100;
   F32XVolume := 100;
   FCDAudioEnabled := True;
@@ -113,7 +115,7 @@ begin
   FLock.Free;
 end;
 
-procedure TMDWorker.Configure(const Input: TMDButtons; Paused, AudioEnabled: Boolean; Volume: Single; const Input2, Input3, Input4: TMDButtons);
+procedure TMDWorker.Configure(const Input: TMDButtons; Paused, AudioEnabled: Boolean; Volume: Single; const Input2, Input3, Input4: TMDButtons; CramDots: Boolean);
 begin
   FLock.Acquire;
   try
@@ -124,6 +126,7 @@ begin
     FPause := Paused;
     FAudioEnabled := AudioEnabled;
     FVolume := Volume;
+    FCramDots := CramDots;
   finally
     FLock.Release;
   end;
@@ -424,6 +427,7 @@ begin
           Paused := FPause;
           Enabled := FAudioEnabled;
           Volume := FVolume;
+          Console.CramDots := FCramDots;
           Console.CDVolume := FCDVolume;
           Console.Volume32X := F32XVolume;
           Console.CDAudioEnabled := FCDAudioEnabled;

@@ -17,6 +17,7 @@ type
     FManager, FSession: IInterface;
     FStart, FWorkTicks: Int64;
     FWorking: Boolean;
+    FPreferredCpu: Integer;
     FOriginalCpuMask, FFastCpuMask: TEmulationCpuMask;
     FAffinityPrepared, FAffinityAttempted, FAffinityApplied: Boolean;
     FSlowSince: Int64;
@@ -52,6 +53,13 @@ type
     class procedure EndTimerPeriod(Period: Cardinal = 1); static;
     constructor Create(TargetNanos: Int64; const Name: string; PreferFastCore: Boolean = False; FastCoreSlot: Integer = 0);
     destructor Destroy; override;
+    {$IFDEF ANDROID}
+    class function TryGetParallelCpuAffinity(out Primary: Integer; out Helpers: TEmulationCpuMask): Boolean; static;
+    class function ApplyCurrentThreadMask(const Mask: TEmulationCpuMask): Boolean; static;
+    class function PinCurrentThread(Cpu: Integer): Boolean; static;
+    // Set before BeginWork. Pause restores the thread's original affinity.
+    property PreferredCpu: Integer read FPreferredCpu write FPreferredCpu;
+    {$ENDIF}
     // True means a command/stop woke the worker before the deadline.
     function WaitUntil(Wake: TEvent; Deadline: Int64): Boolean;
     procedure BeginWork;
@@ -109,6 +117,8 @@ type
   end;
 
   TJEmulationProcess = class(TJavaGenericImport<JEmulationProcessClass, JEmulationProcess>);
+
+function AndroidProcessId: Integer; cdecl; external 'libc.so' name 'getpid';
 
 function AndroidGetAffinity(tid: Integer; size: NativeUInt; mask: Pointer): Integer; cdecl; external 'libc.so' name 'sched_getaffinity';
 
@@ -251,6 +261,7 @@ begin
     FTimerPeriodActive := BeginTimerPeriod(1);
   {$ENDIF}
   {$IFDEF ANDROID}
+  FPreferredCpu := -1;
   try
     if TJBuild_VERSION.JavaClass.SDK_INT < 31 then
       Exit;
@@ -341,6 +352,78 @@ begin
   FManager := nil; // Do not retry unsupported/failed APIs on every frame.
 end;
 
+function ReadCpuCapacity(Cpu: Integer): Integer;
+begin
+  Result := 0;
+  var Path := Format('/sys/devices/system/cpu/cpu%d/cpu_capacity', [Cpu]);
+  if not TFile.Exists(Path) then
+    Exit;
+  // sysfs advertises a page-sized file, but returns only one short line.
+  var Reader := TStreamReader.Create(Path);
+  try
+    TryStrToInt(Reader.ReadLine.Trim, Result);
+  finally
+    Reader.Free;
+  end;
+end;
+
+class function TEmulationPerformanceHints.TryGetParallelCpuAffinity(out Primary: Integer; out Helpers: TEmulationCpuMask): Boolean;
+begin
+  Primary := -1;
+  FillChar(Helpers, SizeOf(Helpers), 0);
+  var Allowed: TEmulationCpuMask;
+  // A new worker can inherit a smaller mask from the thread that loaded
+  // the game. Use the foreground process mask when it is available.
+  if (AndroidGetAffinity(AndroidProcessId, SizeOf(Allowed), @Allowed) <> 0) and
+    (AndroidGetAffinity(0, SizeOf(Allowed), @Allowed) <> 0) then
+    Exit(False);
+  var Capacity: array[0..SizeOf(TEmulationCpuMask) * 8 - 1] of Integer;
+  FillChar(Capacity, SizeOf(Capacity), 0);
+  var Best := 0;
+  try
+    for var Cpu := High(Capacity) downto 0 do
+    begin
+      if (Allowed[Cpu div 64] and (UInt64(1) shl (Cpu and 63))) = 0 then
+        Continue;
+      Capacity[Cpu] := ReadCpuCapacity(Cpu);
+      if Capacity[Cpu] > Best then
+      begin
+        Best := Capacity[Cpu];
+        Primary := Cpu;
+      end;
+    end;
+  except
+    on E: Exception do
+      Exit(False);
+  end;
+  if Primary < 0 then
+    Exit(False);
+  // Keep the helper on the other comparably fast CPUs. Android can move it
+  // away from a busy audio or presentation thread within this set.
+  Result := False;
+  for var Cpu := 0 to High(Capacity) do
+    if (Cpu <> Primary) and (Int64(Capacity[Cpu]) * 10 >= Int64(Best) * 9) then
+    begin
+      Helpers[Cpu div 64] := Helpers[Cpu div 64] or (UInt64(1) shl (Cpu and 63));
+      Result := True;
+    end;
+end;
+
+class function TEmulationPerformanceHints.ApplyCurrentThreadMask(const Mask: TEmulationCpuMask): Boolean;
+begin
+  Result := AndroidSetAffinity(0, SizeOf(Mask), @Mask) = 0;
+end;
+
+class function TEmulationPerformanceHints.PinCurrentThread(Cpu: Integer): Boolean;
+begin
+  var Mask: TEmulationCpuMask;
+  if (Cpu < 0) or (Cpu > High(Mask) * 64 + 63) then
+    Exit(False);
+  FillChar(Mask, SizeOf(Mask), 0);
+  Mask[Cpu div 64] := UInt64(1) shl (Cpu and 63);
+  Result := ApplyCurrentThreadMask(Mask);
+end;
+
 procedure TEmulationPerformanceHints.PrepareCpuAffinity;
 begin
   FAffinityPrepared := True;
@@ -348,6 +431,12 @@ begin
   FillChar(FFastCpuMask, SizeOf(FFastCpuMask), 0);
   if AndroidGetAffinity(0, SizeOf(FOriginalCpuMask), @FOriginalCpuMask) <> 0 then
     Exit;
+  if (FPreferredCpu >= 0) and PinCurrentThread(FPreferredCpu) then
+  begin
+    FAffinityApplied := True;
+    Log(Format('emulation thread selected CPU %d', [FPreferredCpu]));
+    Exit;
+  end;
   try
     var BestCapacity := 0;
     for var Cpu := 0 to High(FOriginalCpuMask) * 64 + 63 do
@@ -355,17 +444,7 @@ begin
       var Bit := UInt64(1) shl (Cpu and 63);
       if (FOriginalCpuMask[Cpu div 64] and Bit) = 0 then
         Continue;
-      var Path := Format('/sys/devices/system/cpu/cpu%d/cpu_capacity', [Cpu]);
-      var Capacity := 0;
-      if not TFile.Exists(Path) then
-        Continue;
-      // sysfs advertises a page-sized file, but returns only one short line.
-      var Reader := TStreamReader.Create(Path);
-      try
-        TryStrToInt(Reader.ReadLine.Trim, Capacity);
-      finally
-        Reader.Free;
-      end;
+      var Capacity := ReadCpuCapacity(Cpu);
       if Capacity <= 0 then
         Continue;
       if Capacity > BestCapacity then

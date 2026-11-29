@@ -1,4 +1,4 @@
-unit PS1.SPU;
+﻿unit PS1.SPU;
 
 interface
 
@@ -82,12 +82,12 @@ type
     procedure ReverbWrite(Offset, Value: Integer);
     procedure ReverbStep(InLeft, InRight: Integer; out OutLeft, OutRight: Integer);
     procedure TickReverb(InLeft, InRight: Integer; out OutLeft, OutRight: Integer);
-    procedure WriteCapture(Address: Cardinal; Value: Integer);
+    procedure WriteCapture(Address: Cardinal; Value: Integer); inline;
     procedure Tick;
     procedure FlushFIFO;
     function TransferMode: Integer; inline;
     procedure ScheduleNext;
-    procedure Emit(Left, Right: Integer);
+    procedure Emit(Left, Right: Integer); inline;
   public
     RAM: array[0..PS1SoundRAMSize - 1] of Byte;
     // DMA4 may continue: the SPU can take or supply the next block.

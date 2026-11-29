@@ -13,7 +13,7 @@ type
     FMemory: TGBMemory;
     FGPU: TGBVideo;
     FSound: TGBSound;
-    FBusTiming: Boolean;
+    FBusTiming, FFastMode: Boolean;
     FBusCycles, FBaseClockPhase, FSpeedSwitchClocks: Integer;
     FCPUStopped: Boolean;
     FOverclock, FOverclockPhase: Integer;
@@ -147,6 +147,7 @@ type
     property InstructionCount: UInt64 read FInstructionCount;
     property LastOpCode: Integer read FLastOpCode;
 
+    property FastMode: Boolean read FFastMode write FFastMode;
     property Overclock: Integer read FOverclock write SetOverclock;
     procedure SerializeState(State: TStateArchive);
   end;
@@ -484,6 +485,31 @@ end;
 
 procedure TGBCPU.AdvanceHardware(Cycles: Integer);
 begin
+  // The CPU bus still runs at its original offsets. Do not move a DIV/APU edge,
+  // DMA transfer or frame callback across the other devices' clocks.
+  if FFastMode and (Cycles > 1) and (FOverclock = 100) and
+    FMemory.CanBatchHardware and (Cycles < FMemory.Timer.ClocksToFrameSequencerEdge) then
+  begin
+    var DoubleSpeed := FMemory.DoubleSpeed;
+    var BaseCycles := Cycles;
+    if DoubleSpeed then
+      BaseCycles := (FBaseClockPhase + Cycles) shr 1;
+    if FGPU.CanBatchDots(BaseCycles) then
+    begin
+      FMemory.Timer.Step(Cycles);
+      FMemory.StepHardware(Cycles);
+      if DoubleSpeed then
+        FBaseClockPhase := (FBaseClockPhase + Cycles) and 1
+      else
+        FBaseClockPhase := 0;
+      Inc(FCycles, BaseCycles);
+      FGPU.Step(BaseCycles);
+      if FSound <> nil then
+        FSound.UpdateSound(BaseCycles);
+      Exit;
+    end;
+  end;
+
   while Cycles > 0 do
   begin
     Dec(Cycles);

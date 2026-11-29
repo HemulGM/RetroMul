@@ -44,7 +44,8 @@ type
     FWindowX, FWindowY: array[0..1] of Boolean;
     FWindowMap: array[0..255] of Byte;
     FWindowCursor, FWindowScanline: Integer;
-    FClocked: Boolean;
+    FClocked, FFastMode: Boolean;
+    FMergeBGPriorities: Byte;
     FClockLine, FClockCycle: Integer;
     FMemoryPorts: Byte;
     FDisplayLatch: array[0..2] of Word;
@@ -69,7 +70,8 @@ type
     FBackgroundFIFO: array[0..3, 0..7] of Integer;
     FObjectRows: array[0..1, 0..239] of TGBAObjectPixel;
     procedure ResetTiming;
-    procedure ClockTextBackground(BG, Cycle: Integer);
+    procedure ClockTextBackground(BG, local: Integer; ReadMap: Boolean);
+    procedure ClockTextSlot(BG, local, MapPhase: Integer); inline;
     procedure ClockAffineBackground(BG, Cycle, Display: Integer);
     procedure ClockAffine;
     procedure LatchAffineReferences;
@@ -99,6 +101,7 @@ type
     procedure RunCycles(Line, FirstCycle, LastCycle: Integer);
     function MemoryBusy(Address: Cardinal): Boolean; inline;
     property Clocked: Boolean read FClocked write FClocked;
+    property FastMode: Boolean read FFastMode write FFastMode;
     property Pixels: TArray<TAlphaColor> read FFrame;
   end;
 
@@ -122,6 +125,9 @@ var
   // Palette indices, not colors: palette RAM is still read on its own clock.
   GBATextPairs: array[0..31, 0..255] of TGBAPixelPair;
   GBAColors: array[0..32767] of TAlphaColor;
+  // Four two-bit priorities and the enabled BG mask index packed BG numbers
+  // plus one. The first candidate occupies the low three bits.
+  GBABackgroundOrder: array[0..255, 0..15] of Word;
 
 function LookupColor(Value: Integer): TAlphaColor; inline;
 begin
@@ -633,7 +639,8 @@ begin
   if C and $E000 = 0 then
     Exit($3F);
 
-  AdvanceWindows(X);
+  if not FFastMode or (C and $6000 <> 0) then
+    AdvanceWindows(X);
   if (C and $2000 <> 0) and (FWindowMap[X] and 1 <> 0) then
     Exit(IO[$48] and $3F);
 
@@ -987,19 +994,13 @@ begin
   Result := FClocked and (FMemoryPorts and Port <> 0);
 end;
 
-procedure TGBAVideo.ClockTextBackground(BG, Cycle: Integer);
+procedure TGBAVideo.ClockTextBackground(BG, local: Integer; ReadMap: Boolean);
 begin
   var C := Reg16(8 + BG * 2);
   var S: PGBATileFetch := @FFetch[BG];
-  var local := Cycle - 4 - BG;
-  if (local < 0) or (local and 3 <> 0) then
-    Exit;
-
-  var Pixel := local div 4 - 7;
-  var Scroll := Reg16($10 + BG * 4);
-  if ((Pixel + Scroll) and 7 = 0) and (Pixel < 240) then
+  if ReadMap then
   begin
-    var X := (Pixel + Scroll) and $1FF;
+    var X := (local div 4 - 7 + Reg16($10 + BG * 4)) and $1FF;
     var Y := FClockLine;
     if C and $40 <> 0 then
       Dec(Y, FMosaicBGCount);
@@ -1021,7 +1022,7 @@ begin
     S.NextCycle := local + 4;
     FMemoryPorts := FMemoryPorts or 2;
   end
-  else if (S.Remaining > 0) and (local = S.NextCycle) then
+  else
   begin
     var BPP8 := C and $80 <> 0;
     var Count := 4 shr Ord(BPP8);
@@ -1086,6 +1087,14 @@ begin
     Dec(S.Remaining);
     Inc(S.NextCycle, 16 shr Ord(BPP8));
   end;
+end;
+
+procedure TGBAVideo.ClockTextSlot(BG, local, MapPhase: Integer);
+begin
+  var ReadMap := (local < 988) and ((local shr 2 and 7) = MapPhase);
+  var Fetch: PGBATileFetch := @FFetch[BG];
+  if ReadMap or ((Fetch.Remaining > 0) and (local = Fetch.NextCycle)) then
+    ClockTextBackground(BG, local, ReadMap);
 end;
 
 procedure TGBAVideo.ClockAffineBackground(BG, Cycle, Display: Integer);
@@ -1400,32 +1409,60 @@ begin
   var TopKey := 100;
   var BottomKey := 100;
 
-  for var BG := 0 to 3 do
+  if FFastMode then
   begin
-    if (D and FDisplayLatch[2] and (1 shl (8 + BG)) = 0) or (FMergeMask and (1 shl BG) = 0) then
-      Continue;
-
-    var Value := FBackgroundRow[BG, X];
-    if Value < 0 then
-      Continue;
-
-    var Key := (Reg16(8 + BG * 2) and 3) * 8 + BG + 1;
-    if Key < TopKey then
+    // The order includes the hardware tie-break on BG number. Stop once both
+    // visible background pixels are known; OBJ is compared below as usual.
+    var Enabled := (D and FDisplayLatch[2]) shr 8 and FMergeMask and $F;
+    var Layers := GBABackgroundOrder[FMergeBGPriorities, Enabled];
+    while Layers <> 0 do
     begin
-      FMergeBottom := FMergeTop;
-      FMergeBottomLayer := FMergeTopLayer;
-      BottomKey := TopKey;
-      FMergeTop := Value;
-      FMergeTopLayer := BG;
-      TopKey := Key;
-    end
-    else if Key < BottomKey then
-    begin
-      FMergeBottom := Value;
-      FMergeBottomLayer := BG;
-      BottomKey := Key;
+      var BG := Integer(Layers and 7) - 1;
+      var Value := FBackgroundRow[BG, X];
+      if Value >= 0 then
+      begin
+        var Key := (FMergeBGPriorities shr (BG * 2) and 3) * 8 + BG + 1;
+        if FMergeTopLayer <> 5 then
+        begin
+          FMergeBottom := Value;
+          FMergeBottomLayer := BG;
+          BottomKey := Key;
+          Break;
+        end;
+        FMergeTop := Value;
+        FMergeTopLayer := BG;
+        TopKey := Key;
+      end;
+      Layers := Layers shr 3;
     end;
-  end;
+  end
+  else
+    for var BG := 0 to 3 do
+    begin
+      if (D and FDisplayLatch[2] and (1 shl (8 + BG)) = 0) or (FMergeMask and (1 shl BG) = 0) then
+        Continue;
+
+      var Value := FBackgroundRow[BG, X];
+      if Value < 0 then
+        Continue;
+
+      var Key := (Reg16(8 + BG * 2) and 3) * 8 + BG + 1;
+      if Key < TopKey then
+      begin
+        FMergeBottom := FMergeTop;
+        FMergeBottomLayer := FMergeTopLayer;
+        BottomKey := TopKey;
+        FMergeTop := Value;
+        FMergeTopLayer := BG;
+        TopKey := Key;
+      end
+      else if Key < BottomKey then
+      begin
+        FMergeBottom := Value;
+        FMergeBottomLayer := BG;
+        BottomKey := Key;
+      end;
+    end;
 
   FMergeSemi := False;
   if (D and $1000 <> 0) and (Obj.Color >= 0) and (FMergeMask and $10 <> 0) then
@@ -1523,6 +1560,10 @@ begin
     Exit;
   end;
 
+  if FFastMode and (Line < 160) and (FirstCycle <= 1002) and (LastCycle >= 46) then
+    FMergeBGPriorities := (IO[8] and 3) or ((IO[10] and 3) shl 2) or
+      ((IO[12] and 3) shl 4) or ((IO[14] and 3) shl 6);
+
   // Text map reads have a fixed eight-pixel phase while registers remain
   // unchanged in this slice. Other text clocks can only fetch pending data.
   // Avoid entering the full fetch routine on clocks with no transaction.
@@ -1542,23 +1583,17 @@ begin
       (Cycle <= GroupEnd) and (Cycle and 3 = 0) and
       ((D or FDisplayLatch[2]) and $80 = 0) then
     begin
+      // No bus access can observe the intermediate port flags of a full
+      // group. Preserve phase 3, the last clock the caller can observe.
       while Cycle <= GroupEnd do
       begin
         var local := Cycle - 4;
-        FClockCycle := Cycle;
-        FMemoryPorts := 0;
         if (D and $1080 = $1000) and ((FObjectFetch.Index < 128) or FObjectDrawing) then
           ClockObject(Cycle);
         if Enable and $100 <> 0 then
-          if ((local < 988) and ((local shr 2 and 7) = (TextMapPhases and 7))) or
-            ((FFetch[0].Remaining > 0) and (local = FFetch[0].NextCycle)) then
-            ClockTextBackground(0, Cycle);
-        FClockCycle := Cycle + 1;
-        FMemoryPorts := 0;
+          ClockTextSlot(0, local, TextMapPhases and 7);
         if Enable and $200 <> 0 then
-          if ((local < 988) and ((local shr 2 and 7) = (TextMapPhases shr 3 and 7))) or
-            ((FFetch[1].Remaining > 0) and (local = FFetch[1].NextCycle)) then
-            ClockTextBackground(1, Cycle + 1);
+          ClockTextSlot(1, local, TextMapPhases shr 3 and 7);
         FMergeSubColor := FMergeBottom and $7FFF;
         var Blend := Reg16($50);
         var Alpha := ((Blend shr 6 and 3 = 1) or FMergeSemi) and (FMergeMask and $20 <> 0) and
@@ -1569,14 +1604,10 @@ begin
           FMemoryPorts := FMemoryPorts or 1;
           FMergeSubColor := PAL16(FMergeBottom);
         end;
-        FClockCycle := Cycle + 2;
-        FMemoryPorts := 0;
         if (D and $1080 = $1000) and ((FObjectFetch.Index < 128) or FObjectDrawing) then
           ClockObject(Cycle + 2);
         if Enable and $400 <> 0 then
-          if ((local < 988) and ((local shr 2 and 7) = (TextMapPhases shr 6 and 7))) or
-            ((FFetch[2].Remaining > 0) and (local = FFetch[2].NextCycle)) then
-            ClockTextBackground(2, Cycle + 2);
+          ClockTextSlot(2, local, TextMapPhases shr 6 and 7);
         // Complete groups cover X=1..239: publish X-1, then merge X.
         var X := (Cycle - 44) shr 2;
         var Position := Line * 240 + X - 1;
@@ -1589,15 +1620,12 @@ begin
           FFrame[Position - 1] := (A and $FFFF00FF) or (B and $FF00);
           FFrame[Position] := (B and $FFFF00FF) or (A and $FF00);
         end;
-        if FWindowCursor <= (Cycle + 2) div 4 then
+        if ((not FFastMode) or (D and $6000 <> 0)) and (FWindowCursor <= (Cycle + 2) div 4) then
           AdvanceWindows((Cycle + 2) div 4);
         MergeLayers(X);
-        FClockCycle := Cycle + 3;
         FMemoryPorts := 0;
         if Enable and $800 <> 0 then
-          if ((local < 988) and ((local shr 2 and 7) = (TextMapPhases shr 9 and 7))) or
-            ((FFetch[3].Remaining > 0) and (local = FFetch[3].NextCycle)) then
-            ClockTextBackground(3, Cycle + 3);
+          ClockTextSlot(3, local, TextMapPhases shr 9 and 7);
         FMergeMainColor := FMergeTop and $7FFF;
         if FMergeTop and $8000 = 0 then
         begin
@@ -1606,6 +1634,7 @@ begin
         end;
         Inc(Cycle, 4);
       end;
+      FClockCycle := Cycle - 1;
       Continue;
     end;
 
@@ -1635,6 +1664,21 @@ begin
     if Cycle = 6 then
       ClockAffine;
 
+    if FFastMode and (D and $80 <> 0) and (Cycle > 40) then
+    begin
+      // With physical forced blank and the line latches already updated,
+      // nothing reserves a port. Fill only the pixels reached by this slice.
+      if LastCycle >= 50 then
+      begin
+        var FirstX := (Max(Cycle, 50) - 47) div 4;
+        var LastX := Min(239, (LastCycle - 50) div 4);
+        if FirstX <= LastX then
+          FillChar(FFrame[Line * 240 + FirstX], (LastX - FirstX + 1) * SizeOf(TAlphaColor), $FF);
+      end;
+      FClockCycle := LastCycle;
+      Break;
+    end;
+
     if (D or FDisplayLatch[2]) and $80 <> 0 then
     begin
       if (Cycle >= 50) and (Cycle < 1010) and ((Cycle - 50) and 3 = 0) then
@@ -1652,11 +1696,8 @@ begin
             if Enable and (1 shl (8 + BG)) <> 0 then
             begin
               var local := Cycle - 4 - BG;
-              var Fetch: PGBATileFetch := @FFetch[BG];
-              if (local >= 0) and
-                (((local < 988) and ((local shr 2 and 7) = (TextMapPhases shr (BG * 3) and 7))) or
-                ((Fetch.Remaining > 0) and (local = Fetch.NextCycle))) then
-                ClockTextBackground(BG, Cycle);
+              if local >= 0 then
+                ClockTextSlot(BG, local, TextMapPhases shr (BG * 3) and 7);
             end;
           end
           else if Enable and $400 <> 0 then
@@ -1713,7 +1754,7 @@ begin
             end;
             if X < 240 then
             begin
-              if FWindowCursor <= Cycle div 4 then
+              if ((not FFastMode) or (D and $6000 <> 0)) and (FWindowCursor <= Cycle div 4) then
                 AdvanceWindows(Cycle div 4);
               MergeLayers(X);
             end;
@@ -1729,6 +1770,16 @@ begin
 end;
 
 initialization
+  for var Priorities := 0 to 255 do
+    for var Mask := 1 to 15 do
+    begin
+      var Layers: Word := 0;
+      for var Priority := 3 downto 0 do
+        for var BG := 3 downto 0 do
+          if (Mask and (1 shl BG) <> 0) and (Priorities shr (BG * 2) and 3 = Priority) then
+            Layers := (Layers shl 3) or Word(BG + 1);
+      GBABackgroundOrder[Priorities, Mask] := Layers;
+    end;
   for var Bank := 0 to 15 do
     for var Data := 0 to 255 do
     begin

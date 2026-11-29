@@ -1,4 +1,4 @@
-unit PS1.Bus;
+﻿unit PS1.Bus;
 
 interface
 
@@ -64,9 +64,7 @@ type
     procedure WriteMemControl(Address, Value: Cardinal);
     function RAMOffset(Physical: Cardinal): Cardinal; inline;
   public
-    RAM: array[0..PS1RAMSize - 1] of Byte;
-    BIOS: array[0..PS1BIOSSize - 1] of Byte;
-    Scratchpad: array[0..PS1ScratchpadSize - 1] of Byte;
+    CacheControl: Cardinal;
     // Host pointer to each 64 KiB virtual page, or nil for the slow path.
     // Writes are mapped for RAM only; BIOS writes are ignored by the slow path.
     ReadMap, WriteMap: array[0..$FFFF] of PByte;
@@ -74,8 +72,10 @@ type
     // 1F801000h..1F801020h: DEV0/DEV8 base, DEV0/1/2/4/5/8 delay/size, COM_DELAY.
     MemControl: TPS1MemControl;
     RAMControl: Cardinal;
-    CacheControl: Cardinal;
     POST: Byte;
+    Scratchpad: array[0..PS1ScratchpadSize - 1] of Byte;
+    RAM: array[0..PS1RAMSize - 1] of Byte;
+    BIOS: array[0..PS1BIOSSize - 1] of Byte;
     IO: TPS1IOHandler;
     OnTTY: TPS1TTYOutput;
     constructor Create;

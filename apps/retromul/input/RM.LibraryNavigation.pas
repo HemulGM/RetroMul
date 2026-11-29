@@ -505,7 +505,7 @@ begin
       9:
         Exit('Select');
     end;
-  if FDevice.Id.StartsWith('android:') or FDevice.Id.StartsWith('linux:') or
+  if FDevice.Id.StartsWith('android:') or FDevice.Id.StartsWith('linux:') or FDevice.Id.StartsWith('ios:gc:') or
     ((FDevice.VendorId = $057E) and (FDevice.ProductId = $2009)) then
     Exit(Xbox[Command]);
   Result := Generic[Command];

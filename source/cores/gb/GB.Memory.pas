@@ -116,6 +116,7 @@ type
     function PerformSpeedSwitch: Boolean; virtual;
     function StopHalts: Boolean; virtual;
     function ConsumeDMACyclePenalty: Integer; virtual;
+    function CanBatchHardware: Boolean; virtual;
     procedure StepHardware(Clocks: Integer);
     property DoubleSpeed: Boolean read GetDoubleSpeed;
     property Timer: TGBTimer read FTimer;
@@ -326,6 +327,12 @@ begin
     Result := FMBC.MbcRead(Address)
   else
     Result := ReadWorkRAM((Address - $C000) and $1FFF);
+end;
+
+function TGBMemory.CanBatchHardware: Boolean;
+begin
+  // OAM DMA must remain interleaved with the PPU. Camera completion can call the host.
+  Result := not FDMAActive and ((FMBC = nil) or (FMBC.Camera = nil));
 end;
 
 procedure TGBMemory.StepHardware(Clocks: Integer);

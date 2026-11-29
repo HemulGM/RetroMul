@@ -320,6 +320,7 @@
         <DCCReference Include="..\..\source\platforms\colecovision\RM.Platforms.ColecoVision.Input.pas"/>
         <DCCReference Include="..\..\source\platforms\colecovision\RM.Platforms.ColecoVision.pas"/>
         <DCCReference Include="..\..\source\platforms\colecovision\RM.Platforms.ColecoVision.Settings.pas"/>
+        <DCCReference Include="..\..\source\gpu\shaders\PS2.GS.PascalShaders.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.CPU.CP1610.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.CPU.CP1600X.ALU.pas"/>
         <DCCReference Include="..\..\source\cores\intellivision\INTV.ECS.pas"/>
@@ -337,7 +338,6 @@
         <DCCReference Include="..\..\source\cores\intellivision\INTV.Emulation.pas"/>
         <DCCReference Include="..\..\source\platforms\intellivision\Core.Platforms.Intellivision.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\intellivision\RM.Platforms.Intellivision.pas"/>
-        <DCCReference Include="..\..\source\gpu\shaders\PS2.GS.PascalShaders.pas"/>
         <DCCReference Include="RetroMul.Platforms.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.ARM.pas"/>
         <DCCReference Include="..\..\source\media\audio\codecs\atrac3\Audio.ATRAC3.Decoder.pas"/>
@@ -775,8 +775,6 @@
         <DCCReference Include="..\..\source\cores\gba\GBA.NativeClock.pas"/>
         <DCCReference Include="..\..\source\cores\gba\GBA.Console.pas"/>
         <DCCReference Include="..\..\source\cores\gba\GBA.Emulation.pas"/>
-        <DCCReference Include="..\..\dependencies\RetroAchievements\RA.Memory.pas"/>
-        <DCCReference Include="..\..\source\achievements\RA.Connection.pas"/>
         <DCCReference Include="..\..\source\cores\gbc\GBC.EmulationThread.pas"/>
         <DCCReference Include="..\..\source\cores\gbc\GBC.GPU.pas"/>
         <DCCReference Include="..\..\source\cores\gbc\GBC.InterruptManager.pas"/>

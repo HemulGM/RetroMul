@@ -30,6 +30,7 @@ type
     FInput: TEmulatorButtons;
     FPause, FReset, FAudioEnabled: Boolean;
     FVolume: Single;
+    FEmulationMode: TGBAEmulationMode;
     FFrame: TEmulatorFrame;
     FAvailable: Boolean;
     FError, FAudioError, FFinalSaveError: string;
@@ -49,7 +50,7 @@ type
     procedure SetSolarLevel(Value: Integer);
     procedure SetMotion(X, Y, Rotation: Double);
     function GetRumbleLevel: Byte;
-    procedure Configure(const Input: TEmulatorButtons; Paused, AudioEnabled: Boolean; Volume: Single);
+    procedure Configure(const Input: TEmulatorButtons; Paused, AudioEnabled: Boolean; Volume: Single; EmulationMode: TGBAEmulationMode = GBA_DEFAULT_EMULATION_MODE);
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
   public
@@ -90,6 +91,7 @@ begin
     FStorage := TStorage.Default;
   FreeOnTerminate := False;
   FSnapshots := TSnapshotQueue.Create;
+  FEmulationMode := GBA_DEFAULT_EMULATION_MODE;
   FLock := TCriticalSection.Create;
   FWake := TEvent.Create(nil, False, False, '');
   FData := Copy(Data);
@@ -146,7 +148,7 @@ begin
   end;
 end;
 
-procedure TGBAWorker.Configure(const Input: TEmulatorButtons; Paused, AudioEnabled: Boolean; Volume: Single);
+procedure TGBAWorker.Configure(const Input: TEmulatorButtons; Paused, AudioEnabled: Boolean; Volume: Single; EmulationMode: TGBAEmulationMode);
 begin
   FLock.Acquire;
   try
@@ -154,6 +156,7 @@ begin
     FPause := Paused;
     FAudioEnabled := AudioEnabled;
     FVolume := Volume;
+    FEmulationMode := EmulationMode;
   finally
     FLock.Release;
   end;
@@ -448,6 +451,7 @@ begin
             Rate.Reset(Console.FrameNumber, Round(Deadline));
           end);
         var Input: TEmulatorButtons;
+        var EmulationMode: TGBAEmulationMode;
         FLock.Acquire;
         try
           Console.Cartridge.Hardware.SetSolar(FSolarLevel);
@@ -458,6 +462,7 @@ begin
           Paused := FPause;
           Enabled := FAudioEnabled;
           Volume := FVolume;
+          EmulationMode := FEmulationMode;
           ResetRequested := FReset;
           FReset := False;
         finally
@@ -495,6 +500,7 @@ begin
         WasPaused := False;
         FrameHints.TargetDurationNanos := Round(1000000000.0 / Console.FramesPerSecond);
         FrameHints.BeginWork;
+        Console.EmulationMode := EmulationMode;
         Console.SetInput(Input);
         var AppliedRotation := Rotation;
         if Console.Cartridge.Hardware.HasGyro then

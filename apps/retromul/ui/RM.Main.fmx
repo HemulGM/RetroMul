@@ -175,40 +175,6 @@ object FormMain: TFormMain
               WrapMode = Fit
             end
           end
-          object ButtonHidePanel: TButton
-            Align = Left
-            CanFocus = False
-            StyledSettings = []
-            Hint = 'Hide panel'
-            Margins.Right = 10.000000000000000000
-            Position.X = 42.000000000000000000
-            Size.Width = 32.000000000000000000
-            Size.Height = 40.000000000000000000
-            Size.PlatformDefault = False
-            StyleLookup = 'buttonstyle'
-            Visible = False
-            ParentShowHint = False
-            ShowHint = True
-            object HidePanelIcon: TPath
-              Align = Center
-              Data.Path = {
-                140000000000000042608940DF4F7B41020000003ADF954070C7804102000000
-                C420AA4070C7804102000000BE9FB640DF4F7B410100000000004041BE9F1641
-                0100000010589241DF4F7B4102000000A77B954112B080410200000001799A41
-                F9A4804102000000FD8E9D41FA1D7B4102000000F9A4A04102F2744102000000
-                12B0A0414FF76A4102000000EFA79D4120B0644101000000DE4F4B414060E940
-                02000000611045413DE2DC40020000009DEF3A413DE2DC400200000020B03441
-                3F60E940010000004060894020B06441020000007DC479409DEF6A4102000000
-                7DC47940611075410200000040608940DE4F7B41}
-              Fill.Color = xFFE9E8F1
-              HitTest = False
-              Size.Width = 20.000000000000000000
-              Size.Height = 12.000000000000000000
-              Size.PlatformDefault = False
-              Stroke.Kind = None
-              WrapMode = Fit
-            end
-          end
           object LayoutGameText: TLayout
             Align = Client
             Size.Width = 293.000000000000000000
@@ -673,56 +639,6 @@ object FormMain: TFormMain
             Stroke.Color = xFFA9AAB9
             Stroke.Thickness = 1.600000023841858000
             WrapMode = Fit
-          end
-        end
-      end
-      object LayoutShowPanel: TLayout
-        Align = Top
-        Size.Width = 50.000000000000000000
-        Size.Height = 48.000000000000000000
-        Size.PlatformDefault = False
-        Visible = False
-        TabOrder = 5
-        object LayoutShowPanelTop: TLayout
-          Align = Top
-          Padding.Left = 8.000000000000000000
-          Padding.Top = 8.000000000000000000
-          Size.Width = 50.000000000000000000
-          Size.Height = 48.000000000000000000
-          Size.PlatformDefault = False
-          object ButtonShowPanel: TButton
-            Align = Left
-            CanFocus = False
-            StyledSettings = []
-            Hint = 'Show panel'
-            Position.X = 8.000000000000000000
-            Position.Y = 8.000000000000000000
-            Size.Width = 44.000000000000000000
-            Size.Height = 40.000000000000000000
-            Size.PlatformDefault = False
-            StyleLookup = 'buttonstyle'
-            ParentShowHint = False
-            ShowHint = True
-            object ShowPanelIcon: TPath
-              Align = Center
-              Data.Path = {
-                140000000000000042608940DF4F7B41020000003ADF954070C7804102000000
-                C420AA4070C7804102000000BE9FB640DF4F7B410100000000004041BE9F1641
-                0100000010589241DF4F7B4102000000A77B954112B080410200000001799A41
-                F9A4804102000000FD8E9D41FA1D7B4102000000F9A4A04102F2744102000000
-                12B0A0414FF76A4102000000EFA79D4120B0644101000000DE4F4B414060E940
-                02000000611045413DE2DC40020000009DEF3A413DE2DC400200000020B03441
-                3F60E940010000004060894020B06441020000007DC479409DEF6A4102000000
-                7DC47940611075410200000040608940DE4F7B41}
-              Fill.Color = xFFE9E8F1
-              HitTest = False
-              RotationAngle = 180.000000000000000000
-              Size.Width = 20.000000000000000000
-              Size.Height = 12.000000000000000000
-              Size.PlatformDefault = False
-              Stroke.Kind = None
-              WrapMode = Fit
-            end
           end
         end
       end
@@ -28819,6 +28735,227 @@ object FormMain: TFormMain
           end
         end
       end
+      object LayoutMobileMenuTrigger: TLayout
+        Align = Contents
+        Visible = False
+        TabOrder = 5
+        object LayoutMobileMenuCorner: TLayout
+          Align = Bottom
+          Padding.Right = 8.000000000000000000
+          Padding.Bottom = 6.000000000000000000
+          Position.Y = -2.000000000000000000
+          Size.Width = 50.000000000000000000
+          Size.Height = 52.000000000000000000
+          Size.PlatformDefault = False
+          object ButtonMobileMenu: TButton
+            Align = Right
+            CanFocus = False
+            Hint = 'More actions'
+            Position.X = -8.000000000000000000
+            Size.Width = 50.000000000000000000
+            Size.Height = 46.000000000000000000
+            Size.PlatformDefault = False
+            StyleLookup = 'buttonstyle'
+            ParentShowHint = False
+            ShowHint = True
+            object PathMobileMenuIcon: TPath
+              Align = Center
+              Data.Path = {
+                2A000000000000000000404100000041020000008F532E410000004102000000
+                00002041A358E34002000000000020410000C04002000000000020415DA79C40
+                020000008F532E41000080400200000000004041000080400200000071AC5141
+                0000804002000000000060415DA79C4002000000000060410000C04002000000
+                00006041A358E3400200000071AC514100000041020000000000404100000041
+                030000000000404100000041000000000000404100006041020000008F532E41
+                00006041020000000000204171AC514102000000000020410000404102000000
+                000020418F532E41020000008F532E4100002041020000000000404100002041
+                0200000071AC51410000204102000000000060418F532E410200000000006041
+                00004041020000000000604171AC51410200000071AC51410000604102000000
+                0000404100006041030000000000404100006041000000000000204100009041
+                020000000000204139D69841020000008F532E410000A0410200000000004041
+                0000A0410200000071AC51410000A041020000000000604139D6984102000000
+                00006041000090410200000000006041C72987410200000071AC514100008041
+                020000000000404100008041020000008F532E41000080410200000000002041
+                C7298741020000000000204100009041030000000000204100009041}
+              Fill.Color = xFFE9E8F1
+              HitTest = False
+              Size.Width = 4.000000000000000000
+              Size.Height = 20.000000000000000000
+              Size.PlatformDefault = False
+              Stroke.Kind = None
+              WrapMode = Fit
+            end
+          end
+        end
+      end
+      object LayoutMobileMenuOverlay: TLayout
+        Align = Contents
+        HitTest = True
+        Visible = False
+        TabOrder = 6
+        object RectangleMobileMenuShade: TRectangle
+          Align = Contents
+          Fill.Color = x90100D19
+          Size.Width = 50.000000000000000000
+          Size.Height = 50.000000000000000000
+          Size.PlatformDefault = False
+          Stroke.Kind = None
+        end
+        object LayoutMobileMenuPanel: TLayout
+          Align = Right
+          ClipChildren = True
+          Padding.Left = 12.000000000000000000
+          Padding.Top = 12.000000000000000000
+          Padding.Right = 12.000000000000000000
+          Padding.Bottom = 12.000000000000000000
+          Position.X = -410.000000000000000000
+          Size.Width = 460.000000000000000000
+          Size.Height = 50.000000000000000000
+          Size.PlatformDefault = False
+          object RectangleMobileMenuPanel: TRectangle
+            Align = Contents
+            Fill.Color = xFF201C2D
+            HitTest = False
+            Size.Width = 460.000000000000000000
+            Size.Height = 50.000000000000000000
+            Size.PlatformDefault = False
+            Stroke.Color = xFF443953
+            XRadius = 14.000000000000000000
+            YRadius = 14.000000000000000000
+          end
+          object LayoutMobileMenuHeader: TLayout
+            Align = MostTop
+            Margins.Bottom = 9.000000000000000000
+            Position.X = 12.000000000000000000
+            Position.Y = 12.000000000000000000
+            Size.Width = 436.000000000000000000
+            Size.Height = 50.000000000000000000
+            Size.PlatformDefault = False
+            object ButtonMobileMenuClose: TButton
+              Align = Right
+              CanFocus = False
+              Position.X = 360.000000000000000000
+              Size.Width = 76.000000000000000000
+              Size.Height = 50.000000000000000000
+              Size.PlatformDefault = False
+              StyleLookup = 'buttonstyle'
+              Text = 'Close'
+            end
+            object ButtonMobileMenuBack: TButton
+              Align = Left
+              CanFocus = False
+              Size.Width = 76.000000000000000000
+              Size.Height = 50.000000000000000000
+              Size.PlatformDefault = False
+              StyleLookup = 'buttonstyle'
+              Text = 'Back'
+            end
+            object LayoutMobileMenuHeading: TLayout
+              Align = Client
+              Padding.Left = 7.000000000000000000
+              Size.Width = 284.000000000000000000
+              Size.Height = 50.000000000000000000
+              Size.PlatformDefault = False
+              object LabelMobileMenuTitle: TLabel
+                Align = Top
+                StyledSettings = []
+                Position.X = 7.000000000000000000
+                Size.Width = 277.000000000000000000
+                Size.Height = 29.000000000000000000
+                Size.PlatformDefault = False
+                TextSettings.Font.Size = 18.000000000000000000
+                TextSettings.Font.StyleExt = {00060000000000000004000000}
+                TextSettings.FontColor = xFFE9E8F1
+                Text = 'Game'
+              end
+              object LabelMobileMenuStatus: TLabel
+                Align = Client
+                StyledSettings = []
+                Size.Width = 277.000000000000000000
+                Size.Height = 21.000000000000000000
+                Size.PlatformDefault = False
+                TextSettings.FontColor = xFFC0B8D4
+                Text = 'Paused'
+              end
+            end
+          end
+          object LayoutMobileMenuTabs: TLayout
+            Align = Top
+            Margins.Bottom = 8.000000000000000000
+            Position.X = 12.000000000000000000
+            Position.Y = 71.000000000000000000
+            Size.Width = 436.000000000000000000
+            Size.Height = 42.000000000000000000
+            Size.PlatformDefault = False
+            object ButtonMobileMenuGame: TButton
+              Align = Left
+              CanFocus = False
+              Size.Width = 100.000000000000000000
+              Size.Height = 42.000000000000000000
+              Size.PlatformDefault = False
+              StyleLookup = 'buttonstyle'
+              Text = 'Game'
+            end
+            object ButtonMobileMenuSaves: TButton
+              Align = Left
+              CanFocus = False
+              Position.X = 100.000000000000000000
+              Size.Width = 100.000000000000000000
+              Size.Height = 42.000000000000000000
+              Size.PlatformDefault = False
+              StyleLookup = 'buttonstyle'
+              Text = 'Saves'
+            end
+            object ButtonMobileMenuOptions: TButton
+              Align = Client
+              CanFocus = False
+              Size.Width = 236.000000000000000000
+              Size.Height = 42.000000000000000000
+              Size.PlatformDefault = False
+              StyleLookup = 'buttonstyle'
+              Text = 'Options'
+            end
+          end
+          object LabelMobileMenuHints: TLabel
+            Align = MostBottom
+            StyledSettings = []
+            Position.X = 12.000000000000000000
+            Position.Y = 12.000000000000000000
+            Size.Width = 436.000000000000000000
+            Size.Height = 26.000000000000000000
+            Size.PlatformDefault = False
+            TextSettings.FontColor = xFFCFC0E8
+          end
+          object VertScrollBoxMobileMenu: TVertScrollBox
+            Align = Client
+            Size.Width = 436.000000000000000000
+            Size.Height = 0.000000000000000000
+            Size.PlatformDefault = False
+            AutoHide = False
+            Bounces = False
+            TouchTracking = True
+            Viewport.Width = 188.000000000000000000
+            Viewport.Height = 200.000000000000000000
+            object LayoutMobileMenuItems: TLayout
+              Align = Top
+              Size.Width = 188.000000000000000000
+              Size.Height = 0.000000000000000000
+              Size.PlatformDefault = False
+              TabOrder = 0
+              object LayoutMobileMenuLeft: TLayout
+                Align = Left
+                Margins.Right = 8.000000000000000000
+                Size.Width = 216.000000000000000000
+                Size.Height = 50.000000000000000000
+                Size.PlatformDefault = False
+              end
+              object LayoutMobileMenuRight: TLayout
+                Align = Client
+              end
+            end
+          end
+        end
+      end
     end
     object SettingsScreen: TTabItem
       CustomIcon = <
@@ -29257,58 +29394,6 @@ object FormMain: TFormMain
             end
           end
         end
-      end
-    end
-  end
-  object GameActionsPopup: TPopup
-    ClipChildren = True
-    Padding.Left = 8.000000000000000000
-    Padding.Top = 8.000000000000000000
-    Padding.Right = 8.000000000000000000
-    Padding.Bottom = 8.000000000000000000
-    Size.Width = 320.000000000000000000
-    Size.Height = 440.000000000000000000
-    Size.PlatformDefault = False
-    StyleBook = FormStyles.StyleBookWinUI3
-    TabOrder = 2
-    object GameActionsBackground: TRectangle
-      Align = Contents
-      Fill.Color = xFF25252D
-      HitTest = False
-      Size.Width = 320.000000000000000000
-      Size.Height = 440.000000000000000000
-      Size.PlatformDefault = False
-      Stroke.Color = xFF34343E
-      XRadius = 8.000000000000000000
-      YRadius = 8.000000000000000000
-    end
-    object GameActionsBack: TButton
-      Align = Top
-      CanFocus = False
-      Margins.Bottom = 4.000000000000000000
-      Size.Width = 80.000000000000000000
-      Size.Height = 44.000000000000000000
-      Size.PlatformDefault = False
-      StyleLookup = 'buttonstyle'
-      Text = 'Back'
-      Visible = False
-    end
-    object GameActionsScroll: TVertScrollBox
-      Align = Client
-      Size.Width = 304.000000000000000000
-      Size.Height = 424.000000000000000000
-      Size.PlatformDefault = False
-      AutoHide = False
-      Bounces = False
-      TouchTracking = True
-      Viewport.Width = 292.000000000000000000
-      Viewport.Height = 424.000000000000000000
-      object GameActionsItems: TLayout
-        Align = Top
-        Size.Width = 292.000000000000000000
-        Size.Height = 384.000000000000000000
-        Size.PlatformDefault = False
-        TabOrder = 0
       end
     end
   end

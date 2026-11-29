@@ -15,11 +15,13 @@ type
     FKeys, FKeys2, FKeys3, FKeys4: TMDKeyMap;
     FMicrophoneEnabled, FCDAudioEnabled, F32XAudioEnabled: Boolean;
     FCDVolume, F32XVolume: Integer;
+    FCramDots: Boolean;
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
   public
     constructor Create(const FileName: string; const Storage: IStorage = nil);
+    property CramDots: Boolean read FCramDots;
     property CDVolume: Integer read FCDVolume;
     property Volume32X: Integer read F32XVolume;
     property MicrophoneEnabled: Boolean read FMicrophoneEnabled;
@@ -111,6 +113,7 @@ const
     vkDecimal, vkMultiply);
 begin
   inherited Create(FileName, Storage);
+  FCramDots := True;
   FCDVolume := 100;
   F32XVolume := 100;
   FCDAudioEnabled := True;
@@ -121,6 +124,7 @@ end;
 
 procedure TMDConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  FCramDots := Ini.ReadBool('Video', 'CramDots', True);
   FMicrophoneEnabled := Ini.ReadBool('SegaCD', 'MicrophoneEnabled', False);
   FCDAudioEnabled := True;
   F32XAudioEnabled := True;
@@ -137,6 +141,7 @@ end;
 
 procedure TMDConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  Ini.WriteBool('Video', 'CramDots', FCramDots);
   Ini.WriteBool('SegaCD', 'MicrophoneEnabled', FMicrophoneEnabled);
   Ini.DeleteKey('SegaCD', 'AudioEnabled');
   Ini.DeleteKey('Sega32X', 'AudioEnabled');
@@ -249,7 +254,7 @@ begin
     FThread.ConfigureExpansion(True, True, FMDConfig.MicrophoneEnabled, FMicrophone, not FMicrophoneOverridden);
     FThread.Configure(FKeyboard + FGamepad, FPaused,
       FConfig.AudioEnabled, FConfig.AudioVolume, FKeyboard2 + FGamepad2,
-      FKeyboard3 + FGamepad3, FKeyboard4 + FGamepad4);
+      FKeyboard3 + FGamepad3, FKeyboard4 + FGamepad4, FMDConfig.CramDots);
   end;
 end;
 

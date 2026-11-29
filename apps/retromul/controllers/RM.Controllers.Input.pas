@@ -499,6 +499,13 @@ begin
   end;
 
   FState.Input.Manager.Poll;
+  {$IFDEF ISMOBILE}
+  if FView.LayoutMobileMenuOverlay.Visible and not DialogActive then
+  begin
+    FView.PollMobileGameMenu;
+    Exit;
+  end;
+  {$ENDIF}
   var Keys := ReadHostKeys(FState.Input.Manager);
   var MenuActive := not DialogActive and not FState.Browser.ViewingLibrary and
     (FState.Settings.View = nil) and (FState.Help.View = nil) and
@@ -507,7 +514,11 @@ begin
   if FMenuShortcut.Poll(FState.Input.Manager.Devices, FState.Input.Manager.Values,
     TThread.GetTickCount64, MenuActive) then
   begin
+    {$IFDEF ISMOBILE}
+    FView.OpenMobileGameMenu;
+    {$ELSE}
     FView.LibraryBack(FView);
+    {$ENDIF}
     FState.Input.SuppressInputUntilRelease := True;
     Exit;
   end;
@@ -596,7 +607,7 @@ begin
   if StartJustPressed and (FState.Session.UserPaused or FState.Session.AutoPaused) and
     (FState.Session.Emulation <> nil) and FState.Session.Emulation.IsPaused and
     not FState.Session.EmulationFaulted and not FState.Session.Reporting and
-    (FState.Help.View = nil) and not FView.GameActionsPopup.IsOpen
+    (FState.Help.View = nil) and not FView.LayoutMobileMenuOverlay.Visible
     {$IFDEF ISMOBILE} and not FState.Mobile.InBackground{$ENDIF} then
   begin
     FView.SwitchPause;
@@ -648,6 +659,14 @@ begin
     Exit;
   if RetroDialogVisible(FView) then
     Exit;
+  {$IFDEF ISMOBILE}
+  if FView.LayoutMobileMenuOverlay.Visible then
+  begin
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
+  {$ENDIF}
 
   if HostKeyCode(Key, KeyChar) = vkF11 then
   begin
@@ -816,6 +835,21 @@ begin
     Exit;
   end;
 
+  {$IFDEF ISMOBILE}
+  if FView.LayoutMobileMenuOverlay.Visible then
+  begin
+    {$IFDEF ANDROID}
+    if Key = vkHardwareBack then
+      FView.BackMobileGameMenu
+    else
+    {$ENDIF}
+      FView.MobileGameMenuKey(HostKeyCode(Key, KeyChar));
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
+  {$ENDIF}
+
   {$IFDEF ANDROID}
   if Key = vkHardwareBack then
   begin
@@ -824,7 +858,12 @@ begin
     else if FState.Settings.View <> nil then
       FView.SettingsClose(FView)
     else if not FState.Browser.ViewingLibrary then
-      FView.LibraryBack(FView)
+    begin
+      Key := 0;
+      KeyChar := #0;
+      FView.OpenMobileGameMenu;
+      Exit;
+    end
     else if (FState.Browser.View <> nil) and FState.Browser.View.LibraryKey(vkEscape, False) then
     begin
       // System Back leaves the gamepad presentation before leaving the app.

@@ -1,4 +1,4 @@
-unit PS1.Types;
+﻿unit PS1.Types;
 
 interface
 
@@ -65,18 +65,12 @@ end;
 
 function SX8(Value: Cardinal): Cardinal;
 begin
-  if (Value and $80) <> 0 then
-    Result := Value or $FFFFFF00
-  else
-    Result := Value and $FF;
+  Result := Cardinal(Integer(ShortInt(Byte(Value))));
 end;
 
 function SX16(Value: Cardinal): Cardinal;
 begin
-  if (Value and $8000) <> 0 then
-    Result := Value or $FFFF0000
-  else
-    Result := Value and $FFFF;
+  Result := Cardinal(Integer(SmallInt(Word(Value))));
 end;
 
 end.

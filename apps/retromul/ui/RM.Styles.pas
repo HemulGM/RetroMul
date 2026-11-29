@@ -4,8 +4,8 @@ interface
 
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Variants,
-  System.Generics.Collections,
-  FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics, FMX.Dialogs, Core.Storage;
+  System.Generics.Collections, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
+  FMX.Dialogs, Core.Storage;
 
 const
   ThemeAccentColor = $FFAC99F0;
@@ -15,6 +15,12 @@ const
   ThemeRaisedColor = $FF34343E;
   ThemeTextColor = $FFE9E8F1;
   ThemeSecondaryTextColor = $FFA9AAB9;
+
+const
+  PauseOnStartupDescription = 'Pause and open the menu when starting from a saved state. New games start immediately.';
+  GBAEmulationModeDescription = 'Fast reduces CPU scheduling and background rendering overhead while preserving hardware timing.';
+  GBEmulationModeDescription = 'Fast processes several hardware clocks together where timing allows.';
+  NesEmulationModeDescription = 'Fast batches CPU instructions and scanline work where the cartridge allows it, and uses simpler audio filtering.';
 
 type
   TFormStyles = class(TForm)
@@ -26,6 +32,8 @@ type
     FTranslationKeys: TDictionary<string, Boolean>;
     FComplexTranslationKeys: TArray<string>;
     function OriginalTranslationKey(const Line: string): string;
+  protected
+    procedure Loaded; override;
   public
     destructor Destroy; override;
     function LoadTranslation(const Storage: IStorage; const FileName, Language: string): TStringList;
@@ -252,6 +260,42 @@ begin
     Content.Free;
     Lines.Free;
   end;
+end;
+
+procedure TFormStyles.Loaded;
+begin
+  inherited;
+  Lang.Original.Add('Pause on startup');
+  Lang.Original.Add(PauseOnStartupDescription);
+  Lang.Original.Add('Hard reset');
+  Lang.Original.Add('Emulation mode');
+  Lang.Original.Add(NesEmulationModeDescription);
+  Lang.Original.Add(GBEmulationModeDescription);
+  Lang.Original.Add(GBAEmulationModeDescription);
+  Lang.Original.Add('Cycle-accurate');
+  Lang.Original.Add('Fast');
+  Lang.LangStr['ru'].Values['Pause on startup'] := 'Ставить на паузу при запуске';
+  Lang.LangStr['ru'].Values[PauseOnStartupDescription] :=
+    'При запуске из сохранения игра встанет на паузу и откроется меню. Новая игра запускается сразу.';
+  Lang.LangStr['ru'].Values['Hard reset'] := 'Жесткий сброс';
+  Lang.LangStr['ru'].Values['Emulation mode'] := 'Режим эмуляции';
+  Lang.LangStr['ru'].Values[NesEmulationModeDescription] :=
+    'Быстрый режим обрабатывает инструкции процессора и строки изображения пакетами, если это позволяет картридж, ' +
+    'и использует упрощённую фильтрацию звука.';
+  Lang.LangStr['ru'].Values[GBEmulationModeDescription] :=
+    'Быстрый режим обрабатывает несколько тактов за раз там, где это позволяет сохранить тайминги.';
+  Lang.LangStr['ru'].Values[GBAEmulationModeDescription] :=
+    'Быстрый режим ускоряет обработку инструкций и фоновых слоёв, сохраняя аппаратные тайминги.';
+  Lang.LangStr['ru'].Values['Cycle-accurate'] := 'Потактовый';
+  Lang.LangStr['ru'].Values['Fast'] := 'Быстрый';
+  Lang.LangStr['pt'].Values['Pause on startup'] := 'Pausar ao iniciar';
+  Lang.LangStr['pt'].Values[PauseOnStartupDescription] :=
+    'Ao iniciar a partir de um estado salvo, o jogo fica em pausa e o menu é aberto. Um jogo novo começa imediatamente.';
+  Lang.LangStr['pt'].Values['Hard reset'] := 'Reinicialização completa';
+  Lang.LangStr['pt'].Values[GBAEmulationModeDescription] :=
+    'O modo rápido reduz o trabalho de processamento de instruções e camadas de fundo, preservando a temporização do hardware.';
+  Lang.LangStr['pt'].Values[GBEmulationModeDescription] :=
+    'O modo rápido processa vários ciclos de hardware juntos quando a temporização permite.';
 end;
 
 procedure TFormStyles.SetLanguage(const Language: string; const Translation: TStrings);

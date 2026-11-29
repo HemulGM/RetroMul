@@ -24,6 +24,7 @@ type
     OnFrameSequencer: TGBFrameClock;
     DoubleSpeed: Boolean;
     function FrameSequencerBit: Boolean;
+    function ClocksToFrameSequencerEdge: Integer; inline;
     constructor Create(AInterruptManager: TGBInterruptManager = nil; ColorHardware: Boolean = False); overload;
     procedure Step(StepCount: Integer);
     procedure Tick;
@@ -154,7 +155,7 @@ procedure TGBTimer.Step(StepCount: Integer);
 begin
   while StepCount > 0 do
   begin
-    if Assigned(OnFrameSequencer) then
+    if Assigned(OnFrameSequencer) and (StepCount >= ClocksToFrameSequencerEdge) then
     begin
       Tick;
       Dec(StepCount);
@@ -229,6 +230,14 @@ begin
   if DoubleSpeed then
     Mask := $2000;
   Result := (FDivider and Mask) <> 0;
+end;
+
+function TGBTimer.ClocksToFrameSequencerEdge: Integer;
+begin
+  var Period := $2000;
+  if DoubleSpeed then
+    Period := $4000;
+  Result := Period - (FDivider and (Period - 1));
 end;
 
 procedure TGBTimer.UpdateDivider(NewDivider: Integer);

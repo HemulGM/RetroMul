@@ -34,6 +34,14 @@ type
     procedure Save(Ini: TCustomIniFile);
   end;
 
+const
+  NES_CORE_MODE_KEYS: array[TNesCoreMode] of string = ('CycleAccurate', 'Fast');
+  {$IF Defined(ANDROID) or Defined(IOS) or Defined(ISMOBILE)}
+  NES_DEFAULT_CORE_MODE = TNesCoreMode.Fast;
+  {$ELSE}
+  NES_DEFAULT_CORE_MODE = TNesCoreMode.CycleAccurate;
+  {$ENDIF}
+
 function ReadMmc3IrqRevision(const Ini: TCustomIniFile): TMmc3IrqRevision;
 
 // Standard RGB .pal files: 64 colors, or 8 explicit emphasis banks of 64.
@@ -56,6 +64,7 @@ end;
 class function TNesOptions.Defaults: TNesOptions;
 begin
   Result := Default(TNesOptions);
+  Result.CoreMode := NES_DEFAULT_CORE_MODE;
   for var i := 0 to High(Result.ChannelVolume) do
     Result.ChannelVolume[i] := 100;
   Result.FdsVolume := 100;
@@ -83,8 +92,9 @@ end;
 procedure TNesOptions.Load(Ini: TCustomIniFile);
 begin
   Self := Defaults;
-  if SameText(Ini.ReadString('Core', 'Mode', 'CycleAccurate'), 'Fast') then
-    CoreMode := TNesCoreMode.Fast;
+  var ModeIndex := IndexText(Ini.ReadString('Core', 'Mode', ''), NES_CORE_MODE_KEYS);
+  if ModeIndex >= 0 then
+    CoreMode := TNesCoreMode(ModeIndex);
   RemoveSpriteLimit := Ini.ReadBool('Video', 'RemoveSpriteLimit', RemoveSpriteLimit);
   CropLeft := Ini.ReadInteger('Video', 'CropLeft', CropLeft);
   CropRight := Ini.ReadInteger('Video', 'CropRight', CropRight);
@@ -108,10 +118,7 @@ end;
 procedure TNesOptions.Save(Ini: TCustomIniFile);
 begin
   Normalize;
-  if CoreMode = TNesCoreMode.Fast then
-    Ini.WriteString('Core', 'Mode', 'Fast')
-  else
-    Ini.WriteString('Core', 'Mode', 'CycleAccurate');
+  Ini.WriteString('Core', 'Mode', NES_CORE_MODE_KEYS[CoreMode]);
   Ini.WriteBool('Video', 'RemoveSpriteLimit', RemoveSpriteLimit);
   Ini.WriteInteger('Video', 'CropLeft', CropLeft);
   Ini.WriteInteger('Video', 'CropRight', CropRight);

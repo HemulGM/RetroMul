@@ -6,36 +6,58 @@ interface
 
 uses
   System.Classes, System.SysUtils, System.UITypes, FMX.Menus,
-  RM.Controllers.Base;
+  RM.Controllers.Base
+  {$IFDEF ISMOBILE}
+    , FMX.StdCtrls, RM.LibraryNavigation
+  {$ENDIF};
 
 type
   TDiscActionHandler = procedure(const Action: TProc) of object;
 
   TBrowserController = class(TMainController)
   private
-    FMenuParent: TMenuItem;
     FDiscActionHandler: TDiscActionHandler;
+    {$IFDEF ISMOBILE}
+    FMenuParent: TMenuItem;
+    FMenuNavigation: TLibraryNavigation;
+    FMenuButtons: array[0..1] of TArray<TButton>;
+    FMenuFocus: TButton;
+    FMenuTab: Integer;
+    FMenuPortrait: Boolean;
     FMenuPointerDown, FMenuDragged: Boolean;
     FMenuPointerY, FMenuScrollY: Single;
+    {$ENDIF}
     procedure CoreGameActionClick(Sender: TObject);
     procedure DiscMenuClick(Sender: TObject);
     procedure OpenDiscClick(Sender: TObject);
     procedure RunDiscAction(const Action: TProc);
+    {$IFDEF ISMOBILE}
     procedure MobileMenuDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
     procedure MobileMenuMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
     procedure MobileMenuUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
-    procedure RenderMobileMenu(Parent: TMenuItem);
+    procedure RenderMobileMenu(Parent: TMenuItem; Preferred: TMenuItem = nil);
     procedure SizeMobileMenu;
+    procedure SetMobileMenuFocus(Button: TButton; ScrollIntoView: Boolean = True);
+    procedure MoveMobileMenuFocus(Direction: Integer);
+    procedure UpdateMobileMenuHints;
     procedure MobileMenuClick(Sender: TObject);
-    procedure MobileMenuBack(Sender: TObject);
-    procedure MobileMenuActivity(Sender: TObject);
+    procedure MobileMenuTabClick(Sender: TObject);
+    procedure CloseMobileMenu(Sender: TObject);
+    procedure ResumeMobileGame(Sender: TObject);
+    procedure HardResetMobileGame(Sender: TObject);
+    {$ENDIF}
   public
+    destructor Destroy; override;
+    {$IFDEF ISMOBILE}
+    procedure InitializeMobileGameMenu;
+    procedure MobileMenuBack(Sender: TObject);
+    procedure PollMobileMenu;
+    procedure MobileMenuKey(Key: Word);
+    {$ENDIF}
     property DiscActionHandler: TDiscActionHandler read FDiscActionHandler write FDiscActionHandler;
     procedure InitializeScreenshotTool;
-    procedure InitializeMobileGameMenu;
     procedure PrepareGameActionsMenu(Sender: TObject);
     procedure ShowGameActionsMenu(Sender: TObject);
-    procedure SetPanelVisibility(Sender: TObject);
     procedure InitializeLibrary;
     {$IFNDEF ISMOBILE}
     procedure InitializeDesktopViews;
@@ -52,7 +74,10 @@ implementation
 
 uses
   RM.Input.Runtime, System.Types, System.Math, FMX.Types, FMX.Controls,
-  FMX.StdCtrls, FMX.Objects, FMX.Layouts, RM.Main, RM.Toolbar, RM.LibraryView,
+  {$IFNDEF ISMOBILE}
+  FMX.StdCtrls,
+  {$ENDIF}
+  FMX.Objects, FMX.Graphics, FMX.Layouts, RM.Main, RM.Toolbar, RM.LibraryView,
   RM.Dialogs, RM.Styles, RM.Icons, Core.Emulation, Core.Storage;
 
 procedure TBrowserController.InitializeScreenshotTool;
@@ -66,69 +91,99 @@ begin
   {$ENDIF}
 end;
 
+destructor TBrowserController.Destroy;
+begin
+  {$IFDEF ISMOBILE}
+  FMenuNavigation.Free;
+  {$ENDIF}
+  inherited;
+end;
+
+{$IFDEF ISMOBILE}
 procedure TBrowserController.InitializeMobileGameMenu;
 begin
-  FState.Browser.ActionsTool := FView.GameActionsButton;
-  FView.GameActionsButton.Visible := True;
-  FView.GameActionsButton.Hint := Translate('More actions');
-  FView.GameActionsButton.OnClick := ShowGameActionsMenu;
-  FView.GameActionsMenu.OnPopup := PrepareGameActionsMenu;
-  FView.GameActionsPopup.PlacementTarget := FView.GameActionsButton;
-  FView.GameActionsPopup.OnPopup := MobileMenuActivity;
-  FView.GameActionsPopup.OnClosePopup := MobileMenuActivity;
-  FView.GameActionsBack.OnClick := MobileMenuBack;
-  FView.GameActionsBack.Text := Translate('Back');
+  FMenuNavigation := TLibraryNavigation.Create(True);
   FState.Browser.ScreenshotMenu := FView.ScreenshotMenu;
   FState.Browser.SaveMenu := FView.SaveSnapshotMenu;
   FState.Browser.LoadMenu := FView.LoadSnapshotMenu;
-  FView.ButtonHidePanel.Visible := True;
-  FView.ButtonHidePanel.Hint := Translate('Hide panel');
-  FView.ButtonShowPanel.Hint := Translate('Show panel');
-  FView.ButtonHidePanel.OnClick := SetPanelVisibility;
-  FView.ButtonShowPanel.OnClick := SetPanelVisibility;
-  FView.ButtonCloseRom.Hint := Translate('Close game');
+  FView.ButtonMobileMenu.Hint := Translate('More actions');
+  FView.ButtonMobileMenu.OnClick := ShowGameActionsMenu;
+  FView.ButtonMobileMenuClose.Text := Translate('Close');
+  FView.ButtonMobileMenuClose.OnClick := CloseMobileMenu;
+  FView.ButtonMobileMenuBack.Text := Translate('Back');
+  FView.ButtonMobileMenuBack.OnClick := MobileMenuBack;
+  FView.RectangleMobileMenuShade.OnClick := CloseMobileMenu;
+  FView.ButtonMobileMenuGame.Text := Translate('Game');
+  FView.ButtonMobileMenuSaves.Text := Translate('Save states');
+  FView.ButtonMobileMenuOptions.Text := Translate('Settings');
+  var Tabs: TArray<TButton> := [FView.ButtonMobileMenuGame, FView.ButtonMobileMenuSaves, FView.ButtonMobileMenuOptions];
+  for var I := 0 to High(Tabs) do
+  begin
+    Tabs[I].Tag := I;
+    Tabs[I].OnClick := MobileMenuTabClick;
+  end;
 end;
+{$ENDIF}
 
 procedure TBrowserController.ShowGameActionsMenu(Sender: TObject);
 begin
   {$IFDEF ISMOBILE}
+  if FView.LayoutMobileMenuOverlay.Visible or FState.Browser.ViewingLibrary or
+    (FView.ScreenTabs.ActiveTab <> FView.GameScreen) or (FState.Session.Emulation = nil) or
+    FState.Session.OpeningRom or FState.Session.SnapshotBusy or FState.Session.Reporting or
+    FState.Help.Closing or (FState.Help.View <> nil) or RetroDialogVisible(FView) then
+    Exit;
+  FMenuNavigation.PointerUsed;
+  FMenuTab := 0;
+  FMenuPortrait := FView.LayoutClient.Height >= FView.LayoutClient.Width;
   PrepareGameActionsMenu(nil);
+  FView.LayoutMobileMenuOverlay.Visible := True;
+  FView.LayoutMobileMenuOverlay.BringToFront;
   RenderMobileMenu(nil);
-  FView.GameActionsPopup.IsOpen := True;
+  FView.SyncActivity;
   {$ELSE}
   var P := FView.GameActionsButton.LocalToScreen(PointF(0, FView.GameActionsButton.Height));
   FView.GameActionsMenu.Popup(P.X, P.Y);
   {$ENDIF}
 end;
 
+{$IFDEF ISMOBILE}
 procedure TBrowserController.SizeMobileMenu;
 begin
-  var Popup := FView.GameActionsPopup;
-  var Available := FView.LayoutClient.AbsoluteRect;
-  var BelowButton := FView.GameActionsButton.LocalToAbsolute(PointF(0, FView.GameActionsButton.Height)).Y;
-  var ContentHeight := FView.GameActionsItems.Height + Popup.Padding.Top + Popup.Padding.Bottom;
-  if FView.GameActionsBack.Visible then
-    ContentHeight := ContentHeight + FView.GameActionsBack.Height + FView.GameActionsBack.Margins.Top + FView.GameActionsBack.Margins.Bottom;
-  var W := Min(320, Max(0, Available.Width - 16));
-  var H := Min(ContentHeight, Max(0, Available.Bottom - BelowButton - 8));
-  if SameValue(Popup.Width, W, 0.1) and SameValue(Popup.Height, H, 0.1) and
-    SameValue(Popup.PopupFormSize.Width, W, 0.1) and SameValue(Popup.PopupFormSize.Height, H, 0.1) then
-    Exit;
-  Popup.Width := W;
-  Popup.Height := H;
-  // A live popup has its own form. Resizing only the control leaves that form
-  // at the old size, clipping its viewport when changing pages or orientation.
-  Popup.PopupFormSize := TSizeF.Create(Popup.Width, Popup.Height);
-  FView.GameActionsScroll.RealignContent;
+  var Panel := FView.LayoutMobileMenuPanel;
+  var Available := FView.LayoutClient.Size.Size;
+  if FMenuPortrait then
+  begin
+    Panel.Align := TAlignLayout.Bottom;
+    Panel.Height := Min(Available.Height, Max(292, Available.Height * 0.72));
+  end
+  else
+  begin
+    Panel.Align := TAlignLayout.Right;
+    Panel.Width := Min(Available.Width, Min(620, Max(310, Available.Width * 0.58)));
+  end;
+  FView.ButtonMobileMenuGame.Width := FView.LayoutMobileMenuTabs.Width / 3;
+  FView.ButtonMobileMenuSaves.Width := FView.ButtonMobileMenuGame.Width;
+  FView.LayoutMobileMenuLeft.Width := Max(0, (FView.VertScrollBoxMobileMenu.ViewportRect.Width - 8) / 2);
 end;
 
-procedure TBrowserController.MobileMenuActivity(Sender: TObject);
+procedure TBrowserController.UpdateMobileMenuHints;
 begin
-  if not (csDestroying in FView.ComponentState) then
-    FView.SyncActivity;
+  var Hints := '↑ ↓ ← →     ' + FMenuNavigation.Hint(2) + '  ' + Translate('Select') + '     ' +
+    FMenuNavigation.Hint(3) + '  ' + Translate('Back');
+  if FView.LayoutMobileMenuTabs.Visible then
+    Hints := Hints + '     ' + FMenuNavigation.Hint(6) + '/' + FMenuNavigation.Hint(7);
+  FView.LabelMobileMenuHints.Text := Hints;
 end;
 
-procedure TBrowserController.RenderMobileMenu(Parent: TMenuItem);
+procedure TBrowserController.RenderMobileMenu(Parent: TMenuItem; Preferred: TMenuItem);
+const
+  // Microsoft Fluent UI Chevron Right 16 Regular, in absolute path commands.
+  ChevronRight = 'M5.64645 3.14645 C5.45118 3.34171 5.45118 3.65829 5.64645 3.85355 ' +
+    'L9.79289 8 L5.64645 12.1464 C5.45118 12.3417 5.45118 12.6583 5.64645 12.8536 ' +
+    'C5.84171 13.0488 6.15829 13.0488 6.35355 12.8536 L10.8536 8.35355 ' +
+    'C11.0488 8.15829 11.0488 7.84171 10.8536 7.64645 L6.35355 3.14645 ' +
+    'C6.15829 2.95118 5.84171 2.95118 5.64645 3.14645 Z';
 
   procedure DetachMenuControl(Control: TControl);
   begin
@@ -142,28 +197,54 @@ procedure TBrowserController.RenderMobileMenu(Parent: TMenuItem);
     Control.OnMouseUp := nil;
     Control.OnTap := nil;
     Control.TagObject := nil;
-    for var Child in Control.Controls do
-      DetachMenuControl(Child);
+    for var I := 0 to Control.ControlsCount - 1 do
+      DetachMenuControl(Control.Controls[I]);
   end;
 
 begin
   FMenuParent := Parent;
-  FView.GameActionsBack.Visible := Parent <> nil;
+  FMenuFocus := nil;
+  FMenuPointerDown := False;
+  FMenuDragged := False;
+  FView.ButtonMobileMenuBack.Visible := Parent <> nil;
+  FView.LayoutMobileMenuTabs.Visible := FMenuPortrait and (Parent = nil);
+  var Tabs: TArray<TButton> := [FView.ButtonMobileMenuGame, FView.ButtonMobileMenuSaves, FView.ButtonMobileMenuOptions];
+  for var Tab in Tabs do
+    if Tab.Tag = FMenuTab then
+      Tab.StyleLookup := 'buttonstyle_accent'
+    else
+      Tab.StyleLookup := 'buttonstyle';
+  FView.LabelMobileMenuTitle.Text := FState.Session.RomDisplayName;
+  if FView.LabelMobileMenuTitle.Text = '' then
+    FView.LabelMobileMenuTitle.Text := Translate('Game');
   if Parent <> nil then
-    FView.GameActionsBack.ApplyStyleLookup;
-  // FMX still uses the clicked button after OnClick. Detach it now and let
-  // Release defer destruction until the input event has finished.
-  while FView.GameActionsItems.ChildrenCount > 0 do
+    FView.LabelMobileMenuTitle.Text := Parent.Text;
+  FView.LabelMobileMenuStatus.Text := Translate('Paused') + ' · ' + FState.Session.Emulation.Name;
+  var TwoColumns := not FMenuPortrait and (Parent = nil);
+  var Left := FView.LayoutMobileMenuLeft;
+  var Right := FView.LayoutMobileMenuRight;
+  Left.Visible := TwoColumns;
+  var Columns: TArray<TLayout> := [Left, Right];
+  for var I := 0 to High(Columns) do
   begin
-    var Control := FView.GameActionsItems.Children[FView.GameActionsItems.ChildrenCount - 1] as TControl;
-    DetachMenuControl(Control);
-    Control.Parent := nil;
-    Control.Release;
+    FMenuButtons[I] := nil;
+    var Column := Columns[I];
+    while Column.ControlsCount > 0 do
+    begin
+      var Control := Column.Controls[Column.ControlsCount - 1];
+      DetachMenuControl(Control);
+      Control.Parent := nil;
+      Control.Release;
+    end;
   end;
+
   var Count := FView.GameActionsMenu.ItemsCount;
   if Parent <> nil then
     Count := Parent.ItemsCount;
-  var Top: Single := 0;
+  var Top: array[0..1] of Single;
+  Top[0] := 0;
+  Top[1] := 0;
+  var Initial: TButton := nil;
   for var I := 0 to Count - 1 do
   begin
     var Item: TMenuItem;
@@ -171,46 +252,225 @@ begin
       Item := Parent.Items[I]
     else
       Item := FView.GameActionsMenu.Items[I];
-    if not Item.Visible or (Item.Text = '-') then
+    if not Item.Visible or (Item.Text = '-') or
+      ((Parent = nil) and FMenuPortrait and (Item.Tag <> FMenuTab)) then
       Continue;
-    var Button := TButton.Create(FView.GameActionsItems);
-    Button.Parent := FView.GameActionsItems;
-    Button.SetBounds(0, Top, 300, 44);
+    var Side := Ord(not TwoColumns or (Item.Tag <> 0));
+    var Button := TButton.Create(Columns[Side]);
+    Button.Position.Y := Top[Side];
+    Button.Height := 44;
+    Button.Margins.Bottom := 5;
     Button.Align := TAlignLayout.Top;
-    Button.Margins.Bottom := 4;
+    Button.CanFocus := False;
     Button.Text := Item.Text;
-    Button.StyledSettings := [];
-    Button.TextSettings.FontColor := ThemeTextColor;
+    Button.StyledSettings := [TStyledSetting.Family, TStyledSetting.Style, TStyledSetting.FontColor];
     Button.TextSettings.Font.Size := 14;
     Button.TextSettings.HorzAlign := TTextAlign.Leading;
+    Button.TextSettings.Trimming := TTextTrimming.Character;
     Button.StyleLookup := 'buttonstyle';
     Button.Enabled := Item.Enabled;
+    Button.Tag := Side;
     Button.TagObject := Item;
     Button.OnClick := MobileMenuClick;
     Button.OnMouseDown := MobileMenuDown;
     Button.OnMouseMove := MobileMenuMove;
     Button.OnMouseUp := MobileMenuUp;
     Button.Touch.InteractiveGestures := [TInteractiveGesture.Pan];
-    Top := Top + 48;
+    Button.Parent := Columns[Side];
+    if Item.ItemsCount > 0 then
+    begin
+      var Chevron := TPath.Create(Button);
+      Chevron.Name := 'PathSubmenuChevron';
+      Chevron.Align := TAlignLayout.RightCenter;
+      Chevron.Width := 14;
+      Chevron.Height := 14;
+      Chevron.Margins.Right := 10;
+      Chevron.Data.Data := ChevronRight;
+      Chevron.Fill.Color := ThemeTextColor;
+      Chevron.Stroke.Kind := TBrushKind.None;
+      Chevron.WrapMode := TPathWrapMode.Fit;
+      Chevron.HitTest := False;
+      Chevron.Parent := Button;
+      Button.StylesData['text.Margins.Right'] := 30;
+    end;
+    FMenuButtons[Side] := FMenuButtons[Side] + [Button];
+    if Button.Enabled and ((Initial = nil) or (Item = Preferred)) then
+      Initial := Button;
+    Top[Side] := Top[Side] + Button.Height + Button.Margins.Bottom;
   end;
-  FView.GameActionsItems.Height := Top;
+  FView.LayoutMobileMenuItems.Height := Max(Top[0], Top[1]);
   SizeMobileMenu;
-  FView.GameActionsScroll.RealignContent;
-  FView.GameActionsScroll.ViewportPosition := PointF(0, 0);
+  var Scroll := FView.VertScrollBoxMobileMenu;
+  Scroll.RealignContent;
+  Scroll.ViewportPosition := TPointF.Zero;
+  SetMobileMenuFocus(Initial);
+  UpdateMobileMenuHints;
+end;
+
+procedure TBrowserController.SetMobileMenuFocus(Button: TButton; ScrollIntoView: Boolean);
+
+  procedure SetButtonStyle(Target: TButton; const Style: string; ChevronColor: TAlphaColor);
+  begin
+    Target.StyleLookup := Style;
+    var Chevron := Target.FindComponent('PathSubmenuChevron') as TPath;
+    if Chevron <> nil then
+      Chevron.Fill.Color := ChevronColor;
+  end;
+
+begin
+  if (Button = nil) or not Button.Enabled then
+    Exit;
+  if FMenuFocus <> Button then
+  begin
+    if FMenuFocus <> nil then
+      SetButtonStyle(FMenuFocus, 'buttonstyle', ThemeTextColor);
+    FMenuFocus := Button;
+    SetButtonStyle(Button, 'buttonstyle_accent', ThemeBackgroundColor);
+  end;
+  if not ScrollIntoView then
+    Exit;
+  var Scroll := FView.VertScrollBoxMobileMenu;
+  var Y := Scroll.ViewportPosition.Y;
+  if Button.Position.Y < Y then
+    Y := Button.Position.Y
+  else if Button.Position.Y + Button.Height > Y + Scroll.ViewportRect.Height then
+    Y := Button.Position.Y + Button.Height - Scroll.ViewportRect.Height;
+  Scroll.ViewportPosition := PointF(0, EnsureRange(Y, 0.0,
+      Max(0.0, Scroll.ContentBounds.Bottom - Scroll.ViewportRect.Height)));
+end;
+
+procedure TBrowserController.MoveMobileMenuFocus(Direction: Integer);
+begin
+  if FMenuFocus = nil then
+    Exit;
+  var Column := FMenuFocus.Tag;
+  var Horizontal := Direction in [0, 1];
+  if Horizontal then
+  begin
+    if Direction = Column then
+      Exit;
+    Column := Direction;
+  end;
+  var Target: TButton := nil;
+  var Distance := MaxSingle;
+  for var Button in FMenuButtons[Column] do
+    if Button.Enabled and (Button <> FMenuFocus) then
+    begin
+      var Delta := Button.Position.Y - FMenuFocus.Position.Y;
+      if (Horizontal or ((Direction = 10) and (Delta < 0)) or ((Direction = 11) and (Delta > 0))) and
+        (Abs(Delta) < Distance) then
+      begin
+        Distance := Abs(Delta);
+        Target := Button;
+      end;
+    end;
+  SetMobileMenuFocus(Target);
+end;
+
+procedure TBrowserController.MobileMenuTabClick(Sender: TObject);
+begin
+  var Tab := TButton(Sender).Tag;
+  if Tab = FMenuTab then
+    Exit;
+  FMenuTab := Tab;
+  RenderMobileMenu(nil);
+end;
+
+procedure TBrowserController.CloseMobileMenu(Sender: TObject);
+begin
+  if not FView.LayoutMobileMenuOverlay.Visible then
+    Exit;
+  FView.LayoutMobileMenuOverlay.Visible := False;
+  FState.Input.SuppressInputUntilRelease := True;
+  FView.SyncActivity;
+end;
+
+procedure TBrowserController.ResumeMobileGame(Sender: TObject);
+begin
+  if FState.Session.UserPaused or FState.Session.AutoPaused then
+    FView.SwitchPause;
+end;
+
+procedure TBrowserController.HardResetMobileGame(Sender: TObject);
+begin
+  FView.ResetConsole(True);
 end;
 
 procedure TBrowserController.MobileMenuClick(Sender: TObject);
 begin
-  if FMenuDragged then
+  if FMenuDragged or FState.Session.SnapshotBusy or not FView.LayoutMobileMenuOverlay.Visible then
     Exit;
-  var Item := TMenuItem(TButton(Sender).TagObject);
+  var Button := TButton(Sender);
+  var Item := Button.TagObject as TMenuItem;
+  if (Item = nil) or not Item.Enabled then
+    Exit;
   if Item.ItemsCount > 0 then
     RenderMobileMenu(Item)
   else
   begin
-    FView.GameActionsPopup.IsOpen := False;
-    if Assigned(Item.OnClick) then
-      Item.OnClick(Item);
+    var Back: TNotifyEvent := MobileMenuBack;
+    if TMethod(Item.OnClick) = TMethod(Back) then
+      MobileMenuBack(Sender)
+    else
+    begin
+      try
+        if Assigned(Item.OnClick) then
+          Item.OnClick(Item);
+      finally
+        CloseMobileMenu(Sender);
+      end;
+    end;
+  end;
+end;
+
+procedure TBrowserController.PollMobileMenu;
+begin
+  var Manager := FState.Input.Manager;
+  if not FView.LayoutMobileMenuOverlay.Visible or (Manager = nil) then
+    Exit;
+  var Command := FMenuNavigation.Poll(Manager.Devices, Manager.Values, TThread.GetTickCount64);
+  if Command < 0 then
+    Exit;
+  UpdateMobileMenuHints;
+  case Command of
+    0, 1, 10, 11:
+      MoveMobileMenuFocus(Command);
+    2:
+      if FMenuFocus <> nil then
+      begin
+        FMenuDragged := False;
+        MobileMenuClick(FMenuFocus);
+      end;
+    3:
+      MobileMenuBack(FView);
+    6, 7:
+      if FView.LayoutMobileMenuTabs.Visible then
+      begin
+        FMenuTab := (FMenuTab + IfThen(Command = 6, 2, 1)) mod 3;
+        RenderMobileMenu(nil);
+      end;
+  end;
+end;
+
+procedure TBrowserController.MobileMenuKey(Key: Word);
+begin
+  case Key of
+    vkUp:
+      MoveMobileMenuFocus(10);
+    vkDown:
+      MoveMobileMenuFocus(11);
+    vkLeft:
+      MoveMobileMenuFocus(0);
+    vkRight:
+      MoveMobileMenuFocus(1);
+    vkReturn, vkSpace:
+      if FMenuFocus <> nil then
+      begin
+        FMenuDragged := False;
+        MobileMenuClick(FMenuFocus);
+      end;
+    vkEscape:
+      MobileMenuBack(FView);
   end;
 end;
 
@@ -219,7 +479,8 @@ begin
   FMenuPointerDown := Button = TMouseButton.mbLeft;
   FMenuDragged := False;
   FMenuPointerY := TControl(Sender).LocalToAbsolute(PointF(X, Y)).Y;
-  FMenuScrollY := FView.GameActionsScroll.ViewportPosition.Y;
+  FMenuScrollY := FView.VertScrollBoxMobileMenu.ViewportPosition.Y;
+  SetMobileMenuFocus(TButton(Sender), False);
 end;
 
 procedure TBrowserController.MobileMenuMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
@@ -230,8 +491,8 @@ begin
   if Abs(Delta) > 6 then
     FMenuDragged := True;
   if FMenuDragged then
-    FView.GameActionsScroll.ViewportPosition := PointF(0, EnsureRange(FMenuScrollY + Delta, 0.0,
-        Max(0.0, FView.GameActionsScroll.ContentBounds.Bottom - FView.GameActionsScroll.ViewportRect.Height)));
+    FView.VertScrollBoxMobileMenu.ViewportPosition := PointF(0, EnsureRange(FMenuScrollY + Delta, 0.0,
+        Max(0.0, FView.VertScrollBoxMobileMenu.ContentBounds.Bottom - FView.VertScrollBoxMobileMenu.ViewportRect.Height)));
 end;
 
 procedure TBrowserController.MobileMenuUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
@@ -241,20 +502,14 @@ end;
 
 procedure TBrowserController.MobileMenuBack(Sender: TObject);
 begin
-  if (FMenuParent <> nil) and (FMenuParent.Parent is TMenuItem) then
-    RenderMobileMenu(TMenuItem(FMenuParent.Parent))
+  if FMenuParent = nil then
+    CloseMobileMenu(Sender)
+  else if FMenuParent.Parent is TMenuItem then
+    RenderMobileMenu(TMenuItem(FMenuParent.Parent), FMenuParent)
   else
-    RenderMobileMenu(nil);
+    RenderMobileMenu(nil, FMenuParent);
 end;
-
-procedure TBrowserController.SetPanelVisibility(Sender: TObject);
-begin
-  FState.Browser.PanelHidden := Sender = FView.ButtonHidePanel;
-  if FState.Browser.PanelHidden and (FState.Session.UserPaused or FState.Session.AutoPaused) then
-    FView.SwitchPause;
-  UpdateGameChrome;
-  FView.FormResize(FView);
-end;
+{$ENDIF}
 
 procedure TBrowserController.PrepareGameActionsMenu(Sender: TObject);
 
@@ -266,6 +521,15 @@ procedure TBrowserController.PrepareGameActionsMenu(Sender: TObject);
     Result.Enabled := Enabled;
     Parent.AddObject(Result);
   end;
+
+  {$IFDEF ISMOBILE}
+  procedure AddConfirmation(const Caption, ConfirmCaption: string; Action: TNotifyEvent; Enabled: Boolean);
+  begin
+    var Item := Add(FView.GameActionsMenu, Caption, nil, Enabled);
+    Add(Item, 'Cancel', MobileMenuBack);
+    Add(Item, ConfirmCaption, Action);
+  end;
+  {$ENDIF}
 
   procedure CopyItem(Source: TMenuItem; Parent: TFmxObject);
   begin
@@ -279,11 +543,6 @@ procedure TBrowserController.PrepareGameActionsMenu(Sender: TObject);
 
   procedure AddOptions(Parent: TMenuItem; Source: TPopupMenu);
   begin
-    // Mobile uses quick slots and existing saves; file dialogs remain desktop-only.
-    {$IFDEF ISMOBILE}
-    if Source = FState.Browser.SaveMenu then
-      Exit;
-    {$ENDIF}
     FView.PrepareGameplayMenu(Source);
     var OpenSnapshot: TNotifyEvent := FView.OpenSnapshotClick;
     for var I := 0 to Source.ItemsCount - 1 do
@@ -313,25 +572,31 @@ procedure TBrowserController.PrepareGameActionsMenu(Sender: TObject);
 
 begin
   var Menu := FView.GameActionsMenu;
+  {$IFDEF ISMOBILE}
   FMenuParent := nil;
+  {$ENDIF}
   Menu.Clear;
   var Ready := not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom
     and not FState.Session.EmulationFaulted;
   var Snapshots := Ready and FState.Session.Emulation.SupportsSnapshots;
   {$IFDEF ISMOBILE}
-  Add(Menu, 'Back to library', FView.LibraryBack, not FState.Session.OpeningRom);
-  var Paused := FState.Session.UserPaused or
-    (Ready and FState.Session.Emulation.IsPaused);
-  var PauseText := 'Pause';
-  if Paused then
-    PauseText := 'Resume';
-  Add(Menu, PauseText, FView.PauseClick, Ready);
+  Add(Menu, 'Resume', ResumeMobileGame, Ready);
+  if not (FState.Session.UserPaused or FState.Session.AutoPaused) then
+    Add(Menu, 'Pause', FView.PauseClick, Ready);
+  var Reset := Add(Menu, 'Reset', nil, Ready);
+  Add(Reset, 'Cancel', MobileMenuBack);
+  Add(Reset, 'Reset', FView.ResetClick);
+  Add(Reset, 'Hard reset', HardResetMobileGame);
   {$ENDIF}
   var Actions: IEmulationGameActions;
   var Commands: TArray<TEmulationGameAction>;
   if Ready and Supports(FState.Session.Emulation, IEmulationGameActions, Actions) then
     Commands := Actions.GetGameActions;
+  {$IFDEF ISMOBILE}
+  var Game := Add(Menu, 'More actions', nil, Ready);
+  {$ELSE}
   var Game := Add(Menu, 'Game', nil, Ready);
+  {$ENDIF}
   Game.Name := 'MenuItemGame';
   for var I := 0 to High(Commands) do
   begin
@@ -366,6 +631,16 @@ begin
     Eject.Tag := -1;
   end;
   Game.Enabled := Ready and (Game.ItemsCount > 0);
+  {$IFDEF ISMOBILE}
+  Add(Menu, 'Save state', FView.SaveStateClick, Snapshots).Tag := 1;
+  Add(Menu, 'Load state', FView.LoadStateClick, Snapshots).Tag := 1;
+  var Load := Add(Menu, 'Save states', nil, Snapshots);
+  Load.Tag := 1;
+  if Snapshots then
+    AddOptions(Load, FState.Browser.LoadMenu);
+  Load.Enabled := Load.ItemsCount > 0;
+  Add(Menu, 'Take screenshot', FView.ScreenshotClick, Ready);
+  {$ELSE}
   var Save := Add(Menu, 'Save', nil, Snapshots);
   Add(Save, 'Quick save · F5', FView.SaveStateClick);
   AddOptions(Save, FState.Browser.SaveMenu);
@@ -375,15 +650,21 @@ begin
   var Screenshot := Add(Menu, 'Screenshot', nil, Ready);
   Add(Screenshot, 'Take screenshot', FView.ScreenshotClick);
   AddOptions(Screenshot, FState.Browser.ScreenshotMenu);
+  {$ENDIF}
   {$IFDEF ISMOBILE}
-  Add(Menu, 'Full screen', FView.FullscreenClick, Ready and not FState.Browser.ViewingLibrary
-    and (FState.Settings.View = nil) and (FState.Help.View = nil));
+  Add(Menu, 'Full screen', FView.FullscreenClick, Ready);
+  AddConfirmation('Close game', 'Close game', FView.ButtonCloseRomClick, not FState.Session.OpeningRom);
+  var FirstOption := Menu.ItemsCount;
   {$ENDIF}
   Add(Menu, 'Settings', FView.SettingsClick, not FState.Session.OpeningRom);
+  {$IFDEF ISMOBILE}
+  Add(Menu, 'Controls', FView.ControlsHelpClick, Ready and not FState.Help.Closing);
+  {$ENDIF}
   Add(Menu, 'Help', FView.OpenHelpClick, not FState.Session.OpeningRom).Name := 'MenuItemHelp';
   Add(Menu, 'Report a bug', FView.ReportBugClick, not FState.Session.OpeningRom).Name := 'MenuItemReportBug';
   {$IFDEF ISMOBILE}
-  Add(Menu, 'Controls and shortcuts', FView.ControlsHelpClick, Ready and not FState.Help.Closing);
+  for var I := FirstOption to Menu.ItemsCount - 1 do
+    Menu.Items[I].Tag := 2;
   {$ENDIF}
 end;
 
@@ -646,15 +927,30 @@ begin
   FView.LayoutHead.Visible := (FState.Browser.View <> nil) and not FView.FullScreen;
   {$ENDIF}
 
-  if FState.Browser.ActionsTool <> nil then
+  {$IFDEF ISMOBILE}
+  var Overlay := FView.LayoutMobileMenuOverlay;
+  if FView.ScreenTabs.ActiveTab <> FView.GameScreen then
+    Overlay.Visible := False;
+  FView.LayoutMobileMenuTrigger.Visible := not Overlay.Visible and
+    (FState.Session.Emulation <> nil) and not FState.Browser.ViewingLibrary and
+    not FState.Session.OpeningRom and (FState.Help.View = nil) and (FState.Settings.View = nil);
+  if Overlay.Visible then
   begin
-    FView.LayoutHead.Visible := not FState.Browser.PanelHidden;
-    FView.LayoutShowPanel.Visible := FState.Browser.PanelHidden;
-    if FView.LayoutShowPanel.Visible then
-      FView.LayoutShowPanel.BringToFront;
-    if FView.GameActionsPopup.IsOpen then
+    var Portrait := FView.LayoutClient.Height >= FView.LayoutClient.Width;
+    if Portrait <> FMenuPortrait then
+    begin
+      FMenuPortrait := Portrait;
+      var Item: TMenuItem := nil;
+      if FMenuFocus <> nil then
+        Item := FMenuFocus.TagObject as TMenuItem;
+      if FMenuPortrait and (FMenuParent = nil) and (Item <> nil) then
+        FMenuTab := Item.Tag;
+      RenderMobileMenu(FMenuParent, Item);
+    end
+    else
       SizeMobileMenu;
   end;
+  {$ENDIF}
 
   if FState.Browser.CoinTool <> nil then
   begin

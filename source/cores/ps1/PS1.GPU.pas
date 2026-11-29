@@ -1,4 +1,4 @@
-unit PS1.GPU;
+﻿unit PS1.GPU;
 
 interface
 
@@ -25,6 +25,7 @@ type
     FRead: Cardinal;
     FEnv: TPS1DrawEnvironment;
     FRaster: TPS1Rasterizer;
+    FRasterWorker: TPS1RasterWorker;
     // Display control.
     FDisplayStart, FHorizontalRange, FVerticalRange, FDisplayMode: Cardinal;
     FDisplayDisabled, FInterrupt: Boolean;
@@ -47,6 +48,8 @@ type
     function Busy: Boolean; inline;
     procedure AddWork(Units: Int64);
     procedure ResetCommands;
+    procedure FlushRaster;
+    procedure InvalidateClut;
     function LineLength: Integer; inline;
     function LinesInField: Integer;
     function DotDivider: Integer;
@@ -62,8 +65,6 @@ type
     procedure ExecuteEnvironment(Word_: Cardinal);
     function CommandLength(Op: Cardinal): Integer;
     procedure WritePixel(X, Y: Cardinal; Value: Word); inline;
-    procedure Fill;
-    procedure Copy;
     procedure WriteTransfer(Value: Cardinal);
     function ReadTransfer: Cardinal;
     procedure ReadRegister(Index: Cardinal);
@@ -71,6 +72,8 @@ type
     function OddField: Boolean;
     function FIFOEmpty: Boolean;
   public
+    // Direct inspection in serial mode, or after Output/SerializeState
+    // has drained the raster worker on the emulation thread.
     VRAM: TPS1VRAM;
     // Called with the CPU cycle of each blanking edge.
     OnHBlank, OnVBlank: TPS1BlankNotify;
@@ -78,7 +81,7 @@ type
     OnDotClockChange: TPS1Notify;
     // The GPU finished its drawing work and can take DMA again.
     OnReady: TPS1Notify;
-    constructor Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL: Boolean);
+    constructor Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil);
     destructor Destroy; override;
     procedure Reset;
     procedure WriteGP0(Value: Cardinal);
@@ -110,8 +113,6 @@ const
   FIFOSize = 16;
   // Work in 1/256 CPU cycles per halfword (ps1-tests gpu/bandwidth and
   // dma/chopping).
-  FillPixelWork = 21;
-  CopyPixelWork = 343;
   TransferPixelWork = 154;
   ReadPixelWork = 275;
 
@@ -132,7 +133,7 @@ begin
   end;
 end;
 
-constructor TPS1GPU.Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL: Boolean);
+constructor TPS1GPU.Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL, ParallelRaster: Boolean; const InitializeRasterThread: TProc);
 begin
   inherited Create;
   FScheduler := Scheduler;
@@ -141,12 +142,15 @@ begin
     FVideoClock := PS1VideoClockPAL
   else
     FVideoClock := PS1VideoClockNTSC;
-  FRaster := TPS1Rasterizer.Create(@VRAM, @FEnv);
+  FRaster := TPS1Rasterizer.Create(@VRAM, @FEnv, ParallelRaster);
+  if ParallelRaster then
+    FRasterWorker := TPS1RasterWorker.Create(@VRAM, InitializeRasterThread);
   Reset;
 end;
 
 destructor TPS1GPU.Destroy;
 begin
+  FRasterWorker.Free;
   FRaster.Free;
   inherited;
 end;
@@ -160,8 +164,17 @@ begin
   FTransfer := 0;
 end;
 
+procedure TPS1GPU.FlushRaster;
+begin
+  if FRasterWorker <> nil then
+    FRasterWorker.Flush;
+end;
+
 procedure TPS1GPU.Reset;
 begin
+  FlushRaster;
+  if FRasterWorker <> nil then
+    FRasterWorker.Raster.Reset;
   FillChar(VRAM, SizeOf(VRAM), 0);
   ResetCommands;
   FRead := 0;
@@ -571,17 +584,16 @@ begin
   FRaster.SkipParity := -1;
   if ((FDisplayMode and $24) = $24) and ((FEnv.DrawMode and $400) = 0) and not FInVBlank then
     FRaster.SkipParity := FField;
-  case Op shr 5 of
+  var Kind := Op shr 5;
+  if (FRasterWorker <> nil) and (((Kind >= 1) and (Kind <= 4)) or (Op = $02)) then
+    FRasterWorker.Queue(FEnv, FRaster.SkipParity, Slice(FCommand, FCommandLength));
+  case Kind of
     1:
       FRaster.Polygon(Slice(FCommand, FCommandLength));
     2:
       begin
         var Shaded := (Op and $10) <> 0;
-        var SemiTransparent := (Op and $02) <> 0;
-        if Shaded then
-          FRaster.Line(FCommand[0], FCommand[1], FCommand[2], FCommand[3], True, SemiTransparent)
-        else
-          FRaster.Line(FCommand[0], FCommand[1], FCommand[0], FCommand[2], False, SemiTransparent);
+        FRaster.Line(Slice(FCommand, FCommandLength));
         if FPolyLine then
         begin
           // Keep the last vertex as the start of the next segment.
@@ -603,9 +615,10 @@ begin
     3:
       FRaster.Rectangle(Slice(FCommand, FCommandLength));
     4:
-      Copy;
+      FRaster.CopyRect(Slice(FCommand, FCommandLength));
     5, 6:
       begin
+        FlushRaster;
         FTransferX := FCommand[1] and $3FF;
         FTransferY := (FCommand[1] shr 16) and $1FF;
         FTransferWidth := ((Sub32(FCommand[2] and $FFFF, 1)) and $3FF) + 1;
@@ -622,9 +635,9 @@ begin
   else
     case Op of
       $01:
-        FRaster.InvalidateClut;
+        InvalidateClut;
       $02:
-        Fill;
+        FRaster.Fill(Slice(FCommand, FCommandLength));
       $1F:
         if not FInterrupt then
         begin
@@ -634,6 +647,15 @@ begin
     end;
   end;
   FCommandCount := 0;
+end;
+
+procedure TPS1GPU.InvalidateClut;
+begin
+  FlushRaster;
+  if FRasterWorker <> nil then
+    FRasterWorker.Raster.InvalidateClut
+  else
+    FRaster.InvalidateClut;
 end;
 
 procedure TPS1GPU.ExecuteEnvironment(Word_: Cardinal);
@@ -670,47 +692,6 @@ begin
   if FEnv.MaskSet then
     Value := Value or $8000;
   VRAM[Index] := Value;
-end;
-
-procedure TPS1GPU.Fill;
-begin
-  var Color := FCommand[0];
-  var Value := Word(((Color shr 3) and $1F) or (((Color shr 11) and $1F) shl 5) or (((Color shr 19) and $1F) shl 10));
-  var X := FCommand[1] and $3F0;
-  var Y := (FCommand[1] shr 16) and $1FF;
-  var Width := ((FCommand[2] and $3FF) + $F) and not Cardinal($F);
-  var Height := (FCommand[2] shr 16) and $1FF;
-  Inc(FRaster.Work, Int64(Width) * Height * FillPixelWork);
-  for var Row := 0 to Integer(Height) - 1 do
-  begin
-    var Line := ((Y + Cardinal(Row)) and $1FF) * PS1VRAMWidth;
-    for var Column := 0 to Integer(Width) - 1 do
-      VRAM[Line + ((X + Cardinal(Column)) and $3FF)] := Value;
-  end;
-end;
-
-// Each row is read before it is written (overlapping copies to the right do
-// not smear), while rows are copied top to bottom (ps1-tests
-// vram-to-vram-overlap).
-procedure TPS1GPU.Copy;
-var
-  Row_: array[0..PS1VRAMWidth - 1] of Word;
-begin
-  var SourceX := FCommand[1] and $3FF;
-  var SourceY := (FCommand[1] shr 16) and $1FF;
-  var TargetX := FCommand[2] and $3FF;
-  var TargetY := (FCommand[2] shr 16) and $1FF;
-  var Width := (Sub32(FCommand[3] and $FFFF, 1) and $3FF) + 1;
-  var Height := (Sub32(FCommand[3] shr 16, 1) and $1FF) + 1;
-  Inc(FRaster.Work, Int64(Width) * Height * CopyPixelWork);
-  for var Row := 0 to Integer(Height) - 1 do
-  begin
-    var Source := ((SourceY + Cardinal(Row)) and $1FF) * PS1VRAMWidth;
-    for var Column := 0 to Integer(Width) - 1 do
-      Row_[Column] := VRAM[Source + ((SourceX + Cardinal(Column)) and $3FF)];
-    for var Column := 0 to Integer(Width) - 1 do
-      WritePixel(TargetX + Cardinal(Column), TargetY + Cardinal(Row), Row_[Column]);
-  end;
 end;
 
 procedure TPS1GPU.WriteTransfer(Value: Cardinal);
@@ -811,13 +792,13 @@ begin
         var Allowed := FEnv.TextureDisableAllowed;
         FEnv := Default(TPS1DrawEnvironment);
         FEnv.TextureDisableAllowed := Allowed;
-        FRaster.InvalidateClut;
+        InvalidateClut;
         SetDisplayMode(0);
       end;
     $01:
       begin
         ResetCommands;
-        FRaster.InvalidateClut;
+        InvalidateClut;
       end;
     $02:
       FInterrupt := False;
@@ -877,6 +858,7 @@ end;
 
 procedure TPS1GPU.Output(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
 begin
+  FlushRaster;
   var X1 := Integer(FHorizontalRange and $FFF);
   var X2 := Integer((FHorizontalRange shr 12) and $FFF);
   var Y1 := Integer(FVerticalRange and $3FF);
@@ -937,13 +919,31 @@ begin
         end;
     end
     else
-      for var Column := 0 to Width - 1 do
-        Pixels[Target + Column] := Color15[VRAM[Line + ((SourceX + Cardinal(Column)) and $3FF)] and $7FFF];
+    begin
+      // Split at the VRAM boundary so the inner loop reads contiguous pixels.
+      var Count := Width;
+      var UntilWrap := PS1VRAMWidth - Integer(SourceX);
+      if Count > UntilWrap then
+        Count := UntilWrap;
+      var Source := PWord(@VRAM[Line + SourceX]);
+      for var Column := 0 to Count - 1 do
+      begin
+        Pixels[Target + Column] := Color15[Source^ and $7FFF];
+        Inc(Source);
+      end;
+      Source := @VRAM[Line];
+      for var Column := Count to Width - 1 do
+      begin
+        Pixels[Target + Column] := Color15[Source^ and $7FFF];
+        Inc(Source);
+      end;
+    end;
   end;
 end;
 
 procedure TPS1GPU.SerializeState(State: TStateArchive);
 begin
+  FlushRaster;
   State.Field(VRAM, SizeOf(VRAM));
   State.Field(FCommand, SizeOf(FCommand));
   State.Field(FCommandCount, SizeOf(FCommandCount));
@@ -966,7 +966,10 @@ begin
   State.Field(FEnv.MaskSet, SizeOf(FEnv.MaskSet));
   State.Field(FEnv.MaskCheck, SizeOf(FEnv.MaskCheck));
   State.Field(FEnv.TextureDisableAllowed, SizeOf(FEnv.TextureDisableAllowed));
-  FRaster.SerializeState(State);
+  if FRasterWorker <> nil then
+    FRasterWorker.Raster.SerializeState(State)
+  else
+    FRaster.SerializeState(State);
   State.Field(FDisplayStart, SizeOf(FDisplayStart));
   State.Field(FHorizontalRange, SizeOf(FHorizontalRange));
   State.Field(FVerticalRange, SizeOf(FVerticalRange));

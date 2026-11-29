@@ -94,6 +94,9 @@ type
     LabelBrand: TLabel;
     PathBrandIcon: TPath;
   private
+    {$IFDEF ISMOBILE}
+    FSidebarInset: Single;
+    {$ENDIF}
     FStorage: IStorage;
     FAchievementAccount: IRAAccount;
     FSigningIn: Boolean;
@@ -261,6 +264,9 @@ type
   public
     constructor CreateSettings(AOwner: TComponent; const Storage: IStorage; Input: TInputManager; const GameName: string = ''; const GameRomName: string = ''; const GameSettingsId: string = ''; const FixedPlatformPage: string = ''; const AchievementAccount: IRAAccount = nil);
     destructor Destroy; override;
+    {$IFDEF ISMOBILE}
+    procedure SetSidebarInset(Value: Single);
+    {$ENDIF}
     procedure SelectCategory(Index: Integer);
     procedure SelectCore(const PageId: string; PreserveCategory: Boolean = False);
     function ControlFor(Block: TSettingsBlockDefinition): TControl;
@@ -1008,6 +1014,10 @@ begin
       Heading('GroupDuringgameplay', 'During gameplay');
       Check('RowPausewhenfocusislost', 'Pause when focus is lost', 'When switching to another application.', 'General', 'PauseOnFocusLoss', True);
       Check('RowStartinfullscreen', 'Start in full screen', 'Open games in full screen.', 'General', 'StartFullscreen', False);
+      {$IFDEF ISMOBILE}
+      Check('RowPauseOnStartup', 'Pause on startup', PauseOnStartupDescription,
+        'General', 'StartPaused', False);
+      {$ENDIF}
       Heading('GroupAutosave', 'Autosave');
       Check('RowAutosaveonexit', 'Autosave on exit', 'Save when closing a game or the application.', 'General', 'AutosaveOnExit', True);
       FNextKind := TSettingsRowKind.Interval;
@@ -1033,7 +1043,7 @@ begin
       TIntegerSetting(FFields.Last.Definition).Min := 50;
       PadScale.Min := 50;
       PadScale.Value := Max(50, PadScale.Value);
-      Number('RowBottominset', 'Bottom inset', 'Distance from the bottom edge. The safe area is included automat' + 'ically.', 'General', 'ControlBottomInset', 100, 400);
+      Number('RowBottominset', 'Bottom inset', 'Distance from the bottom edge.', 'General', 'ControlBottomInset', 100, 400);
       Check('RowTouchhaptics', 'Touch vibration', 'A short pulse when an on-screen gamepad button is pressed.', 'General', 'TouchHaptics', True);
     end
     else if FCategory = SETTINGS_CATEGORY_LIBRARY then
@@ -1730,6 +1740,16 @@ begin
   Result := TEdit(FFields.Last.Control);
 end;
 
+{$IFDEF ISMOBILE}
+procedure TSettingsView.SetSidebarInset(Value: Single);
+begin
+  if SameValue(FSidebarInset, Value) then
+    Exit;
+  FSidebarInset := Value;
+  Resize;
+end;
+{$ENDIF}
+
 procedure TSettingsView.UpdateContentScale;
 begin
   // Keep FMX's density handling and scale only the settings content. Both
@@ -1738,6 +1758,7 @@ begin
   {$IFDEF ISMOBILE}
   if (Width >= 600) and (Width > Height) and (Height > 0) then
     ContentScale := RoundTo(EnsureRange(Min(Width / 1100, Height / 520), 0.65, 1.0), -3);
+  PanelSidebar.Margins.Left := FSidebarInset / ContentScale;
   {$ENDIF}
   ScaledLayoutSettings.OriginalWidth := Max(1, Width / ContentScale);
   ScaledLayoutSettings.OriginalHeight := Max(1, Height / ContentScale);

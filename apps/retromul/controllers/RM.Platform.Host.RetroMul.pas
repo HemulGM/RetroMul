@@ -144,7 +144,7 @@ begin
   var DialogOpen := RetroDialogVisible(FView);
   Result.CanShowGameNotice := Result.GameplayVisible and not DialogOpen and
     (Result.Phase in [TPlatformSessionPhase.Running, TPlatformSessionPhase.Paused]);
-  Result.PeripheralInputBlocked := DialogOpen or FView.GameActionsPopup.IsOpen;
+  Result.PeripheralInputBlocked := DialogOpen or FView.LayoutMobileMenuOverlay.Visible;
   {$IFDEF ISMOBILE}
   Result.PeripheralInputBlocked := Result.PeripheralInputBlocked or FState.Mobile.InBackground;
   {$ENDIF}
@@ -352,8 +352,12 @@ end;
 
 function TRetroMulPlatformHost.GetUsableSize: TSizeF;
 begin
+  {$IFDEF ISMOBILE}
+  Result := TSizeF.Create(FView.LayoutClient.Width, FView.LayoutClient.Height);
+  {$ELSE}
   Result := TSizeF.Create(FView.ClientWidth - FView.Padding.Left - FView.Padding.Right,
     FView.ClientHeight - FView.Padding.Top - FView.Padding.Bottom - FView.LayoutHead.Height);
+  {$ENDIF}
 end;
 
 function TRetroMulPlatformHost.GetBottomInset: Single;

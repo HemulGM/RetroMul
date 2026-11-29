@@ -1,4 +1,4 @@
-unit PS1.CPU;
+﻿unit PS1.CPU;
 
 interface
 
@@ -82,23 +82,25 @@ type
     function Peek(Address: Cardinal; out Op: Cardinal): Boolean;
     function CacheLoad(Address: Cardinal; Size: Integer): Cardinal;
     procedure CacheStore(Address, Value: Cardinal; Size: Integer);
-    function ReadData(Address: Cardinal; Size: Integer; out Value: Cardinal): Boolean;
-    function WriteData(Address, Value: Cardinal; Size: Integer): Boolean;
+    function ReadDataSlow(Address: Cardinal; Size: Integer; out Value: Cardinal): Boolean;
+    function WriteDataSlow(Address, Value: Cardinal; Size: Integer): Boolean;
+    function ReadData(Address: Cardinal; Size: Integer; out Value: Cardinal): Boolean; inline;
+    function WriteData(Address, Value: Cardinal; Size: Integer): Boolean; inline;
     function DataAddress(Op: Cardinal; Size: Integer; Store: Boolean; out Address: Cardinal): Boolean; inline;
-    procedure Load(Op: Cardinal; Size: Integer; Signed: Boolean);
+    procedure Load(Op: Cardinal; Size: Integer; Signed: Boolean); inline;
     procedure LoadUnaligned(Op: Cardinal; Left: Boolean);
-    procedure Store(Op: Cardinal; Size: Integer);
+    procedure Store(Op: Cardinal; Size: Integer); inline;
     procedure StoreUnaligned(Op: Cardinal; Left: Boolean);
     procedure Drain; inline;
-    procedure QueueWrite(Cycles: Integer);
+    procedure QueueWrite(Cycles: Integer); inline;
     procedure WaitMulDiv; inline;
     procedure WaitGTE; inline;
-    procedure ExecuteSpecial(Op: Cardinal);
+    procedure ExecuteSpecial(Op: Cardinal); inline;
     procedure ExecuteCop0(Op: Cardinal);
     procedure ExecuteCop2(Op: Cardinal);
     procedure ExecuteCopUnused(Op: Cardinal; Number: Integer);
     procedure ExecuteCopMemory(Op: Cardinal; Number: Integer; Store: Boolean);
-    procedure Execute(Op: Cardinal);
+    procedure Execute(Op: Cardinal); inline;
     procedure TakeInterrupt;
     procedure StepOnce; inline;
     function GetReg(Index: Integer): Cardinal;
@@ -506,13 +508,18 @@ begin
     else
       Value := PCardinal(P)^;
     end;
-    if FBus.PageKind[Page] = TPS1PageKind.RAM then
+    // A mapped read reaches either the low RAM window or the BIOS.
+    if (Address and $10000000) = 0 then
       Inc(FScheduler.Now, PS1RAMReadStall)
     else
       Inc(FScheduler.Now, FBus.BIOSReadCycles(Size));
     Exit(True);
   end;
+  Result := ReadDataSlow(Address, Size, Value);
+end;
 
+function TPS1CPU.ReadDataSlow(Address: Cardinal; Size: Integer; out Value: Cardinal): Boolean;
+begin
   var Segment := Address shr 29;
   if FBus.Isolated and ((Segment = 0) or (Segment = 4)) then
   begin
@@ -553,7 +560,12 @@ begin
       QueueWrite(PS1RAMWriteCycles);
     Exit(True);
   end;
+  Result := WriteDataSlow(Address, Value, Size);
+end;
 
+function TPS1CPU.WriteDataSlow(Address, Value: Cardinal; Size: Integer): Boolean;
+begin
+  var Segment := Address shr 29;
   if FBus.Isolated and ((Segment = 0) or (Segment = 4)) then
   begin
     CacheStore(Address, Value, Size);
@@ -1132,10 +1144,9 @@ begin
   // MiB) or in KSEG0 outside user mode, cache enabled, tag and word valid.
   var Op: Cardinal;
   var Address := FCurrentPC;
-  var Segment := Address shr 29;
   var Tag := FICacheTag[(Address shr 4) and $FF];
   var Fetched: Boolean;
-  if ((Address and 3) = 0) and ((Segment = 0) or ((Segment = 4) and not FUserMode)) and
+  if ((Address and $60000003) = 0) and (not FUserMode or (Address < $80000000)) and
     ((FBus.CacheControl and PS1BCCICache) <> 0) and (((Tag xor Address) and $1FFFF000) = 0) and
     (((Tag shr ((Address shr 2) and 3)) and 1) <> 0) then
   begin

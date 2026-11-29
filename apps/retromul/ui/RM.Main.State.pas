@@ -53,8 +53,7 @@ type
     ViewingLibrary: Boolean;
     ReloadPending: Boolean;
     PendingLanguage: string;
-    BackTool, ScreenshotTool, ActionsTool: TButton;
-    PanelHidden: Boolean;
+    BackTool, ScreenshotTool: TButton;
     Tools: array[0..4] of TButton;
     ScreenshotMenu, SaveMenu, LoadMenu: TPopupMenu;
     HelpTool, CoinTool: TButton;
@@ -67,6 +66,9 @@ type
 
   TMainPreferencesState = record
     PauseOnFocusLoss, StartFullscreen: Boolean;
+    {$IFDEF ISMOBILE}
+    StartPaused: Boolean;
+    {$ENDIF}
     VirtualGamepadVisibility: TVirtualGamepadVisibility;
   end;
 

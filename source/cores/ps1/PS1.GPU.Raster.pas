@@ -1,9 +1,9 @@
-unit PS1.GPU.Raster;
+﻿unit PS1.GPU.Raster;
 
 interface
 
 uses
-  System.SysUtils, System.Classes, Core.Snapshots, PS1.Types;
+  System.SysUtils, System.Classes, System.SyncObjs, Core.Snapshots, PS1.Types;
 
 type
   // Drawing environment set by GP0(E1h..E6h) and GP1(09h).
@@ -36,6 +36,7 @@ type
       end;
   private
     FVRAM: PPS1VRAM;
+    FMeasureOnly: Boolean;
     FEnv: PPS1DrawEnvironment;
     FClut: array[0..255] of Word;
     FClutCount: Integer;
@@ -47,6 +48,7 @@ type
     procedure PrepareWork(var Mode: TMode);
     procedure LoadClut(const Mode: TMode; Attribute: Cardinal);
     function Texel(const Mode: TMode; U, V: Integer): Word; inline;
+    function TintTexel(Texture: Word; R, G, B, Dither: Integer): Word; inline;
     procedure Shade(const Mode: TMode; X, Y, R, G, B: Integer; Texture: Word); inline;
     procedure Triangle(const V0, V1, V2: TVertex; const Mode: TMode);
   public
@@ -56,13 +58,56 @@ type
     // Drawing time of the primitives so far, in 1/256 CPU cycles; the GPU
     // collects and clears it.
     Work: Int64;
-    constructor Create(VRAM: PPS1VRAM; Environment: PPS1DrawEnvironment);
+    constructor Create(VRAM: PPS1VRAM; Environment: PPS1DrawEnvironment; MeasureOnly: Boolean = False);
     procedure Reset;
     procedure InvalidateClut;
     procedure Polygon(const Words: array of Cardinal);
-    procedure Line(Color0, Vertex0, Color1, Vertex1: Cardinal; Shaded, SemiTransparent: Boolean);
+    procedure Line(Color0, Vertex0, Color1, Vertex1: Cardinal; Shaded, SemiTransparent: Boolean); overload;
+    procedure Line(const Words: array of Cardinal); overload;
     procedure Rectangle(const Words: array of Cardinal);
+    procedure Fill(const Words: array of Cardinal);
+    procedure CopyRect(const Words: array of Cardinal);
     procedure SerializeState(State: TStateArchive);
+  end;
+
+  // The GPU thread consumes one batch at a time in GP0 order. The producer
+  // calculates guest draw timing without touching VRAM. VRAM access on the
+  // producer and state serialization call Flush before observing the drawing.
+  TPS1RasterWorker = class(TThread)
+  private
+    const
+      BatchSize = 32;
+      QueueSize = 32;
+      QueueMask = QueueSize - 1;
+    type
+      TCommand = record
+        Env: TPS1DrawEnvironment;
+        Count, SkipParity: Integer;
+        Words: array[0..15] of Cardinal;
+      end;
+    var
+      FBatches: array[0..QueueMask, 0..BatchSize - 1] of TCommand;
+      FCounts: array[0..QueueMask] of Integer;
+      FWriteCount: Integer;
+      FWriteSeq, FPublished, FConsumed: Int64;
+      FFailed: Integer;
+      FInitialize: TProc;
+      FReady, FDone: TEvent;
+      FEnv: TPS1DrawEnvironment;
+      FRaster: TPS1Rasterizer;
+      FError: string;
+    procedure WaitForProgress;
+    procedure CheckError;
+    procedure SubmitBatch;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(VRAM: PPS1VRAM; const Initialize: TProc);
+    destructor Destroy; override;
+    procedure Queue(const Env: TPS1DrawEnvironment; SkipParity: Integer; const Words: array of Cardinal);
+    procedure Flush;
+    // Safe to access only on the emulation thread after Flush.
+    property Raster: TPS1Rasterizer read FRaster;
   end;
 
 implementation
@@ -76,6 +121,8 @@ const
   OpaquePixelWork = 133;
   BlendPixelWork = 202;
   TexturePixelWork: array[0..2] of Integer = (268, 420, 712);
+  FillPixelWork = 21;
+  CopyPixelWork = 343;
 
   // Interpolated attributes have 12 fraction bits: per-pixel steps are the
   // plane gradients truncated toward zero, and the value at the leftmost
@@ -92,12 +139,11 @@ begin
     Dec(Result, $800);
 end;
 
-function Sar64(Value: Int64; Count: Integer): Int64; inline;
+function AttributeValue(Value: Int64): Integer; inline;
 begin
-  if Value >= 0 then
-    Result := Value shr Count
-  else
-    Result := not ((not Value) shr Count);
+  // Only the low 32 bits of the shifted value are needed. The sign-fill
+  // bits of the arithmetic shift would all be above that range.
+  Result := Integer(Value shr AttributeFraction);
 end;
 
 // Floor of N / D for D > 0.
@@ -124,9 +170,10 @@ begin
     Result := Value;
 end;
 
-constructor TPS1Rasterizer.Create(VRAM: PPS1VRAM; Environment: PPS1DrawEnvironment);
+constructor TPS1Rasterizer.Create(VRAM: PPS1VRAM; Environment: PPS1DrawEnvironment; MeasureOnly: Boolean);
 begin
   inherited Create;
+  FMeasureOnly := MeasureOnly;
   FVRAM := VRAM;
   FEnv := Environment;
   Reset;
@@ -213,11 +260,11 @@ function TPS1Rasterizer.Texel(const Mode: TMode; U, V: Integer): Word;
 begin
   U := (U and Mode.WindowAndU) or Mode.WindowOrU;
   V := (V and Mode.WindowAndV) or Mode.WindowOrV;
-  var Row := ((Mode.PageY + V) and $1FF) * PS1VRAMWidth;
+  var Row := (Mode.PageY + V) * PS1VRAMWidth;
   case Mode.Depth of
     0:
       begin
-        var Data := FVRAM[Row + ((Mode.PageX + U shr 2) and $3FF)];
+        var Data := FVRAM[Row + Mode.PageX + (U shr 2)];
         Result := FClut[(Data shr ((U and 3) * 4)) and $F];
       end;
     1:
@@ -230,16 +277,33 @@ begin
   end;
 end;
 
+function TPS1Rasterizer.TintTexel(Texture: Word; R, G, B, Dither: Integer): Word;
+begin
+  var R5 := Clamp8((((Texture and 31) * R) shr 4) + Dither) shr 3;
+  var G5 := Clamp8(((((Texture shr 5) and 31) * G) shr 4) + Dither) shr 3;
+  var B5 := Clamp8(((((Texture shr 10) and 31) * B) shr 4) + Dither) shr 3;
+  Result := Word(R5 or (G5 shl 5) or (B5 shl 10) or (Texture and $8000));
+end;
+
 // Colors are 8-bit; Texture is the fetched texel of textured primitives.
 procedure TPS1Rasterizer.Shade(const Mode: TMode; X, Y, R, G, B: Integer; Texture: Word);
 begin
   var Index := Y * PS1VRAMWidth + X;
-  var Old := FVRAM[Index];
-  if FEnv.MaskCheck and ((Old and $8000) <> 0) then
+  if FEnv.MaskCheck and ((FVRAM[Index] and $8000) <> 0) then
     Exit;
 
   var Semi := Mode.SemiTransparent;
   var Mask := Mode.MaskOut;
+  if Mode.Textured then
+  begin
+    Semi := Semi and ((Texture and $8000) <> 0);
+    Mask := Mask or (Texture and $8000);
+    if Mode.Raw and not Semi then
+    begin
+      FVRAM[Index] := Texture or Mask;
+      Exit;
+    end;
+  end;
   var R5, G5, B5: Integer;
   if Mode.Textured and Mode.Raw then
   begin
@@ -266,13 +330,9 @@ begin
     G5 := Clamp8(G) shr 3;
     B5 := Clamp8(B) shr 3;
   end;
-  if Mode.Textured then
-  begin
-    Semi := Semi and ((Texture and $8000) <> 0);
-    Mask := Mask or (Texture and $8000);
-  end;
   if Semi then
   begin
+    var Old := FVRAM[Index];
     var OldR := Old and $1F;
     var OldG := (Old shr 5) and $1F;
     var OldB := (Old shr 10) and $1F;
@@ -348,6 +408,21 @@ begin
   if Area = 0 then
     Exit;
 
+  var RowFirst := MinY;
+  if RowFirst < FTop then
+    RowFirst := FTop;
+  var RowLast := MaxY - 1;
+  if RowLast > FBottom then
+    RowLast := FBottom;
+  if RowLast < RowFirst then
+    Exit;
+  if (MaxX <= FLeft) or (MinX > FRight) then
+  begin
+    // Clipped spans still account for every row in the guest timing.
+    Inc(Work, (RowLast - RowFirst + 1) * RowWork);
+    Exit;
+  end;
+
   // Attribute planes relative to the leftmost vertex O: 0..2 color, 3..4
   // texcoords.
   var O := V0;
@@ -355,9 +430,9 @@ begin
     if (V.X < O.X) or ((V.X = O.X) and (V.Y < O.Y)) then
       O := V;
   var PlaneCount := 0;
-  var NeedColor := Mode.Shaded and not (Mode.Textured and Mode.Raw);
+  var NeedColor := Mode.Shaded and not (Mode.Textured and Mode.Raw) and not FMeasureOnly;
   for var I := 0 to 4 do
-    if ((I < 3) and NeedColor) or ((I >= 3) and Mode.Textured) then
+    if ((I < 3) and NeedColor) or ((I >= 3) and Mode.Textured and not FMeasureOnly) then
     begin
       Planes[PlaneCount] := I;
       Inc(PlaneCount);
@@ -431,15 +506,11 @@ begin
   // The middle vertex lies left of the long edge when Side < 0.
   var Side := Int64(P[1].X - P[0].X) * (P[2].Y - P[0].Y) - Int64(P[2].X - P[0].X) * (P[1].Y - P[0].Y);
 
-  var RowFirst := P[0].Y;
-  if RowFirst < FTop then
-    RowFirst := FTop;
-  var RowLast := P[2].Y - 1;
-  if RowLast > FBottom then
-    RowLast := FBottom;
   var R := V0.R;
   var G := V0.G;
   var B := V0.B;
+  var OpaqueTexture := Mode.Textured and not Mode.SemiTransparent and not FEnv.MaskCheck;
+  var RawTexture := Mode.Raw or (not NeedColor and not Mode.Dither and (R = 128) and (G = 128) and (B = 128));
   for var Y := RowFirst to RowLast do
   begin
     Inc(Work, RowWork);
@@ -467,24 +538,76 @@ begin
       Continue;
 
     Inc(Work, (Right - Left) * Mode.PixelWork);
+    if FMeasureOnly then
+      Continue;
     var X0 := Integer(Left);
     for var J := 0 to PlaneCount - 1 do
     begin
       var I := Planes[J];
       Acc[I] := Base[I] + (X0 - O.X) * GradX[I] + (Y - O.Y) * GradY[I];
     end;
+    if OpaqueTexture then
+    begin
+      var U := Acc[3];
+      var V := Acc[4];
+      var DU := GradX[3];
+      var DV := GradX[4];
+      var Target := PWord(@FVRAM[Y * PS1VRAMWidth + X0]);
+      var Mask := Mode.MaskOut;
+      if RawTexture then
+      begin
+        for var X := X0 to Integer(Right) - 1 do
+        begin
+          var Texture := Texel(Mode, AttributeValue(U) and $FF, AttributeValue(V) and $FF);
+          if Texture <> 0 then
+            Target^ := Texture or Mask;
+          Inc(Target);
+          Inc(U, DU);
+          Inc(V, DV);
+        end;
+      end
+      else
+      begin
+        var Dither := 0;
+        for var X := X0 to Integer(Right) - 1 do
+        begin
+          var Texture := Texel(Mode, AttributeValue(U) and $FF, AttributeValue(V) and $FF);
+          if Texture <> 0 then
+          begin
+            if NeedColor then
+            begin
+              R := Clamp8(AttributeValue(Acc[0]));
+              G := Clamp8(AttributeValue(Acc[1]));
+              B := Clamp8(AttributeValue(Acc[2]));
+            end;
+            if Mode.Dither then
+              Dither := DitherTable[Y and 3, X and 3];
+            Target^ := TintTexel(Texture, R, G, B, Dither) or Mask;
+          end;
+          Inc(Target);
+          Inc(U, DU);
+          Inc(V, DV);
+          if NeedColor then
+          begin
+            Inc(Acc[0], GradX[0]);
+            Inc(Acc[1], GradX[1]);
+            Inc(Acc[2], GradX[2]);
+          end;
+        end;
+      end;
+      Continue;
+    end;
     for var X := X0 to Integer(Right) - 1 do
     begin
       if NeedColor then
       begin
-        R := Clamp8(Integer(Sar64(Acc[0], AttributeFraction)));
-        G := Clamp8(Integer(Sar64(Acc[1], AttributeFraction)));
-        B := Clamp8(Integer(Sar64(Acc[2], AttributeFraction)));
+        R := Clamp8(AttributeValue(Acc[0]));
+        G := Clamp8(AttributeValue(Acc[1]));
+        B := Clamp8(AttributeValue(Acc[2]));
       end;
       var Texture: Word := 0;
       if Mode.Textured then
-        Texture := Texel(Mode, Integer(Sar64(Acc[3], AttributeFraction) and $FF),
-          Integer(Sar64(Acc[4], AttributeFraction) and $FF));
+        Texture := Texel(Mode, AttributeValue(Acc[3]) and $FF, AttributeValue(Acc[4]) and $FF);
       if not Mode.Textured or (Texture <> 0) then
         Shade(Mode, X, Y, R, G, B, Texture);
       // Planes holds 0..2 with NeedColor and 3..4 when textured.
@@ -567,7 +690,7 @@ begin
   PrepareMode(Mode, FEnv.DrawMode);
   Mode.Dither := ((FEnv.DrawMode and $200) <> 0) and (Mode.Shaded or (Mode.Textured and not Mode.Raw));
   PrepareWork(Mode);
-  if Mode.Textured then
+  if Mode.Textured and not FMeasureOnly then
     LoadClut(Mode, Clut);
   for var I := 0 to Count - 1 do
   begin
@@ -585,6 +708,15 @@ end;
 // Lines include both end points and step one pixel along the major axis. The
 // minor coordinate is rounded to nearest, X ties down and Y ties up; colors
 // step like polygon attributes (ps1-tests lines, matched exactly).
+procedure TPS1Rasterizer.Line(const Words: array of Cardinal);
+begin
+  var Op := Words[0] shr 24;
+  if (Op and $10) <> 0 then
+    Line(Words[0], Words[1], Words[2], Words[3], True, (Op and 2) <> 0)
+  else
+    Line(Words[0], Words[1], Words[0], Words[2], False, (Op and 2) <> 0);
+end;
+
 procedure TPS1Rasterizer.Line(Color0, Vertex0, Color1, Vertex1: Cardinal; Shaded, SemiTransparent: Boolean);
 var
   Mode: TMode;
@@ -617,7 +749,7 @@ begin
   var StepR: Int64 := 0;
   var StepG: Int64 := 0;
   var StepB: Int64 := 0;
-  if Shaded and (Steps > 0) then
+  if Shaded and (Steps > 0) and not FMeasureOnly then
   begin
     StepR := (Integer(Color1 and $FF) - R0) * AttributeOne div Steps;
     StepG := (Integer((Color1 shr 8) and $FF) - G0) * AttributeOne div Steps;
@@ -632,13 +764,13 @@ begin
       X := X0 + Integer(CeilDiv(Int64(2 * K) * DX - Steps, 2 * Steps));
       Y := Y0 + Integer(FloorDiv(Int64(2 * K) * DY + Steps, 2 * Steps));
     end;
-    var R := Integer(Sar64(R0 * AttributeOne + AttributeBias + K * StepR, AttributeFraction));
-    var G := Integer(Sar64(G0 * AttributeOne + AttributeBias + K * StepG, AttributeFraction));
-    var B := Integer(Sar64(B0 * AttributeOne + AttributeBias + K * StepB, AttributeFraction));
     if (X < FLeft) or (X > FRight) or (Y < FTop) or (Y > FBottom) or ((Y and 1) = SkipParity) then
       Continue;
     Inc(Work, Mode.PixelWork);
-    Shade(Mode, X, Y, R, G, B, 0);
+    if not FMeasureOnly then
+      Shade(Mode, X, Y, AttributeValue(R0 * AttributeOne + AttributeBias + K * StepR),
+        AttributeValue(G0 * AttributeOne + AttributeBias + K * StepG),
+        AttributeValue(B0 * AttributeOne + AttributeBias + K * StepB), 0);
   end;
 end;
 
@@ -685,7 +817,7 @@ begin
     Width := Integer(Words[P] and $3FF);
     Height := Integer((Words[P] shr 16) and $1FF);
   end;
-  if Mode.Textured then
+  if Mode.Textured and not FMeasureOnly then
     LoadClut(Mode, UV shr 16);
 
   var X0 := SignExtend11(Words[1]) + FOffsetX;
@@ -719,6 +851,8 @@ begin
     if ((Y and 1) = SkipParity) or (ColumnFirst > ColumnLast) then
       Continue;
     Inc(Work, (ColumnLast - ColumnFirst + 1) * Mode.PixelWork);
+    if FMeasureOnly then
+      Continue;
     var V := (Integer((UV shr 8) and $FF) + Row * StepV) and $FF;
     for var Column := ColumnFirst to ColumnLast do
     begin
@@ -735,6 +869,80 @@ begin
   end;
 end;
 
+procedure TPS1Rasterizer.Fill(const Words: array of Cardinal);
+var
+  RowPixels: array[0..PS1VRAMWidth - 1] of Word;
+begin
+  var X := Integer(Words[1] and $3F0);
+  var Y := Integer((Words[1] shr 16) and $1FF);
+  var Width := Integer(((Words[2] and $3FF) + $F) and not Cardinal($F));
+  var Height := Integer((Words[2] shr 16) and $1FF);
+  Inc(Work, Int64(Width) * Height * FillPixelWork);
+  if FMeasureOnly or (Width = 0) or (Height = 0) then
+    Exit;
+
+  var C := Words[0];
+  var Color := Word(((C shr 3) and $1F) or (((C shr 11) and $1F) shl 5) or (((C shr 19) and $1F) shl 10));
+  var First := Width;
+  if First > PS1VRAMWidth - X then
+    First := PS1VRAMWidth - X;
+  var Rest := Width - First;
+  for var Column := 0 to Width - 1 do
+    RowPixels[Column] := Color;
+  for var Row := 0 to Height - 1 do
+  begin
+    var Dest := ((Y + Row) and $1FF) * PS1VRAMWidth;
+    Move(RowPixels[0], FVRAM[Dest + X], First * SizeOf(Word));
+    if Rest > 0 then
+      Move(RowPixels[0], FVRAM[Dest], Rest * SizeOf(Word));
+  end;
+end;
+
+// Snapshot each source row before writing it, but visit rows top to bottom.
+procedure TPS1Rasterizer.CopyRect(const Words: array of Cardinal);
+var
+  RowPixels: array[0..PS1VRAMWidth - 1] of Word;
+begin
+  var SourceX := Integer(Words[1] and $3FF);
+  var SourceY := Integer((Words[1] shr 16) and $1FF);
+  var DestX := Integer(Words[2] and $3FF);
+  var DestY := Integer((Words[2] shr 16) and $1FF);
+  var Width := Integer((Sub32(Words[3] and $FFFF, 1) and $3FF) + 1);
+  var Height := Integer((Sub32(Words[3] shr 16, 1) and $1FF) + 1);
+  Inc(Work, Int64(Width) * Height * CopyPixelWork);
+  if FMeasureOnly then
+    Exit;
+
+  var SourceFirst := Width;
+  if SourceFirst > PS1VRAMWidth - SourceX then
+    SourceFirst := PS1VRAMWidth - SourceX;
+  var DestFirst := Width;
+  if DestFirst > PS1VRAMWidth - DestX then
+    DestFirst := PS1VRAMWidth - DestX;
+  var Mask := Word(Ord(FEnv.MaskSet) shl 15);
+  for var Row := 0 to Height - 1 do
+  begin
+    var Source := ((SourceY + Row) and $1FF) * PS1VRAMWidth;
+    var Dest := ((DestY + Row) and $1FF) * PS1VRAMWidth;
+    Move(FVRAM[Source + SourceX], RowPixels[0], SourceFirst * SizeOf(Word));
+    if SourceFirst < Width then
+      Move(FVRAM[Source], RowPixels[SourceFirst], (Width - SourceFirst) * SizeOf(Word));
+    if not FEnv.MaskCheck and (Mask = 0) then
+    begin
+      Move(RowPixels[0], FVRAM[Dest + DestX], DestFirst * SizeOf(Word));
+      if DestFirst < Width then
+        Move(RowPixels[DestFirst], FVRAM[Dest], (Width - DestFirst) * SizeOf(Word));
+    end
+    else
+      for var Column := 0 to Width - 1 do
+      begin
+        var Index := Dest + ((DestX + Column) and $3FF);
+        if not FEnv.MaskCheck or ((FVRAM[Index] and $8000) = 0) then
+          FVRAM[Index] := RowPixels[Column] or Mask;
+      end;
+  end;
+end;
+
 procedure TPS1Rasterizer.SerializeState(State: TStateArchive);
 begin
   State.Field(FClut, SizeOf(FClut));
@@ -742,6 +950,127 @@ begin
   State.Field(FClutAttribute, SizeOf(FClutAttribute));
   if State.Loading and (FClutCount <> 0) and (FClutCount <> 16) and (FClutCount <> 256) then
     raise EReadError.Create('PS1 snapshot CLUT cache');
+end;
+
+constructor TPS1RasterWorker.Create(VRAM: PPS1VRAM; const Initialize: TProc);
+begin
+  inherited Create(False);
+  FInitialize := Initialize;
+  FReady := TEvent.Create(nil, False, False, '');
+  FDone := TEvent.Create(nil, False, False, '');
+  FRaster := TPS1Rasterizer.Create(VRAM, @FEnv);
+end;
+
+destructor TPS1RasterWorker.Destroy;
+begin
+  Terminate;
+  if FReady <> nil then
+    FReady.SetEvent;
+  inherited;
+  FRaster.Free;
+  FDone.Free;
+  FReady.Free;
+end;
+
+procedure TPS1RasterWorker.CheckError;
+begin
+  if TInterlocked.CompareExchange(FFailed, 0, 0) <> 0 then
+    raise EPS1Error.Create(FError);
+end;
+
+procedure TPS1RasterWorker.WaitForProgress;
+begin
+  CheckError;
+  if FDone.WaitFor(INFINITE) <> wrSignaled then
+    raise EPS1Error.Create('Waiting for PS1 rasterizer failed');
+end;
+
+procedure TPS1RasterWorker.SubmitBatch;
+begin
+  // Publish only after the full batch is visible. The consumer publishes
+  // its own index after its last access, before a slot can be reused.
+  FCounts[FWriteSeq and QueueMask] := FWriteCount;
+  FWriteCount := 0;
+  Inc(FWriteSeq);
+  TInterlocked.Exchange(FPublished, FWriteSeq);
+  FReady.SetEvent;
+end;
+
+procedure TPS1RasterWorker.Queue(const Env: TPS1DrawEnvironment; SkipParity: Integer; const Words: array of Cardinal);
+begin
+  if FWriteCount = 0 then
+    while FWriteSeq - TInterlocked.Read(FConsumed) >= QueueSize do
+      WaitForProgress;
+  var Job: ^TCommand := @FBatches[FWriteSeq and QueueMask, FWriteCount];
+  Job.Env := Env;
+  Job.Count := Length(Words);
+  Job.SkipParity := SkipParity;
+  Move(Words[0], Job.Words[0], Job.Count * SizeOf(Cardinal));
+  Inc(FWriteCount);
+  if FWriteCount = BatchSize then
+    SubmitBatch;
+end;
+
+procedure TPS1RasterWorker.Flush;
+begin
+  if FWriteCount > 0 then
+    SubmitBatch;
+  while TInterlocked.Read(FConsumed) <> FWriteSeq do
+    WaitForProgress;
+  CheckError;
+end;
+
+procedure TPS1RasterWorker.Execute;
+begin
+  var ReadSeq: Int64 := 0;
+  try
+    if Assigned(FInitialize) then
+      FInitialize;
+    FInitialize := nil;
+    while not Terminated do
+    begin
+      var Limit := TInterlocked.Read(FPublished);
+      if ReadSeq = Limit then
+      begin
+        if FReady.WaitFor(INFINITE) <> wrSignaled then
+          raise EPS1Error.Create('Waiting for PS1 raster commands failed');
+        Continue;
+      end;
+      while (ReadSeq < Limit) and not Terminated do
+      begin
+        var Batch := ReadSeq and QueueMask;
+        for var I := 0 to FCounts[Batch] - 1 do
+        begin
+          var Job: ^TCommand := @FBatches[Batch, I];
+          FEnv := Job.Env;
+          FRaster.SkipParity := Job.SkipParity;
+          case Job.Words[0] shr 29 of
+            0:
+              FRaster.Fill(Slice(Job.Words, Job.Count));
+            1:
+              FRaster.Polygon(Slice(Job.Words, Job.Count));
+            2:
+              FRaster.Line(Slice(Job.Words, Job.Count));
+            3:
+              FRaster.Rectangle(Slice(Job.Words, Job.Count));
+            4:
+              FRaster.CopyRect(Slice(Job.Words, Job.Count));
+          end;
+        end;
+        FRaster.Work := 0;
+        Inc(ReadSeq);
+      end;
+      TInterlocked.Exchange(FConsumed, ReadSeq);
+      FDone.SetEvent;
+    end;
+  except
+    on E: Exception do
+    begin
+      FError := 'PS1 rasterizer: ' + E.Message;
+      TInterlocked.Exchange(FFailed, 1);
+      FDone.SetEvent;
+    end;
+  end;
 end;
 
 end.

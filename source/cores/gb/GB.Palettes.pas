@@ -6,8 +6,11 @@ uses
   System.UITypes, System.IniFiles;
 
 type
+  TGBEmulationMode = (CycleAccurate, Fast);
+
   // Host enhancements are not part of emulated hardware or save states.
   TGBRuntimeOptions = record
+    EmulationMode: TGBEmulationMode;
     FrameBlending: Boolean;
     Palettes: array[0..2] of Integer; // BG, OBJ0, OBJ1; -1 inherits default.
     ChannelVolumes: array[0..3] of Integer; // percent
@@ -27,6 +30,13 @@ type
   end;
 
 const
+  GB_EMULATION_MODE_KEYS: array[TGBEmulationMode] of string = ('CycleAccurate', 'Fast');
+  {$IF Defined(ANDROID) or Defined(IOS) or Defined(ISMOBILE)}
+  GB_DEFAULT_EMULATION_MODE = TGBEmulationMode.Fast;
+  {$ELSE}
+  GB_DEFAULT_EMULATION_MODE = TGBEmulationMode.CycleAccurate;
+  {$ENDIF}
+
   SCREEN_PALETTE_COUNT = 8;
 
 const
@@ -48,7 +58,7 @@ function GBBlendColor(Current, Previous: TAlphaColor): TAlphaColor;
 implementation
 
 uses
-  System.Math, System.SysUtils;
+  System.Math, System.SysUtils, System.StrUtils;
 
 const
   PaletteKeys: array[0..2] of string = ('BGPalette', 'OBJ0Palette', 'OBJ1Palette');
@@ -56,6 +66,7 @@ const
 class function TGBRuntimeOptions.Defaults: TGBRuntimeOptions;
 begin
   Result := Default(TGBRuntimeOptions);
+  Result.EmulationMode := GB_DEFAULT_EMULATION_MODE;
   for var i := 0 to 2 do
     Result.Palettes[i] := -1;
   for var i := 0 to 3 do
@@ -78,6 +89,9 @@ end;
 procedure TGBRuntimeOptions.Load(Ini: TCustomIniFile);
 begin
   Self := Defaults;
+  var ModeIndex := IndexText(Ini.ReadString('Core', 'Mode', ''), GB_EMULATION_MODE_KEYS);
+  if ModeIndex >= 0 then
+    EmulationMode := TGBEmulationMode(ModeIndex);
   FrameBlending := Ini.ReadBool('Video', 'FrameBlending', False);
   for var i := 0 to 2 do
     Palettes[i] := Ini.ReadInteger('Video', PaletteKeys[i], -1);
@@ -94,6 +108,7 @@ end;
 procedure TGBRuntimeOptions.Save(Ini: TCustomIniFile);
 begin
   Normalize;
+  Ini.WriteString('Core', 'Mode', GB_EMULATION_MODE_KEYS[EmulationMode]);
   Ini.WriteBool('Video', 'FrameBlending', FrameBlending);
   for var i := 0 to 2 do
     Ini.WriteInteger('Video', PaletteKeys[i], Palettes[i]);

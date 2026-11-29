@@ -111,6 +111,7 @@ type
     Palette: array[0..3] of Integer;
     procedure ProcessLCDStatus;
     constructor Create(Callback: TDrawCallback; InterruptManager: TGBInterruptManager);
+    function CanBatchDots(Cycle: Integer): Boolean; inline;
     procedure Step(Cycle: Integer); virtual;
     function GetLCDStatus: Integer;
     procedure SetLCDStatus(Value: Integer);
@@ -490,8 +491,30 @@ begin
   ClockTileFetcher;
 end;
 
+function TGBVideo.CanBatchDots(Cycle: Integer): Boolean;
+begin
+  // Keep the frame callback at its original position relative to CPU and APU clocks.
+  Result := not FLCDEnabled or (Line <> 143) or (FPipeline.Dot + Cycle < 456);
+end;
+
 procedure TGBVideo.Step(Cycle: Integer);
 begin
+  if not FLCDEnabled then
+    Exit;
+
+  if (Cycle > 1) and not FPipeline.FirstLine and
+    (FCurrentMode in [TGPUMode.HBlank, TGPUMode.VBlank]) and
+    (FPipeline.Dot + Cycle < 456) and
+    ((Line <> 153) or (FPipeline.Dot + Cycle < 4)) then
+  begin
+    // STAT inputs stay stable until the next LY or mode transition.
+    Inc(FPipeline.Dot, Cycle);
+    Inc(ModeClock, Cycle);
+    ProcessLCDStatus;
+    FPipeline.TileGlitch := False;
+    Exit;
+  end;
+
   for var Tick := 1 to Cycle do
   begin
     if not FLCDEnabled then

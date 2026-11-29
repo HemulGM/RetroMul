@@ -1,4 +1,4 @@
-unit PS1.GTE;
+﻿unit PS1.GTE;
 
 interface
 
@@ -14,6 +14,20 @@ type
   // accumulation with per-step overflow flags, IR/color/screen saturation and
   // the UNR perspective division.
   TPS1GTE = class
+  private
+    const
+      FlagSZ = $00040000;
+      FlagDivide = $00020000;
+      FlagMAC0Positive = $00010000;
+      FlagMAC0Negative = $00008000;
+      FlagSX = $00004000;
+      FlagSY = $00002000;
+      FlagIR0 = $00001000;
+      FlagErrorMask = $7F87E000;
+      FlagMACPositive: array[1..3] of Cardinal = ($40000000, $20000000, $10000000);
+      FlagMACNegative: array[1..3] of Cardinal = ($08000000, $04000000, $02000000);
+      FlagIR: array[1..3] of Cardinal = ($01000000, $00800000, $00400000);
+      FlagColor: array[0..2] of Cardinal = ($00200000, $00100000, $00080000);
   private
     type
       TState = record
@@ -42,14 +56,14 @@ type
     FLimitPositive: Boolean;
     // MAC1..3 of the current command before truncation to 32 bits.
     FWide: array[1..3] of Int64;
-    function A(Index: Integer; Value: Int64): Int64;
-    function F(Value: Int64): Int64;
-    function LimitIR(Index: Integer; Value: Int64; Positive: Boolean): SmallInt;
-    procedure SetMACs(const Values: array of Int64);
-    procedure SetIRFromMAC(Positive: Boolean);
-    function LimitColor(Index: Integer; Value: Int64): Byte;
+    function A(Index: Integer; Value: Int64): Int64; inline;
+    function F(Value: Int64): Int64; inline;
+    function LimitIR(Index: Integer; Value: Int64; Positive: Boolean): SmallInt; inline;
+    procedure SetMACs(R0, R1, R2: Int64); inline;
+    procedure SetIRFromMAC(Positive: Boolean); inline;
+    function LimitColor(Index: Integer; Value: Int64): Byte; inline;
     procedure PushColor;
-    procedure PushSZ(Value: Int64);
+    procedure PushSZ(Value: Int64); inline;
     function Divide: Int64;
     procedure Transform(VectorIndex: Integer; Last: Boolean);
     procedure MultiplyMatrix(const M: TPS1GTEMatrix; const V: TPS1GTEVector; Translation: Integer; out R0, R1, R2: Int64);
@@ -79,20 +93,7 @@ implementation
 
 var
   UNRTable: array[0..$100] of Byte;
-
-const
-  FlagMACPositive: array[1..3] of Cardinal = ($40000000, $20000000, $10000000);
-  FlagMACNegative: array[1..3] of Cardinal = ($08000000, $04000000, $02000000);
-  FlagIR: array[1..3] of Cardinal = ($01000000, $00800000, $00400000);
-  FlagColor: array[0..2] of Cardinal = ($00200000, $00100000, $00080000);
-  FlagSZ = $00040000;
-  FlagDivide = $00020000;
-  FlagMAC0Positive = $00010000;
-  FlagMAC0Negative = $00008000;
-  FlagSX = $00004000;
-  FlagSY = $00002000;
-  FlagIR0 = $00001000;
-  FlagErrorMask = $7F87E000;
+  LeadingZeros8: array[0..255] of Byte;
 
 function SAR(Value: Int64; Count: Integer): Int64; inline;
 begin
@@ -104,7 +105,7 @@ end;
 
 function SignExtend44(Value: Int64): Int64; inline;
 begin
-  Result := SAR(Value shl 20, 20);
+  Result := ((Value and $FFFFFFFFFFF) xor $80000000000) - $80000000000;
 end;
 
 function Low16(Value: Cardinal): SmallInt; inline;
@@ -168,19 +169,21 @@ begin
   Result := SmallInt(Value);
 end;
 
-procedure TPS1GTE.SetMACs(const Values: array of Int64);
+procedure TPS1GTE.SetMACs(R0, R1, R2: Int64);
 begin
-  for var I := 0 to 2 do
-  begin
-    FWide[I + 1] := SAR(Values[I], FShift);
-    S.MAC[I + 1] := Integer(FWide[I + 1]);
-  end;
+  FWide[1] := SAR(R0, FShift);
+  FWide[2] := SAR(R1, FShift);
+  FWide[3] := SAR(R2, FShift);
+  S.MAC[1] := Integer(FWide[1]);
+  S.MAC[2] := Integer(FWide[2]);
+  S.MAC[3] := Integer(FWide[3]);
 end;
 
 procedure TPS1GTE.SetIRFromMAC(Positive: Boolean);
 begin
-  for var I := 1 to 3 do
-    S.IR[I] := LimitIR(I, S.MAC[I], Positive);
+  S.IR[1] := LimitIR(1, S.MAC[1], Positive);
+  S.IR[2] := LimitIR(2, S.MAC[2], Positive);
+  S.IR[3] := LimitIR(3, S.MAC[3], Positive);
 end;
 
 function TPS1GTE.LimitColor(Index: Integer; Value: Int64): Byte;
@@ -234,9 +237,9 @@ begin
     Exit($1FFFF);
   end;
 
-  var Shift := 0;
-  while (Shift < 16) and (((Cardinal(Z) shl Shift) and $8000) = 0) do
-    Inc(Shift);
+  var Shift := Integer(LeadingZeros8[Z shr 8]);
+  if Shift = 8 then
+    Inc(Shift, LeadingZeros8[Byte(Z)]);
   var N := UInt64(S.H) shl Shift;
   var D := UInt64(Cardinal(Z) shl Shift);
   var U := UInt64(UNRTable[(D - $7FC0) shr 7]) + $101;
@@ -282,7 +285,7 @@ var
   R0, R1, R2: Int64;
 begin
   MultiplyMatrix(S.RT, S.V[VectorIndex], 0, R0, R1, R2);
-  SetMACs([R0, R1, R2]);
+  SetMACs(R0, R1, R2);
   S.IR[1] := LimitIR(1, S.MAC[1], FLimitPositive);
   S.IR[2] := LimitIR(2, S.MAC[2], FLimitPositive);
   // The IR3 flag is checked on MAC3 SAR 12 as if lm=0; IR3 itself follows lm.
@@ -374,10 +377,10 @@ var
   R0, R1, R2: Int64;
 begin
   MultiplyMatrix(S.LLM, S.V[VectorIndex], 3, R0, R1, R2);
-  SetMACs([R0, R1, R2]);
+  SetMACs(R0, R1, R2);
   SetIRFromMAC(FLimitPositive);
   MultiplyMatrix(S.LCM, IRVector, 1, R0, R1, R2);
-  SetMACs([R0, R1, R2]);
+  SetMACs(R0, R1, R2);
   SetIRFromMAC(FLimitPositive);
 end;
 
@@ -413,7 +416,7 @@ end;
 
 procedure TPS1GTE.FinishColor(R0, R1, R2: Int64);
 begin
-  SetMACs([R0, R1, R2]);
+  SetMACs(R0, R1, R2);
   PushColor;
   SetIRFromMAC(FLimitPositive);
 end;
@@ -480,7 +483,7 @@ begin
         R0 := A(1, A(1, S.IR[3] * D2) - S.IR[2] * D3);
         R1 := A(2, A(2, S.IR[1] * D3) - S.IR[3] * D1);
         R2 := A(3, A(3, S.IR[2] * D1) - S.IR[1] * D2);
-        SetMACs([R0, R1, R2]);
+        SetMACs(R0, R1, R2);
         SetIRFromMAC(FLimitPositive);
         Result := 6;
       end;
@@ -536,7 +539,7 @@ begin
           M := GarbageMatrix;
         end;
         MultiplyMatrix(M, V, Integer((Command shr 13) and 3), R0, R1, R2);
-        SetMACs([R0, R1, R2]);
+        SetMACs(R0, R1, R2);
         SetIRFromMAC(FLimitPositive);
         Result := 8;
       end;
@@ -548,7 +551,7 @@ begin
     $14:
       begin
         MultiplyMatrix(S.LCM, IRVector, 1, R0, R1, R2);
-        SetMACs([R0, R1, R2]);
+        SetMACs(R0, R1, R2);
         SetIRFromMAC(FLimitPositive);
         ColorProduct(R0, R1, R2);
         DepthCue(R0, R1, R2);
@@ -569,7 +572,7 @@ begin
     $1C:
       begin
         MultiplyMatrix(S.LCM, IRVector, 1, R0, R1, R2);
-        SetMACs([R0, R1, R2]);
+        SetMACs(R0, R1, R2);
         SetIRFromMAC(FLimitPositive);
         ColorProduct(R0, R1, R2);
         FinishColor(R0, R1, R2);
@@ -591,7 +594,7 @@ begin
         R0 := A(1, Int64(S.IR[1]) * S.IR[1]);
         R1 := A(2, Int64(S.IR[2]) * S.IR[2]);
         R2 := A(3, Int64(S.IR[3]) * S.IR[3]);
-        SetMACs([R0, R1, R2]);
+        SetMACs(R0, R1, R2);
         SetIRFromMAC(FLimitPositive);
         Result := 5;
       end;
@@ -876,6 +879,9 @@ begin
 end;
 
 initialization
+  LeadingZeros8[0] := 8;
+  for var I := 1 to High(LeadingZeros8) do
+    LeadingZeros8[I] := LeadingZeros8[I shr 1] - 1;
   for var I := 0 to $100 do
   begin
     var Value := ($40000 div (I + $100) + 1) div 2 - $101;

@@ -21,26 +21,55 @@ type
   protected
     FState: TMainState;
   published
-    GameActionsButton, ButtonHidePanel, ButtonShowPanel: TButton;
-    LayoutShowPanel: TLayout;
-    GameActionsMenu, ScreenshotMenu, SaveSnapshotMenu, LoadSnapshotMenu: TPopupMenu;
-    GameActionsPopup: TPopup;
-    GameActionsItems: TLayout;
-    GameActionsScroll: TVertScrollBox;
-    GameActionsBack: TButton;
+    GameActionsButton: TButton;
+    GameActionsMenu: TPopupMenu;
+    ScreenshotMenu: TPopupMenu;
+    SaveSnapshotMenu: TPopupMenu;
+    LoadSnapshotMenu: TPopupMenu;
+    LayoutMobileMenuTrigger: TLayout;
+    LayoutMobileMenuCorner: TLayout;
+    LayoutMobileMenuOverlay: TLayout;
+    LayoutMobileMenuPanel: TLayout;
+    LayoutMobileMenuHeader: TLayout;
+    LayoutMobileMenuHeading: TLayout;
+    LayoutMobileMenuTabs: TLayout;
+    LayoutMobileMenuItems: TLayout;
+    LayoutMobileMenuLeft: TLayout;
+    LayoutMobileMenuRight: TLayout;
+    PathMobileMenuIcon: TPath;
+    ButtonMobileMenu: TButton;
+    ButtonMobileMenuClose: TButton;
+    ButtonMobileMenuBack: TButton;
+    ButtonMobileMenuGame: TButton;
+    ButtonMobileMenuSaves: TButton;
+    ButtonMobileMenuOptions: TButton;
+    LabelMobileMenuTitle: TLabel;
+    LabelMobileMenuStatus: TLabel;
+    LabelMobileMenuHints: TLabel;
+    RectangleMobileMenuShade: TRectangle;
+    RectangleMobileMenuPanel: TRectangle;
+    VertScrollBoxMobileMenu: TVertScrollBox;
     ScreenTabs: TTabControl;
     LibraryScreen: TTabItem;
     GameScreen: TTabItem;
     SettingsScreen: TTabItem;
     HelpScreen: TTabItem;
     VertScrollBoxHelp: TVertScrollBox;
-    LayoutHelpPage, LayoutHelpContent, LayoutHelpBrand, LayoutHelpActions: TLayout;
-    PanelHelpSidebar, PanelHelpPlatforms: TPanel;
-    LayoutHelpPlatformSearchSlot, LayoutHelpPlatformPickerRow: TLayout;
+    LayoutHelpPage: TLayout;
+    LayoutHelpContent: TLayout;
+    LayoutHelpBrand: TLayout;
+    LayoutHelpActions: TLayout;
+    PanelHelpSidebar: TPanel;
+    PanelHelpPlatforms: TPanel;
+    LayoutHelpPlatformSearchSlot: TLayout;
+    LayoutHelpPlatformPickerRow: TLayout;
     ListBoxHelpPlatforms: TListBox;
     ComboBoxHelpPlatforms: TComboBox;
-    LabelHelpTitle, LabelHelpNoPlatforms: TLabel;
-    ButtonHelpBack, ButtonHelpWebsite, ButtonHelpFeedback: TButton;
+    LabelHelpTitle: TLabel;
+    LabelHelpNoPlatforms: TLabel;
+    ButtonHelpBack: TButton;
+    ButtonHelpWebsite: TButton;
+    ButtonHelpFeedback: TButton;
     ButtonLibrary: TButton;
     GamePause: TButton;
     ButtonReset: TButton;
@@ -56,16 +85,23 @@ type
     GameFPS: TLabel;
     GameAudio: TLabel;
     LayoutVideoOutput: TLayout;
-    TimerUpdate, TimerAchievementNotice: TTimer;
+    TimerUpdate: TTimer;
+    TimerAchievementNotice: TTimer;
     ImageLogo: TImage;
     RectangleBG: TRectangle;
     LayoutClient: TLayout;
     LabelPaused: TLabel;
-    LayoutAchievementOverlay, LayoutAchievementViewport, LayoutAchievementNoticeCorner: TLayout;
-    LayoutAchievementNoticeIcon, LayoutAchievementNoticeText, LayoutAchievementNoticeLines: TLayout;
-    RectangleAchievementNotice, RectangleAchievementNoticeIcon: TRectangle;
+    LayoutAchievementOverlay: TLayout;
+    LayoutAchievementViewport: TLayout;
+    LayoutAchievementNoticeCorner: TLayout;
+    LayoutAchievementNoticeIcon: TLayout;
+    LayoutAchievementNoticeText: TLayout;
+    LayoutAchievementNoticeLines: TLayout;
+    RectangleAchievementNotice: TRectangle;
+    RectangleAchievementNoticeIcon: TRectangle;
     PathAchievementNoticeIcon: TPath;
-    LabelAchievementNoticeCaption, LabelAchievementNotice: TLabel;
+    LabelAchievementNoticeCaption: TLabel;
+    LabelAchievementNotice: TLabel;
     ImageNoBox: TImage;
     LayoutHead: TLayout;
     LabelStatus: TLabel;
@@ -108,6 +144,12 @@ type
   private
     // The concrete controller types are private to the implementation.
     FControllers: TObject;
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    FFrameClockEnabled: Boolean;
+    FFrameClockModule: NativeUInt;
+    FFrameClockWidget: Pointer;
+    FFrameClockTickId: Cardinal;
+    {$ENDIF}
     FAchievementNoticeRevision: UInt64;
     FAchievementNoticeQueue: TQueue<TAchievementNotice>;
     FHelpReturnTab: TTabItem;
@@ -116,6 +158,11 @@ type
     FHelpPlatformSearch: TEdit;
     {$IFNDEF ISMOBILE}
     FHelpResumeCore: IEmulationCore;
+    {$ENDIF}
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    class function GtkFrameTick(Widget, FrameClock, Data: Pointer): Integer; cdecl; static;
+    procedure AttachFrameClock;
+    procedure DetachFrameClock;
     {$ENDIF}
     procedure ResetAchievementNoticeBadge;
     procedure LoadAchievementNoticeBadge(const BadgeURL: string);
@@ -171,6 +218,12 @@ type
     procedure FullscreenClick(Sender: TObject); virtual;
     procedure SwitchFullScreen; virtual;
     procedure UpdateGameChrome; virtual;
+    {$IFDEF ISMOBILE}
+    procedure OpenMobileGameMenu;
+    procedure BackMobileGameMenu;
+    procedure PollMobileGameMenu;
+    procedure MobileGameMenuKey(Key: Word);
+    {$ENDIF}
     procedure InsertCoinClick(Sender: TObject); virtual;
     procedure SettingsClick(Sender: TObject); virtual;
     procedure SettingsApplied(Sender: TObject); virtual;
@@ -210,7 +263,16 @@ type
     function CreateCore(const FileName: string): IEmulationCore; virtual;
     procedure DoOnSettingChange; override;
     procedure DoShow; override;
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    procedure CreateHandle; override;
+    procedure DestroyHandle; override;
+    procedure DoHide; override;
+    {$ENDIF}
   public
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    procedure SetFrameClockEnabled(Enabled: Boolean);
+    function HasFrameClock: Boolean;
+    {$ENDIF}
     procedure KeyDown(var Key: Word; var KeyChar: WideChar; Shift: TShiftState); override;
     procedure DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation); override;
     procedure DragDrop(const Data: TDragObject; const Point: TPointF); override;
@@ -265,7 +327,7 @@ uses
     Androidapi.JNI.Net
   {$ENDIF}
   {$IF Defined(LINUX) and not Defined(ANDROID)}
-    , Posix.Stdlib
+    , Posix.Stdlib, Posix.Dlfcn, FMX.Platform.Linux
   {$ENDIF};
 
 {$R *.fmx}
@@ -352,7 +414,7 @@ begin
     begin
       Alive := False;
     end;
-  {$IF Defined(ANDROID) or ((Defined(MSWINDOWS) or Defined(LINUX) or (Defined(MACOS) and not Defined(IOS))) and not Defined(ISMOBILE))}
+  {$IF Defined(ANDROID) or Defined(IOS) or ((Defined(MSWINDOWS) or Defined(LINUX) or (Defined(MACOS) and not Defined(IOS))) and not Defined(ISMOBILE))}
   State.Input.Manager := CreateHostInput;
   {$ENDIF}
   State.Session.FileDialog := TFMXOpenDialog.Create(Self);
@@ -811,6 +873,9 @@ end;
 
 destructor TFormMain.Destroy;
 begin
+  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  SetFrameClockEnabled(False);
+  {$ENDIF}
   if TMethod(Application.OnException).Data = Self then
     Application.OnException := State.Session.PreviousExceptionHandler;
   {$IFDEF MSWINDOWS}
@@ -884,7 +949,7 @@ end;
 
 function TFormMain.CreateHostInput: TInputManager;
 begin
-  {$IF Defined(ANDROID) or Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID)) or (Defined(MACOS) and not Defined(IOS))}
+  {$IF Defined(ANDROID) or Defined(IOS) or Defined(MSWINDOWS) or Defined(LINUX) or Defined(MACOS)}
   Result := TGamepadInputManager.Create(CreateFMXInputBackend);
   {$ELSE}
   Result := nil;
@@ -1114,6 +1179,126 @@ begin
   TMessageManager.DefaultManager.SendMessage(Self, TInternalSettingChangedMessage.Create(StyleBook, Self), True);
 end;
 
+{$IF Defined(LINUX) and not Defined(ANDROID)}
+class function TFormMain.GtkFrameTick(Widget, FrameClock, Data: Pointer): Integer;
+begin
+  Result := 1;
+  var Form := TFormMain(Data);
+  try
+    TMainControllers(Form.FControllers).Session.FrameClockTick;
+  except
+    Application.HandleException(Form);
+  end;
+end;
+
+procedure TFormMain.AttachFrameClock;
+type
+  TGtkTickCallback = function(Widget, FrameClock, Data: Pointer): Integer; cdecl;
+
+  TGtkAddTickCallback = function(Widget: Pointer; Callback: TGtkTickCallback; Data, Notify: Pointer): Cardinal; cdecl;
+
+  TGtkListWindows = function: Pointer; cdecl;
+
+  TGListFind = function(List, Data: Pointer): Pointer; cdecl;
+
+  TGListFree = procedure(List: Pointer); cdecl;
+var
+  AddTick: TGtkAddTickCallback;
+  ListWindows: TGtkListWindows;
+  ListFind: TGListFind;
+  ListFree: TGListFree;
+begin
+  if not FFrameClockEnabled or HasFrameClock or not IsHandleAllocated or not Visible then
+    Exit;
+  var LinuxHandle := FormToHandle(Self);
+  var Widget := LinuxHandle.NativeHandle;
+  if Widget = nil then
+    Exit;
+
+  // Resolve GTK from the running FMXLinux backend. Other FMUX backends can
+  // return a native handle with a different representation.
+  var Module := dlopen('libgtk-3.so.0', RTLD_LAZY or RTLD_NOLOAD);
+  if Module = 0 then
+    Exit;
+  try
+    @AddTick := dlsym(Module, 'gtk_widget_add_tick_callback');
+    @ListWindows := dlsym(Module, 'gtk_window_list_toplevels');
+    @ListFind := dlsym(Module, 'g_list_find');
+    @ListFree := dlsym(Module, 'g_list_free');
+    if not Assigned(AddTick) or not Assigned(ListWindows) or
+      not Assigned(ListFind) or not Assigned(ListFree) or
+      (dlsym(Module, 'gtk_widget_remove_tick_callback') = nil) then
+      Exit;
+
+    var Windows := ListWindows();
+    try
+      if ListFind(Windows, Widget) = nil then
+        Exit;
+    finally
+      ListFree(Windows);
+    end;
+
+    FFrameClockTickId := AddTick(Widget, GtkFrameTick, Self, nil);
+    if FFrameClockTickId <> 0 then
+    begin
+      FFrameClockWidget := Widget;
+      FFrameClockModule := Module;
+      Module := 0;
+    end;
+  finally
+    if Module <> 0 then
+      dlclose(Module);
+  end;
+end;
+
+procedure TFormMain.DetachFrameClock;
+var
+  RemoveTick: procedure(Widget: Pointer; TickId: Cardinal); cdecl;
+begin
+  if not HasFrameClock then
+    Exit;
+  var TickId := FFrameClockTickId;
+  FFrameClockTickId := 0;
+  @RemoveTick := dlsym(FFrameClockModule, 'gtk_widget_remove_tick_callback');
+  RemoveTick(FFrameClockWidget, TickId);
+  FFrameClockWidget := nil;
+  dlclose(FFrameClockModule);
+  FFrameClockModule := 0;
+end;
+
+procedure TFormMain.SetFrameClockEnabled(Enabled: Boolean);
+begin
+  FFrameClockEnabled := Enabled;
+  if Enabled then
+    AttachFrameClock
+  else
+    DetachFrameClock;
+end;
+
+function TFormMain.HasFrameClock: Boolean;
+begin
+  Result := FFrameClockTickId <> 0;
+end;
+
+procedure TFormMain.CreateHandle;
+begin
+  inherited;
+  AttachFrameClock;
+end;
+
+procedure TFormMain.DestroyHandle;
+begin
+  DetachFrameClock;
+  inherited;
+end;
+
+procedure TFormMain.DoHide;
+begin
+  DetachFrameClock;
+  inherited;
+end;
+{$ENDIF}
+
 procedure TFormMain.DoShow;
 begin
   {$IFDEF MSWINDOWS}
@@ -1125,6 +1310,9 @@ begin
   end;
   {$ENDIF}
   inherited;
+  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  AttachFrameClock;
+  {$ENDIF}
   if FControllers <> nil then
     TMainControllers(FControllers).Window.SyncLibrarySystemUI;
 end;
@@ -1406,6 +1594,28 @@ procedure TFormMain.SwitchFullScreen;
 begin
   TMainControllers(FControllers).Window.SwitchFullScreen;
 end;
+
+{$IFDEF ISMOBILE}
+procedure TFormMain.OpenMobileGameMenu;
+begin
+  TMainControllers(FControllers).Browser.ShowGameActionsMenu(Self);
+end;
+
+procedure TFormMain.BackMobileGameMenu;
+begin
+  TMainControllers(FControllers).Browser.MobileMenuBack(Self);
+end;
+
+procedure TFormMain.PollMobileGameMenu;
+begin
+  TMainControllers(FControllers).Browser.PollMobileMenu;
+end;
+
+procedure TFormMain.MobileGameMenuKey(Key: Word);
+begin
+  TMainControllers(FControllers).Browser.MobileMenuKey(Key);
+end;
+{$ENDIF}
 
 procedure TFormMain.UpdateGameChrome;
 begin

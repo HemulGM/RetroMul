@@ -32,6 +32,7 @@ type
     function PerformSpeedSwitch: Boolean; override;
     function StopHalts: Boolean; override;
     function ConsumeDMACyclePenalty: Integer; override;
+    function CanBatchHardware: Boolean; override;
     procedure InitializeMemory; override;
     procedure SerializeState(State: TStateArchive); override;
   end;
@@ -250,6 +251,11 @@ begin
     Timer.DoubleSpeed := FDoubleSpeed;
     FPrepareSpeedSwitch := False;
   end;
+end;
+
+function TGBCMemory.CanBatchHardware: Boolean;
+begin
+  Result := not FHDMAActive and (FDMACyclePenalty = 0) and inherited CanBatchHardware;
 end;
 
 function TGBCMemory.ConsumeDMACyclePenalty: Integer;

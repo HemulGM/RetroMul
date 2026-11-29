@@ -10,6 +10,7 @@ type
   public
     procedure PrepareSave(Draft: TMemIniFile); override;
   public
+    procedure Configuration(Context: TSettingsPageBuilder); override;
     procedure Display(Context: TSettingsPageBuilder); virtual;
     procedure Video(Context: TSettingsPageBuilder); override;
     procedure Audio(Context: TSettingsPageBuilder); override;
@@ -22,7 +23,8 @@ type
 implementation
 
 uses
-  FMX.Types, System.SysUtils, System.Math, RM.Icons, GB.Memory, GB.Palettes;
+  FMX.Types, System.SysUtils, System.Math, RM.Icons, RM.Styles, GB.Memory,
+  GB.Palettes;
 
 function GBBootFileDetail(Model: TGBBootModel): string;
 begin
@@ -30,6 +32,14 @@ begin
     Result := 'Leave empty to use the built-in boot ROM.'
   else
     Result := 'Choose your boot ROM file for this model.';
+end;
+
+procedure TGameBoySettingsBase.Configuration(Context: TSettingsPageBuilder);
+begin
+  Context.Heading('GroupGBConfiguration', 'General');
+  Context.AddChoice('RowGBCoreMode', 'Emulation mode', GBEmulationModeDescription,
+    'Core', 'Mode', SettingChoices(['Cycle-accurate', 'Fast'], GB_EMULATION_MODE_KEYS),
+    GB_EMULATION_MODE_KEYS[GB_DEFAULT_EMULATION_MODE]);
 end;
 
 procedure TGameBoySettingsBase.Display(Context: TSettingsPageBuilder);

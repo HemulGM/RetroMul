@@ -392,6 +392,7 @@ begin
     GPU.RuntimeOptions := FRuntimeOptions;
     GPU.TagMonochromePixels := True;
     CPU.Overclock := FRuntimeOptions.Overclock;
+    CPU.FastMode := FRuntimeOptions.EmulationMode = TGBEmulationMode.Fast;
     Sound.Volume := FSoundVolume;
     for var i := 0 to 3 do
       Sound.SetChannelVolume(i, FRuntimeOptions.ChannelVolumes[i] / 100);

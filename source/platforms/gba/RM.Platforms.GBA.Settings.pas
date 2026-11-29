@@ -10,6 +10,7 @@ type
   public
     procedure PrepareSave(Draft: TMemIniFile); override;
   public
+    procedure Configuration(Context: TSettingsPageBuilder); override;
     procedure Video(Context: TSettingsPageBuilder); override;
     procedure Peripherals(Context: TSettingsPageBuilder); override;
   end;
@@ -17,7 +18,15 @@ type
 implementation
 
 uses
-  FMX.Types, System.SysUtils, System.Math, RM.Icons;
+  FMX.Types, System.SysUtils, System.Math, RM.Icons, RM.Styles, GBA.Console;
+
+procedure TGBASettings.Configuration(Context: TSettingsPageBuilder);
+begin
+  Context.Heading('GroupGBAConfiguration', 'General');
+  Context.AddChoice('RowGBACoreMode', 'Emulation mode', GBAEmulationModeDescription,
+    'Core', 'Mode', SettingChoices(['Cycle-accurate', 'Fast'], GBA_EMULATION_MODE_KEYS),
+    GBA_EMULATION_MODE_KEYS[GBA_DEFAULT_EMULATION_MODE]);
+end;
 
 procedure TGBASettings.Video(Context: TSettingsPageBuilder);
 begin

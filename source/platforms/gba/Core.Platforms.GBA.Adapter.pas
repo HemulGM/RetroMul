@@ -24,6 +24,7 @@ type
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
   public
     BIOSFile: string;
+    EmulationMode: TGBAEmulationMode;
     SaveOverride, SolarLevel: Integer;
     RumbleEnabled: Boolean;
     constructor Create(const FileName: string; const Storage: IStorage = nil);
@@ -90,7 +91,7 @@ implementation
 
 uses
   RM.Platforms.GBA, System.IOUtils, System.UITypes, System.Math, System.Hash,
-  GBA.Cartridge;
+  GBA.Cartridge, System.StrUtils;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -112,6 +113,7 @@ const
 begin
   inherited Create(FileName, Storage);
   FKeys := Defaults;
+  EmulationMode := GBA_DEFAULT_EMULATION_MODE;
   SaveOverride := -1;
   SolarLevel := 128;
   RumbleEnabled := True;
@@ -119,6 +121,10 @@ end;
 
 procedure TGBAConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  var ModeIndex := IndexText(Ini.ReadString('Core', 'Mode', ''), GBA_EMULATION_MODE_KEYS);
+  EmulationMode := GBA_DEFAULT_EMULATION_MODE;
+  if ModeIndex >= 0 then
+    EmulationMode := TGBAEmulationMode(ModeIndex);
   BIOSFile := Ini.ReadString('Boot', 'File', '');
   SaveOverride := Ini.ReadInteger('Cartridge', 'SaveType', -1);
   if (SaveOverride < -1) or (SaveOverride > 4) then
@@ -134,6 +140,7 @@ end;
 
 procedure TGBAConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  Ini.WriteString('Core', 'Mode', GBA_EMULATION_MODE_KEYS[EmulationMode]);
   Ini.WriteString('Boot', 'File', BIOSFile);
   Ini.WriteInteger('Cartridge', 'SaveType', SaveOverride);
   Ini.WriteInteger('Cartridge', 'SolarLevel', SolarLevel);
@@ -246,7 +253,7 @@ procedure TGBACoreAdapter.ApplySettings;
 begin
   if FThread <> nil then
     FThread.Configure(FKeyboard + FGamepad, FPaused,
-      FConfig.AudioEnabled, FConfig.AudioVolume);
+      FConfig.AudioEnabled, FConfig.AudioVolume, FCoreConfig.EmulationMode);
 end;
 
 function TGBACoreAdapter.AchievementROM: TBytes;

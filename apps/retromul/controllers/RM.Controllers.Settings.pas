@@ -94,6 +94,9 @@ begin
     TVirtualGamepadControl.TouchHapticsEnabled := Ini.ReadBool('General', 'TouchHaptics', True);
     FState.Preferences.PauseOnFocusLoss := Ini.ReadBool('General', 'PauseOnFocusLoss', True);
     FState.Preferences.StartFullscreen := Ini.ReadBool('General', 'StartFullscreen', False);
+    {$IFDEF ISMOBILE}
+    FState.Preferences.StartPaused := Ini.ReadBool('General', 'StartPaused', False);
+    {$ENDIF}
     var GamepadVisibility := Ini.ReadString('General', 'VirtualGamepadVisibility', 'auto').Trim.ToLower;
     FState.Preferences.VirtualGamepadVisibility := TVirtualGamepadVisibility.Automatic;
     if GamepadVisibility = 'show' then
@@ -131,8 +134,10 @@ begin
     Exit;
   end;
 
+  {$IFNDEF ISMOBILE}
   if FView.FullScreen then
     FView.SwitchFullScreen;
+  {$ENDIF}
   if FState.Session.SnapshotBusy or (FState.Settings.View <> nil) or FState.Session.OpeningRom then
     Exit;
 

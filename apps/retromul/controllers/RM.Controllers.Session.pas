@@ -19,6 +19,9 @@ type
     FForceCloseOwner: TComponent;
     FForceCloseOffered: Boolean;
     FLaunchPlatform: string;
+    {$IFDEF ISMOBILE}
+    FStartupMenuPending: Boolean;
+    {$ENDIF}
     FLoadGeneration: Integer;
     FCancelLoad: TProc;
     FAchievementConnection: IRAConnection;
@@ -73,6 +76,9 @@ type
     procedure Stop;
     procedure StopOnError;
     procedure TimerUpdateTimer(Sender: TObject);
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    procedure FrameClockTick;
+    {$ENDIF}
     function UpdateFrame: Boolean;
     procedure PauseClick(Sender: TObject);
     procedure SwitchPause;
@@ -598,6 +604,9 @@ procedure TSessionController.SyncActivity;
 begin
   if FState.Session.SnapshotBusy then
   begin
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    FView.SetFrameClockEnabled(False);
+    {$ENDIF}
     FView.TimerUpdate.Enabled := False;
     // Keep polling host devices for the native snapshot's Cancel overlay.
     if RetroDialogVisible(FView) and (FState.Input.Manager <> nil) then
@@ -661,8 +670,6 @@ begin
   end;
   if FState.Browser.ScreenshotTool <> nil then
     FState.Browser.ScreenshotTool.Enabled := (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom;
-  if FState.Browser.ActionsTool <> nil then
-    FState.Browser.ActionsTool.Enabled := not FState.Session.OpeningRom;
   {$IFNDEF ISMOBILE}
   var HadGamepad := (FState.Input.Gamepad <> nil) and FState.Input.Gamepad.Visible;
   {$ENDIF}
@@ -678,7 +685,7 @@ begin
   SyncSessionTouch(RuntimeContext);
   PlatformSessionHandler(FState.Input.SystemId).LayoutControls(RuntimeContext);
   PlatformSessionHandler(FState.Input.SystemId).ApplyActivityGate(RuntimeContext);
-  var Paused := FState.Mobile.InBackground or FView.GameActionsPopup.IsOpen or FState.Session.OpeningRom or FState.Browser.ViewingLibrary or FState.Session.UserPaused or
+  var Paused := FState.Mobile.InBackground or FView.LayoutMobileMenuOverlay.Visible or FState.Session.OpeningRom or FState.Browser.ViewingLibrary or FState.Session.UserPaused or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) or FView.HelpPageActive or
     RetroDialogVisible(FView) or FState.Session.Reporting;
   if Paused <> FState.Mobile.ActivityPaused then
@@ -711,10 +718,22 @@ begin
   var NeedsFrames := (FState.Session.Emulation <> nil) and
     not FState.Session.EmulationFaulted and not FState.Session.Emulation.IsPaused;
   FView.TimerUpdate.Enabled := NeedsInput or NeedsFrames;
+  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  FView.SetFrameClockEnabled(NeedsFrames and (FState.Settings.View = nil));
+  {$ENDIF}
   {$ENDIF}
   FView.SyncMotionSensor;
   FView.PollRumble;
   FView.UpdateGameChrome;
+  {$IFDEF ISMOBILE}
+  if FStartupMenuPending and not FState.Session.OpeningRom and not RetroDialogVisible(FView) and
+    not FState.Mobile.InBackground then
+  begin
+    FStartupMenuPending := False;
+    if FState.Session.UserPaused and not FState.Session.EmulationFaulted then
+      FView.OpenMobileGameMenu;
+  end;
+  {$ENDIF}
 end;
 
 procedure TSessionController.FormCloseQuery(Sender: TObject; var CanClose: Boolean);
@@ -1027,6 +1046,10 @@ begin
   var Location := FileName;
   var Title := DisplayName;
   var SnapshotName := Snapshot;
+  {$IFDEF ISMOBILE}
+  // The autosave choice and explicit snapshot selection converge here.
+  StartPaused := (SnapshotName <> '') and FState.Preferences.StartPaused;
+  {$ENDIF}
   var platform := PlatformId;
   var Generation := FLoadGeneration;
   var Install: TProc :=
@@ -1041,7 +1064,14 @@ begin
           FLaunchPlatform := NewCore.SystemId;
         if SnapshotName <> '' then
           FView.LoadSnapshot(SnapshotName);
-      except
+        {$IFDEF ISMOBILE}
+        if StartPaused then
+        begin
+          FStartupMenuPending := True;
+          FView.SyncActivity;
+        end;
+        {$ENDIF}
+          except
         on E: Exception do
         begin
           FState.Session.LastReportError := E.Message;
@@ -1288,6 +1318,9 @@ end;
 
 procedure TSessionController.InstallCore(const NewEmulation: IEmulationCore; const FileName, DisplayName: string; StartPaused: Boolean);
 begin
+  {$IFDEF ISMOBILE}
+  FStartupMenuPending := False;
+  {$ENDIF}
   FView.ImageLogo.Visible := False;
   // Construct first: an invalid ROM leaves the current worker running.
   if FState.Session.Emulation <> nil then
@@ -1395,6 +1428,9 @@ procedure TSessionController.Stop;
 begin
   if FStopping or FStopPending then
     Exit;
+  {$IFDEF ISMOBILE}
+  FStartupMenuPending := False;
+  {$ENDIF}
   CancelCoreLoading;
   Inc(FLoadGeneration);
   FStopPending := FView.DeferSessionTransition(True,
@@ -1570,13 +1606,32 @@ begin
   try
     FView.PollMotionSensor;
     FView.UpdatePeripheralFeedback;
-    FView.UpdateFrame;
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    if not FView.HasFrameClock then
+    {$ENDIF}
+      FView.UpdateFrame;
     FView.PollAutosave;
   except
     FView.StopOnError;
     raise;
   end;
 end;
+
+{$IF Defined(LINUX) and not Defined(ANDROID)}
+procedure TSessionController.FrameClockTick;
+begin
+  if not FView.TimerUpdate.Enabled or FState.Session.SnapshotBusy or
+    FState.Session.EmulationFaulted or (FState.Session.Emulation = nil) or
+    (FState.Settings.View <> nil) then
+    Exit;
+  try
+    FView.UpdateFrame;
+  except
+    FView.StopOnError;
+    raise;
+  end;
+end;
+{$ENDIF}
 
 function TSessionController.UpdateFrame: Boolean;
 begin
@@ -1682,6 +1737,7 @@ begin
   else
     FView.LabelPaused.Text := Translate('Paused');
   Paused := Paused or Finished;
+  Paused := Paused and not FView.LayoutMobileMenuOverlay.Visible;
   FView.ImageCanvas.Opacity := IfThen(Paused, 0.5, 1);
   FView.LabelPaused.Visible := Paused and not FState.Browser.ViewingLibrary and (FState.Help.View = nil) and (FState.Settings.View = nil);
   if FView.LabelPaused.Visible then

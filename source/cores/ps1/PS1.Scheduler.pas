@@ -1,4 +1,4 @@
-unit PS1.Scheduler;
+﻿unit PS1.Scheduler;
 
 interface
 
@@ -15,6 +15,7 @@ type
   private
     FDue: array[TPS1Event] of Int64;
     FNextDue: Int64;
+    FNextEvent: TPS1Event;
     procedure UpdateNext;
   public
     // Advanced by the CPU and by stalls; never decreases.
@@ -46,15 +47,21 @@ begin
   for var E := Low(TPS1Event) to High(TPS1Event) do
     FDue[E] := PS1Never;
   FNextDue := PS1Never;
+  FNextEvent := Low(TPS1Event);
 end;
 
 procedure TPS1Scheduler.UpdateNext;
 begin
   var Next := PS1Never;
+  var NextEvent := Low(TPS1Event);
   for var E := Low(TPS1Event) to High(TPS1Event) do
     if FDue[E] < Next then
+    begin
       Next := FDue[E];
+      NextEvent := E;
+    end;
   FNextDue := Next;
+  FNextEvent := NextEvent;
 end;
 
 procedure TPS1Scheduler.Schedule(Event: TPS1Event; At: Int64);
@@ -62,9 +69,12 @@ begin
   if At < Now then
     At := Now;
   FDue[Event] := At;
-  if At < FNextDue then
-    FNextDue := At
-  else
+  if (At < FNextDue) or ((At = FNextDue) and (Event < FNextEvent)) then
+  begin
+    FNextDue := At;
+    FNextEvent := Event;
+  end
+  else if (Event = FNextEvent) and (At > FNextDue) then
     UpdateNext;
 end;
 
@@ -74,7 +84,8 @@ begin
     Exit;
 
   FDue[Event] := PS1Never;
-  UpdateNext;
+  if Event = FNextEvent then
+    UpdateNext;
 end;
 
 function TPS1Scheduler.Due(Event: TPS1Event): Int64;
@@ -92,18 +103,11 @@ begin
   Result := False;
   Event := Low(TPS1Event);
   At := PS1Never;
-  if FNextDue > Now then
+  if (FNextDue = PS1Never) or (FNextDue > Now) then
     Exit;
 
-  for var E := Low(TPS1Event) to High(TPS1Event) do
-    if (FDue[E] < At) then
-    begin
-      At := FDue[E];
-      Event := E;
-    end;
-  if At > Now then
-    Exit;
-
+  Event := FNextEvent;
+  At := FNextDue;
   FDue[Event] := PS1Never;
   UpdateNext;
   Result := True;

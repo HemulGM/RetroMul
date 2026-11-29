@@ -16,7 +16,7 @@ type
     GamePakBusy, PrefetchValid, MasterClock: Integer;
     Video, WaitPort, WaitControl, WaitSequential: Integer;
     PrefetchNext, PrefetchPhase, PrefetchCount: Integer;
-    TimerMask, TimerEvent, TimerPending, LineCycle, VideoPending: Integer;
+    TimerMask, TimerEvent, TimerPending, LineCycle: Integer;
   end;
 
   TGBANativeQuietFunction = function(Console: Pointer; Cycles, Aux1, Aux2: NativeUInt): NativeInt;
@@ -144,7 +144,6 @@ begin
   J.Alu(jaAdd, jw32, JMem(jrSelf, L.TimerPending), JCtx);
   J.Bind(NoTimer);
   J.Alu(jaAdd, jw32, JMem(jrSelf, L.LineCycle), JCtx);
-  J.Alu(jaAdd, jw32, JMem(jrSelf, L.VideoPending), JCtx);
   J.Leave(JImm(1));
   J.Bind(Fail);
   J.Leave(JImm(0));

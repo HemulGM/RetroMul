@@ -33,6 +33,7 @@ type
     FRAM: array[0..65535] of Byte;
     FZRAM: array[0..8191] of Byte;
     FIO: array[0..15] of Byte;
+    FCramDots: Boolean;
     FPalette: array[0..191] of TAlphaColor;
     FFrame: TArray<TAlphaColor>;
     FAudio: TArray<SmallInt>;
@@ -83,6 +84,7 @@ type
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
     constructor Create(const Data: TBytes; const Extension: string; Disc: TCDDisc = nil);
     destructor Destroy; override;
+    property CramDots: Boolean read FCramDots write FCramDots;
     property CDVolume: Integer read FCDVolume write FCDVolume;
     property Volume32X: Integer read F32XVolume write F32XVolume;
     property CDAudioEnabled: Boolean read FCDAudioEnabled write FCDAudioEnabled;
@@ -167,16 +169,16 @@ procedure ColourUpdated(User: Pointer; Index, Colour: Cardinal);
 begin
   if Index >= 192 then
     Exit;
-  TMDConsole(User).RenderRasterTo(TMDConsole(User).FVDP.State.MasterTime);
-  TMDConsole(User).FPalette[Index] := $FF000000 or
+  var C := TMDConsole(User);
+  C.RenderRasterTo(C.FVDP.State.MasterTime);
+  C.FPalette[Index] := $FF000000 or
     ((Colour and $F) * 17 shl 16) or
     (((Colour shr 4) and $F) * 17 shl 8) or
     (((Colour shr 8) and $F) * 17);
 
   // A CRAM write temporarily drives the output DAC even when the palette
   // entry is not selected by the current background/sprite pixel.
-  var C := TMDConsole(User);
-  if (Index < 64) and (C.FVDP.State.DisplayEnabled <> 0) and
+  if C.FCramDots and (Index < 64) and (C.FVDP.State.DisplayEnabled <> 0) and
     (C.FScanline >= 0) and (C.FScanline < 224 + 16 * Integer(C.FVDP.State.V30Enabled)) then
   begin
     var X := (C.FVDP.State.MasterTime - C.FFrameTime - Int64(C.FScanline) * 3420 - 860) div
@@ -270,6 +272,7 @@ constructor TMDConsole.Create(const Data: TBytes; const Extension: string; Disc:
 begin
   var StartAddress, EndAddress: Cardinal;
   inherited Create;
+  FCramDots := True;
   FCDVolume := 100;
   F32XVolume := 100;
   FCDAudioEnabled := True;

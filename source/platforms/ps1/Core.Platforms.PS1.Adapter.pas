@@ -4,8 +4,9 @@ interface
 
 uses
   Core.Emulation.Types, Core.InputConfig, System.SysUtils, System.Classes,
-  System.IniFiles, System.SyncObjs, Core.Storage, Core.Emulation, Core.Snapshots,
-  Core.CD.Disc, PS1.Console, PS1.SIO, Core.Platforms.PS1.Playback;
+  System.IniFiles, System.SyncObjs, System.UITypes, Core.Storage, Core.Emulation,
+  Core.Snapshots, Core.CD.Disc, PS1.Console, PS1.SIO,
+  Core.Platforms.PS1.Playback;
 
 {$SCOPEDENUMS ON}
 
@@ -82,6 +83,9 @@ type
     FConsole: TPS1Console;
     FAudio: TPS1AudioPlayback;
     FAudioFailed: Boolean;
+    FPublishPixels: array[0..1] of TArray<TAlphaColor>;
+    FSourceColumns: TArray<Integer>;
+    FSourceWidth: Integer;
     FRate: TEmulationFrameRate;
     FDeadline: Double;
     FClockGuest: Int64;
@@ -186,8 +190,8 @@ implementation
 
 uses
   RM.Platforms.PS1, Core.PerformanceHints, System.Math, System.Diagnostics,
-  System.UITypes, System.IOUtils, Core.SavePaths, Core.EmulatorRegistry,
-  PS1.Types, PS1.Firmware, PS1.CDROM, PS1.LibCrypt;
+  System.IOUtils, Core.SavePaths, Core.EmulatorRegistry, PS1.Types, PS1.Firmware,
+  PS1.CDROM, PS1.LibCrypt;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -438,6 +442,7 @@ begin
     if Result then
     begin
       Frame := FFrame;
+      FFrame.Pixels := nil;
       FAvailable := False;
     end;
   finally
@@ -497,21 +502,34 @@ begin
   Frame.Width := OutWidth;
   Frame.Height := OutHeight;
   var Source := Console.Pixels;
+  var BufferIndex := Integer(Console.FrameNumber and 1);
+  // Resize before sharing the buffer. SetLength makes it unique if a
+  // frontend still owns an earlier frame using the same buffer.
+  SetLength(FPublishPixels[BufferIndex], OutWidth * OutHeight);
+  Frame.Pixels := FPublishPixels[BufferIndex];
+  var RowBytes := OutWidth * SizeOf(Source[0]);
   if (OutWidth = Width) and (Lines = 1) then
-    Frame.Pixels := Copy(Source)
+    Move(Source[0], Frame.Pixels[0], RowBytes * Height)
   else
   begin
-    SetLength(Frame.Pixels, OutWidth * OutHeight);
-    var Columns: TArray<Integer>;
-    SetLength(Columns, OutWidth);
-    for var X := 0 to OutWidth - 1 do
-      Columns[X] := X * Width div OutWidth;
-    for var Y := 0 to OutHeight - 1 do
+    if (OutWidth <> Width) and ((FSourceWidth <> Width) or (Length(FSourceColumns) <> OutWidth)) then
     begin
-      var Row := (Y div Lines) * Width;
-      var Target := Y * OutWidth;
+      FSourceWidth := Width;
+      SetLength(FSourceColumns, OutWidth);
       for var X := 0 to OutWidth - 1 do
-        Frame.Pixels[Target + X] := Source[Row + Columns[X]];
+        FSourceColumns[X] := X * Width div OutWidth;
+    end;
+    for var Y := 0 to Height - 1 do
+    begin
+      var Row := Y * Width;
+      var Target := Y * Lines * OutWidth;
+      if OutWidth = Width then
+        Move(Source[Row], Frame.Pixels[Target], RowBytes)
+      else
+        for var X := 0 to OutWidth - 1 do
+          Frame.Pixels[Target + X] := Source[Row + FSourceColumns[X]];
+      if Lines = 2 then
+        Move(Frame.Pixels[Target], Frame.Pixels[Target + OutWidth], RowBytes);
     end;
   end;
   Frame.FrameNumber := Console.FrameNumber;
@@ -670,10 +688,35 @@ begin
   var WasPaused := False;
   var WasEnabled := False;
   var TimerSet := TEmulationPerformanceHints.BeginTimerPeriod(1);
+  {$IFDEF ANDROID}
+  var Hints: TEmulationPerformanceHints := nil;
+  {$ENDIF}
   try
     try
       ApplyPorts(InputPorts);
+      {$IF Defined(ANDROID) and Defined(CPUARM64)}
+      var EmulationCpu: Integer;
+      var RasterAffinity: TEmulationCpuMask;
+      if TEmulationPerformanceHints.TryGetParallelCpuAffinity(EmulationCpu, RasterAffinity) then
+        FConsole := TPS1Console.Create(FBIOS, FPAL, True,
+          procedure
+          begin
+            TEmulationPerformanceHints.ApplyCurrentThreadMask(RasterAffinity);
+          end)
+      else
+      begin
+        EmulationCpu := -1;
+        FConsole := TPS1Console.Create(FBIOS, FPAL);
+      end;
+      {$ELSE}
       FConsole := TPS1Console.Create(FBIOS, FPAL);
+      {$ENDIF}
+      {$IFDEF ANDROID}
+      Hints := TEmulationPerformanceHints.Create(Round(1000000000.0 / FConsole.FramesPerSecond), ROM_CORE_ID_PS1);
+      {$IFDEF CPUARM64}
+      Hints.PreferredCpu := EmulationCpu;
+      {$ENDIF}
+      {$ENDIF}
       FConsole.InsertDisc(FDisc);
       LoadCards(FConsole);
       if Length(FExe) > 0 then
@@ -690,6 +733,9 @@ begin
         FSnapshots.Process(
           procedure(const Name: string; Loading: Boolean)
           begin
+            {$IFDEF ANDROID}
+            Hints.Pause;
+            {$ENDIF}
             TransferSnapshot(Name, Loading);
           end);
 
@@ -710,6 +756,9 @@ begin
 
         if ResetRequested then
         begin
+          {$IFDEF ANDROID}
+          Hints.Pause;
+          {$ENDIF}
           SaveCards(FConsole);
           FConsole.Reset;
           ResetAchievements;
@@ -722,6 +771,9 @@ begin
         begin
           if not WasPaused then
           begin
+            {$IFDEF ANDROID}
+            Hints.Pause;
+            {$ENDIF}
             SaveCards(FConsole);
             ClearAudio;
           end;
@@ -756,32 +808,42 @@ begin
 
         for var Port := 0 to 1 do
           FConsole.SetPad(Port, Inputs[Port], FKinds[Port], FConnected[Port]);
-        FConsole.RunFrame;
-        AchievementFrame(ReadAchievementMemory);
-        var Pad := FConsole.Pad(0);
-        var Level := Pad.LargeMotor;
-        if Pad.SmallMotor then
-          Level := Max(Level, 128);
-        FLock.Acquire;
+        {$IFDEF ANDROID}
+        Hints.TargetDurationNanos := Round(1000000000.0 / FConsole.FramesPerSecond);
+        Hints.BeginWork;
         try
-          FRumbleLevel := Level;
-        finally
-          FLock.Release;
-        end;
-        if Terminated then
-          Break;
+        {$ENDIF}
+          FConsole.RunFrame;
+          AchievementFrame(ReadAchievementMemory);
+          var Pad := FConsole.Pad(0);
+          var Level := Pad.LargeMotor;
+          if Pad.SmallMotor then
+            Level := Max(Level, 128);
+          FLock.Acquire;
+          try
+            FRumbleLevel := Level;
+          finally
+            FLock.Release;
+          end;
+          if Terminated then
+            Break;
 
-        var Samples := FConsole.SPU.TakeSamples;
-        if Enabled and not FAudioFailed then
-        try
-          if FAudio = nil then
-            FAudio := TPS1AudioPlayback.Create;
-          FAudio.Enqueue(Samples, Volume);
-        except
-          on E: Exception do
-            AudioFailure(E);
+          var Samples := FConsole.SPU.TakeSamples;
+          if Enabled and not FAudioFailed then
+          try
+            if FAudio = nil then
+              FAudio := TPS1AudioPlayback.Create;
+            FAudio.Enqueue(Samples, Volume);
+          except
+            on E: Exception do
+              AudioFailure(E);
+          end;
+          Publish(FConsole);
+        {$IFDEF ANDROID}
+        finally
+          Hints.EndWork;
         end;
-        Publish(FConsole);
+        {$ENDIF}
 
         if not Enabled or FAudioFailed then
         begin
@@ -809,6 +871,9 @@ begin
         ReportError('PS1 memory card: ' + E.Message);
     end;
   finally
+    {$IFDEF ANDROID}
+    Hints.Free;
+    {$ENDIF}
     FreeAndNil(FAudio);
     FreeAndNil(FConsole);
     if TimerSet then

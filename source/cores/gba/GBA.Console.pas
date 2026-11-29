@@ -18,6 +18,19 @@ const
   GBA_CLOCK = 16777216;
   GBA_FRAME_CYCLES = 280896;
 
+{$SCOPEDENUMS ON}
+type
+  TGBAEmulationMode = (CycleAccurate, Fast);
+{$SCOPEDENUMS OFF}
+
+const
+  GBA_EMULATION_MODE_KEYS: array[TGBAEmulationMode] of string = ('CycleAccurate', 'Fast');
+  {$IF Defined(ANDROID) or Defined(IOS) or Defined(ISMOBILE)}
+  GBA_DEFAULT_EMULATION_MODE = TGBAEmulationMode.Fast;
+  {$ELSE}
+  GBA_DEFAULT_EMULATION_MODE = TGBAEmulationMode.CycleAccurate;
+  {$ENDIF}
+
 type
   TGBATimer = record
     Reload, Counter, Control: Word;
@@ -109,17 +122,19 @@ type
     FPrefetchValid, FGamePakBusy: Boolean;
     FRenderedX, FStopFrameCycles: Integer;
     FLine, FLineCycle, FAccessCycles, FExtraCycles, FWaitMask: Integer;
-    FVideoPendingCycles: Integer; // Derived clocks; materialized before a PPU observation.
+    FVideoFlushedCycle: Integer; // Last PPU clock executed on the current scanline.
     FLastAddress, FOpenBus, FProtectedBIOS, FWaitPC: Cardinal;
     FInput: TEmulatorButtons;
     FPadEnabled, FHalted, FStopped, FInDMA, FRealBIOS, FFrameBoundaryActive, FExtraInDMA: Boolean;
     // Keep bus/scheduler fields at short ARM64 offsets. Memory is serialized
     // field by field, so moving these arrays does not change snapshot v6.
+    {$IFDEF RETROMUL_GBA_NATIVE_QUIET}
+    FNativeQuiet: TGBANativeQuiet;
+    {$ENDIF}
     FEWRAM: array[0..$3FFFF] of Byte;
     FIWRAM: array[0..$7FFF] of Byte;
     FBIOS: array[0..$3FFF] of Byte;
     {$IFDEF RETROMUL_GBA_NATIVE_QUIET}
-    FNativeQuiet: TGBANativeQuiet;
     procedure CreateNativeQuiet;
     {$ENDIF}
     function ReadByteRaw(Address: Cardinal): Byte;
@@ -128,6 +143,8 @@ type
     function ReadIO(Offset: Integer): Byte;
     procedure WriteIO(Offset: Integer; Value: Byte);
     procedure Access(Address, Region: Cardinal; Size: Integer);
+    procedure AccessROM(Address, Region: Cardinal; Size: Integer);
+    procedure AdvanceQuiet(Cycles: Integer; GamePakBusy: Boolean); inline;
     procedure IRQ(Bit: Integer; Delay: Integer = 0);
     procedure UpdateIRQ;
     procedure BusState(Sequential, Code: Boolean);
@@ -148,6 +165,8 @@ type
     function ServiceDMA: Boolean;
     procedure RenderUntil;
     procedure FlushVideo; inline;
+    function CanRunCPUBlock: Boolean; inline;
+    procedure RunCPUBlock;
     procedure StepInternal;
     procedure TickSleep;
     function WaitControl: Word; inline;
@@ -164,6 +183,8 @@ type
     procedure SoftwareInterrupt(Number: Byte);
     function IsEEPROM(Address: Cardinal): Boolean; inline;
     procedure InstallHLEBIOS;
+    function GetEmulationMode: TGBAEmulationMode;
+    procedure SetEmulationMode(Value: TGBAEmulationMode);
   public
     {$IFDEF RETROMUL_GBA_NATIVE_QUIET_TEST}
     function NativeQuietSelfTest: string;
@@ -187,6 +208,7 @@ type
     function GetSampleFrames: Integer;
     function FramesPerSecond: Double;
     procedure SerializeState(State: TStateArchive);
+    property EmulationMode: TGBAEmulationMode read GetEmulationMode write SetEmulationMode;
     property CPU: TARMProcessor read FCPU;
     property Video: TGBAVideo read FVideo;
     property Sound: TGBASound read FSound;
@@ -214,6 +236,7 @@ begin
   FROMSize := Length(FCartridge.Data);
   FVideo := TGBAVideo.Create;
   FVideo.Clocked := not LegacyHLE;
+  EmulationMode := GBA_DEFAULT_EMULATION_MODE;
   FSound := TGBASound.Create;
   FCPU := TARMProcessor.Create(CPURead, CPUWrite);
   FCPU.MemoryReadUnrotated := CPUReadUnrotated;
@@ -260,6 +283,19 @@ begin
   inherited;
 end;
 
+function TGBAConsole.GetEmulationMode: TGBAEmulationMode;
+begin
+  if FVideo.FastMode then
+    Result := TGBAEmulationMode.Fast
+  else
+    Result := TGBAEmulationMode.CycleAccurate;
+end;
+
+procedure TGBAConsole.SetEmulationMode(Value: TGBAEmulationMode);
+begin
+  FVideo.FastMode := Value = TGBAEmulationMode.Fast;
+end;
+
 procedure TGBAConsole.InstallHLEBIOS;
 
   procedure Put(Address: Integer; Value: Cardinal);
@@ -285,7 +321,6 @@ procedure TGBAConsole.Reset;
 begin
   FQuietCycles := 0;
   FWaitControl := $FFFFFFFF;
-  FVideoPendingCycles := 0;
   FillChar(FEWRAM, SizeOf(FEWRAM), 0);
   FillChar(FIWRAM, SizeOf(FIWRAM), 0);
   FillChar(FTimers, SizeOf(FTimers), 0);
@@ -391,6 +426,7 @@ begin
       WriteBus($03007FFC, $130, 4);
   end;
   FAccessCycles := 0;
+  FVideoFlushedCycle := FLineCycle;
   FVideo.BeginScanline(FLine);
 end;
 
@@ -432,7 +468,6 @@ begin
   L.TimerEvent := Integer(NativeUInt(@FTimerEventCycles) - NativeUInt(Self));
   L.TimerPending := Integer(NativeUInt(@FTimerPendingCycles) - NativeUInt(Self));
   L.LineCycle := Integer(NativeUInt(@FLineCycle) - NativeUInt(Self));
-  L.VideoPending := Integer(NativeUInt(@FVideoPendingCycles) - NativeUInt(Self));
   L.Video := Integer(NativeUInt(@FVideo) - NativeUInt(Self));
   L.WaitControl := Integer(NativeUInt(@FWaitControl) - NativeUInt(Self));
   L.WaitSequential := Integer(NativeUInt(@FWaitSequential) - NativeUInt(Self));
@@ -446,6 +481,22 @@ begin
   FNativeQuiet := TGBANativeQuiet.Create(L);
 end;
 {$ENDIF}
+
+procedure TGBAConsole.AdvanceQuiet(Cycles: Integer; GamePakBusy: Boolean);
+begin
+  Dec(FQuietCycles, Cycles);
+  FSound.Tick(Cycles);
+  FCartridge.Tick(Cycles);
+  if not GamePakBusy then
+    PrefetchTick(Cycles);
+  Inc(FMasterClock, Cycles);
+  if FTimerWorkMask <> 0 then
+  begin
+    Dec(FTimerEventCycles, Cycles);
+    Inc(FTimerPendingCycles, Cycles);
+  end;
+  Inc(FLineCycle, Cycles);
+end;
 
 function TGBAConsole.Tick(Cycles: Integer; QuietOnly: Boolean): Boolean;
 begin
@@ -507,18 +558,7 @@ begin
       not (FInDMA and FCPUResuming and FCPUYieldIdle and not FHalted)) then
       raise EInvalidOp.Create('Stale GBA quiet timing window');
     {$ENDIF}
-    Dec(FQuietCycles, Cycles);
-    FSound.Tick(Cycles);
-    FCartridge.Tick(Cycles);
-    PrefetchTick(Cycles);
-    Inc(FMasterClock, Cycles);
-    if FTimerWorkMask <> 0 then
-    begin
-      Dec(FTimerEventCycles, Cycles);
-      Inc(FTimerPendingCycles, Cycles);
-    end;
-    Inc(FLineCycle, Cycles);
-    Inc(FVideoPendingCycles, Cycles);
+    AdvanceQuiet(Cycles, FGamePakBusy);
     Result := True;
   end
   else
@@ -676,7 +716,7 @@ begin
   begin
     if not CheckDMAStart then
       Exit(0);
-    Access(Address, Address shr 24, Size);
+    AccessROM(Address, Address shr 24, Size);
     Result := ReadAlignedROM(Address, Size);
     FCPUSequenceBroken := False;
     RecordCPUAccess(Address, Result, Size, 0);
@@ -817,96 +857,167 @@ end;
 
 procedure TGBAConsole.Access(Address, Region: Cardinal; Size: Integer);
 begin
-  var W: Word := 0;
-  if Region and $F8 = 8 then
-    W := WaitControl;
-  var Prefetched := False;
+  if (Region shr 1 = 1) and FClockBus and FVideo.FastMode then
+  begin
+    FLastAddress := ARMAdd(Address, Size);
+    if Region = 3 then
+    begin
+      Tick(1);
+      if not FInDMA then
+        FIRQSample := FIRQLevel;
+    end
+    else
+    begin
+      var RAMCost := 3 * (1 + Ord(Size = 4));
+      if Tick(RAMCost, True) then
+      begin
+        if not FInDMA then
+          FIRQSample := FIRQLevel;
+      end
+      else
+      begin
+        Tick(1);
+        if not FInDMA then
+          FIRQSample := FIRQLevel;
+        Tick(RAMCost - 1);
+      end;
+    end;
+    Exit;
+  end;
+
+  if (Region >= 8) and (Region <= 13) then
+  begin
+    AccessROM(Address, Region, Size);
+    Exit;
+  end;
+
   var Cost := 1;
-  // An existing CPU prefetch stream does not pay the new-access or
-  // cancellation cost, even when its next ROM word is still being fetched.
-  if (Region >= 8) and (Region <= 13) and FBusCode and not FInDMA and
-    (W and $4000 <> 0) and FPrefetchValid and (Address = FPrefetchAddress) then
+  if Region = 2 then
+    Cost := 3 * (1 + Ord(Size = 4))
+  else if (Region = 5) or (Region = 6) then
+    Cost := 1 + Ord(Size = 4)
+  else if Region shr 1 = 7 then
+  begin
+    WaitControl;
+    Cost := FWaitSave;
+    if FPrefetchValid and (FPrefetchCount < 8) then
+    begin
+      var Bank := Integer(((FPrefetchNext shr 24) - 8) div 2);
+      if (Bank >= 0) and (Bank <= 2) and (FPrefetchPhase = FWaitSequential[Bank] - 1) then
+        Inc(Cost);
+    end;
+    FPrefetchValid := False;
+  end;
+  FLastAddress := ARMAdd(Address, Size);
+  if FClockBus then
+  begin
+    // No IRQ can change inside a quiet slice, so its first-cycle sample
+    // equals the final level. Video-port contention still clocks each beat.
+    if (Cost > 1) and ((Region < 5) or (Region > 7) or not FVideo.Clocked) and
+      Tick(Cost, True) then
+    begin
+      if not FInDMA then
+        FIRQSample := FIRQLevel;
+      Exit;
+    end;
+    Tick(1);
+    if not FInDMA then
+      FIRQSample := FIRQLevel;
+    if FVideo.Clocked and (((Region >= 5) and (Region <= 7))) then
+    begin
+      // Each halfword competes with the PPU for its own memory port.
+      for var Beat := 1 to Cost do
+      begin
+        if Beat > 1 then
+          Tick(1);
+        FlushVideo;
+        while FVideo.MemoryBusy(Address) do
+        begin
+          if FFrameBoundaryActive and (FFrameNumber >= FFrameTarget) then
+            Break;
+
+          Tick(1);
+          FlushVideo;
+        end;
+      end;
+    end
+    else if Cost > 1 then
+      Tick(Cost - 1);
+  end
+  else if FHLE then
+    Inc(FAccessCycles, Cost);
+end;
+
+procedure TGBAConsole.AccessROM(Address, Region: Cardinal; Size: Integer);
+begin
+  var Wait := WaitControl;
+  var Bank := (Region - 8) div 2;
+  var SeqCost := FWaitSequential[Bank];
+  var CanPrefetch := FBusCode and not FInDMA and (Wait and $4000 <> 0);
+  var Cost: Integer;
+  var Prefetched := False;
+  if FPrefetchValid and CanPrefetch and (Address = FPrefetchAddress) then
   begin
     var Words := 1 + Ord(Size = 4);
     if FPrefetchCount >= Words then
     begin
       Dec(FPrefetchCount, Words);
+      Cost := 1;
       Prefetched := True;
     end
     else
     begin
-      var SeqCost := FWaitSequential[(Region - 8) div 2];
-      Cost := SeqCost - FPrefetchPhase;
-      if Cost < 1 then
-        Cost := 1;
-      Inc(Cost, (Words - FPrefetchCount - 1) * SeqCost);
+      Cost := Max(1, SeqCost - FPrefetchPhase) + (Words - FPrefetchCount - 1) * SeqCost;
       FPrefetchCount := 0;
       FPrefetchPhase := 0;
     end;
-    FPrefetchAddress := ARMAdd(Address, Size);
-    if FPrefetchCount = 0 then
-      FPrefetchNext := FPrefetchAddress;
   end
   else
   begin
-    var CancelPenalty := 0;
-    if (Region and $F8 = 8) and FPrefetchValid and (FPrefetchCount < 8) then
+    if FBusSequential and (Address and $1FFFF <> 0) then
+      Cost := SeqCost
+    else
+      Cost := FWaitFirst[Bank];
+    if Size = 4 then
+      Inc(Cost, SeqCost);
+    if FPrefetchValid and (FPrefetchCount < 8) then
     begin
       var PrefetchBank := Integer(((FPrefetchNext shr 24) - 8) div 2);
-      if ((PrefetchBank >= 0) and (PrefetchBank <= 2)) then
-      begin
-        var Period := FWaitSequential[PrefetchBank];
-        if FPrefetchPhase = Period - 1 then
-          CancelPenalty := 1;
-      end;
+      if (PrefetchBank >= 0) and (PrefetchBank <= 2) and
+        (FPrefetchPhase = FWaitSequential[PrefetchBank] - 1) then
+        Inc(Cost);
     end;
-    if Region = 2 then
-      Cost := 3 * (1 + Ord(Size = 4));
-    if ((Region = 5) or (Region = 6)) then
-      Cost := 1 + Ord(Size = 4);
-    if ((Region >= 8) and (Region <= 13)) then
-    begin
-      var Bank := (Region - 8) div 2;
-      var N := FWaitFirst[Bank];
-      var SeqCost := FWaitSequential[Bank];
-      var Sequential := FBusSequential and (Address and $1FFFF <> 0);
-      Cost := N;
-      if Sequential then
-        Cost := SeqCost;
-      if Size = 4 then
-        Inc(Cost, SeqCost);
-      if FBusCode and not FInDMA and (W and $4000 <> 0) then
-      begin
-        Inc(Cost, CancelPenalty);
-        FPrefetchCount := 0;
-        FPrefetchPhase := 0;
-        FPrefetchAddress := ARMAdd(Address, Size);
-        FPrefetchNext := FPrefetchAddress;
-        FPrefetchValid := True;
-      end
-      else
-      begin
-        Inc(Cost, CancelPenalty);
-        FPrefetchValid := False;
-        FPrefetchCount := 0;
-        FPrefetchPhase := 0;
-      end;
-    end;
-    if (Region shr 1 = 7) then
-    begin
-      Cost := FWaitSave + CancelPenalty;
-      FPrefetchValid := False;
-    end;
+    FPrefetchValid := CanPrefetch;
+    FPrefetchCount := 0;
+    FPrefetchPhase := 0;
   end;
+
   FLastAddress := ARMAdd(Address, Size);
+  if CanPrefetch then
+  begin
+    FPrefetchAddress := FLastAddress;
+    if FPrefetchCount = 0 then
+      FPrefetchNext := FLastAddress;
+  end;
+
   if FClockBus then
   begin
-    FGamePakBusy := ((Region and $F8 = 8)) and not Prefetched;
+    {$IFNDEF RETROMUL_VERIFY_QUIET_CACHE}
+    // ROM owns the Game Pak bus for this entire slice. Between deadlines
+    // the CPU's IRQ sample stays constant, and prefetch cannot advance.
+    if not Prefetched and not FInDMA and (Cost < FQuietCycles) and
+      FVideo.FastMode and not FCartridge.Hardware.IRQPending then
+    begin
+      AdvanceQuiet(Cost, True);
+      FIRQSample := FIRQLevel;
+      Exit;
+    end;
+    {$ENDIF}
+    FGamePakBusy := not Prefetched;
     try
-      // No IRQ can change inside a quiet slice, so its first-cycle sample
-      // equals the final level. Video-port contention still clocks each beat.
-      if (Cost > 1) and ((Region < 5) or (Region > 7) or not FVideo.Clocked) and
-        Tick(Cost, True) then
+      // When there is no event in the slice, IRQ has the level sampled on
+      // the first beat. At a deadline, keep that beat separate as usual.
+      if (Cost > 1) and Tick(Cost, True) then
       begin
         if not FInDMA then
           FIRQSample := FIRQLevel;
@@ -915,25 +1026,7 @@ begin
       Tick(1);
       if not FInDMA then
         FIRQSample := FIRQLevel;
-      if FVideo.Clocked and (((Region >= 5) and (Region <= 7))) then
-      begin
-        // Each halfword competes with the PPU for its own memory port.
-        for var Beat := 1 to Cost do
-        begin
-          if Beat > 1 then
-            Tick(1);
-          FlushVideo;
-          while FVideo.MemoryBusy(Address) do
-          begin
-            if FFrameBoundaryActive and (FFrameNumber >= FFrameTarget) then
-              Break;
-
-            Tick(1);
-            FlushVideo;
-          end;
-        end;
-      end
-      else if Cost > 1 then
+      if Cost > 1 then
         Tick(Cost - 1);
     finally
       FGamePakBusy := False;
@@ -945,13 +1038,13 @@ end;
 
 procedure TGBAConsole.FlushVideo;
 begin
-  if FVideoPendingCycles = 0 then
+  if FVideoFlushedCycle = FLineCycle then
     Exit;
 
   // No PPU register or memory can change while these clocks are pending.
   // Execute the same per-clock fetch/OBJ/merger path as a contiguous slice.
-  FVideo.RunCycles(FLine, FLineCycle - FVideoPendingCycles + 1, FLineCycle);
-  FVideoPendingCycles := 0;
+  FVideo.RunCycles(FLine, FVideoFlushedCycle + 1, FLineCycle);
+  FVideoFlushedCycle := FLineCycle;
 end;
 
 procedure TGBAConsole.RenderUntil;
@@ -1023,39 +1116,46 @@ end;
 
 function TGBAConsole.ReadBusInternal(Address: Cardinal; Size: Integer; RotateValue: Boolean): Cardinal;
 begin
-  Access(Address, Address shr 24, Size);
-  // Aligned ROM reads have no video-port, BIOS-latch or EEPROM handling.
-  // Charge the same access first; GPIO and unmapped ROM stay in ReadROMBus.
-  if (Address >= $08000000) and (Address < $0D000000) and
-    ((Size = 2) or (Size = 4)) and (Address and Cardinal(Size - 1) = 0) then
+  var Region := Address shr 24;
+  Access(Address, Region, Size);
+  if Region shr 1 <> 1 then
   begin
-    Exit(ReadAlignedROM(Address, Size));
-  end;
+    // Aligned ROM reads have no video-port, BIOS-latch or EEPROM handling.
+    // Charge the same access first; GPIO and unmapped ROM stay in ReadROMBus.
+    if (Address >= $08000000) and (Address < $0D000000) and
+      ((Size = 2) or (Size = 4)) and (Address and Cardinal(Size - 1) = 0) then
+    begin
+      Exit(ReadAlignedROM(Address, Size));
+    end;
 
-  if (Address and $FC000000 = $04000000) then
-    FlushVideo;
-  if FInDMA and ((Address < $02000000) or (Address shr 24 >= $10)) then
-  begin
-    Result := FDMA[FActiveDMA].ReadLatch;
-    if Size = 2 then
-      Result := Result and $FFFF;
-    Exit;
-  end;
+    // Sound, DMA, timers and other non-display IO can share the pending
+    // PPU slice. VRAM, OAM, palette and display IO still observe its clock.
+    if (Address and $FC000000 = $04000000) and
+      ((Region <> 4) or (Address and $FFFFFF < $60) or not (FVideo.FastMode and FVideo.Clocked)) then
+      FlushVideo;
+    if FInDMA and ((Address < $02000000) or (Region >= $10)) then
+    begin
+      Result := FDMA[FActiveDMA].ReadLatch;
+      if Size = 2 then
+        Result := Result and $FFFF;
+      Exit;
+    end;
 
-  if IsEEPROM(Address) then
-    Exit(FCartridge.ReadEEPROM);
+    if IsEEPROM(Address) then
+      Exit(FCartridge.ReadEEPROM);
 
-  if Address shr 24 in [14, 15] then
-  begin
-    var B := FCartridge.ReadSave(Address);
-    Result := B;
-    if Size >= 2 then
-      Result := Result or (Cardinal(B) shl 8);
-    if Size = 4 then
-      Result := Result or (Result shl 16);
-    if RotateValue and (Size = 2) and (Address and 1 <> 0) then
-      Result := (Result shr 8) or (Result shl 24);
-    Exit;
+    if Region in [14, 15] then
+    begin
+      var B := FCartridge.ReadSave(Address);
+      Result := B;
+      if Size >= 2 then
+        Result := Result or (Cardinal(B) shl 8);
+      if Size = 4 then
+        Result := Result or (Result shl 16);
+      if RotateValue and (Size = 2) and (Address and 1 <> 0) then
+        Result := (Result shr 8) or (Result shl 24);
+      Exit;
+    end;
   end;
 
   var Base := Address and not Cardinal(Size - 1);
@@ -1168,7 +1268,10 @@ begin
     Exit;
   end;
 
-  if (Address and $FC000000 = $04000000) then
+  // Sound, DMA, timers and other non-display IO can share the pending
+  // PPU slice. VRAM, OAM, palette and display IO still observe its clock.
+  if (Address and $FC000000 = $04000000) and
+    ((Address shr 24 <> 4) or (Address and $FFFFFF < $60) or not (FVideo.FastMode and FVideo.Clocked)) then
     RenderUntil;
 
   if (Address shr 24 = 4) and (Address and $FFFFFF >= $A0) and (Address and $FFFFFF < $A8) then
@@ -1992,7 +2095,6 @@ begin
         Inc(FTimerPendingCycles, N);
 
     Inc(FLineCycle, N);
-    Inc(FVideoPendingCycles, N);
     if FLineCycle = 1006 then
     begin
       FlushVideo;
@@ -2013,6 +2115,7 @@ begin
     begin
       FlushVideo;
       Dec(FLineCycle, 1232);
+      FVideoFlushedCycle := 0;
       if FLine < 160 then
         FVideo.EndLine;
       Inc(FLine);
@@ -2051,6 +2154,27 @@ begin
     // the middle of an idle batch. Discard the unused sleep clocks.
     if FHalted and not FInDMA and FHaltIRQ then
       Exit;
+  end;
+end;
+
+function TGBAConsole.CanRunCPUBlock: Boolean;
+begin
+  Result := not (FStopped or FHalted or FCPUResuming) and (FExtraCycles = 0) and
+    (FWaitMask = 0) and ((FNextDMAReady = 0) or (FNextDMAReady > FMasterClock));
+end;
+
+procedure TGBAConsole.RunCPUBlock;
+begin
+  // Every instruction still samples IRQ, clocks its bus accesses and can
+  // yield to DMA. Skip the outer scheduler only while none of its work is due.
+  FClockBus := True;
+  try
+    repeat
+      FAccessCycles := 0;
+      ExecuteCPU;
+    until (FFrameNumber >= FFrameTarget) or not CanRunCPUBlock;
+  finally
+    FClockBus := False;
   end;
 end;
 
@@ -2159,8 +2283,17 @@ begin
   FFrameTarget := FFrameNumber + 1;
   FFrameBoundaryActive := True;
   try
-    while FFrameNumber < FFrameTarget do
-      StepInternal;
+    if FVideo.FastMode then
+    begin
+      while FFrameNumber < FFrameTarget do
+        if CanRunCPUBlock then
+          RunCPUBlock
+        else
+          StepInternal;
+    end
+    else
+      while FFrameNumber < FFrameTarget do
+        StepInternal;
   finally
     FFrameBoundaryActive := False;
     FQuietCycles := 0;
@@ -2260,7 +2393,6 @@ begin
   if State.Loading then
   begin
     FWaitControl := $FFFFFFFF;
-    FVideoPendingCycles := 0;
   end
   else
     FlushVideo;
@@ -2307,6 +2439,8 @@ begin
   State.Field(FFrameNumber, SizeOf(FFrameNumber));
   State.Field(FLine, SizeOf(FLine));
   State.Field(FLineCycle, SizeOf(FLineCycle));
+  if State.Loading then
+    FVideoFlushedCycle := FLineCycle;
   State.Field(FExtraCycles, SizeOf(FExtraCycles));
   State.Field(FExtraInDMA, SizeOf(FExtraInDMA));
   State.Field(FWaitPC, SizeOf(FWaitPC));

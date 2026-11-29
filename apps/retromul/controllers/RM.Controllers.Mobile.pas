@@ -68,7 +68,7 @@ begin
   FView.LabelStatus.TextSettings.FontColor := TAlphaColors.White;
   FView.LayoutClient.Visible := False;
   FView.ScreenTabs.ActiveTab := FView.GameScreen;
-  FView.LayoutHead.OnResize := FView.FormResize;
+  FView.LayoutHead.Visible := False;
 end;
 
 {$ENDIF}

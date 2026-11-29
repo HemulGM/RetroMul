@@ -18,6 +18,10 @@
 {$POINTERMATH ON}
 {$EXCESSPRECISION OFF}
 
+{$IF Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)}
+  {$DEFINE PS2_VULKAN}
+{$ENDIF}
+
 interface
 
 uses
@@ -25,6 +29,8 @@ uses
   Core.Snapshots, PS2.Types, PS2.GS.Memory, RM.Vulkan.TexScale;
 
 const
+  PS2VulkanSupported = {$IFDEF PS2_VULKAN}True{$ELSE}False{$ENDIF};
+
   GSRegPRIM = $00;
   GSRegRGBAQ = $01;
   GSRegST = $02;
@@ -495,8 +501,10 @@ type
     procedure WeighCommand;
     function BorrowTriangle(const V0, V1, V2: TPS2GSVertex): Boolean;
     procedure NoteRoute;
+    {$IFDEF PS2_VULKAN}
     function BeforeAccelerated(const Reads, Writes: TPS2GSPages; Palette: Boolean; Area: Int64): Boolean;
     function CommandOverlapAllowed: Boolean;
+    {$ENDIF}
     function QueueFallback(Drawer: TPS2GSDrawer): Boolean;
     procedure SyncSoftware;
     procedure CheckPrimLogBreak;
@@ -836,12 +844,14 @@ const
 
 implementation
 
+{$IF Defined(PS2_VULKAN)}
 uses
   PS2.GS.Gpu, PS2.GS.VulkanHLE
-{$IFDEF GS_RACECHECK}
-    , PS2.GS.RaceCheck
+  {$IFDEF GS_RACECHECK}, PS2.GS.RaceCheck{$ENDIF};
+{$ELSEIF Defined(GS_RACECHECK)}
+uses
+  PS2.GS.RaceCheck;
 {$ENDIF}
-;
 
 function TriangleCoverage(X0, Y0, X1, Y1, X2, Y2: Int64; SX0, SY0, SX1, SY1: Integer): Int64; forward;
 
@@ -1213,59 +1223,76 @@ end;
 function TPS2GSRaster.GetVulkanDraws: Int64;
 begin
   Result := 0;
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FAccelerator <> nil then
     Result := TPS2GSGpu(R.FAccelerator).Draws;
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetVulkanSubmissions: Int64;
 begin
   Result := 0;
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FAccelerator <> nil then
     Result := TPS2GSGpu(R.FAccelerator).Submissions;
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetVulkanTexturedDraws: Int64;
 begin
   Result := 0;
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FAccelerator <> nil then
     Result := TPS2GSGpu(R.FAccelerator).TexturedDraws;
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetVulkanTriangles: Int64;
 begin
   Result := 0;
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FAccelerator <> nil then
     Result := TPS2GSGpu(R.FAccelerator).Triangles;
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetVulkanRasterizedTriangles: Int64;
 begin
   Result := 0;
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FAccelerator <> nil then
     Result := TPS2GSGpu(R.FAccelerator).RasterizedTriangles;
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetVulkanNativeTriangles: Boolean;
 begin
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   Result := (R.FAccelerator <> nil) and TPS2GSGpu(R.FAccelerator).NativeTriangles;
+{$ELSE}
+  Result := False;
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetVulkanTriangleDispatches: Int64;
 begin
   Result := 0;
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FAccelerator <> nil then
     Result := TPS2GSGpu(R.FAccelerator).TriangleDispatches;
+{$ENDIF}
 end;
 
 procedure TPS2GSRaster.SetHLE(Value: Boolean);
 begin
+{$IFDEF PS2_VULKAN}
   if Value = FHLE then
     Exit;
   if FWorker <> nil then
@@ -1307,14 +1334,20 @@ begin
       FHLE := False;
     end;
   end;
+{$ELSE}
+  if Value then
+    FVulkanError := 'Vulkan rendering is unavailable on this platform';
+{$ENDIF}
 end;
 
 function TPS2GSRaster.GetHLEReport: string;
 begin
   Result := '';
+{$IFDEF PS2_VULKAN}
   var R := Drawing;
   if R.FHLE and (R.FAccelerator <> nil) then
     Result := TPS2GSHLE(R.FAccelerator).Renderer.Describe;
+{$ENDIF}
 end;
 
 procedure TPS2GSRaster.ConfigureHLE(Resolution, TextureScale: Integer; TextureFilter: TTexScaleFilter);
@@ -1357,6 +1390,7 @@ function TPS2GSRaster.ReadHLECircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X,
 begin
   Result := False;
   Pixels := nil;
+{$IFDEF PS2_VULKAN}
   var FrontVerified := (FWorker <> nil) and (FWorker.Written = FScanWrite);
   var R := Drawing;
   GSDisplayPageTimes := nil;
@@ -1394,10 +1428,12 @@ begin
     GSDisplayPageTimes := nil;
     GSReaderQueueId := 0;
   end;
+{$ENDIF}
 end;
 
 procedure TPS2GSRaster.SetVulkan(Value: Boolean);
 begin
+{$IFDEF PS2_VULKAN}
   if Value = FVulkan then
     Exit;
   if Value and FHLE then
@@ -1436,6 +1472,10 @@ begin
         FVulkanError := E.Message;
     end;
   end;
+{$ELSE}
+  if Value then
+    FVulkanError := 'Vulkan rendering is unavailable on this platform';
+{$ENDIF}
 end;
 
 procedure TPS2GSRaster.SetThreads(Value: Integer);
@@ -2333,6 +2373,7 @@ begin
   end;
 end;
 
+{$IFDEF PS2_VULKAN}
 // Whether the accelerator may take the primitive being drawn (FCommand),
 // whose texture may be read from its targets' pages: where it reads none
 // of the pixels it draws but its own (as the band threads judge it). A
@@ -2356,6 +2397,7 @@ begin
       Result := False;
   end;
 end;
+{$ENDIF}
 
 function BufferKey(BP, BW, PSM: Cardinal): UInt64; inline;
 begin
@@ -2467,10 +2509,14 @@ end;
 function TPS2GSRaster.HighCutPixels(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean): Boolean;
 begin
   Pixels := nil;
+{$IFDEF PS2_VULKAN}
   Result :=
     FHLE
     and (FAccelerator <> nil)
     and TPS2GSHLE(FAccelerator).Renderer.ReadCircuit(Circuit, BP, BW, PSM, X, Y, W, H, Pixels, Certified);
+{$ELSE}
+  Result := False;
+{$ENDIF}
 end;
 
 procedure TPS2GSRaster.QueueHighCut(const Pages: TPS2GSPages; const Capture: TPS2HighCut);
@@ -2512,6 +2558,7 @@ begin
       var ForceSync := not Worker.NativeThrough(Need);
       if ForceSync then
       begin
+{$IFDEF PS2_VULKAN}
         var R: TPS2GSVulkanHLE := nil;
         if Owner.FHLE and (Owner.FAccelerator <> nil) then
         begin
@@ -2529,6 +2576,9 @@ begin
           if R <> nil then
             R.EndDisplayFence;
         end;
+{$ELSE}
+        Owner.Sync;
+{$ENDIF}
       end;
       GSReaderQueueId := Id;
       GSDisplayPageTimes := @Required;
@@ -2798,6 +2848,7 @@ begin
   end;
 end;
 
+{$IFDEF PS2_VULKAN}
 function TPS2GSRaster.BeforeAccelerated(const Reads, Writes: TPS2GSPages; Palette: Boolean; Area: Int64): Boolean;
 begin
   FlushTransfer;
@@ -2827,6 +2878,7 @@ begin
     FClut := FClutRing[FClutSlot];
   end;
 end;
+{$ENDIF}
 
 // The pages a queued primitive writes, until the next Sync.
 procedure TPS2GSRaster.MarkPendingDraw(const F: TPS2GSFootprint);
@@ -6830,6 +6882,7 @@ begin
             end;
           EntrySync:
             begin
+{$IFDEF PS2_VULKAN}
               var R: TPS2GSVulkanHLE := nil;
               if (E.Value = 1) and FInner.FHLE and (FInner.FAccelerator <> nil) then
               begin
@@ -6847,6 +6900,9 @@ begin
                 if R <> nil then
                   R.EndDisplayFence;
               end;
+{$ELSE}
+              FInner.Sync;
+{$ENDIF}
             end;
           EntryFence:
             ;

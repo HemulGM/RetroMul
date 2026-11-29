@@ -320,7 +320,6 @@
         <DCCReference Include="..\..\source\platforms\colecovision\RM.Platforms.ColecoVision.Input.pas"/>
         <DCCReference Include="..\..\source\platforms\colecovision\RM.Platforms.ColecoVision.pas"/>
         <DCCReference Include="..\..\source\platforms\colecovision\RM.Platforms.ColecoVision.Settings.pas"/>
-        <DCCReference Include="..\..\source\gpu\shaders\PS2.GS.PascalShaders.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.CPU.CP1610.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.CPU.CP1600X.ALU.pas"/>
         <DCCReference Include="..\..\source\cores\intellivision\INTV.ECS.pas"/>
@@ -1123,13 +1122,11 @@
         <DCCReference Include="..\..\source\cores\ps2\PS2.EE.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.ELF.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GIF.pas"/>
-        <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Gpu.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Memory.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.RaceCheck.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Raster.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Scanout.pas"/>
-        <DCCReference Include="..\..\source\cores\ps2\PS2.GS.VulkanHLE.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.HostTempo.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.IOP.CDVD.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.IOP.CPU.pas"/>
@@ -1157,7 +1154,6 @@
         <DCCReference Include="..\..\source\cores\ps2\PS2.VU.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.VU1Domain.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.VU1Thread.pas"/>
-        <DCCReference Include="..\..\source\cores\ps2\PS2.Vulkan.Compute.pas"/>
         <DCCReference Include="..\..\dependencies\PasToSPIRV\source\PTS.Bindings.pas"/>
         <DCCReference Include="..\..\dependencies\PasToSPIRV\source\PTS.Compiler.pas"/>
         <DCCReference Include="..\..\dependencies\PasToSPIRV\source\PTS.Component.pas"/>
@@ -1196,7 +1192,6 @@
         <None Include="..\..\source\cores\cps\CPS.RomData.inc"/>
         <None Include="..\..\source\cores\sms\SMS.Region.inc"/>
         <RcCompile Include="..\..\source\gpu\shaders\PSPGE.Pascal.rc"/>
-        <RcCompile Include="..\..\source\gpu\shaders\PS2GS.Pascal.rc"/>
         <None Include="..\..\source\gpu\shaders\PS2GSColorLoad2.pasm"/>
         <None Include="..\..\source\gpu\shaders\PS2GSDecodeImage.pasm"/>
         <None Include="..\..\source\gpu\shaders\PS2GSDepthPack.pasm"/>
@@ -1246,6 +1241,13 @@
             <Key>Cfg_3</Key>
             <CfgParent>Cfg_2</CfgParent>
         </BuildConfiguration>
+    </ItemGroup>
+    <ItemGroup Condition="'$(Platform)'=='Win32' or '$(Platform)'=='Win64' or '$(Platform)'=='Win64x' or '$(Platform)'=='WinARM64EC' or '$(Platform)'=='Linux64' or '$(Platform)'=='Android' or '$(Platform)'=='Android64'">
+        <DCCReference Include="..\..\source\gpu\shaders\PS2.GS.PascalShaders.pas"/>
+        <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Gpu.pas"/>
+        <DCCReference Include="..\..\source\cores\ps2\PS2.GS.VulkanHLE.pas"/>
+        <DCCReference Include="..\..\source\cores\ps2\PS2.Vulkan.Compute.pas"/>
+        <RcCompile Include="..\..\source\gpu\shaders\PS2GS.Pascal.rc"/>
     </ItemGroup>
     <ProjectExtensions>
         <Borland.Personality>Delphi.Personality.12</Borland.Personality>

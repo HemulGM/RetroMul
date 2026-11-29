@@ -267,7 +267,7 @@ uses
 {$ENDIF}
   System.Math, System.Diagnostics, System.Hash, System.IOUtils, System.StrUtils,
   RM.Platforms.PS2, Core.SavePaths, System.Generics.Collections, PS2.ELF,
-  PS2.IOP.MemoryCard, PS2.BIOS, Core.Archive.Container, Core.ArchiveStorage;
+  PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster, Core.Archive.Container, Core.ArchiveStorage;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -394,7 +394,8 @@ begin
   FRecompiler := SameText(Ini.ReadString('Emulation', 'Execution', 'interpreter'), 'jit');
   if FRenderer = 'vulkan-lle' then
     FRenderer := 'vulkan';
-  if (FRenderer <> 'single') and (FRenderer <> 'vulkan') and (FRenderer <> 'vulkan-hle') then
+  if (FRenderer <> 'single') and
+    (not PS2VulkanSupported or ((FRenderer <> 'vulkan') and (FRenderer <> 'vulkan-hle'))) then
     FRenderer := 'threads';
   for var P := 0 to 1 do
   begin

@@ -29,7 +29,6 @@ type
     FBusy, FClockRemainder, FSamplePhase: Integer;
     FAFraction, FBFraction: Integer;
     FNativeLeft, FNativeRight: Integer;
-    FTimerPhase: Integer;
     FCSMKeyOff: Boolean;
     FCSMManualMask: Byte;
     procedure TimerTick;
@@ -92,7 +91,6 @@ begin
   FBFraction := 0;
   FNativeLeft := 0;
   FNativeRight := 0;
-  FTimerPhase := 0;
   FCSMKeyOff := False;
   FCSMManualMask := 0;
   Samples := nil;
@@ -401,8 +399,8 @@ end;
 
 procedure TNeoGeoSound.TimerTick;
 begin
-  // Yamaha application manual: A = 72*(1024-NA)/8MHz,
-  // B = 1152*(256-NB)/8MHz. Timers run twice per FM native sample.
+  // Timers share the FM clock divider (144 YM2610 clocks per tick).
+  // Timer B's reload value already includes its additional divider of 16.
   for var i := 0 to 1 do
     if (FRegisters[$27] and (1 shl i)) <> 0 then
     begin
@@ -437,19 +435,13 @@ begin
   while MasterClocks > 0 do
   begin
     var Clocks := Min(MasterClocks, 432 - FClockRemainder);
-    Clocks := Min(Clocks, 216 - FTimerPhase);
     Clocks := Min(Clocks, (MasterClock - FSamplePhase + NG_SAMPLE_RATE - 1) div NG_SAMPLE_RATE);
     Dec(MasterClocks, Clocks);
     Inc(FClockRemainder, Clocks);
-    Inc(FTimerPhase, Clocks);
-    if FTimerPhase = 216 then
-    begin
-      FTimerPhase := 0;
-      TimerTick;
-    end;
     if FClockRemainder = 432 then
     begin
       FClockRemainder := 0;
+      TimerTick;
       NativeTick;
     end;
     Inc(FSamplePhase, NG_SAMPLE_RATE * Clocks);
@@ -486,14 +478,17 @@ begin
   State.Field(FBFraction, SizeOf(FBFraction));
   State.Field(FNativeLeft, SizeOf(FNativeLeft));
   State.Field(FNativeRight, SizeOf(FNativeRight));
-  State.Field(FTimerPhase, SizeOf(FTimerPhase));
+  // Preserve the serialized slot used by the former separate timer phase.
+  var LegacyTimerPhase := FClockRemainder mod 216;
+  State.Field(LegacyTimerPhase, SizeOf(LegacyTimerPhase));
   State.Field(FCSMKeyOff, SizeOf(FCSMKeyOff));
   State.Field(FCSMManualMask, SizeOf(FCSMManualMask));
   FSSG.SerializeState(State.Field);
 
   if State.Loading then
   begin
-    if (FClockRemainder < 0) or (FClockRemainder >= 432) or (FTimerPhase < 0) or (FTimerPhase >= 216) or
+    if (FClockRemainder < 0) or (FClockRemainder >= 432) or
+      (LegacyTimerPhase < 0) or (LegacyTimerPhase >= 216) or
       (FSamplePhase < 0) or (FSamplePhase >= FCart.MasterClock) or
       (FAFraction < 0) or (FAFraction >= 3) or (FBFraction < 0) or (FBFraction >= $10000) or
       (FCSMManualMask > 15) then

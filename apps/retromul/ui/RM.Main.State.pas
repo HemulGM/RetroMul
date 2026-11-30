@@ -70,6 +70,7 @@ type
     StartPaused: Boolean;
     {$ENDIF}
     VirtualGamepadVisibility: TVirtualGamepadVisibility;
+    HideVirtualPeripheral: Boolean;
   end;
 
   TMainHelpState = record

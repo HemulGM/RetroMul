@@ -270,6 +270,7 @@ type
     FMetadataCache: TDictionary<string, IRomMetadata>;
     LayoutLibraryEmptyState, LayoutEmptyMessage: TLayout;
     ButtonConfigureLibrary: TButton;
+    FSidebarPlatformButtons: TList<TButton>;
     FSidebarPlatformBorders: TList<TRectangle>;
     FNavButtons: array[0..2] of TButton;
     FNavIcons: array[0..2] of TPath;
@@ -595,6 +596,7 @@ begin
   FPlatformButtons := TList<TButton>.Create;
   FConfiguredPlatforms := TList<string>.Create;
   FMetadataCache := TDictionary<string, IRomMetadata>.Create;
+  FSidebarPlatformButtons := TList<TButton>.Create;
   FSidebarPlatformBorders := TList<TRectangle>.Create;
   FState := FStorage.ReadConfig(FStorage.ConfigFile('library'));
   FLimit := 48;
@@ -728,6 +730,7 @@ begin
     var Button := ActionButton(Self, Group, platform.Name, FilterClick);
     Button.Name := 'ButtonSidebar' + ComponentSuffix;
     Button.TagString := platform.Id;
+    FSidebarPlatformButtons.Add(Button);
     Button.Position.Y := Group.Height;
     Button.Align := TAlignLayout.Top;
     Group.Height := Group.Height + Button.Height;
@@ -867,6 +870,7 @@ begin
     FConfiguredPlatforms.Free;
     FMetadataCache.Free;
     FPlatformButtons.Free;
+    FSidebarPlatformButtons.Free;
     FSidebarPlatformBorders.Free;
     FGames.Free;
     FState.Free;
@@ -1491,8 +1495,8 @@ begin
   end;
   for var Button in FPlatformButtons do
     Button.Text := LibrarySystemName(Button.TagString);
-  for var platform in TPlatformRegistry.All do
-    (FindComponent('ButtonSidebar' + platform.Id) as TButton).Text := Translate(platform.Name);
+  for var Button in FSidebarPlatformButtons do
+    Button.Text := LibrarySystemFullName(Button.TagString);
 
   // Rebuild data captions from the game records so titles and metadata stay intact.
   BuildCards;

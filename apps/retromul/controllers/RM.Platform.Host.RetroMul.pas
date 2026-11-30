@@ -154,6 +154,7 @@ begin
   Result.VirtualControlsEnabled := (Core <> nil) and not FState.Session.EmulationFaulted and
     not FState.Session.OpeningRom and not FState.Session.UserPaused and
     not FState.Session.AutoPaused and not FState.Session.Reporting and not FView.HelpPageActive;
+  Result.HideVirtualPeripheral := FState.Preferences.HideVirtualPeripheral;
   Result.ShowVirtualGamepad := FState.Preferences.VirtualGamepadVisibility = TVirtualGamepadVisibility.Show;
   {$IFDEF ISMOBILE}
   if FState.Preferences.VirtualGamepadVisibility = TVirtualGamepadVisibility.Automatic then

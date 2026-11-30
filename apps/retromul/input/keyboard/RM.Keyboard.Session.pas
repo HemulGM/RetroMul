@@ -65,11 +65,11 @@ end;
 class procedure TKeyboardSessionHandler.SyncActivity(const Context: TSessionRuntimeContext);
 begin
   var Devices := KeyboardInputState(Context);
-  var Active := ExclusiveInput(Context);
+  var Activity := Context.Host.Activity;
+  var Active := ExclusiveInput(Context) and not Activity.HideVirtualPeripheral;
   if Devices.Keyboard <> nil then
   begin
     Devices.Keyboard.Visible := Active;
-    var Activity := Context.Host.Activity;
     Devices.Keyboard.Enabled := Active and Activity.GameplayVisible and
       not (Activity.Phase in [TPlatformSessionPhase.Failed, TPlatformSessionPhase.Loading]) and
       not Activity.PeripheralInputBlocked;

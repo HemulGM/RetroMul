@@ -2,10 +2,13 @@
 
 interface
 
+{$IF Defined(ANDROID) or Defined(IOS)}
+  {$DEFINE SNES_PARALLEL_WORKERS}
+{$ENDIF}
+
 uses
   System.SysUtils, System.Classes, System.SyncObjs, System.UITypes,
-  Core.Snapshots
-  {$IFDEF ANDROID}, Core.PerformanceHints{$ENDIF};
+  Core.Snapshots;
 
 type
   TSnesVRAM = array[0..65535] of Byte;
@@ -60,7 +63,7 @@ type
 
   TSnesBackgroundRow = array[0..255] of Cardinal;
 
-  {$IFDEF ANDROID}
+  {$IFDEF SNES_PARALLEL_WORKERS}
   TSnesPPU = class;
 
   TSnesRenderJob = record
@@ -76,7 +79,7 @@ type
   private
     FRenderer: TSnesPPU;
     FReady, FDone: TEvent;
-    FAffinity: TEmulationCpuMask;
+    FInitialize: TProc;
     FJobs: array[0..1, 0..7] of TSnesRenderJob;
     FPending: Integer;
     FBack, FFront, FCount: Integer;
@@ -86,7 +89,7 @@ type
   protected
     procedure Execute; override;
   public
-    constructor Create(const Pixels: TArray<TAlphaColor>; const Affinity: TEmulationCpuMask);
+    constructor Create(const Pixels: TArray<TAlphaColor>; const Initialize: TProc = nil);
     destructor Destroy; override;
     procedure Queue(const PPU: TSnesPPU; Y, FirstX, LastX: Integer; Odd: Boolean);
     procedure InvalidateVRAM;
@@ -99,7 +102,7 @@ type
     FFrame: TArray<TAlphaColor>;
     FRender: TSnesPPURenderState;
     FFastRendering: Boolean;
-    {$IFDEF ANDROID}
+    {$IFDEF SNES_PARALLEL_WORKERS}
     FWorker: TSnesRenderWorker;
     FWorkerEnabled, FWorkerChecked: Boolean;
     procedure FlushRender;
@@ -131,7 +134,7 @@ type
   public
     State: TSnesPPUState;
     constructor Create;
-    {$IFDEF ANDROID}
+    {$IFDEF SNES_PARALLEL_WORKERS}
     destructor Destroy; override;
     procedure StartParallelRender;
     procedure FinishParallelRender;
@@ -155,7 +158,8 @@ type
 implementation
 
 uses
-  System.Math;
+  System.Math
+  {$IFDEF ANDROID}, Core.PerformanceHints{$ENDIF};
 
 var
   Brightness: array[0..15, 0..31] of Byte;
@@ -187,18 +191,17 @@ begin
   Reset;
 end;
 
-{$IFDEF ANDROID}
-constructor TSnesRenderWorker.Create(const Pixels: TArray<TAlphaColor>; const Affinity: TEmulationCpuMask);
+{$IFDEF SNES_PARALLEL_WORKERS}
+constructor TSnesRenderWorker.Create(const Pixels: TArray<TAlphaColor>; const Initialize: TProc);
 begin
-  inherited Create(True);
+  inherited Create(False);
   FRenderer := TSnesPPU.Create;
   FRenderer.FFrame := Pixels;
   FRenderer.FFastRendering := True;
-  FAffinity := Affinity;
+  FInitialize := Initialize;
   FReady := TEvent.Create(nil, False, False, '');
   FDone := TEvent.Create(nil, False, False, '');
   FVRAMDirty := True;
-  Start;
 end;
 
 destructor TSnesRenderWorker.Destroy;
@@ -214,7 +217,11 @@ end;
 
 procedure TSnesRenderWorker.Execute;
 begin
-  TEmulationPerformanceHints.ApplyCurrentThreadMask(FAffinity);
+  if Assigned(FInitialize) then
+  begin
+    FInitialize;
+    FInitialize := nil;
+  end;
   while not Terminated do
   begin
     FReady.WaitFor(INFINITE);
@@ -304,10 +311,18 @@ begin
   if not FWorkerChecked then
   begin
     FWorkerChecked := True;
+    {$IFDEF ANDROID}
     var Primary: Integer;
     var Helpers: TEmulationCpuMask;
     if TEmulationPerformanceHints.TryGetParallelCpuAffinity(Primary, Helpers) then
-      FWorker := TSnesRenderWorker.Create(FFrame, Helpers);
+      FWorker := TSnesRenderWorker.Create(FFrame,
+        procedure
+        begin
+          TEmulationPerformanceHints.ApplyCurrentThreadMask(Helpers);
+        end);
+    {$ELSE}
+    FWorker := TSnesRenderWorker.Create(FFrame);
+    {$ENDIF}
   end;
   FWorkerEnabled := Assigned(FWorker);
   if FWorkerEnabled then
@@ -464,7 +479,7 @@ begin
       begin
         if CanAccessVRAM(V) then
         begin
-          {$IFDEF ANDROID}
+          {$IFDEF SNES_PARALLEL_WORKERS}
           if FWorkerEnabled then
           begin
             FlushRender;
@@ -497,7 +512,7 @@ begin
           var A := State.CGAddress and $1FE;
           if not CanAccessCGRAM(H, V) then
           begin
-            {$IFDEF ANDROID}
+            {$IFDEF SNES_PARALLEL_WORKERS}
             FlushRender;
             {$ENDIF}
             A := State.InternalCGAddress shl 1;
@@ -778,7 +793,7 @@ begin
 
   if not FRender.FrameHires and (((State.Regs[5] and 7) in [5, 6]) or ((State.Regs[$33] and 8) <> 0)) then
   begin
-    {$IFDEF ANDROID}
+    {$IFDEF SNES_PARALLEL_WORKERS}
     FlushRender;
     {$ENDIF}
     // Keep the frame stride consistent if a raster effect enables hires mid-frame.
@@ -840,7 +855,7 @@ begin
   if LastX < FRender.DrawX then
     Exit;
 
-  {$IFDEF ANDROID}
+  {$IFDEF SNES_PARALLEL_WORKERS}
   if FWorkerEnabled and (State.Regs[0] and $80 = 0) then
     FWorker.Queue(Self, V - 1, FRender.DrawX, LastX, Odd)
   else
@@ -932,7 +947,7 @@ begin
         var A := State.CGAddress and $1FE;
         if not CanAccessCGRAM(H, V) then
         begin
-          {$IFDEF ANDROID}
+          {$IFDEF SNES_PARALLEL_WORKERS}
           FlushRender;
           {$ENDIF}
           A := State.InternalCGAddress shl 1;

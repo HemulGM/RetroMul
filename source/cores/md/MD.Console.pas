@@ -204,8 +204,9 @@ begin
   // Window and scrolling planes can publish separate spans of the same line.
   // Pixels outside this span still contain intermediate priority metadata.
   // Fixed stride inside the core; the frontend receives tightly packed pixels.
-  for var X := Integer(Left) to Integer(Right) - 1 do
-    C.FRasterPixels[(Integer(Line) and Integer(C.FVDP.State.DoubleResolutionEnabled)) * 320 + X] := Pixels[PixelOffset + X];
+  if Left < Right then
+    Move(Pixels[PixelOffset + Integer(Left)],
+      C.FRasterPixels[(Line and C.FVDP.State.DoubleResolutionEnabled) * 320 + Left], Right - Left);
 end;
 
 procedure TMDConsole.RenderRasterTo(Time: Int64);
@@ -230,14 +231,29 @@ begin
       VDPEndScanline(FVDP, FScanline, ScanlineRendered, Self);
     FRasterReady := True;
   end;
-  for var Field := 0 to Integer(FVDP.State.DoubleResolutionEnabled) do
-    for var X := FRasterX to Integer(XEnd) - 1 do
+  var LastPixel := Integer(XEnd) - 1;
+  var Fields := 1 + Integer(FVDP.State.DoubleResolutionEnabled);
+  var FrameOffset := FScanline * Fields * 320;
+  if FVDP.State.DisplayEnabled <> 0 then
+  begin
+    for var Field := 0 to Fields - 1 do
     begin
-      var Index := FRasterPixels[Field * 320 + X];
-      if FVDP.State.DisplayEnabled = 0 then
-        Index := FVDP.State.BackgroundColour;
-      FFrame[(FScanline * (1 + Integer(FVDP.State.DoubleResolutionEnabled)) + Field) * 320 + X] := FPalette[Index];
+      var RasterOffset := Field * 320;
+      for var X := FRasterX to LastPixel do
+        FFrame[FrameOffset + X] := FPalette[FRasterPixels[RasterOffset + X]];
+      Inc(FrameOffset, 320);
     end;
+  end
+  else
+  begin
+    var Colour := FPalette[FVDP.State.BackgroundColour];
+    for var Field := 0 to Fields - 1 do
+    begin
+      for var X := FRasterX to LastPixel do
+        FFrame[FrameOffset + X] := Colour;
+      Inc(FrameOffset, 320);
+    end;
+  end;
   FRasterX := XEnd;
 end;
 

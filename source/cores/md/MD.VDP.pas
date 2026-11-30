@@ -794,48 +794,53 @@ begin
   var TileHeightShift := 3 + Vdp.State.DoubleResolutionEnabled;
   var TileHeightMask := Cardinal((1 shl TileHeightShift) - 1);
   var PixelYInTileUnflipped := PixelYInPlane and TileHeightMask;
+  var ExtendedVRAM := Vdp.State.ExtendedVramEnabled <> 0;
+  var Dest := PixelIndex;
 
   for var i := 0 to 1 do
   begin
     var WordVramAddress := VramAddress + Cardinal(i * 2);
-    var WordValue := ReadVRAM(Vdp.State, WordVramAddress) or (ReadVRAM(Vdp.State, WordVramAddress xor 1) shl 8);
-    var XFlip := (WordValue and $0800) <> 0;
-    var YFlip := (WordValue and $1000) <> 0;
+    var WordValue: Cardinal;
+    if ExtendedVRAM then
+      WordValue := VDPReadVRAMWord(Vdp.State, WordVramAddress)
+    else
+    begin
+      // Tile map entries are aligned words stored with the low byte second.
+      WordVramAddress := WordVramAddress and $FFFF;
+      WordValue := Vdp.State.Vram[WordVramAddress + 1] or (Cardinal(Vdp.State.Vram[WordVramAddress]) shl 8);
+    end;
     var PixelYInTile := PixelYInTileUnflipped;
-
-    if YFlip then
+    if (WordValue and $1000) <> 0 then
       PixelYInTile := PixelYInTile xor TileHeightMask;
 
     var TileRowVramAddress := BaseTileVramAddress + (((WordValue and $07FF) shl TileHeightShift) + PixelYInTile) shl 2;
     var LookupIndex := (WordValue shr 9) and $70;
-
-    for var JIndex := 0 to 3 do
+    var Row: array[0..3] of Byte;
+    if ExtendedVRAM then
     begin
-      var ByteAddress := TileRowVramAddress + Cardinal(JIndex);
-      if XFlip then
-        ByteAddress := ByteAddress xor 2
-      else
-        ByteAddress := ByteAddress xor 1;
+      for var J := 0 to High(Row) do
+        Row[J] := Byte(ReadVRAM(Vdp.State, TileRowVramAddress + Cardinal(J xor 1)));
+    end
+    else
+      Move(Vdp.State.Vram[TileRowVramAddress and $FFFF], Row, SizeOf(Row));
 
-      var ByteValue := ReadVRAM(Vdp.State, ByteAddress);
-      if XFlip then
-      begin
-        Metapixels[PixelIndex] := BlitLookupList.Lower[LookupIndex + (ByteValue and $0F)].Pixels[Metapixels[PixelIndex]];
-        Inc(PixelIndex);
-
-        Metapixels[PixelIndex] := BlitLookupList.Lower[LookupIndex + ((ByteValue shr 4) and $0F)].Pixels[Metapixels[PixelIndex]];
-        Inc(PixelIndex);
-      end
-      else
-      begin
-        Metapixels[PixelIndex] := BlitLookupList.Lower[LookupIndex + ((ByteValue shr 4) and $0F)].Pixels[Metapixels[PixelIndex]];
-        Inc(PixelIndex);
-
-        Metapixels[PixelIndex] := BlitLookupList.Lower[LookupIndex + (ByteValue and $0F)].Pixels[Metapixels[PixelIndex]];
-        Inc(PixelIndex);
-      end;
+    var ByteFlip := 0;
+    var FirstShift := 4;
+    if (WordValue and $0800) <> 0 then
+    begin
+      ByteFlip := 3;
+      FirstShift := 0;
+    end;
+    var SecondShift := FirstShift xor 4;
+    for var J := 0 to High(Row) do
+    begin
+      var PackedPixels := Row[J xor ByteFlip];
+      Metapixels[Dest] := BlitLookupList.Lower[LookupIndex + ((PackedPixels shr FirstShift) and $0F)].Pixels[Metapixels[Dest]];
+      Metapixels[Dest + 1] := BlitLookupList.Lower[LookupIndex + ((PackedPixels shr SecondShift) and $0F)].Pixels[Metapixels[Dest + 1]];
+      Inc(Dest, 2);
     end;
   end;
+  PixelIndex := Dest;
 end;
 
 procedure RenderScrollingPlane(var Vdp: TVDP; Start: Cardinal; EndColumn: Cardinal; Scanline: Cardinal; PlaneIndex: Cardinal; PlaneXOffset: Cardinal; PixelOffset: Integer; var Metapixels: array of Byte; const BlitLookupList: TBlitLookup);
@@ -1234,8 +1239,7 @@ end;
 
 procedure VDPBeginScanline(var Vdp: TVDP);
 begin
-  for var i := 0 to High(Vdp.State.VsramCache) do
-    Vdp.State.VsramCache[i] := Vdp.State.Vsram[i];
+  Move(Vdp.State.Vsram[0], Vdp.State.VsramCache[0], SizeOf(Vdp.State.VsramCache));
 end;
 
 procedure VDPEndScanline(var Vdp: TVDP; Scanline: Cardinal; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer);
@@ -1246,16 +1250,14 @@ begin
 
   Assert(Scanline < Cardinal(Length(Vdp.State.SpriteRowCache.Rows)));
   UpdateSpriteCache(Vdp);
-  for var PixelIndex := Low(SpriteMetapixelsBuffer) to High(SpriteMetapixelsBuffer) do
-    SpriteMetapixelsBuffer[PixelIndex] := 0;
+  FillChar(SpriteMetapixelsBuffer, SizeOf(SpriteMetapixelsBuffer), 0);
   if Vdp.Configuration.SpritesDisabled = 0 then
     RenderSprites(Vdp, SpriteMetapixelsBuffer, Scanline);
   if Vdp.State.Debug.ForcedLayer = 0 then
     BackgroundPixel := Vdp.State.BackgroundColour
   else
     BackgroundPixel := $3F;
-  for var PixelIndex := PLANE_PADDING to PLANE_PADDING + MAX_PLANE_PIXELS - 1 do
-    PlaneMetapixelsBuffer[PixelIndex] := BackgroundPixel;
+  FillChar(PlaneMetapixelsBuffer[PLANE_PADDING], MAX_PLANE_PIXELS, BackgroundPixel);
   if (Vdp.State.DisplayEnabled <> 0) and (Vdp.State.Debug.HideLayers = 0) then
   begin
     RenderScrollPlane(Vdp, 0, (Add32(GetVisibleTilePairs(Vdp), Mul32(Add32(Cardinal(GetWidescreenTiles(Vdp)), 2 - 1) div 2, 2))), Scanline, PlaneMetapixelsBuffer, BlitLookup.Normal, 1);

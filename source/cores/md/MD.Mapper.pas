@@ -18,6 +18,7 @@ type
     FLocked, FDirty: Boolean;
     FRAM, FDownload: TBytes;
     function RAMIndex(Address: Cardinal; out Index: Cardinal): Boolean;
+    function BankedAddress(Address: Cardinal): Cardinal; inline;
     function ROMAddress(Address: Cardinal): Cardinal;
   public
     constructor Create(Cartridge: TMDCartridge);
@@ -112,9 +113,14 @@ begin
     Index := (Address div 2) and Cardinal(Length(FRAM) - 1);
 end;
 
+function TMDMapper.BankedAddress(Address: Cardinal): Cardinal;
+begin
+  Result := (Cardinal(FBanks[Address shr 19]) shl 19) or (Address and $7FFFF);
+end;
+
 function TMDMapper.ROMAddress(Address: Cardinal): Cardinal;
 begin
-  Result := Cardinal(FBanks[Address shr 19]) * $80000 + (Address and $7FFFF);
+  Result := BankedAddress(Address);
   case FKind of
     TMDMapperKind.Realtec:
       if not FLocked then
@@ -181,6 +187,11 @@ begin
   end;
   if Address >= $400000 then
     Exit(False);
+  if FKind in [TMDMapperKind.Sega, TMDMapperKind.ExtendedSSF] then
+  begin
+    Value := FCart.ReadWord(BankedAddress(Address));
+    Exit;
+  end;
   var Index: Cardinal;
   if RAMIndex(Address, Index) then
   begin

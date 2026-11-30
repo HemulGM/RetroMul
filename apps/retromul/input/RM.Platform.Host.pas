@@ -17,6 +17,7 @@ type
     SettingsOpen: Boolean;
     PeripheralInputBlocked: Boolean;
     ShowVirtualGamepad: Boolean;
+    HideVirtualPeripheral: Boolean;
     VirtualControlsEnabled: Boolean;
   end;
 

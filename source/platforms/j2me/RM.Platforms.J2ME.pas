@@ -127,6 +127,7 @@ type
   public
     class procedure Connect(const Context: TSessionRuntimeContext); override;
     class procedure Disconnect(const Context: TSessionRuntimeContext); override;
+    class function CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean; override;
     class procedure SyncActivity(const Context: TSessionRuntimeContext); override;
     class procedure FramePresented(const Context: TSessionRuntimeContext); override;
   end;
@@ -282,15 +283,20 @@ begin
       False);
 end;
 
+class function TJ2MESessionHandler.CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean;
+begin
+  var Options := Context.Data('j2me.keypad.options') as IJ2MEKeypadOptions;
+  Result := (Options = nil) or Options.IsShown;
+end;
+
 class procedure TJ2MESessionHandler.SyncActivity(const Context: TSessionRuntimeContext);
 begin
   inherited;
   var Pad := Context.Gamepad;
   if Pad = nil then
     Exit;
-  var Options := Context.Data('j2me.keypad.options') as IJ2MEKeypadOptions;
   var Activity := Context.Host.Activity;
-  Pad.Visible := Pad.Visible and ((Options = nil) or Options.IsShown);
+  Pad.Visible := Pad.Visible and CanToggleVirtualDevice(Context);
   Pad.Enabled := Pad.Enabled and Pad.Visible and Activity.VirtualControlsEnabled and
     not Activity.PeripheralInputBlocked;
   LayoutControls(Context);

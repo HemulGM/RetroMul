@@ -51,7 +51,7 @@ type
     constructor Create(Stream: TStream); overload;
     constructor Create(const FileName: string); overload;
     function ReadByte(Address: Cardinal): Byte; inline;
-    function ReadWord(Address: Cardinal): Word;
+    function ReadWord(Address: Cardinal): Word; inline;
     property Data: TBytes read FData;
     property Title: string read FTitle;
     property Region: TMDRegion read FRegion;
@@ -210,7 +210,11 @@ end;
 function TMDCartridge.ReadWord(Address: Cardinal): Word;
 begin
   Address := Address and $FFFFFE;
-  Result := (Word(ReadByte(Address)) shl 8) or ReadByte(Address + 1);
+  // The cartridge loader accepts only even ROM sizes.
+  if Address < Cardinal(Length(FData)) then
+    Result := (Word(FData[Address]) shl 8) or FData[Address + 1]
+  else
+    Result := $FFFF;
 end;
 
 end.

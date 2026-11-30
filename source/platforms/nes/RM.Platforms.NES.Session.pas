@@ -21,6 +21,9 @@ type
     class procedure Connect(const Context: TSessionRuntimeContext); override;
     class procedure Disconnect(const Context: TSessionRuntimeContext); override;
     class function InputControls(const Context: TSessionRuntimeContext): TArray<TSessionInputControl>; override;
+    {$IFNDEF ISMOBILE}
+    class function CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean; override;
+    {$ENDIF}
     class function ExclusiveInput(const Context: TSessionRuntimeContext): Boolean; override;
     class function TouchControl(const Context: TSessionRuntimeContext): TSessionInputControl; override;
     class procedure SyncActivity(const Context: TSessionRuntimeContext); override;
@@ -132,6 +135,13 @@ begin
     SessionControl(Devices.PowerPad));
 end;
 
+{$IFNDEF ISMOBILE}
+class function TNesSessionHandler.CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean;
+begin
+  Result := not Activity(Context).PowerPad;
+end;
+{$ENDIF}
+
 class function TNesSessionHandler.ExclusiveInput(const Context: TSessionRuntimeContext): Boolean;
 begin
   var Active := Activity(Context);
@@ -166,6 +176,10 @@ var
 begin
   var Devices := NesInputState(Context);
   var Active := Activity(Context);
+  var HostActivity := Context.Host.Activity;
+  var ShowPeripheral := not HostActivity.HideVirtualPeripheral;
+  var EnablePeripheral := ShowPeripheral and
+    not (HostActivity.Phase in [TPlatformSessionPhase.Failed, TPlatformSessionPhase.Loading]);
   if Devices.DataRecorder <> nil then
   begin
     Devices.DataRecorder.Visible := Active.Tape;
@@ -175,25 +189,25 @@ begin
   end;
   if Devices.MiraclePiano <> nil then
   begin
-    Devices.MiraclePiano.Visible := Active.Piano;
-    Devices.MiraclePiano.Enabled := Active.Piano and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Failed) and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Loading);
+    Devices.MiraclePiano.Visible := Active.Piano and ShowPeripheral;
+    Devices.MiraclePiano.Enabled := Active.Piano and EnablePeripheral;
   end;
   inherited SyncActivity(Context);
   if Devices.SuborKeyboard <> nil then
   begin
-    Devices.SuborKeyboard.Visible := Active.Subor;
-    Devices.SuborKeyboard.Enabled := Active.Subor and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Failed) and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Loading);
+    Devices.SuborKeyboard.Visible := Active.Subor and ShowPeripheral;
+    Devices.SuborKeyboard.Enabled := Active.Subor and EnablePeripheral;
   end;
   if Devices.FamicomKeyboard <> nil then
   begin
-    Devices.FamicomKeyboard.Visible := Active.Famicom;
-    Devices.FamicomKeyboard.Enabled := Active.Famicom and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Failed) and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Loading);
+    Devices.FamicomKeyboard.Visible := Active.Famicom and ShowPeripheral;
+    Devices.FamicomKeyboard.Enabled := Active.Famicom and EnablePeripheral;
   end;
   {$IFDEF ISMOBILE}
   if Devices.PowerPad <> nil then
   begin
-    Devices.PowerPad.Visible := Active.PowerPad;
-    Devices.PowerPad.Enabled := Active.PowerPad and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Failed) and not (Context.Host.Activity.Phase = TPlatformSessionPhase.Loading);
+    Devices.PowerPad.Visible := Active.PowerPad and ShowPeripheral;
+    Devices.PowerPad.Enabled := Active.PowerPad and EnablePeripheral;
   end;
   {$ENDIF}
   {$IFDEF ANDROID}

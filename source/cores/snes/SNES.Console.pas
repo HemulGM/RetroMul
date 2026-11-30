@@ -2,10 +2,14 @@
 
 interface
 
+{$IF Defined(ANDROID) or Defined(IOS)}
+  {$DEFINE SNES_PARALLEL_WORKERS}
+{$ENDIF}
+
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
   Core.InputConfig, SNES.Cartridge, SNES.CPU, SNES.PPU, SNES.SPC
-  {$IFDEF ANDROID}, System.SyncObjs, Core.PerformanceHints{$ENDIF};
+  {$IFDEF SNES_PARALLEL_WORKERS}, System.SyncObjs{$ENDIF};
 
 {$SCOPEDENUMS ON}
 
@@ -48,11 +52,11 @@ type
     HDMAInitPosition: Integer;
   end;
 
-  {$IFDEF ANDROID}
+  {$IFDEF SNES_PARALLEL_WORKERS}
   TSnesAudioWorker = class(TThread)
   private
     FSPC: TSnesSPC;
-    FAffinity: TEmulationCpuMask;
+    FInitialize: TProc;
     FReady, FDone: TEvent;
     FTarget: Int64;
     FRunning, FFailed: Boolean;
@@ -60,7 +64,7 @@ type
   protected
     procedure Execute; override;
   public
-    constructor Create(SPC: TSnesSPC; const Affinity: TEmulationCpuMask);
+    constructor Create(SPC: TSnesSPC; const Initialize: TProc = nil);
     destructor Destroy; override;
     procedure CatchUp(Target: Int64);
     procedure Schedule(Target: Int64);
@@ -76,7 +80,7 @@ type
     FSPC: TSnesSPC;
     FClockedCartridge, FHasSA1, FCacheCoprocessorClock: Boolean;
     FMasterRate: Integer;
-    {$IFDEF ANDROID}
+    {$IFDEF SNES_PARALLEL_WORKERS}
     FAudioWorker: TSnesAudioWorker;
     FAudioWorkerChecked, FAudioParallel: Boolean;
     {$ENDIF}
@@ -87,7 +91,7 @@ type
     FDisconnectedPads: array[0..7] of Boolean;
     FMultitap: array[0..1] of Boolean;
     FDMAClocks: Integer;
-    {$IFDEF ANDROID}
+    {$IFDEF SNES_PARALLEL_WORKERS}
     procedure StartParallelAudio;
     {$ENDIF}
     procedure LatchJoy;
@@ -159,7 +163,7 @@ type
 
 const
   SNES_CORE_MODE_KEYS: array[TSnesCoreMode] of string = ('CycleAccurate', 'Fast');
-{$IFDEF ANDROID}
+{$IF Defined(ANDROID) or Defined(IOS) or Defined(ISMOBILE)}
   SNES_DEFAULT_CORE_MODE = TSnesCoreMode.Fast;
 {$ELSE}
   SNES_DEFAULT_CORE_MODE = TSnesCoreMode.CycleAccurate;
@@ -168,7 +172,8 @@ const
 implementation
 
 uses
-  Core.Emulation.Types, SNES.SA1, SNES.CX4, SNES.GSU;
+  Core.Emulation.Types, SNES.SA1, SNES.CX4, SNES.GSU
+  {$IFDEF ANDROID}, Core.PerformanceHints{$ENDIF};
 
 const
   DMALength: array[0..7] of Integer = (1, 2, 2, 4, 4, 4, 2, 4);
@@ -182,15 +187,14 @@ const
     (0, 0, 0, 0),
     (0, 0, 1, 1));
 
-{$IFDEF ANDROID}
-constructor TSnesAudioWorker.Create(SPC: TSnesSPC; const Affinity: TEmulationCpuMask);
+{$IFDEF SNES_PARALLEL_WORKERS}
+constructor TSnesAudioWorker.Create(SPC: TSnesSPC; const Initialize: TProc);
 begin
-  inherited Create(True);
+  inherited Create(False);
   FSPC := SPC;
-  FAffinity := Affinity;
+  FInitialize := Initialize;
   FReady := TEvent.Create(nil, False, False, '');
   FDone := TEvent.Create(nil, False, False, '');
-  Start;
 end;
 
 destructor TSnesAudioWorker.Destroy;
@@ -205,7 +209,11 @@ end;
 
 procedure TSnesAudioWorker.Execute;
 begin
-  TEmulationPerformanceHints.ApplyCurrentThreadMask(FAffinity);
+  if Assigned(FInitialize) then
+  begin
+    FInitialize;
+    FInitialize := nil;
+  end;
   while not Terminated do
   begin
     FReady.WaitFor(INFINITE);
@@ -260,6 +268,7 @@ begin
   if not FAudioWorkerChecked then
   begin
     FAudioWorkerChecked := True;
+    {$IFDEF ANDROID}
     var Primary: Integer;
     var Helpers: TEmulationCpuMask;
     if TEmulationPerformanceHints.TryGetParallelCpuAffinity(Primary, Helpers) then
@@ -277,8 +286,15 @@ begin
         end;
       end;
       if Count >= 2 then
-        FAudioWorker := TSnesAudioWorker.Create(FSPC, Helpers);
+        FAudioWorker := TSnesAudioWorker.Create(FSPC,
+          procedure
+          begin
+            TEmulationPerformanceHints.ApplyCurrentThreadMask(Helpers);
+          end);
     end;
+    {$ELSE}
+    FAudioWorker := TSnesAudioWorker.Create(FSPC);
+    {$ENDIF}
   end;
   FAudioParallel := Assigned(FAudioWorker);
 end;
@@ -303,7 +319,9 @@ end;
 
 destructor TSnesConsole.Destroy;
 begin
-  {$IFDEF ANDROID}  FAudioWorker.Free;{$ENDIF}
+  {$IFDEF SNES_PARALLEL_WORKERS}
+  FAudioWorker.Free;
+  {$ENDIF}
   FCPU.Free;
   FSPC.Free;
   FPPU.Free;
@@ -377,7 +395,7 @@ procedure TSnesConsole.SyncSPC;
 begin
   // Audio never runs past an observed main CPU clock. A port access
   // completes any outstanding audio work before reading or writing it.
-  {$IFDEF ANDROID}
+  {$IFDEF SNES_PARALLEL_WORKERS}
   if FAudioParallel then
     FAudioWorker.CatchUp(SPCClock)
   else
@@ -832,7 +850,7 @@ begin
     begin
       FState.HBlank := True;
       FPPU.RenderUntil(FState.HClock, FState.Line, (FState.FrameNumber and 1) <> 0);
-      {$IFDEF ANDROID}
+      {$IFDEF SNES_PARALLEL_WORKERS}
       if FAudioParallel and (FState.Line and 15 = 15) then
         FAudioWorker.Schedule(SPCClock);
       {$ENDIF}
@@ -1331,7 +1349,7 @@ procedure TSnesConsole.RunFrame;
 begin
   var Frame := FState.FrameNumber;
   FSPC.BeginFrame;
-  {$IFDEF ANDROID}
+  {$IFDEF SNES_PARALLEL_WORKERS}
   FPPU.StartParallelRender;
   try
     StartParallelAudio;
@@ -1353,13 +1371,15 @@ begin
       FCoprocessorClock := FState.Clock;
       FCartridge.SyncDSP(FCoprocessorClock, FMasterRate, True);
     end;
-  {$IFDEF ANDROID}
+  {$IFDEF SNES_PARALLEL_WORKERS}
   finally
     try
       if FAudioParallel then
+      begin
+        FAudioParallel := False;
         FAudioWorker.Finish;
+      end;
     finally
-      FAudioParallel := False;
       FPPU.FinishParallelRender;
     end;
   end;

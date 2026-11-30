@@ -29,6 +29,7 @@ type
     class procedure Connect(const Context: TSessionRuntimeContext); virtual;
     class procedure Disconnect(const Context: TSessionRuntimeContext); virtual;
     class function InputControls(const Context: TSessionRuntimeContext): TArray<TSessionInputControl>; virtual;
+    class function CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean; virtual;
     class function ExclusiveInput(const Context: TSessionRuntimeContext): Boolean; virtual;
     class function ShowPauseShortcut(const Context: TSessionRuntimeContext): Boolean; virtual;
     class function TouchControl(const Context: TSessionRuntimeContext): TSessionInputControl; virtual;
@@ -314,6 +315,11 @@ end;
 class function TPlatformSessionHandler.InputControls(const Context: TSessionRuntimeContext): TArray<TSessionInputControl>;
 begin
   Result := nil;
+end;
+
+class function TPlatformSessionHandler.CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean;
+begin
+  Result := True;
 end;
 
 class function TPlatformSessionHandler.ExclusiveInput(const Context: TSessionRuntimeContext): Boolean;

@@ -97,6 +97,7 @@ begin
     {$IFDEF ISMOBILE}
     FState.Preferences.StartPaused := Ini.ReadBool('General', 'StartPaused', False);
     {$ENDIF}
+    FState.Preferences.HideVirtualPeripheral := Ini.ReadBool('General', 'HideVirtualPeripheral', False);
     var GamepadVisibility := Ini.ReadString('General', 'VirtualGamepadVisibility', 'auto').Trim.ToLower;
     FState.Preferences.VirtualGamepadVisibility := TVirtualGamepadVisibility.Automatic;
     if GamepadVisibility = 'show' then

@@ -27,6 +27,8 @@ type
     FMenuPointerDown, FMenuDragged: Boolean;
     FMenuPointerY, FMenuScrollY: Single;
     {$ENDIF}
+    function VirtualDeviceState(out Exclusive, Shown: Boolean): Boolean;
+    procedure ToggleVirtualDevice(Sender: TObject);
     procedure CoreGameActionClick(Sender: TObject);
     procedure DiscMenuClick(Sender: TObject);
     procedure OpenDiscClick(Sender: TObject);
@@ -78,7 +80,8 @@ uses
   FMX.StdCtrls,
   {$ENDIF}
   FMX.Objects, FMX.Graphics, FMX.Layouts, RM.Main, RM.Toolbar, RM.LibraryView,
-  RM.Dialogs, RM.Styles, RM.Icons, Core.Emulation, Core.Storage;
+  RM.Dialogs, RM.Styles, RM.Icons, RM.Main.State, RM.Session.Runtime,
+  Core.Emulation, Core.Storage;
 
 procedure TBrowserController.InitializeScreenshotTool;
 begin
@@ -598,6 +601,22 @@ begin
   var Game := Add(Menu, 'Game', nil, Ready);
   {$ENDIF}
   Game.Name := 'MenuItemGame';
+  if Ready then
+  begin
+    var Exclusive, Shown: Boolean;
+    if VirtualDeviceState(Exclusive, Shown) then
+    begin
+      {$IFDEF ISMOBILE}
+      var Parent := Menu;
+      {$ELSE}
+      var Parent := Game;
+     {$ENDIF}
+      var Item := Add(Parent, 'Show virtual device', ToggleVirtualDevice);
+      Item.Name := 'MenuItemVirtualDevice';
+      if Shown then
+        Item.Text := '✓ ' + Item.Text;
+    end;
+  end;
   for var I := 0 to High(Commands) do
   begin
     var Command := Commands[I];
@@ -665,6 +684,77 @@ begin
   {$IFDEF ISMOBILE}
   for var I := FirstOption to Menu.ItemsCount - 1 do
     Menu.Items[I].Tag := 2;
+  {$ENDIF}
+end;
+
+function TBrowserController.VirtualDeviceState(out Exclusive, Shown: Boolean): Boolean;
+begin
+  var Context := Default(TSessionRuntimeContext);
+  Context.Host := FPlatformHost;
+  var Handler := PlatformSessionHandler(FState.Input.SystemId);
+  Exclusive := Handler.ExclusiveInput(Context);
+  Shown := False;
+  if not Handler.CanToggleVirtualDevice(Context) then
+    Exit(False);
+  if not Exclusive then
+  begin
+    Result := Context.Gamepad <> nil;
+    Shown := Result and Context.Gamepad.Visible;
+    Exit;
+  end;
+  Result := False;
+  for var Device in Handler.InputControls(Context) do
+    if Device.Control <> nil then
+    begin
+      Result := True;
+      Shown := Shown or Device.Control.Visible;
+    end;
+end;
+
+procedure TBrowserController.ToggleVirtualDevice(Sender: TObject);
+begin
+  var Exclusive, Shown: Boolean;
+  if not VirtualDeviceState(Exclusive, Shown) then
+    Exit;
+  var ShowDevice := not Shown;
+  var Visibility := TVirtualGamepadVisibility.Hide;
+  var VisibilityName := 'hide';
+  if ShowDevice then
+  begin
+    Visibility := TVirtualGamepadVisibility.Show;
+    VisibilityName := 'show';
+  end;
+  var Storage := FState.Session.Storage;
+  try
+    var Ini := Storage.ReadConfig(Storage.ConfigFile('config'));
+    try
+      if Exclusive then
+        Ini.WriteBool('General', 'HideVirtualPeripheral', not ShowDevice)
+      else
+        Ini.WriteString('General', 'VirtualGamepadVisibility', VisibilityName);
+      Storage.WriteConfig(Ini);
+    finally
+      Ini.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      ShowRetroMessage(FView, TranslateCoreMessage(E.Message));
+      Exit;
+    end;
+  end;
+  if Exclusive then
+    FState.Preferences.HideVirtualPeripheral := not ShowDevice
+  else
+    FState.Preferences.VirtualGamepadVisibility := Visibility;
+  FView.SyncActivity;
+  {$IFNDEF ISMOBILE}
+  if Exclusive then
+  begin
+    var Context := Default(TSessionRuntimeContext);
+    Context.Host := FPlatformHost;
+    PlatformSessionHandler(FState.Input.SystemId).LayoutControls(Context);
+  end;
   {$ENDIF}
 end;
 

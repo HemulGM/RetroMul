@@ -76,6 +76,8 @@ function ScraperApplicationConfigured: Boolean;
 
 function ScraperNativePath(const Folder, Value: string): string;
 
+function ScraperRelativePathKey(const Path: string): string;
+
 implementation
 
 uses
@@ -83,13 +85,21 @@ uses
   System.NetEncoding, System.Net.URLClient, System.RegularExpressions,
   Xml.XMLIntf, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom, Core.MediaArchive,
   Core.Archive.Container
-  {$IFDEF MSWINDOWS}, RA.Account{$ENDIF};
+  {$IFDEF MSWINDOWS}, RA.Account{$ENDIF}
+  {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
 const
   APIBase = 'https://api.screenscraper.fr/api2/';
+  // Anonymous quota is included in the response to a catalog lookup by game ID.
+  AnonymousQuotaQuery = '&gameid=3';
   ApplicationIdVariable = 'RETROMUL_SCREENSCRAPER_DEVID';
   ApplicationPasswordVariable = 'RETROMUL_SCREENSCRAPER_DEVPASSWORD';
-  ApplicationCredentialsFile = 'ScreenScraper.Application.inc';
+  {$IFDEF RETROMUL_SCREENSCRAPER_APPLICATION}
+  {$I ../../../credentials/ScreenScraper.Application.inc}
+  {$ELSE}
+  ScreenScraperApplicationID = '';
+  ScreenScraperApplicationPassword = '';
+  {$ENDIF}
 
 type
   EScraperCatalogError = class(Exception);
@@ -105,7 +115,6 @@ var
   StatusOptions: TScraperOptions;
   HasStatus: Boolean;
   QuotaWorker: TScreenScraperWorker;
-  LocalApplicationID, LocalApplicationPassword: string;
 
 class function TScraperOptions.Read(Ini: TCustomIniFile): TScraperOptions;
 begin
@@ -175,59 +184,14 @@ begin
   end;
 end;
 
-procedure LoadLocalApplicationCredentials;
-
-  function CredentialValue(const Source, Name: string): string;
-  begin
-    var Match := TRegEx.Match(Source, '^\s*' + Name + '\s*=\s*''((?:''''|[^''\r\n])*)''\s*;',
-      [roMultiLine]);
-    if Match.Success then
-      Result := Match.Groups[1].Value.Replace('''''', '''')
-    else
-      Result := '';
-  end;
-
-begin
-  var Directory := ExtractFileDir(ExpandFileName(ParamStr(0)));
-  // Android NativeActivity can start without a command-line executable path.
-  if Directory = '' then
-    Exit;
-  var RelativeFile := TPath.Combine('credentials', ApplicationCredentialsFile);
-  var FileName := TPath.Combine(Directory, RelativeFile);
-  if not TFile.Exists(FileName) then
-  begin
-    // Binaries built inside a checkout share its local credential file.
-    var Project := TPath.Combine('apps', TPath.Combine('retromul', 'RetroMul.dproj'));
-    while not TFile.Exists(TPath.Combine(Directory, Project)) do
-    begin
-      var Parent := TPath.GetDirectoryName(Directory);
-      if (Parent = '') or (Parent = Directory) then
-        Exit;
-      Directory := Parent;
-    end;
-    FileName := TPath.Combine(Directory, RelativeFile);
-  end;
-  if not TFile.Exists(FileName) then
-    Exit;
-  try
-    var Source := TFile.ReadAllText(FileName, TEncoding.UTF8);
-    LocalApplicationID := CredentialValue(Source, 'ScreenScraperApplicationID');
-    LocalApplicationPassword := CredentialValue(Source, 'ScreenScraperApplicationPassword');
-  except
-    // The settings page reports unavailable credentials for an unreadable file.
-    LocalApplicationID := '';
-    LocalApplicationPassword := '';
-  end;
-end;
-
 procedure ReadApplicationCredentials(out ID, Password: string);
 begin
   ID := GetEnvironmentVariable(ApplicationIdVariable);
   Password := GetEnvironmentVariable(ApplicationPasswordVariable);
   if (ID = '') or (Password = '') then
   begin
-    ID := LocalApplicationID;
-    Password := LocalApplicationPassword;
+    ID := ScreenScraperApplicationID;
+    Password := ScreenScraperApplicationPassword;
   end;
 end;
 
@@ -288,6 +252,35 @@ begin
   if Value.Trim = '' then
     Exit('');
   Result := TPath.Combine(Folder, Value.Replace('/', PathDelim).Replace('\', PathDelim));
+end;
+
+function ScraperRelativePathKey(const Path: string): string;
+begin
+  // Match ROMs using the display-name path supplied by directory enumeration,
+  // without resolving every gamelist entry through the document provider.
+  Result := '';
+  for var Part in Path.Replace('\', '/').Split(['/']) do
+  begin
+    if (Part = '') or (Part = '.') then
+      Continue;
+    if Part = '..' then
+    begin
+      if Result = '' then
+        Exit('');
+      var Separator := Result.LastIndexOf('/');
+      if Separator < 0 then
+        Result := ''
+      else
+        Result := Result.Substring(0, Separator);
+    end
+    else
+    begin
+      if Result <> '' then
+        Result := Result + '/';
+      Result := Result + Part;
+    end;
+  end;
+  Result := Result.ToLower;
 end;
 
 function JSONValue(Value: TJSONValue; const Path: string): TJSONValue;
@@ -361,13 +354,74 @@ begin
   end;
 end;
 
-function LoadGameList(const Storage: IStorage; const FileName: string): IXMLDocument;
+function CatalogLocation(const Job: TScraperJob): string;
+begin
+  {$IFDEF ANDROID}
+  if Job.Folder.StartsWith('content://', True) then
+    Exit(TAndroidStorage.FindWritableFile(Job.Folder, 'gamelist.xml').Location);
+  {$ENDIF}
+  Result := Job.XMLFile;
+end;
+
+function ExistingCover(const Storage: IStorage; const Folder, Relative: string): Boolean;
+begin
+  {$IFDEF ANDROID}
+  if Folder.StartsWith('content://', True) then
+  begin
+    var Parts := Relative.Substring(2).Split(['/']);
+    var Parent := Folder;
+    for var I := 0 to High(Parts) - 1 do
+    begin
+      Parent := TAndroidStorage.FindChild(Parent, Parts[I], True).Location;
+      if Parent = '' then
+        Exit(False);
+    end;
+    Exit(TAndroidStorage.FindChild(Parent, Parts[High(Parts)], False).Location <> '');
+  end;
+  {$ENDIF}
+  Result := Storage.Exists(ScraperNativePath(Folder, Relative));
+end;
+
+function WriteCover(const Storage: IStorage; const Folder, Relative: string; Data: TStream): string;
+begin
+  {$IFDEF ANDROID}
+  if Folder.StartsWith('content://', True) then
+  begin
+    var Parts := Relative.Substring(2).Split(['/']);
+    var Parent := Folder;
+    for var I := 0 to High(Parts) - 1 do
+      Parent := TAndroidStorage.EnsureChildFolder(Parent, Parts[I]);
+    var Name := Parts[High(Parts)];
+    var MimeType := 'image/' + ExtractFileExt(Name).Substring(1);
+    if MimeType = 'image/jpg' then
+      MimeType := 'image/jpeg';
+    Exit(TAndroidStorage.WriteFile(Parent, Name, MimeType, Data));
+  end;
+  {$ENDIF}
+  Result := ScraperNativePath(Folder, Relative);
+  Storage.WriteAtomic(Result, Data);
+end;
+
+procedure WriteCatalog(const Storage: IStorage; const Job: TScraperJob; Data: TStream);
+begin
+  {$IFDEF ANDROID}
+  if Job.Folder.StartsWith('content://', True) then
+  begin
+    TAndroidStorage.WriteFile(Job.Folder, 'gamelist.xml', 'text/xml', Data);
+    Exit;
+  end;
+  {$ENDIF}
+  Storage.WriteAtomic(Job.XMLFile, Data);
+end;
+
+function LoadGameList(const Storage: IStorage; const Job: TScraperJob): IXMLDocument;
 begin
   try
     var Document := TXMLDocument.Create(nil);
     Result := Document;
     Document.DOMVendor := GetDOMVendor(sOmniXmlVendor);
-    if Storage.Exists(FileName) then
+    var FileName := CatalogLocation(Job);
+    if (FileName <> '') and Storage.Exists(FileName) then
     begin
       var Input := Storage.OpenRead(FileName);
       try
@@ -400,9 +454,20 @@ begin
     var Candidate := Root.ChildNodes[I];
     if Candidate.NodeName <> 'game' then
       Continue;
-    var Location := ScraperNativePath(Job.Folder, NodeText(Candidate, 'path'));
+    var Path := NodeText(Candidate, 'path');
+    {$IFDEF ANDROID}
+    if Job.Folder.StartsWith('content://', True) then
+    begin
+      if ScraperRelativePathKey(Path) = ScraperRelativePathKey(Job.RelativePath) then
+        Exit(Candidate);
+      Continue;
+    end;
+    {$ENDIF}
+    var Location := ScraperNativePath(Job.Folder, Path);
     if (Location <> '') and
       {$IFDEF MSWINDOWS} SameText(ExpandFileName(Location), ExpandFileName(Job.Location))
+
+
 
 
       {$ELSE} (ExpandFileName(Location) = ExpandFileName(Job.Location)) {$ENDIF} then
@@ -504,7 +569,8 @@ begin
   CheckCancelled;
   var Response := FHTTP.Get(APIBase + Endpoint + '?output=json' + FAuth + Params);
   CheckCancelled;
-  if Endpoint = 'jeuInfos.php' then
+  var ROMLookup := (Endpoint = 'jeuInfos.php') and (Length(FJobs) <> 0);
+  if ROMLookup then
   begin
     if FStatus.Remaining > 0 then
       Dec(FStatus.Remaining);
@@ -512,7 +578,7 @@ begin
       Dec(FStatus.FailedRemaining);
     PublishStatus;
   end;
-  if (Response.StatusCode = 404) and (Endpoint = 'jeuInfos.php') then
+  if (Response.StatusCode = 404) and ROMLookup then
     Exit(nil);
   if Response.StatusCode <> 200 then
     raise EScraperHTTP.Create(Response.StatusCode);
@@ -622,7 +688,7 @@ begin
     Exit;
 
   // The list can change between the library scan and a queued lookup.
-  var XML := LoadGameList(FStorage, Job.XMLFile);
+  var XML := LoadGameList(FStorage, Job);
   if FindGameNode(XML.DocumentElement, Job) <> nil then
     Exit;
   var Data: TMemoryStream := nil;
@@ -643,7 +709,7 @@ begin
       var URI := TURI.Create(URL);
       if SameText(URI.Host, 'screenscraper.fr') or URI.Host.EndsWith('.screenscraper.fr', True) then
       begin
-        XML := LoadGameList(FStorage, Job.XMLFile);
+        XML := LoadGameList(FStorage, Job);
         if FindGameNode(XML.DocumentElement, Job) <> nil then
           Exit;
         Data := TMemoryStream.Create;
@@ -665,7 +731,7 @@ begin
             not Download.HeaderValue['Content-Type'].StartsWith('image/', True) then
             raise EConvertError.Create('Invalid ScreenScraper cover');
           Cover := './media/images/' + ChangeFileExt(Relative, '.' + Format);
-          if FStorage.Exists(ScraperNativePath(Job.Folder, Cover)) then
+          if ExistingCover(FStorage, Job.Folder, Cover) then
             Cover := './media/images/' + Relative + '.' + Format;
         end
         else if Download.StatusCode <> 404 then
@@ -675,7 +741,7 @@ begin
 
     // Preserve any entry added by another writer during the network requests.
     CheckCancelled;
-    XML := LoadGameList(FStorage, Job.XMLFile);
+    XML := LoadGameList(FStorage, Job);
     if FindGameNode(XML.DocumentElement, Job) <> nil then
       Exit;
     var Node := XML.DocumentElement.AddChild('game');
@@ -725,8 +791,8 @@ begin
         XML.SaveToStream(Output);
         CheckCancelled;
         if Cover <> '' then
-          FStorage.WriteAtomic(ScraperNativePath(Job.Folder, Cover), Data);
-        FStorage.WriteAtomic(Job.XMLFile, Output);
+          Result.Thumbnail := WriteCover(FStorage, Job.Folder, Cover, Data);
+        WriteCatalog(FStorage, Job, Output);
       except
         on E: EAbort do
           raise;
@@ -742,13 +808,6 @@ begin
     Result.Developer := NodeText(Node, 'developer');
     Result.Genre := NodeText(Node, 'genre');
     Result.Players := NodeText(Node, 'players');
-    Result.Image := ScraperNativePath(Job.Folder, NodeText(Node, 'image'));
-    Result.Thumbnail := ScraperNativePath(Job.Folder, NodeText(Node, 'thumbnail'));
-    if (Result.Thumbnail <> '') and not FStorage.Exists(Result.Thumbnail) then
-      Result.Thumbnail := '';
-    Result.Box := ScraperNativePath(Job.Folder, NodeText(Node, 'box'));
-    if (Result.Box <> '') and not FStorage.Exists(Result.Box) then
-      Result.Box := '';
   finally
     Data.Free;
     Response.Free;
@@ -781,27 +840,24 @@ begin
       FHTTP.ConnectionTimeout := 8000;
       FHTTP.ResponseTimeout := 12000;
       FHTTP.OnReceiveData := ReceiveData;
-      // ScreenScraper can reject anonymous user-info requests while allowing
-      // game lookups. Anonymous scraping obtains quota from the game response.
-      var QuotaOnly := Length(FJobs) = 0;
-      if FOptions.Anonymous and not QuotaOnly and
-        ((FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0)) then
-        FStatus := TScraperStatus.Empty;
-      if not FOptions.Anonymous or QuotaOnly then
+      if Length(FJobs) = 0 then
       begin
-        var AccountParams := '';
+        FStatus := TScraperStatus.Empty;
         if FOptions.Anonymous then
-          AccountParams := '&ssid=&sspassword=';
-        if QuotaOnly then
-          FStatus := TScraperStatus.Empty;
-        var Account := Request('ssuserInfos.php', AccountParams);
-        Account.Free;
-        if QuotaOnly and (FStatus.Limit < 0) and (FStatus.FailedLimit < 0) then
+          Request('jeuInfos.php', AnonymousQuotaQuery).Free
+        else
+          Request('ssuserInfos.php', '').Free;
+        if (FStatus.Limit < 0) and (FStatus.FailedLimit < 0) then
         begin
           FStatus.Error := 'ScreenScraper did not report the daily quota.';
           PublishStatus;
         end;
+        Exit;
       end;
+      if not FOptions.Anonymous then
+        Request('ssuserInfos.php', '').Free
+      else if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
+        FStatus := TScraperStatus.Empty;
       var BlockedCatalogs := THashSet<string>.Create;
       try
         for var Job in FJobs do
@@ -875,7 +931,6 @@ begin
 end;
 
 initialization
-  LoadLocalApplicationCredentials;
   StatusLock := TObject.Create;
 
 finalization

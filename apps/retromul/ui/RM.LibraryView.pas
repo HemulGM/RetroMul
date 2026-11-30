@@ -145,7 +145,8 @@ type
     FNavigation: TLibraryNavigation;
     FPadHintDevice: string;
     FPadGames: TList<TLibraryGame>;
-    LayoutGamepadLibrary, LayoutPadCarousel: TLayout;
+    LayoutGamepadLibrary, LayoutPadCarousel, LayoutPadScrapingIndicator: TLayout;
+    FloatAnimationPadScraping: TFloatAnimation;
     LabelPadTitle, LabelPadInfo, LabelPadDescription, LabelPadCount: TLabel;
     ButtonPadPlatform, ButtonPadFilter, ButtonPadPlay: TButton;
     FPadCovers: TArray<TImage>;
@@ -981,35 +982,6 @@ var
     end;
   end;
 
-  function RelativeMetadataKey(const Path: string): string;
-  begin
-    // Match ROMs using the display-name path supplied by directory enumeration,
-    // without resolving every gamelist entry through the document provider.
-    Result := '';
-    for var Part in Path.Replace('\', '/').Split(['/']) do
-    begin
-      if (Part = '') or (Part = '.') then
-        Continue;
-      if Part = '..' then
-      begin
-        if Result = '' then
-          Exit('');
-        var Separator := Result.LastIndexOf('/');
-        if Separator < 0 then
-          Result := ''
-        else
-          Result := Result.Substring(0, Separator);
-      end
-      else
-      begin
-        if Result <> '' then
-          Result := Result + '/';
-        Result := Result + Part;
-      end;
-    end;
-    Result := Result.ToLower;
-  end;
-
   function MetadataKey(const Location: string): string;
   begin
     if Location.StartsWith('content://', True) then
@@ -1049,7 +1021,10 @@ begin
         var DocumentFolder := Folder.StartsWith('content://', True);
         var XML := '';
         if DocumentFolder then
-          DirectoryEntries(Folder, False).TryGetValue('gamelist.xml', XML)
+        begin
+          if not DirectoryEntries(Folder, False).TryGetValue('gamelist.xml', XML) then
+            DirectoryEntries(Folder, False).TryGetValue('.retromul-previous-gamelist.xml', XML);
+        end
         else if Folder <> '' then
         begin
           XML := TPath.Combine(Folder, 'gamelist.xml');
@@ -1084,7 +1059,7 @@ begin
             TStorage.CheckReadCancelled;
             var Key: string;
             if DocumentFolder then
-              Key := RelativeMetadataKey(Game.Path)
+              Key := ScraperRelativePathKey(Game.Path)
             else
               Key := MetadataKey(MetadataPath(Folder, Game.Path));
             Lookup.AddOrSetValue(Key, Game);
@@ -1103,7 +1078,7 @@ begin
           var Entry: TGame := nil;
           var Key: string;
           if DocumentFolder then
-            Key := RelativeMetadataKey(FileInfo.RelativePath)
+            Key := ScraperRelativePathKey(FileInfo.RelativePath)
           else
             Key := MetadataKey(FileInfo.Location);
           if Lookup.TryGetValue(Key, Entry) then
@@ -1129,15 +1104,18 @@ begin
             Item.Players := Entry.Players;
             Item.Favorite := Entry.Favorite;
           end
-          else if not DocumentFolder and (Folder <> '') then
+          else if Folder <> '' then
           begin
             var ScreenSystem := ScreenScraperSystem(platform.Id, FileInfo.Name);
             if ScreenSystem <> '' then
             begin
               Item.ScrapeJob.Key := platform.Id + '|' + FileInfo.Location;
               Item.ScrapeJob.Folder := Folder;
-              Item.ScrapeJob.XMLFile := XML;
-              if XML = '' then
+              if DocumentFolder then
+                Item.ScrapeJob.XMLFile := Folder
+              else if XML <> '' then
+                Item.ScrapeJob.XMLFile := XML
+              else
                 Item.ScrapeJob.XMLFile := TPath.Combine(Folder, 'gamelist.xml');
               Item.ScrapeJob.SystemId := platform.Id;
               Item.ScrapeJob.ScreenSystemId := ScreenSystem;
@@ -1378,6 +1356,8 @@ procedure TLibraryView.SetScrapingActive(const Value: Boolean);
 begin
   PanelLibraryScan.Visible := Value;
   AniIndicatorLibraryScan.Enabled := Value;
+  LayoutPadScrapingIndicator.Visible := Value;
+  FloatAnimationPadScraping.Enabled := Value;
 end;
 
 procedure TLibraryView.ScrapingFinished(Sender: TObject);
@@ -3900,6 +3880,8 @@ begin
   LabelPadInfo := FindComponent('LabelPadInfo') as TLabel;
   LabelPadDescription := FindComponent('LabelPadDescription') as TLabel;
   LabelPadCount := FindComponent('LabelPadCount') as TLabel;
+  LayoutPadScrapingIndicator := FindComponent('LayoutPadScrapingIndicator') as TLayout;
+  FloatAnimationPadScraping := FindComponent('FloatAnimationPadScraping') as TFloatAnimation;
   ButtonPadPlatform := FindComponent('ButtonPadPlatform') as TButton;
   ButtonPadFilter := FindComponent('ButtonPadFilter') as TButton;
   ButtonPadPlay := FindComponent('ButtonPadPlay') as TButton;

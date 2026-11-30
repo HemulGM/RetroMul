@@ -4,7 +4,8 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
-  Core.InputConfig, SNES.Cartridge, SNES.CPU, SNES.PPU, SNES.SPC;
+  Core.InputConfig, SNES.Cartridge, SNES.CPU, SNES.PPU, SNES.SPC
+  {$IFDEF ANDROID}, System.SyncObjs, Core.PerformanceHints{$ENDIF};
 
 {$SCOPEDENUMS ON}
 
@@ -14,6 +15,8 @@ type
   TSnesButtons = set of TSnesButton;
 
   TSnesPads = array[0..7] of TSnesButtons;
+
+  TSnesCoreMode = (CycleAccurate, Fast);
 
   TSnesSystemState = packed record
     RAM: array[0..$1FFFF] of Byte;
@@ -45,27 +48,58 @@ type
     HDMAInitPosition: Integer;
   end;
 
+  {$IFDEF ANDROID}
+  TSnesAudioWorker = class(TThread)
+  private
+    FSPC: TSnesSPC;
+    FAffinity: TEmulationCpuMask;
+    FReady, FDone: TEvent;
+    FTarget: Int64;
+    FRunning, FFailed: Boolean;
+    function WaitForWork(Timeout: Cardinal): Boolean;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(SPC: TSnesSPC; const Affinity: TEmulationCpuMask);
+    destructor Destroy; override;
+    procedure CatchUp(Target: Int64);
+    procedure Schedule(Target: Int64);
+    procedure Finish;
+  end;
+  {$ENDIF}
+
   TSnesConsole = class
   private
     FCartridge: TSnesCartridge;
     FCPU: TSnesCPU;
     FPPU: TSnesPPU;
     FSPC: TSnesSPC;
+    FClockedCartridge, FHasSA1, FCacheCoprocessorClock: Boolean;
+    FMasterRate: Integer;
+    {$IFDEF ANDROID}
+    FAudioWorker: TSnesAudioWorker;
+    FAudioWorkerChecked, FAudioParallel: Boolean;
+    {$ENDIF}
+    FFastMode: Boolean;
+    FQuietUntil, FCoprocessorClock: Int64;
     FState: TSnesSystemState;
     FInDMA: Boolean;
     FDisconnectedPads: array[0..7] of Boolean;
     FMultitap: array[0..1] of Boolean;
     FDMAClocks: Integer;
+    {$IFDEF ANDROID}
+    procedure StartParallelAudio;
+    {$ENDIF}
     procedure LatchJoy;
     function ReadJoyPort(Port: Integer): Byte;
-    function MasterRate: Integer;
+    function MasterRate: Integer; inline;
     function LineCount: Integer;
     function LineClocks: Integer;
-    function BusSpeed(Address: Cardinal): Integer;
+    function BusSpeed(Address: Cardinal): Integer; inline;
     function CPURead(Address: Cardinal): Byte;
     procedure CPUWrite(Address: Cardinal; Value: Byte);
     procedure CPUClock(Clocks: Integer);
-    procedure PollNMI;
+    procedure PollNMI; inline;
     procedure UpdateIRQLevel;
     procedure ProcessIRQCounters;
     procedure ProcessDMA;
@@ -74,6 +108,8 @@ type
     function ReadHDMA(Address: Cardinal): Byte;
     procedure UpdateHDMARegisters(Channel: Integer);
     procedure Advance(Clocks: Integer);
+    procedure CacheQuietClockLimit;
+    function SPCClock: Int64; inline;
     procedure SyncSPC;
     procedure RunALU(IsRead: Boolean);
     procedure WriteALU(Address: Word; Value: Byte);
@@ -97,6 +133,7 @@ type
     destructor Destroy; override;
     procedure Reset;
     procedure RunFrame;
+    procedure ConfigureCoreMode(Mode: TSnesCoreMode);
     function ReadByte(Address: Cardinal): Byte;
     procedure WriteByte(Address: Cardinal; Value: Byte);
     procedure ConfigureInputPorts(const Ports: TCoreInputPorts);
@@ -120,10 +157,18 @@ type
     property State: TSnesSystemState read FState;
   end;
 
+const
+  SNES_CORE_MODE_KEYS: array[TSnesCoreMode] of string = ('CycleAccurate', 'Fast');
+{$IFDEF ANDROID}
+  SNES_DEFAULT_CORE_MODE = TSnesCoreMode.Fast;
+{$ELSE}
+  SNES_DEFAULT_CORE_MODE = TSnesCoreMode.CycleAccurate;
+{$ENDIF}
+
 implementation
 
 uses
-  Core.Emulation.Types;
+  Core.Emulation.Types, SNES.SA1, SNES.CX4, SNES.GSU;
 
 const
   DMALength: array[0..7] of Integer = (1, 2, 2, 4, 4, 4, 2, 4);
@@ -137,10 +182,119 @@ const
     (0, 0, 0, 0),
     (0, 0, 1, 1));
 
+{$IFDEF ANDROID}
+constructor TSnesAudioWorker.Create(SPC: TSnesSPC; const Affinity: TEmulationCpuMask);
+begin
+  inherited Create(True);
+  FSPC := SPC;
+  FAffinity := Affinity;
+  FReady := TEvent.Create(nil, False, False, '');
+  FDone := TEvent.Create(nil, False, False, '');
+  Start;
+end;
+
+destructor TSnesAudioWorker.Destroy;
+begin
+  Terminate;
+  if Assigned(FReady) then
+    FReady.SetEvent;
+  inherited;
+  FDone.Free;
+  FReady.Free;
+end;
+
+procedure TSnesAudioWorker.Execute;
+begin
+  TEmulationPerformanceHints.ApplyCurrentThreadMask(FAffinity);
+  while not Terminated do
+  begin
+    FReady.WaitFor(INFINITE);
+    if Terminated then
+      Exit;
+    try
+      FSPC.RunUntil(FTarget);
+    except
+      FFailed := True;
+    end;
+    FDone.SetEvent;
+  end;
+end;
+
+function TSnesAudioWorker.WaitForWork(Timeout: Cardinal): Boolean;
+begin
+  if FRunning then
+  begin
+    if FDone.WaitFor(Timeout) <> wrSignaled then
+      Exit(False);
+    FRunning := False;
+    if FFailed then
+      raise EInvalidOperation.Create('SNES audio worker failed');
+  end;
+  Result := True;
+end;
+
+procedure TSnesAudioWorker.Finish;
+begin
+  WaitForWork(INFINITE);
+end;
+
+procedure TSnesAudioWorker.CatchUp(Target: Int64);
+begin
+  Finish;
+  FSPC.RunUntil(Target);
+end;
+
+procedure TSnesAudioWorker.Schedule(Target: Int64);
+begin
+  if not WaitForWork(0) then
+    Exit;
+  FTarget := Target;
+  FRunning := True;
+  FReady.SetEvent;
+end;
+
+procedure TSnesConsole.StartParallelAudio;
+begin
+  if not FFastMode then
+    Exit;
+  if not FAudioWorkerChecked then
+  begin
+    FAudioWorkerChecked := True;
+    var Primary: Integer;
+    var Helpers: TEmulationCpuMask;
+    if TEmulationPerformanceHints.TryGetParallelCpuAffinity(Primary, Helpers) then
+    begin
+      // Share the helper mask with the renderer only when it contains at
+      // least two CPUs, leaving the primary worker on a separate core.
+      var Count := 0;
+      for var Slot in Helpers do
+      begin
+        var Mask := Slot;
+        while Mask <> 0 do
+        begin
+          Inc(Count);
+          Mask := Mask and (Mask - 1);
+        end;
+      end;
+      if Count >= 2 then
+        FAudioWorker := TSnesAudioWorker.Create(FSPC, Helpers);
+    end;
+  end;
+  FAudioParallel := Assigned(FAudioWorker);
+end;
+{$ENDIF}
+
 constructor TSnesConsole.Create(const Data: TBytes; const Extension: string; const Firmware, SufamiSlotA: TBytes);
 begin
   inherited Create;
   FCartridge := TSnesCartridge.Create(Data, Firmware, SufamiSlotA);
+  FClockedCartridge := FCartridge.ClockedCoprocessor;
+  FHasSA1 := FCartridge.HasSA1;
+  FCacheCoprocessorClock := FHasSA1 or FCartridge.HasGSU;
+  if FCartridge.Header.PAL then
+    FMasterRate := 21281370
+  else
+    FMasterRate := 21477272;
   FPPU := TSnesPPU.Create;
   FSPC := TSnesSPC.Create;
   FCPU := TSnesCPU.Create(CPURead, CPUWrite, CPUClock);
@@ -149,6 +303,7 @@ end;
 
 destructor TSnesConsole.Destroy;
 begin
+  {$IFDEF ANDROID}  FAudioWorker.Free;{$ENDIF}
   FCPU.Free;
   FSPC.Free;
   FPPU.Free;
@@ -158,10 +313,7 @@ end;
 
 function TSnesConsole.MasterRate: Integer;
 begin
-  if FCartridge.Header.PAL then
-    Result := 21281370
-  else
-    Result := 21477272;
+  Result := FMasterRate;
 end;
 
 function TSnesConsole.LineCount: Integer;
@@ -194,6 +346,8 @@ end;
 
 procedure TSnesConsole.Reset;
 begin
+  FQuietUntil := 0;
+  FCoprocessorClock := -1;
   FState := Default(TSnesSystemState);
   FState.IO[1] := $FF;
   FState.IO[2] := $FF;
@@ -210,10 +364,25 @@ begin
   FInDMA := False;
 end;
 
+function TSnesConsole.SPCClock: Int64;
+begin
+  var Clock := FState.Clock;
+  if UInt64(Clock) <= UInt64(High(Int64) div 1024000) then
+    Result := Clock * 1024000 div FMasterRate
+  else
+    Result := (Clock div FMasterRate) * 1024000 + (Clock mod FMasterRate) * 1024000 div FMasterRate;
+end;
+
 procedure TSnesConsole.SyncSPC;
 begin
-  var Rate := MasterRate;
-  FSPC.RunUntil((FState.Clock div Rate) * 1024000 + (FState.Clock mod Rate) * 1024000 div Rate);
+  // Audio never runs past an observed main CPU clock. A port access
+  // completes any outstanding audio work before reading or writing it.
+  {$IFDEF ANDROID}
+  if FAudioParallel then
+    FAudioWorker.CatchUp(SPCClock)
+  else
+  {$ENDIF}
+    FSPC.RunUntil(SPCClock);
 end;
 
 procedure TSnesConsole.RunALU(IsRead: Boolean);
@@ -522,30 +691,99 @@ begin
   end;
 end;
 
+procedure TSnesConsole.CacheQuietClockLimit;
+begin
+  // Reuse this limit between bus cycles on the same line. A timer write,
+  // reset, snapshot load, or the event itself invalidates the interval.
+  var HClock := FState.HClock;
+  var Limit := 1096;
+  if (HClock < FState.RefreshPosition) and (FState.RefreshPosition < Limit) then
+    Limit := FState.RefreshPosition;
+  if (FState.Line = 0) and (HClock < FState.HDMAInitPosition) and (FState.HDMAInitPosition < Limit) then
+    Limit := FState.HDMAInitPosition;
+  var Mode := FState.NMITIMEN and $30;
+  if (Mode and $10 <> 0) and
+    ((Mode and $20 = 0) or (FState.IRQVCounter = (FState.IO[9] or ((FState.IO[10] and 1) shl 8)))) then
+  begin
+    var Match := (FState.IO[7] or ((FState.IO[8] and 1) shl 8)) - Integer(FState.IRQHCounter);
+    if Match > 0 then
+    begin
+      var Edge := HClock + ((1 - HClock) and 3) + 1 + (Match - 1) * 4;
+      if Edge < Limit then
+        Limit := Edge;
+    end;
+  end;
+  FQuietUntil := FState.Clock + (Limit - HClock);
+  if (not FState.AutoJoyDisabled or FState.AutoJoyStrobe) and (FState.AutoJoyNext < FQuietUntil) then
+    FQuietUntil := FState.AutoJoyNext;
+end;
+
 procedure TSnesConsole.Advance(Clocks: Integer);
 begin
-  // Between line events, a disabled comparator only advances its H counter.
-  // No CPU access or coprocessor synchronization occurs inside this slice.
-  // Keep the scalar event path for the first dots, refresh, rendering, joypad
-  // edges and a pending IRQ pipeline, including snapshots with unusual counters.
-  var EndClock := FState.HClock + Clocks;
-  if (Clocks > 0) and (FState.HClock >= 10) and (EndClock < 1096) and
-    ((FState.HClock >= FState.RefreshPosition) or (EndClock < FState.RefreshPosition)) and
-    ((FState.Line <> 0) or (FState.HClock >= FState.HDMAInitPosition) or
-    (EndClock < FState.HDMAInitPosition)) and
-    (FState.NMITIMEN and $30 = 0) and (FState.IRQDelay = 0) and
-    FState.AutoJoyDisabled and not FState.AutoJoyStrobe then
+  // A slice without a line, joypad or IRQ edge can update the counters once.
+  // CPU accesses and coprocessor synchronization remain outside this slice.
+  var StartH := FState.HClock;
+  var EndClock := StartH + Clocks;
+  if FFastMode then
   begin
-    var Edges := ((EndClock + 2) shr 2) - ((FState.HClock + 2) shr 2);
-    if Edges <= High(Word) - FState.IRQHCounter then
+    if (Clocks > 0) and (FQuietUntil > FState.Clock) and (Clocks < FQuietUntil - FState.Clock) then
+    begin
+      var Edges := ((EndClock + 2) shr 2) - ((StartH + 2) shr 2);
+      if Edges <= High(Word) - FState.IRQHCounter then
+      begin
+        Inc(FState.Clock, Clocks);
+        FState.HClock := EndClock;
+        if Edges > 0 then
+        begin
+          Inc(FState.IRQHCounter, Edges);
+          FCPU.State.IRQ := FState.IRQSignal or FCartridge.CoprocessorIRQ;
+        end;
+        Exit;
+      end;
+    end;
+    FQuietUntil := 0;
+  end;
+  if (Clocks > 0) and (StartH >= 10) and (EndClock < 1096) and
+    ((StartH >= FState.RefreshPosition) or (EndClock < FState.RefreshPosition)) and
+    ((FState.Line <> 0) or (StartH >= FState.HDMAInitPosition) or
+    (EndClock < FState.HDMAInitPosition)) and
+    (FState.IRQDelay = 0) and
+    ((FState.AutoJoyDisabled and not FState.AutoJoyStrobe) or
+    (FState.Clock + Clocks < FState.AutoJoyNext)) then
+  begin
+    var Edges := ((EndClock + 2) shr 2) - ((StartH + 2) shr 2);
+    var EndCounter := Integer(FState.IRQHCounter) + Edges;
+    var CanBatch := EndCounter <= High(Word);
+    var IRQLevel := False;
+    var Mode := FState.NMITIMEN and $30;
+    if CanBatch and (Edges > 0) and (Mode <> 0) then
+    begin
+      var VMatch := (Mode and $20 = 0) or
+        (FState.IRQVCounter = (FState.IO[9] or ((FState.IO[10] and 1) shl 8)));
+      if VMatch then
+        if Mode and $10 <> 0 then
+        begin
+          var H := FState.IO[7] or ((FState.IO[8] and 1) shl 8);
+          // A hit anywhere in this slice needs the original IRQ pipeline.
+          CanBatch := (H <= FState.IRQHCounter) or (H > EndCounter);
+        end
+        else
+        begin
+          IRQLevel := True;
+          CanBatch := FState.IRQLevel;
+        end;
+    end;
+    if CanBatch then
     begin
       Inc(FState.Clock, Clocks);
       FState.HClock := EndClock;
       if Edges > 0 then
       begin
-        Inc(FState.IRQHCounter, Edges);
-        FState.IRQLevel := False;
+        FState.IRQHCounter := EndCounter;
+        FState.IRQLevel := IRQLevel;
         FCPU.State.IRQ := FState.IRQSignal or FCartridge.CoprocessorIRQ;
+        if FFastMode and (FState.Clock >= 0) and (FState.Clock < High(Int64) - 1364) then
+          CacheQuietClockLimit;
       end;
       Exit;
     end;
@@ -594,6 +832,10 @@ begin
     begin
       FState.HBlank := True;
       FPPU.RenderUntil(FState.HClock, FState.Line, (FState.FrameNumber and 1) <> 0);
+      {$IFDEF ANDROID}
+      if FAudioParallel and (FState.Line and 15 = 15) then
+        FAudioWorker.Schedule(SPCClock);
+      {$ENDIF}
     end;
 
     // HDMA also runs on the pre-render line0, preparing registers for visible line1.
@@ -648,8 +890,13 @@ end;
 
 function TSnesConsole.ReadByte(Address: Cardinal): Byte;
 begin
-  FCartridge.HostAccess(Address, BusSpeed(Address) = 6);
-  FCartridge.SyncDSP(FState.Clock, MasterRate);
+  if FHasSA1 then
+    FCartridge.HostAccess(Address, BusSpeed(Address) = 6);
+  if FClockedCartridge then
+  begin
+    FCoprocessorClock := FState.Clock;
+    FCartridge.SyncDSP(FCoprocessorClock, FMasterRate);
+  end;
   Address := Address and $FFFFFF;
   var Bank := Address shr 16;
   var A := Address and $FFFF;
@@ -732,8 +979,13 @@ end;
 
 procedure TSnesConsole.WriteByte(Address: Cardinal; Value: Byte);
 begin
-  FCartridge.HostAccess(Address, BusSpeed(Address) = 6);
-  FCartridge.SyncDSP(FState.Clock, MasterRate);
+  if FHasSA1 then
+    FCartridge.HostAccess(Address, BusSpeed(Address) = 6);
+  if FClockedCartridge then
+  begin
+    FCoprocessorClock := FState.Clock;
+    FCartridge.SyncDSP(FCoprocessorClock, FMasterRate);
+  end;
   Address := Address and $FFFFFF;
   FState.OpenBus := Value;
 
@@ -792,6 +1044,7 @@ begin
             case A of
               $4200:
                 begin
+                  FQuietUntil := 0;
                   if ((FState.NMITIMEN and $80) = 0) and ((Value and $80) <> 0) and FState.NMIFlag then
                     FState.NMICounter := 2;
                   FState.NMITIMEN := Value;
@@ -816,7 +1069,10 @@ begin
               $420C:
                 FState.HDMAEnable := Value;
               $4207..$420A:
-                UpdateIRQLevel;
+                begin
+                  FQuietUntil := 0;
+                  UpdateIRQLevel;
+                end;
             end;
           end;
         $4300..$437F:
@@ -1060,17 +1316,54 @@ begin
   end;
 end;
 
+procedure TSnesConsole.ConfigureCoreMode(Mode: TSnesCoreMode);
+begin
+  var Fast := Mode = TSnesCoreMode.Fast;
+  if FFastMode = Fast then
+    Exit;
+  FQuietUntil := 0;
+  FCoprocessorClock := -1;
+  FFastMode := Fast;
+  FPPU.FastRendering := Fast;
+end;
+
 procedure TSnesConsole.RunFrame;
 begin
   var Frame := FState.FrameNumber;
   FSPC.BeginFrame;
-  repeat
-    FCartridge.SyncDSP(FState.Clock, MasterRate);
-    FCPU.State.IRQ := FState.IRQSignal or FCartridge.CoprocessorIRQ;
-    FCPU.Step;
-  until FState.FrameNumber <> Frame;
-  SyncSPC;
-  FCartridge.SyncDSP(FState.Clock, MasterRate, True);
+  {$IFDEF ANDROID}
+  FPPU.StartParallelRender;
+  try
+    StartParallelAudio;
+  {$ENDIF}
+    repeat
+      if FClockedCartridge and
+        (not FFastMode or not FCacheCoprocessorClock or (FCoprocessorClock <> FState.Clock)) then
+      begin
+        // The previous bus access already synchronized chips at this timestamp.
+        FCoprocessorClock := FState.Clock;
+        FCartridge.SyncDSP(FCoprocessorClock, FMasterRate);
+      end;
+      FCPU.State.IRQ := FState.IRQSignal or FCartridge.CoprocessorIRQ;
+      FCPU.Step;
+    until FState.FrameNumber <> Frame;
+    SyncSPC;
+    if FClockedCartridge then
+    begin
+      FCoprocessorClock := FState.Clock;
+      FCartridge.SyncDSP(FCoprocessorClock, FMasterRate, True);
+    end;
+  {$IFDEF ANDROID}
+  finally
+    try
+      if FAudioParallel then
+        FAudioWorker.Finish;
+    finally
+      FAudioParallel := False;
+      FPPU.FinishParallelRender;
+    end;
+  end;
+  {$ENDIF}
 end;
 
 procedure TSnesConsole.LatchJoy;
@@ -1198,6 +1491,11 @@ end;
 
 procedure TSnesConsole.SerializeState(State: TStateArchive);
 begin
+  if State.Loading then
+  begin
+    FQuietUntil := 0;
+    FCoprocessorClock := -1;
+  end;
   State.Field(FState, SizeOf(FState));
   FCPU.SerializeState(State);
   FPPU.SerializeState(State);

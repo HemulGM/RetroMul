@@ -1126,6 +1126,7 @@
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.RaceCheck.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Raster.pas"/>
+        <DCCReference Include="..\..\source\gpu\shaders\PS2.GS.PascalShaders.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.GS.Scanout.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.HostTempo.pas"/>
         <DCCReference Include="..\..\source\cores\ps2\PS2.IOP.CDVD.pas"/>
@@ -2399,6 +2400,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\cores\system32\S32.RomData.inc" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\cores\system32\S32.RomData.inc" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2411,8 +2418,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSColorLoad2.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSColorLoad2.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSDecodeImage.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2423,8 +2442,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSDepthPack.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSDepthPack.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSDirectBlend.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2435,8 +2466,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSDirectColor.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSDirectColor.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEBlendFrag.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2447,8 +2490,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEFrag.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEFrag.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEFragment.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2459,8 +2514,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEPush.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEPush.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEUpload.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2471,8 +2538,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEVert.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSHLEVert.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLEPixel.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2483,8 +2562,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLESprite.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLESprite.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETables.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2495,8 +2586,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETriangleInputs.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETriangleInputs.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETriangleMath.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2507,8 +2610,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETriangleResolve.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETriangleResolve.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETriangleShade.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2519,8 +2634,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETypes.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSLLETypes.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSMirrorDecode.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2531,8 +2658,20 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSPackedPage.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSPackedPage.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PS2GSPaletteHybrid.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
@@ -2543,6 +2682,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEBlend.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEBlend.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2555,6 +2700,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEBlendFrag.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEBlendFrag.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2567,6 +2718,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEClut.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEClut.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2579,6 +2736,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEDown.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEDown.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2591,6 +2754,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEFrag.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEFrag.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2603,6 +2772,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEFragment.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEFragment.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2615,6 +2790,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEPush.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEPush.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2627,6 +2808,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEVert.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGEHLEVert.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2639,6 +2826,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGERaster.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGERaster.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2651,6 +2844,12 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGESelfTest.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\PSPGESelfTest.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -2659,6 +2858,12 @@
                 <DeployFile LocalName="..\..\source\gpu\shaders\PSPGESelfTest.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\SoftDouble.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Android64">
+                        <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>

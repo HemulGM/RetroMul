@@ -38,10 +38,13 @@ type
   TSnesGSU = class
   private
     FRead: TGsuReadROM;
+    FDirectROM: TBytes;
+    FRomMask: Cardinal;
     FWaitROM, FWaitRAM, FStopped, FR15Changed, FDirty: Boolean;
     FCache: array[0..511] of Byte;
     FValid: array[0..31] of Boolean;
-    procedure Tick(Cycles: UInt64);
+    procedure Tick(Cycles: UInt64); inline;
+    procedure TickPending(Cycles: Byte);
     procedure WaitROM;
     procedure WaitRAM;
     procedure AccessROM;
@@ -49,7 +52,11 @@ type
     procedure UpdateRunning;
     function BusRead(Address: Cardinal): Byte;
     procedure BusWrite(Address: Cardinal; Value: Byte);
-    function ProgramRead: Byte;
+    procedure WaitProgramBus;
+    procedure FillProgramCache(CacheAddress: Integer);
+    function ReadUncachedProgram: Byte;
+    function ReadROM(Address: Cardinal): Byte; inline;
+    function ProgramRead: Byte; inline;
     function Operand: Byte;
     function RamRead(Address: Word): Byte;
     procedure RamWrite(Address: Word; Value: Byte);
@@ -66,9 +73,9 @@ type
   public
     State: TGsuState;
     RAM: TBytes;
-    constructor Create(ReadROM: TGsuReadROM; RamSize: Integer);
+    constructor Create(ReadROM: TGsuReadROM; RamSize: Integer; const ROM: TBytes = nil);
     procedure Reset;
-    procedure Step;
+    procedure Step; inline;
     procedure Execute(Op: Byte);
     procedure RunUntil(Target: UInt64);
     function Read(Address: Cardinal): Byte;
@@ -83,10 +90,15 @@ type
 
 implementation
 
-constructor TSnesGSU.Create(ReadROM: TGsuReadROM; RamSize: Integer);
+constructor TSnesGSU.Create(ReadROM: TGsuReadROM; RamSize: Integer; const ROM: TBytes);
 begin
   inherited Create;
   FRead := ReadROM;
+  if (Length(ROM) > 0) and (Length(ROM) and (Length(ROM) - 1) = 0) then
+  begin
+    FDirectROM := ROM;
+    FRomMask := Length(ROM) - 1;
+  end;
   SetLength(RAM, RamSize);
   Reset;
 end;
@@ -129,12 +141,18 @@ end;
 procedure TSnesGSU.Tick(Cycles: UInt64);
 begin
   Inc(State.Cycles, Cycles);
+  if (State.RomDelay or State.RamDelay) <> 0 then
+    TickPending(Byte(Cycles));
+end;
+
+procedure TSnesGSU.TickPending(Cycles: Byte);
+begin
   if State.RomDelay > 0 then
   begin
-    if Byte(Cycles) >= State.RomDelay then
+    if Cycles >= State.RomDelay then
       State.RomDelay := 0
     else
-      Dec(State.RomDelay, Byte(Cycles));
+      Dec(State.RomDelay, Cycles);
     if State.RomDelay = 0 then
     begin
       AccessROM;
@@ -144,10 +162,10 @@ begin
   end;
   if State.RamDelay > 0 then
   begin
-    if Byte(Cycles) >= State.RamDelay then
+    if Cycles >= State.RamDelay then
       State.RamDelay := 0
     else
-      Dec(State.RamDelay, Byte(Cycles));
+      Dec(State.RamDelay, Cycles);
     if State.RamDelay = 0 then
     begin
       AccessRAM;
@@ -168,17 +186,29 @@ begin
     Tick(State.RamDelay);
 end;
 
+function TSnesGSU.ReadROM(Address: Cardinal): Byte;
+begin
+  if FDirectROM <> nil then
+    Result := FDirectROM[Address and FRomMask]
+  else
+    Result := FRead(Address);
+end;
+
 function TSnesGSU.BusRead(Address: Cardinal): Byte;
 begin
   var Bank := Address shr 16;
   if Bank <= $3F then
-    Exit(FRead(((Bank and $3F) shl 15) or (Address and $7FFF)));
+    Exit(ReadROM((Bank shl 15) or (Address and $7FFF)));
 
   if Bank <= $5F then
-    Exit(FRead(Address and $1FFFFF));
+    Exit(ReadROM(Address and $1FFFFF));
 
   if (Bank in [$70, $71]) and (Length(RAM) > 0) then
+  begin
+    if Length(RAM) = $10000 then
+      Exit(RAM[Address and $FFFF]);
     Exit(RAM[(Address and $1FFFF) mod Cardinal(Length(RAM))]);
+  end;
 
   Result := 0;
 end;
@@ -187,7 +217,9 @@ procedure TSnesGSU.BusWrite(Address: Cardinal; Value: Byte);
 begin
   if ((Address shr 16) in [$70, $71]) and (Length(RAM) > 0) then
   begin
-    var Index := (Address and $1FFFF) mod Cardinal(Length(RAM));
+    var Index := Address and $FFFF;
+    if Length(RAM) <> $10000 then
+      Index := (Address and $1FFFF) mod Cardinal(Length(RAM));
     if RAM[Index] <> Value then
     begin
       RAM[Index] := Value;
@@ -196,40 +228,8 @@ begin
   end;
 end;
 
-function TSnesGSU.ProgramRead: Byte;
+procedure TSnesGSU.WaitProgramBus;
 begin
-  var CacheAddress := Word(State.R[15] - State.CacheBase);
-  if CacheAddress < 512 then
-  begin
-    if not FValid[CacheAddress shr 4] then
-    begin
-      if State.ProgramBank <= $5F then
-      begin
-        WaitROM;
-        AccessROM;
-      end
-      else
-      begin
-        WaitRAM;
-        AccessRAM;
-      end;
-      var Dest := CacheAddress and $1F0;
-      var Src := (Cardinal(State.ProgramBank) shl 16) + State.CacheBase + Dest;
-      for var J := 0 to 15 do
-        FCache[Dest + J] := BusRead(Src + Cardinal(J));
-      if State.ClockSelect then
-        Tick(5 * 16)
-      else
-        Tick(6 * 16);
-      FValid[CacheAddress shr 4] := True;
-    end;
-    if State.ClockSelect then
-      Tick(1)
-    else
-      Tick(2);
-    Exit(FCache[CacheAddress]);
-  end;
-
   if State.ProgramBank <= $5F then
   begin
     WaitROM;
@@ -240,11 +240,35 @@ begin
     WaitRAM;
     AccessRAM;
   end;
-  if State.ClockSelect then
-    Tick(5)
-  else
-    Tick(6);
+end;
+
+procedure TSnesGSU.FillProgramCache(CacheAddress: Integer);
+begin
+  WaitProgramBus;
+  var Dest := CacheAddress and $1F0;
+  var Src := (Cardinal(State.ProgramBank) shl 16) + Cardinal(State.CacheBase + Dest);
+  for var J := 0 to 15 do
+    FCache[Dest + J] := BusRead(Src + Cardinal(J));
+  Tick((6 - Ord(State.ClockSelect)) * 16);
+  FValid[CacheAddress shr 4] := True;
+end;
+
+function TSnesGSU.ReadUncachedProgram: Byte;
+begin
+  WaitProgramBus;
+  Tick(6 - Ord(State.ClockSelect));
   Result := BusRead((Cardinal(State.ProgramBank) shl 16) or State.R[15]);
+end;
+
+function TSnesGSU.ProgramRead: Byte;
+begin
+  var CacheAddress := Word(State.R[15] - State.CacheBase);
+  if CacheAddress >= 512 then
+    Exit(ReadUncachedProgram);
+  if not FValid[CacheAddress shr 4] then
+    FillProgramCache(CacheAddress);
+  Tick(2 - Ord(State.ClockSelect));
+  Result := FCache[CacheAddress];
 end;
 
 function TSnesGSU.Operand: Byte;

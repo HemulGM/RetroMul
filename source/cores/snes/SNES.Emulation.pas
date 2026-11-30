@@ -27,6 +27,7 @@ type
     FStorage: IStorage;
     FInputs: TSnesPads;
     FPause, FReset, FAudioEnabled: Boolean;
+    FCoreMode: TSnesCoreMode;
     FVolume: Single;
     FFrame: TEmulatorFrame;
     FAvailable: Boolean;
@@ -41,6 +42,7 @@ type
     procedure WakeSetEvent;
     procedure Configure(const Input: TSnesButtons; Paused, AudioEnabled: Boolean; Volume: Single; const Input2: TSnesButtons = []);
     procedure ConfigurePads(const Inputs: TSnesPads; Paused, AudioEnabled: Boolean; Volume: Single);
+    procedure ConfigureCoreMode(Mode: TSnesCoreMode);
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
   public
@@ -120,6 +122,19 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+procedure TSnesWorker.ConfigureCoreMode(Mode: TSnesCoreMode);
+begin
+  FLock.Acquire;
+  try
+    if FCoreMode = Mode then
+      Exit;
+    FCoreMode := Mode;
+  finally
+    FLock.Release;
+  end;
+  FWake.SetEvent;
 end;
 
 procedure TSnesWorker.SaveSnapshot(const Name: string);
@@ -284,6 +299,13 @@ begin
         LastBattery := FStorage.ReadBytes(FSavePath);
         Console.LoadBattery(LastBattery);
       end;
+      {$IFDEF ANDROID}
+      var PrimaryCPU: Integer;
+      var Helpers: TEmulationCpuMask;
+      if not TEmulationPerformanceHints.TryGetParallelCpuAffinity(PrimaryCPU, Helpers) then
+        PrimaryCPU := -1;
+      var HintMode := TSnesCoreMode.CycleAccurate;
+      {$ENDIF}
       var AudioFailed := False;
       var Format: TPCMAudioFormat;
       Format.SampleRate := SNES_SAMPLE_RATE;
@@ -343,9 +365,11 @@ begin
             Deadline := TStopwatch.GetTimeStamp;
           end);
         var Inputs: TSnesPads;
+        var Mode: TSnesCoreMode;
         FLock.Acquire;
         try
           Inputs := FInputs;
+          Mode := FCoreMode;
           Paused := FPause;
           Enabled := FAudioEnabled;
           Volume := FVolume;
@@ -381,7 +405,18 @@ begin
 
         WasPaused := False;
         FrameHints.TargetDurationNanos := Round(1000000000.0 / Console.FramesPerSecond);
+        {$IFDEF ANDROID}
+        if HintMode <> Mode then
+        begin
+          FrameHints.Pause;
+          HintMode := Mode;
+          FrameHints.PreferredCpu := -1;
+          if Mode = TSnesCoreMode.Fast then
+            FrameHints.PreferredCpu := PrimaryCPU;
+        end;
+        {$ENDIF}
         FrameHints.BeginWork;
+        Console.ConfigureCoreMode(Mode);
         Console.SetInputs(Inputs);
         Console.RunFrame;
         AchievementFrame(ReadAchievementMemory);

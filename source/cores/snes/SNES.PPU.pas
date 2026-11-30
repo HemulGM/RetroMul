@@ -3,11 +3,15 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.UITypes, Core.Snapshots;
+  System.SysUtils, System.Classes, System.SyncObjs, System.UITypes,
+  Core.Snapshots
+  {$IFDEF ANDROID}, Core.PerformanceHints{$ENDIF};
 
 type
+  TSnesVRAM = array[0..65535] of Byte;
+
   TSnesPPUState = packed record
-    VRAM: array[0..65535] of Byte;
+    VRAM: TSnesVRAM;
     CGRAM: array[0..511] of Byte;
     OAM: array[0..543] of Byte;
     Regs: array[0..$33] of Byte;
@@ -56,10 +60,50 @@ type
 
   TSnesBackgroundRow = array[0..255] of Cardinal;
 
+  {$IFDEF ANDROID}
+  TSnesPPU = class;
+
+  TSnesRenderJob = record
+    Y, FirstX, LastX: Integer;
+    Odd: Boolean;
+    Render: TSnesPPURenderState;
+    // VRAM is shared between jobs in a batch. Capture the other registers
+    // and memories at each span, since HDMA can change them every scanline.
+    Registers: array[0..SizeOf(TSnesPPUState) - SizeOf(TSnesVRAM) - 1] of Byte;
+  end;
+
+  TSnesRenderWorker = class(TThread)
+  private
+    FRenderer: TSnesPPU;
+    FReady, FDone: TEvent;
+    FAffinity: TEmulationCpuMask;
+    FJobs: array[0..1, 0..7] of TSnesRenderJob;
+    FPending: Integer;
+    FBack, FFront, FCount: Integer;
+    FFailed, FRunning, FVRAMDirty: Boolean;
+    procedure WaitForBatch;
+    procedure SubmitBatch;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const Pixels: TArray<TAlphaColor>; const Affinity: TEmulationCpuMask);
+    destructor Destroy; override;
+    procedure Queue(const PPU: TSnesPPU; Y, FirstX, LastX: Integer; Odd: Boolean);
+    procedure InvalidateVRAM;
+    procedure Flush(var CGAddress: Word);
+  end;
+  {$ENDIF}
+
   TSnesPPU = class
   private
     FFrame: TArray<TAlphaColor>;
     FRender: TSnesPPURenderState;
+    FFastRendering: Boolean;
+    {$IFDEF ANDROID}
+    FWorker: TSnesRenderWorker;
+    FWorkerEnabled, FWorkerChecked: Boolean;
+    procedure FlushRender;
+    {$ENDIF}
     function VRAMIndex: Integer;
     procedure IncrementVRAM;
     function OAMIndex: Integer;
@@ -68,6 +112,7 @@ type
     function CanAccessCGRAM(H, V: Integer): Boolean;
     procedure UpdateVRAMBuffer(V: Integer);
     procedure FetchSpritePosition(Index: Integer);
+    procedure EvaluateSprite(V: Integer); inline;
     procedure UpdateSprites(H, V: Integer; Odd: Boolean);
     procedure FetchSpriteTile(V: Integer; Odd: Boolean);
     procedure RenderSpan(Y, FirstX, LastX: Integer; Odd: Boolean);
@@ -80,12 +125,17 @@ type
     function Palette(Index: Integer): Word; inline;
     procedure PrepareBackground(Layer, Y: Integer; out Context: TSnesBackgroundContext);
     procedure PrepareBackgroundRow(const Context: TSnesBackgroundContext; FirstX, LastX: Integer; DirectColor: Boolean; var Pixels: TSnesBackgroundRow);
+    procedure PrepareMode7Row(const Context: TSnesBackgroundContext; FirstX, LastX: Integer; var Pixels: TSnesBackgroundRow);
     function Background(var Context: TSnesBackgroundContext; X: Integer; out Priority: Integer): Integer;
     function Window(Layer, X: Integer): Boolean;
-    function Color(Value: Word): TAlphaColor;
   public
     State: TSnesPPUState;
     constructor Create;
+    {$IFDEF ANDROID}
+    destructor Destroy; override;
+    procedure StartParallelRender;
+    procedure FinishParallelRender;
+    {$ENDIF}
     procedure Reset;
     procedure Write(Address: Word; Value: Byte; V: Integer = 0; H: Integer = 0);
     function Read(Address: Word; OpenBus: Byte; H, V: Integer; PAL, Odd: Boolean; LatchEnabled: Boolean = True): Byte;
@@ -99,6 +149,7 @@ type
     function OutputHeight: Integer;
     procedure SerializeState(Archive: TStateArchive);
     property Pixels: TArray<TAlphaColor> read FFrame;
+    property FastRendering: Boolean read FFastRendering write FFastRendering;
   end;
 
 implementation
@@ -135,6 +186,154 @@ begin
   SetLength(FFrame, 512 * 478);
   Reset;
 end;
+
+{$IFDEF ANDROID}
+constructor TSnesRenderWorker.Create(const Pixels: TArray<TAlphaColor>; const Affinity: TEmulationCpuMask);
+begin
+  inherited Create(True);
+  FRenderer := TSnesPPU.Create;
+  FRenderer.FFrame := Pixels;
+  FRenderer.FFastRendering := True;
+  FAffinity := Affinity;
+  FReady := TEvent.Create(nil, False, False, '');
+  FDone := TEvent.Create(nil, False, False, '');
+  FVRAMDirty := True;
+  Start;
+end;
+
+destructor TSnesRenderWorker.Destroy;
+begin
+  Terminate;
+  if Assigned(FReady) then
+    FReady.SetEvent;
+  inherited;
+  FDone.Free;
+  FReady.Free;
+  FRenderer.Free;
+end;
+
+procedure TSnesRenderWorker.Execute;
+begin
+  TEmulationPerformanceHints.ApplyCurrentThreadMask(FAffinity);
+  while not Terminated do
+  begin
+    FReady.WaitFor(INFINITE);
+    if Terminated then
+      Exit;
+    try
+      for var I := 0 to FCount - 1 do
+      begin
+        var Job: ^TSnesRenderJob := @FJobs[FFront, I];
+        Move(Job.Registers[0], FRenderer.State.CGRAM[0], SizeOf(Job.Registers));
+        FRenderer.FRender := Job.Render;
+        FRenderer.RenderSpan(Job.Y, Job.FirstX, Job.LastX, Job.Odd);
+      end;
+    except
+      FFailed := True;
+    end;
+    FDone.SetEvent;
+  end;
+end;
+
+procedure TSnesRenderWorker.WaitForBatch;
+begin
+  if FRunning then
+  begin
+    FDone.WaitFor(INFINITE);
+    FRunning := False;
+    if FFailed then
+      raise EInvalidOperation.Create('SNES render worker failed');
+  end;
+end;
+
+procedure TSnesRenderWorker.SubmitBatch;
+begin
+  WaitForBatch;
+  FFront := FBack;
+  FBack := 1 - FBack;
+  FCount := FPending;
+  FPending := 0;
+  FRunning := True;
+  FReady.SetEvent;
+end;
+
+procedure TSnesRenderWorker.Queue(const PPU: TSnesPPU; Y, FirstX, LastX: Integer; Odd: Boolean);
+begin
+  if FVRAMDirty then
+  begin
+    FRenderer.State.VRAM := PPU.State.VRAM;
+    FVRAMDirty := False;
+  end;
+  var Job: ^TSnesRenderJob := @FJobs[FBack, FPending];
+  Job.Y := Y;
+  Job.FirstX := FirstX;
+  Job.LastX := LastX;
+  Job.Odd := Odd;
+  Job.Render := PPU.FRender;
+  Move(PPU.State.CGRAM[0], Job.Registers[0], SizeOf(Job.Registers));
+  Inc(FPending);
+  if FPending = Length(FJobs[FBack]) then
+    SubmitBatch;
+end;
+
+procedure TSnesRenderWorker.InvalidateVRAM;
+begin
+  FVRAMDirty := True;
+end;
+
+procedure TSnesRenderWorker.Flush(var CGAddress: Word);
+begin
+  var HadJobs := FRunning or (FPending > 0);
+  if FPending > 0 then
+    SubmitBatch;
+  WaitForBatch;
+  if HadJobs then
+    CGAddress := FRenderer.State.InternalCGAddress;
+end;
+
+destructor TSnesPPU.Destroy;
+begin
+  FWorker.Free;
+  inherited;
+end;
+
+procedure TSnesPPU.StartParallelRender;
+begin
+  if not FFastRendering then
+    Exit;
+  if not FWorkerChecked then
+  begin
+    FWorkerChecked := True;
+    var Primary: Integer;
+    var Helpers: TEmulationCpuMask;
+    if TEmulationPerformanceHints.TryGetParallelCpuAffinity(Primary, Helpers) then
+      FWorker := TSnesRenderWorker.Create(FFrame, Helpers);
+  end;
+  FWorkerEnabled := Assigned(FWorker);
+  if FWorkerEnabled then
+    FWorker.InvalidateVRAM;
+end;
+
+procedure TSnesPPU.FlushRender;
+begin
+  if FWorkerEnabled then
+  begin
+    // State is packed. Pass an aligned local to the worker.
+    var CGAddress := State.InternalCGAddress;
+    FWorker.Flush(CGAddress);
+    State.InternalCGAddress := CGAddress;
+  end;
+end;
+
+procedure TSnesPPU.FinishParallelRender;
+begin
+  try
+    FlushRender;
+  finally
+    FWorkerEnabled := False;
+  end;
+end;
+{$ENDIF}
 
 procedure TSnesPPU.Reset;
 begin
@@ -264,7 +463,16 @@ begin
     $18, $19:
       begin
         if CanAccessVRAM(V) then
+        begin
+          {$IFDEF ANDROID}
+          if FWorkerEnabled then
+          begin
+            FlushRender;
+            FWorker.InvalidateVRAM;
+          end;
+          {$ENDIF}
           State.VRAM[(VRAMIndex + R - $18) and $FFFF] := Value;
+        end;
         if ((R = $19) = ((State.Regs[$15] and $80) <> 0)) then
           IncrementVRAM;
       end;
@@ -288,7 +496,12 @@ begin
         begin
           var A := State.CGAddress and $1FE;
           if not CanAccessCGRAM(H, V) then
+          begin
+            {$IFDEF ANDROID}
+            FlushRender;
+            {$ENDIF}
             A := State.InternalCGAddress shl 1;
+          end;
           State.CGRAM[A] := State.CGLatch;
           State.CGRAM[A + 1] := Value and $7F;
         end;
@@ -377,6 +590,43 @@ begin
   var Base := (State.Regs[1] and 7) shl 14;
   if (Flags and 1) <> 0 then
     Inc(Base, (((State.Regs[1] shr 3) and 3) + 1) shl 13);
+  if FFastRendering and (FRender.FetchColumn >= 0) and
+    (FRender.FetchColumn < FRender.SpriteWidth div 8) then
+  begin
+    var X0 := FRender.SpriteX + FRender.FetchColumn * 8;
+    if (X0 <= -8) or (X0 >= 256) then
+      Exit;
+    var TileColumn := FRender.FetchColumn;
+    var Shift := 0;
+    var Step := 8;
+    if (Flags and $40) <> 0 then
+    begin
+      TileColumn := (FRender.SpriteWidth div 8) - 1 - TileColumn;
+      Shift := 56;
+      Step := -8;
+    end;
+    var Tile := (((FRender.SpriteTile and $F0) + (Row div 8) * 16) and $F0) or
+      ((FRender.SpriteTile + TileColumn) and 15);
+    var Planes := TileRow(Base, Tile, 4, Row and 7);
+    if Planes = 0 then
+      Exit;
+    var PaletteIndex := (Flags shr 1) and 7;
+    var Priority := (Flags shr 4) and 3;
+    var First := Max(0, -X0);
+    Inc(Shift, Step * First);
+    for var X := X0 + First to Min(X0 + 7, 255) do
+    begin
+      var Pixel := Byte(Planes shr Shift);
+      Inc(Shift, Step);
+      if Pixel <> 0 then
+      begin
+        FRender.Next.Color[X] := Pixel;
+        FRender.Next.Palette[X] := PaletteIndex;
+        FRender.Next.Priority[X] := Priority;
+      end;
+    end;
+    Exit;
+  end;
   for var Col := 0 to 7 do
   begin
     var X := FRender.SpriteX + FRender.FetchColumn * 8 + Col;
@@ -398,6 +648,24 @@ begin
   end;
 end;
 
+procedure TSnesPPU.EvaluateSprite(V: Integer);
+begin
+  var Height := FRender.SpriteHeight;
+  if (State.Regs[$33] and 2) <> 0 then
+    Height := Height div 2;
+  if (((V - FRender.SpriteY) and $FF) < Height) and
+    ((FRender.SpriteX = -256) or ((FRender.SpriteX < 256) and
+    (FRender.SpriteX + FRender.SpriteWidth > 0))) then
+    if FRender.SpriteCount < 32 then
+    begin
+      FRender.SpriteIndexes[FRender.SpriteCount] := FRender.EvalIndex;
+      Inc(FRender.SpriteCount);
+    end
+    else
+      State.Status := State.Status or $40;
+  FRender.EvalIndex := (FRender.EvalIndex + 1) and 127;
+end;
+
 procedure TSnesPPU.UpdateSprites(H, V: Integer; Odd: Boolean);
 begin
   if V > Height then
@@ -408,6 +676,34 @@ begin
     Dot := (H - 4) div 4
   else if H > 1292 then
     Dot := (H - 2) div 4;
+  if FFastRendering and (FRender.EvalDot <= Dot) and (FRender.EvalDot < 256) then
+  begin
+    var StopDot := Min(Dot + 1, 256);
+    if FRender.EvalDot = 0 then
+    begin
+      FRender.EvalIndex := 0;
+      if (State.Regs[3] and $80) <> 0 then
+        FRender.EvalIndex := (State.OAMAddress and $1FC) shr 2;
+    end;
+    // A register/OAM access ends this call. Within it, complete pairs share
+    // the same display state, and an unfinished pair stays in the pipeline.
+    if (State.Regs[0] and $80) = 0 then
+    begin
+      if FRender.EvalDot and 1 <> 0 then
+      begin
+        EvaluateSprite(V);
+        Inc(FRender.EvalDot);
+      end;
+      for var Pair := 1 to (StopDot - FRender.EvalDot) div 2 do
+      begin
+        FetchSpritePosition(FRender.EvalIndex);
+        EvaluateSprite(V);
+      end;
+      if StopDot and 1 <> 0 then
+        FetchSpritePosition(FRender.EvalIndex);
+    end;
+    FRender.EvalDot := StopDot;
+  end;
   while (FRender.EvalDot <= Dot) and (FRender.EvalDot <= 255) do
   begin
     if FRender.EvalDot = 0 then
@@ -420,22 +716,7 @@ begin
       if (FRender.EvalDot and 1) = 0 then
         FetchSpritePosition(FRender.EvalIndex)
       else
-      begin
-        var Height := FRender.SpriteHeight;
-        if (State.Regs[$33] and 2) <> 0 then
-          Height := Height div 2;
-        if (((V - FRender.SpriteY) and $FF) < Height) and
-          ((FRender.SpriteX = -256) or ((FRender.SpriteX < 256) and
-          (FRender.SpriteX + FRender.SpriteWidth > 0))) then
-          if FRender.SpriteCount < 32 then
-          begin
-            FRender.SpriteIndexes[FRender.SpriteCount] := FRender.EvalIndex;
-            Inc(FRender.SpriteCount);
-          end
-          else
-            State.Status := State.Status or $40;
-        FRender.EvalIndex := (FRender.EvalIndex + 1) and 127;
-      end;
+        EvaluateSprite(V);
     Inc(FRender.EvalDot);
   end;
   while (Dot >= 270 + FRender.FetchDot) and (FRender.FetchDot < 70) do
@@ -446,6 +727,11 @@ begin
       FRender.FetchColumn := -1;
       if FRender.FetchIndex >= 0 then
         FRender.TimeIndex := FRender.SpriteIndexes[FRender.FetchIndex];
+    end;
+    if FFastRendering and (FRender.FetchIndex < 0) then
+    begin
+      FRender.FetchDot := Min(Dot - 269, 70);
+      Break;
     end;
     if ((FRender.FetchDot and 1) = 0) and (FRender.FetchIndex >= 0) then
     begin
@@ -492,6 +778,9 @@ begin
 
   if not FRender.FrameHires and (((State.Regs[5] and 7) in [5, 6]) or ((State.Regs[$33] and 8) <> 0)) then
   begin
+    {$IFDEF ANDROID}
+    FlushRender;
+    {$ENDIF}
     // Keep the frame stride consistent if a raster effect enables hires mid-frame.
     var LastY := FRender.Line - 1;
     if FRender.FrameInterlace then
@@ -551,7 +840,17 @@ begin
   if LastX < FRender.DrawX then
     Exit;
 
+  {$IFDEF ANDROID}
+  if FWorkerEnabled and (State.Regs[0] and $80 = 0) then
+    FWorker.Queue(Self, V - 1, FRender.DrawX, LastX, Odd)
+  else
+  begin
+    FlushRender;
+    RenderSpan(V - 1, FRender.DrawX, LastX, Odd);
+  end;
+  {$ELSE}
   RenderSpan(V - 1, FRender.DrawX, LastX, Odd);
+  {$ENDIF}
   FRender.DrawX := LastX + 1;
 end;
 
@@ -632,7 +931,12 @@ begin
       begin
         var A := State.CGAddress and $1FE;
         if not CanAccessCGRAM(H, V) then
+        begin
+          {$IFDEF ANDROID}
+          FlushRender;
+          {$ENDIF}
           A := State.InternalCGAddress shl 1;
+        end;
         Result := State.CGRAM[A or (State.CGAddress and 1)];
         if (State.CGAddress and 1) <> 0 then
           Result := (Result and $7F) or (State.PPU2Bus and $80);
@@ -852,15 +1156,20 @@ begin
     var PaletteBase := Context.PalBase;
     if Context.BPP <> 8 then
       Inc(PaletteBase, Pal shl Context.BPP);
-    var Flip := 0;
+    var Shift := (X and 7) * 8;
+    var ShiftStep := 8;
     if Entry and $4000 <> 0 then
-      Flip := 7;
+    begin
+      Shift := 56 - Shift;
+      ShiftStep := -8;
+    end;
     var Count := 8 - (X and 7);
     if Count > LastX - ScreenX + 1 then
       Count := LastX - ScreenX + 1;
     for var I := 0 to Count - 1 do
     begin
-      var Pixel := Integer((Row shr ((((X + I) and 7) xor Flip) * 8)) and $FF);
+      var Pixel := Integer((Row shr Shift) and $FF);
+      Inc(Shift, ShiftStep);
       var Value: Cardinal := 0;
       if Pixel <> 0 then
       begin
@@ -875,6 +1184,52 @@ begin
       Pixels[ScreenX + I] := Value;
     end;
     Inc(ScreenX, Count);
+  end;
+end;
+
+procedure TSnesPPU.PrepareMode7Row(const Context: TSnesBackgroundContext; FirstX, LastX: Integer; var Pixels: TSnesBackgroundRow);
+begin
+  var X := FirstX;
+  var DeltaX := Integer(State.Matrix[0]);
+  var DeltaY := Integer(State.Matrix[2]);
+  if State.Regs[$1A] and 1 <> 0 then
+    X := 255 - X;
+  var XFixed := Context.OriginX + DeltaX * X;
+  var YFixed := Context.OriginY + DeltaY * X;
+  if State.Regs[$1A] and 1 <> 0 then
+  begin
+    DeltaX := -DeltaX;
+    DeltaY := -DeltaY;
+  end;
+  var OutsideMode := State.Regs[$1A] and $C0;
+  for var ScreenX := FirstX to LastX do
+  begin
+    var PX := Shift8(XFixed);
+    var PY := Shift8(YFixed);
+    Inc(XFixed, DeltaX);
+    Inc(YFixed, DeltaY);
+    var Tile := 0;
+    if (OutsideMode and $80 <> 0) and ((Cardinal(PX) >= 1024) or (Cardinal(PY) >= 1024)) then
+    begin
+      if OutsideMode and $40 = 0 then
+      begin
+        Pixels[ScreenX] := 0;
+        Continue;
+      end;
+    end
+    else
+      Tile := State.VRAM[((PY and $3F8) shl 5) or ((PX and $3F8) shr 2)];
+    var Pixel := State.VRAM[(Tile shl 7) or ((PY and 7) shl 4) or ((PX and 7) shl 1) or 1];
+    var Priority := 3;
+    if Context.Layer = 1 then
+    begin
+      Priority := 1 + ((Pixel and $80) shr 5);
+      Pixel := Pixel and $7F;
+    end;
+    if Pixel <> 0 then
+      Pixels[ScreenX] := (Cardinal(Priority) shl 16) or Pixel
+    else
+      Pixels[ScreenX] := 0;
   end;
 end;
 
@@ -1048,9 +1403,59 @@ begin
   end;
 end;
 
-function TSnesPPU.Color(Value: Word): TAlphaColor;
+procedure MergeIndexedLayer(var Target: TSnesBackgroundRow; const Source: TSnesBackgroundRow; FirstX, LastX: Integer; LayerBits: Cardinal);
 begin
-  Result := DisplayColors[State.Regs[0] and 15, Value and $7FFF];
+  for var X := FirstX to LastX do
+  begin
+    var Sample := Source[X];
+    if Sample shr 16 > Target[X] shr 16 then
+      Target[X] := Sample or LayerBits;
+  end;
+end;
+
+function BlendColor(Main, Operand: Integer; Subtract, Half: Boolean): Integer; inline;
+const
+  Red = $001F;
+  Green = $03E0;
+  Blue = $7C00;
+begin
+  // Leave a guard bit above each channel. Red and blue share a word,
+  // while green is separate so carries and borrows cannot cross channels.
+  var RB := Main and (Red or Blue);
+  var G := Main and Green;
+  if Subtract then
+  begin
+    Inc(RB, $8020 - (Operand and (Red or Blue)));
+    Inc(G, $0400 - (Operand and Green));
+    if RB and $0020 = 0 then
+      RB := RB and not Red;
+    if RB and $8000 = 0 then
+      RB := RB and not Blue;
+    if G and $0400 = 0 then
+      G := 0;
+    RB := RB and (Red or Blue);
+    G := G and Green;
+  end
+  else
+  begin
+    Inc(RB, Operand and (Red or Blue));
+    Inc(G, Operand and Green);
+    if not Half then
+    begin
+      if RB and $0020 <> 0 then
+        RB := RB or Red;
+      if RB and $8000 <> 0 then
+        RB := RB or Blue;
+      if G and $0400 <> 0 then
+        G := Green;
+    end;
+  end;
+  if Half then
+  begin
+    RB := RB shr 1;
+    G := G shr 1;
+  end;
+  Result := (RB and (Red or Blue)) or (G and Green);
 end;
 
 procedure TSnesPPU.RenderSpan(Y, FirstX, LastX: Integer; Odd: Boolean);
@@ -1062,6 +1467,7 @@ const
 var
   Backgrounds: array[0..3] of TSnesBackgroundContext;
   BackgroundRows: array[0..3] of TSnesBackgroundRow;
+  MainRow, SubRow: TSnesBackgroundRow;
   RowKind: array[0..3] of Byte; // 0: general fetch, 1: palette, 2: direct color.
   ObjColor, ObjPriority: array[0..255] of Integer;
   ObjAddress: array[0..255] of Integer;
@@ -1074,6 +1480,16 @@ begin
   var OutputY := Y;
   if OutputHeight > Height then
     OutputY := Y * 2 + Ord(Odd);
+  if FFastRendering and FRender.Timed and (State.Regs[0] and $80 <> 0) and (LastX > FirstX) then
+  begin
+    // During forced blank the earlier dots contribute only black pixels.
+    // Evaluate the last dot as usual to retain the final CGRAM bus address.
+    var Scale := 1 + Ord(Width = 512);
+    var Row := @FFrame[OutputY * 512];
+    for var X := FirstX * Scale to LastX * Scale - 1 do
+      PCardinal(NativeUInt(Row) + NativeUInt(X) * SizeOf(Cardinal))^ := $FF000000;
+    FirstX := LastX;
+  end;
   // Only this span is consumed below. Palette fetches outside it have no
   // surviving bus effect: each rendered dot finishes by selecting MainCG.
   if FRender.Timed then
@@ -1168,151 +1584,194 @@ begin
         ObjMath[X] := Pal >= 4;
       end;
   var W := Width;
-  var Hires := ((State.Regs[5] and 7) in [5, 6]) or ((State.Regs[$33] and 8) <> 0);
+  var HiresMode := (State.Regs[5] and 7) in [5, 6];
+  var Hires := HiresMode or ((State.Regs[$33] and 8) <> 0);
+  var MainMask := State.Regs[$2C];
+  var SubMask := State.Regs[$2D];
+  var Layers := (MainMask or SubMask) and $F;
+  var MainWindows := State.Regs[$2E];
+  var SubWindows := State.Regs[$2F];
+  var ColorControl := State.Regs[$30];
+  var MathControl := State.Regs[$31];
+  var Clip := ColorControl shr 6;
+  var Prevent := (ColorControl shr 4) and 3;
+  var UseColorWindow := ((Clip in [1, 2]) or (Prevent in [1, 2])) and
+    ((State.Regs[$25] and $A0) <> 0);
+  var UseSubColor := (ColorControl and 2) <> 0;
+  var Subtract := (MathControl and $80) <> 0;
+  var HalfMath := (MathControl and $40) <> 0;
+  var FixedColor := State.FixedColor;
+  var Backdrop := Integer(State.CGRAM[0]) or (Integer(State.CGRAM[1]) shl 8);
+  var SubBackdrop := Backdrop;
+  if (W = 256) and not UseSubColor then
+    SubBackdrop := FixedColor;
+  var Bright := State.Regs[0] and 15;
+  var Blank := (State.Regs[0] and $80) <> 0;
+  var Dest := OutputY * 512;
+  var Indexed := FRender.Timed and (W = 256) and
+    ((((MainWindows and MainMask) or (SubWindows and SubMask)) and $F = 0) or
+    ((State.Regs[$23] or State.Regs[$24]) and $AA = 0));
   for var L := 0 to 3 do
   begin
     RowKind[L] := 0;
-    if ((State.Regs[$2C] or State.Regs[$2D]) and (1 shl L)) <> 0 then
+    if (Layers and (1 shl L)) <> 0 then
     begin
       PrepareBackground(L, Y + 1, Backgrounds[L]);
       if (LastX - FirstX >= 7) and (Backgrounds[L].Mode in [0, 1, 3]) and
         not Backgrounds[L].MosaicEnabled and (Backgrounds[L].BPP <> 0) then
       begin
         RowKind[L] := 1;
-        if (Backgrounds[L].BPP = 8) and (State.Regs[$30] and 1 <> 0) then
+        if (Backgrounds[L].BPP = 8) and (ColorControl and 1 <> 0) then
           RowKind[L] := 2;
         PrepareBackgroundRow(Backgrounds[L], FirstX, LastX, RowKind[L] = 2, BackgroundRows[L]);
+      end
+      else if FFastRendering and (LastX - FirstX >= 7) and (Backgrounds[L].Mode = 7) and
+        not Backgrounds[L].MosaicEnabled and (Backgrounds[L].BPP <> 0) and
+        (ColorControl and 1 = 0) then
+      begin
+        RowKind[L] := 1;
+        PrepareMode7Row(Backgrounds[L], FirstX, LastX, BackgroundRows[L]);
       end;
+      Indexed := Indexed and (RowKind[L] = 1);
+    end;
+  end;
+  var BlendSubRow := Indexed and UseSubColor and (MathControl and $3F <> 0) and (SubMask and $F <> 0);
+  if Indexed then
+  begin
+    // All contributors are indexed colors. Only the winning address is
+    // observable on the CGRAM bus after each dot, so defer palette reads.
+    FillChar(MainRow[FirstX], (LastX - FirstX + 1) * SizeOf(Cardinal), 0);
+    if BlendSubRow then
+      FillChar(SubRow[FirstX], (LastX - FirstX + 1) * SizeOf(Cardinal), 0);
+    for var L := 3 downto 0 do
+    begin
+      if MainMask and (1 shl L) <> 0 then
+        MergeIndexedLayer(MainRow, BackgroundRows[L], FirstX, LastX, Cardinal(L) shl 8);
+      if BlendSubRow and (SubMask and (1 shl L) <> 0) then
+        MergeIndexedLayer(SubRow, BackgroundRows[L], FirstX, LastX, 0);
     end;
   end;
   for var ScreenX := FirstX to LastX do
   begin
     var BGX := ScreenX;
     var SubX := ScreenX;
-    if (State.Regs[5] and 7) in [5, 6] then
+    if HiresMode then
     begin
       BGX := ScreenX * 2 + 1;
       SubX := ScreenX * 2;
     end;
-    var Main := Integer(Palette(0));
-    var Sub := Integer(Palette(0));
+    var Main := Backdrop;
+    var Sub := SubBackdrop;
     var MainCG := 0;
-    if (W = 256) and ((State.Regs[$30] and 2) = 0) then
-      Sub := State.FixedColor;
     var MainPrio := 0;
     var SubPrio := 0;
     var MainLayer := 5;
     var AllowMath := True;
-    for var L := 3 downto 0 do
+    if Indexed then
     begin
-      if ((State.Regs[$2C] or State.Regs[$2D]) and (1 shl L)) = 0 then
-        Continue;
-
-      // BG fetches use the physical scanline (1..224); OBJ was evaluated on the
-      // preceding line and therefore keeps the zero-based output Y above.
-      var Priority: Integer;
-      var Pixel: Integer;
-      if RowKind[L] <> 0 then
+      var Sample := MainRow[ScreenX];
+      MainPrio := Sample shr 16;
+      if MainPrio <> 0 then
       begin
-        var Sample := BackgroundRows[L, ScreenX];
-        Priority := Sample shr 16;
-        Pixel := -1;
-        if Priority <> 0 then
-          if RowKind[L] = 1 then
-            Pixel := Palette(Sample and $FFFF)
-          else
-            Pixel := Sample and $FFFF;
-      end
-      else
-        Pixel := Background(Backgrounds[L], BGX, Priority);
-      if (Pixel >= 0) and ((State.Regs[$2C] and (1 shl L)) <> 0) and (Priority > MainPrio) and
-        not (((State.Regs[$2E] and (1 shl L)) <> 0) and Window(L, ScreenX)) then
-      begin
-        Main := Pixel;
-        MainCG := State.InternalCGAddress;
-        MainPrio := Priority;
-        MainLayer := L;
+        MainCG := Sample and $FF;
+        MainLayer := (Sample shr 8) and 3;
+        Main := Palette(MainCG);
       end;
-      if SubX <> BGX then
-        Pixel := Background(Backgrounds[L], SubX, Priority);
-      if (Pixel >= 0) and ((State.Regs[$2D] and (1 shl L)) <> 0) and (Priority > SubPrio) and
-        not (((State.Regs[$2F] and (1 shl L)) <> 0) and Window(L, ScreenX)) then
+      if BlendSubRow then
       begin
-        Sub := Pixel;
-        SubPrio := Priority;
+        Sample := SubRow[ScreenX];
+        SubPrio := Sample shr 16;
+        if SubPrio <> 0 then
+          Sub := Palette(Sample and $FF);
+      end;
+    end
+    else
+    begin
+      State.InternalCGAddress := 0;
+      for var L := 3 downto 0 do
+      begin
+        var LayerMask := 1 shl L;
+        if (Layers and LayerMask) = 0 then
+          Continue;
+
+        // BG fetches use the physical scanline (1..224); OBJ was evaluated on the
+        // preceding line and therefore keeps the zero-based output Y above.
+        var Priority: Integer;
+        var Pixel: Integer;
+        if RowKind[L] <> 0 then
+        begin
+          var Sample := BackgroundRows[L, ScreenX];
+          Priority := Sample shr 16;
+          Pixel := -1;
+          if Priority <> 0 then
+            if RowKind[L] = 1 then
+              Pixel := Palette(Sample and $FFFF)
+            else
+              Pixel := Sample and $FFFF;
+        end
+        else
+          Pixel := Background(Backgrounds[L], BGX, Priority);
+        if (Pixel >= 0) and ((MainMask and LayerMask) <> 0) and (Priority > MainPrio) and
+          not (((MainWindows and LayerMask) <> 0) and Window(L, ScreenX)) then
+        begin
+          Main := Pixel;
+          MainCG := State.InternalCGAddress;
+          MainPrio := Priority;
+          MainLayer := L;
+        end;
+        if SubX <> BGX then
+          Pixel := Background(Backgrounds[L], SubX, Priority);
+        if (Pixel >= 0) and ((SubMask and LayerMask) <> 0) and (Priority > SubPrio) and
+          not (((SubWindows and LayerMask) <> 0) and Window(L, ScreenX)) then
+        begin
+          Sub := Pixel;
+          SubPrio := Priority;
+        end;
       end;
     end;
     if ObjPriority[ScreenX] <> 0 then
     begin
-      if ((State.Regs[$2C] and 16) <> 0) and (ObjPriority[ScreenX] > MainPrio) and
-        not (((State.Regs[$2E] and 16) <> 0) and Window(4, ScreenX)) then
+      if ((MainMask and 16) <> 0) and (ObjPriority[ScreenX] > MainPrio) and
+        not (((MainWindows and 16) <> 0) and Window(4, ScreenX)) then
       begin
         Main := ObjColor[ScreenX];
         MainCG := ObjAddress[ScreenX];
         MainLayer := 4;
         AllowMath := ObjMath[ScreenX];
       end;
-      if ((State.Regs[$2D] and 16) <> 0) and (ObjPriority[ScreenX] > SubPrio) and
-        not (((State.Regs[$2F] and 16) <> 0) and Window(4, ScreenX)) then
+      if ((SubMask and 16) <> 0) and (ObjPriority[ScreenX] > SubPrio) and
+        not (((SubWindows and 16) <> 0) and Window(4, ScreenX)) then
       begin
         Sub := ObjColor[ScreenX];
         SubPrio := ObjPriority[ScreenX];
       end;
     end;
-    var InWindow := Window(5, ScreenX);
-    var Clip := State.Regs[$30] shr 6;
-    var Prevent := State.Regs[$30] shr 4 and 3;
+    var InWindow := UseColorWindow and Window(5, ScreenX);
     var Clipped := (Clip = 3) or ((Clip = 1) and not InWindow) or ((Clip = 2) and InWindow);
     var MathPrevented := (Prevent = 3) or ((Prevent = 1) and not InWindow) or ((Prevent = 2) and InWindow);
     if Clipped then
       Main := 0;
-    if AllowMath and ((State.Regs[$31] and (1 shl MainLayer)) <> 0) and not MathPrevented then
+    if AllowMath and ((MathControl and (1 shl MainLayer)) <> 0) and not MathPrevented then
     begin
       var Operand := Sub;
-      if ((State.Regs[$30] and 2) = 0) or (SubPrio = 0) then
-        Operand := State.FixedColor;
-      var Combined := 0;
-      // These controls apply to all three channels of the same pixel.
-      var Subtract := (State.Regs[$31] and $80) <> 0;
-      var Half := ((State.Regs[$31] and $40) <> 0) and not Clipped and
-        (((State.Regs[$30] and 2) = 0) or (SubPrio > 0));
-      for var Component := 0 to 2 do
-      begin
-        var V := (Main shr (Component * 5)) and 31;
-        var S := (Operand shr (Component * 5)) and 31;
-        if Subtract then
-          V := V - S
-        else
-          V := V + S;
-        if Half then
-          V := V div 2;
-        if V < 0 then
-          V := 0
-        else if V > 31 then
-          V := 31;
-        Combined := Combined or (V shl (Component * 5));
-      end;
-      Main := Combined;
+      if not UseSubColor or (SubPrio = 0) then
+        Operand := FixedColor;
+      var Half := HalfMath and not Clipped and (not UseSubColor or (SubPrio > 0));
+      Main := BlendColor(Main, Operand, Subtract, Half);
     end;
 
     // Both hires samples are produced atomically by RenderUntil. The final
     // CGRAM bus address is the main sample's, as in the two-pass renderer.
     State.InternalCGAddress := MainCG;
-    var Output := Color(Word(Main));
-    if (State.Regs[0] and $80) <> 0 then
-      Output := $FF000000;
-    var Dest := OutputY * 512;
+    var Output := $FF000000;
+    if not Blank then
+      Output := DisplayColors[Bright, Main and $7FFF];
     if W = 512 then
     begin
-      Inc(Dest, ScreenX * 2);
-      FFrame[Dest + 1] := Output;
-      if Hires then
-      begin
-        Output := Color(Word(Sub));
-        if (State.Regs[0] and $80) <> 0 then
-          Output := $FF000000;
-      end;
-      FFrame[Dest] := Output;
+      FFrame[Dest + ScreenX * 2 + 1] := Output;
+      if Hires and not Blank then
+        Output := DisplayColors[Bright, Sub and $7FFF];
+      FFrame[Dest + ScreenX * 2] := Output;
     end
     else
       FFrame[Dest + ScreenX] := Output;

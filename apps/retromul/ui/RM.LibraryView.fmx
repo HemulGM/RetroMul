@@ -2443,18 +2443,51 @@ object LibraryView: TLibraryView
         Size.Width = 989.000000000000000000
         Size.Height = 64.000000000000000000
         Size.PlatformDefault = False
-        object LabelPadCount: TLabel
+        object LayoutPadCount: TLayout
           Align = Right
-          StyledSettings = []
           Position.X = 879.000000000000000000
           Size.Width = 110.000000000000000000
           Size.Height = 42.000000000000000000
           Size.PlatformDefault = False
-          TextSettings.Font.Size = 11.199999809265140000
-          TextSettings.FontColor = xFFA9AAB9
-          TextSettings.HorzAlign = Trailing
-          TextSettings.WordWrap = False
-          Text = '123'
+          object LayoutPadScrapingIndicator: TLayout
+            Align = Right
+            Margins.Left = 6.000000000000000000
+            Position.X = 96.000000000000000000
+            Size.Width = 14.000000000000000000
+            Size.Height = 42.000000000000000000
+            Size.PlatformDefault = False
+            Visible = False
+            object ArcPadScraping: TArc
+              Align = Center
+              HitTest = False
+              Size.Width = 12.000000000000000000
+              Size.Height = 12.000000000000000000
+              Size.PlatformDefault = False
+              Stroke.Color = xFFAA98F0
+              Stroke.Thickness = 1.500000000000000000
+              Stroke.Cap = Round
+              EndAngle = 270.000000000000000000
+              object FloatAnimationPadScraping: TFloatAnimation
+                Duration = 0.899999976158142100
+                Loop = True
+                PropertyName = 'RotationAngle'
+                StartValue = 0.000000000000000000
+                StopValue = 360.000000000000000000
+              end
+            end
+          end
+          object LabelPadCount: TLabel
+            Align = Client
+            StyledSettings = []
+            Size.Width = 110.000000000000000000
+            Size.Height = 42.000000000000000000
+            Size.PlatformDefault = False
+            TextSettings.Font.Size = 11.199999809265140000
+            TextSettings.FontColor = xFFA9AAB9
+            TextSettings.HorzAlign = Trailing
+            TextSettings.WordWrap = False
+            Text = '123'
+          end
         end
         object LabelPadTitle: TLabel
           Align = Client

@@ -10,6 +10,7 @@ type
   public
     procedure PrepareSave(Draft: TMemIniFile); override;
   public
+    procedure Configuration(Context: TSettingsPageBuilder); override;
     procedure Video(Context: TSettingsPageBuilder); override;
     procedure Peripherals(Context: TSettingsPageBuilder); override;
     function PlayerCount(Draft: TMemIniFile): Integer; override;
@@ -18,7 +19,15 @@ type
 implementation
 
 uses
-  System.SysUtils, System.Math, RM.Icons;
+  System.SysUtils, System.Math, RM.Icons, RM.Styles, SNES.Console;
+
+procedure TSNESSettings.Configuration(Context: TSettingsPageBuilder);
+begin
+  Context.Heading('GroupSnesConfiguration', 'General');
+  Context.AddChoice('RowSnesCoreMode', 'Emulation mode', SnesEmulationModeDescription,
+    'Core', 'Mode', SettingChoices(['Cycle-accurate', 'Fast'], SNES_CORE_MODE_KEYS),
+    SNES_CORE_MODE_KEYS[SNES_DEFAULT_CORE_MODE]);
+end;
 
 procedure TSNESSettings.Video(Context: TSettingsPageBuilder);
 begin

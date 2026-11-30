@@ -14,6 +14,7 @@ type
     FKeys, FKeys2: TSnesKeyMap;
     FExtraKeys: array[2..7] of TSnesKeyMap;
     FMultitap1, FMultitap2: Boolean;
+    FCoreMode: TSnesCoreMode;
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
@@ -22,6 +23,7 @@ type
     function KeyMap(Port: Integer): TSnesKeyMap;
     property Multitap1: Boolean read FMultitap1 write FMultitap1;
     property Multitap2: Boolean read FMultitap2 write FMultitap2;
+    property CoreMode: TSnesCoreMode read FCoreMode write FCoreMode;
     property Keys: TSnesKeyMap read FKeys;
     property Keys2: TSnesKeyMap read FKeys2;
   end;
@@ -94,6 +96,8 @@ begin
   finally
     Ini.Free;
   end;
+  if FThread <> nil then
+    FThread.ConfigureCoreMode(Config.CoreMode);
   ApplySettings;
 end;
 
@@ -107,6 +111,7 @@ begin
   inherited Create(FileName, Storage);
   FKeys := Defaults;
   FKeys2 := Defaults2;
+  FCoreMode := SNES_DEFAULT_CORE_MODE;
 end;
 
 function TSnesConfig.KeyMap(Port: Integer): TSnesKeyMap;
@@ -125,6 +130,14 @@ end;
 
 procedure TSnesConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  FCoreMode := SNES_DEFAULT_CORE_MODE;
+  var Mode := Ini.ReadString('Core', 'Mode', '');
+  for var Value := Low(TSnesCoreMode) to High(TSnesCoreMode) do
+    if SameText(Mode, SNES_CORE_MODE_KEYS[Value]) then
+    begin
+      FCoreMode := Value;
+      Break;
+    end;
   FMultitap1 := Ini.ReadBool('Input', 'Multitap1', False);
   FMultitap2 := Ini.ReadBool('Input', 'Multitap2', False);
   for var Button := Low(TSnesButton) to High(TSnesButton) do
@@ -138,6 +151,7 @@ end;
 
 procedure TSnesConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  Ini.WriteString('Core', 'Mode', SNES_CORE_MODE_KEYS[FCoreMode]);
   Ini.WriteBool('Input', 'Multitap1', FMultitap1);
   Ini.WriteBool('Input', 'Multitap2', FMultitap2);
   for var Button := Low(TSnesButton) to High(TSnesButton) do
@@ -263,6 +277,7 @@ begin
     Exit;
 
   FThread := TSnesWorker.Create(FData, FSavePath, FStorage, FFirmware, FSufamiSlotA);
+  FThread.ConfigureCoreMode((FConfig as TSnesConfig).CoreMode);
   FThread.SnapshotDirectory := FSnapshotDirectory;
   FThread.InputPorts := LoadCoreInputPorts(FStorage, ROM_SYSTEM_SNES, GetConfig.FileName);
   var Ini := FStorage.ReadConfig(GetConfig.FileName);

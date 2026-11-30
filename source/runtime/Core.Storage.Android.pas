@@ -9,6 +9,10 @@ type
   TAndroidStorage = class
   public
     class procedure EnsureSubfolder(const FolderUri, Name: string); static;
+    class function FindChild(const FolderUri, Name: string; Directory: Boolean): TStorageFile; static;
+    class function EnsureChildFolder(const FolderUri, Name: string): string; static;
+    class function FindWritableFile(const FolderUri, Name: string): TStorageFile; static;
+    class function WriteFile(const FolderUri, Name, MimeType: string; Stream: TStream): string; static;
     class function SameDocument(const Left, Right: string): Boolean; static;
     class function OpenUri(const Uri: string): TStream; static;
     class function OpenWriteUri(const Uri: string): TStream; static;
@@ -78,7 +82,8 @@ end;
 
 class function TAndroidStorage.SameDocument(const Left, Right: string): Boolean;
 begin
-  if Left = Right then Exit(True);
+  if Left = Right then
+    Exit(True);
   Result := False;
   try
     var A := ParseUri(Left);
@@ -233,9 +238,12 @@ function TDocumentStream.Seek(const Offset: Int64; Origin: TSeekOrigin): Int64;
 begin
   var Base: Int64 := 0;
   case Origin of
-    soBeginning: ;
-    soCurrent: Base := FPosition;
-    soEnd: Base := Size;
+    soBeginning:
+      ;
+    soCurrent:
+      Base := FPosition;
+    soEnd:
+      Base := Size;
   else
     raise EStreamError.Create('Invalid document seek origin');
   end;
@@ -288,20 +296,136 @@ begin
   end;
 end;
 
-class procedure TAndroidStorage.EnsureSubfolder(const FolderUri, Name: string);
+function CreateChild(const FolderUri, Name, MimeType: string): Jnet_Uri;
 begin
-  for var Folder in Enumerate(FolderUri, False, True) do
-    if SameText(Folder.Name, Name) then
-      Exit;
-
   var Parent := ParseUri(FolderUri);
   if not FolderUri.Contains('/document/') then
     Parent := TJDocumentsContract.JavaClass.buildDocumentUriUsingTree(Parent,
       TJDocumentsContract.JavaClass.getTreeDocumentId(Parent));
-  var Document := TJDocumentsContract.JavaClass.createDocument(Resolver, Parent,
-    TJDocumentsContract_Document.JavaClass.MIME_TYPE_DIR, StringToJString(Name));
-  if Document = nil then
-    raise EWriteError.CreateFmt('Cannot create folder: %s', [Name]);
+  Result := TJDocumentsContract.JavaClass.createDocument(Resolver, Parent,
+    StringToJString(MimeType), StringToJString(Name));
+  if Result = nil then
+    raise EWriteError.CreateFmt('Cannot create document: %s', [Name]);
+end;
+
+class function TAndroidStorage.FindChild(const FolderUri, Name: string; Directory: Boolean): TStorageFile;
+begin
+  Result := Default(TStorageFile);
+  for var Item in Enumerate(FolderUri, False, Directory) do
+    if Item.Name = Name then
+      Exit(Item)
+    else if (Result.Location = '') and SameText(Item.Name, Name) then
+      Result := Item;
+end;
+
+class function TAndroidStorage.EnsureChildFolder(const FolderUri, Name: string): string;
+begin
+  Result := FindChild(FolderUri, Name, True).Location;
+  if Result = '' then
+  begin
+    var Document := CreateChild(FolderUri, Name, JStringToString(TJDocumentsContract_Document.JavaClass.MIME_TYPE_DIR));
+    Result := JStringToString(Document.toString);
+    if Describe(Result).Name <> Name then
+      raise EWriteError.CreateFmt('Document provider changed folder name: %s', [Name]);
+  end;
+end;
+
+class procedure TAndroidStorage.EnsureSubfolder(const FolderUri, Name: string);
+begin
+  EnsureChildFolder(FolderUri, Name);
+end;
+
+function PreviousDocumentName(const Name: string): string;
+begin
+  Result := '.retromul-previous-' + Name;
+end;
+
+class function TAndroidStorage.FindWritableFile(const FolderUri, Name: string): TStorageFile;
+begin
+  Result := FindChild(FolderUri, Name, False);
+  // An interrupted replacement can leave only the previous complete document.
+  if Result.Location = '' then
+    Result := FindChild(FolderUri, PreviousDocumentName(Name), False);
+end;
+
+class function TAndroidStorage.WriteFile(const FolderUri, Name, MimeType: string; Stream: TStream): string;
+
+  procedure DeleteIfPossible(const Document: Jnet_Uri);
+  begin
+    if Document <> nil then
+    try
+      TJDocumentsContract.JavaClass.deleteDocument(Resolver, Document);
+    except
+        // Cleanup failures must not hide write failures.
+    end;
+  end;
+
+  function Rename(var Document: Jnet_Uri; const NewName: string): string;
+  begin
+    var Renamed := TJDocumentsContract.JavaClass.renameDocument(Resolver, Document, StringToJString(NewName));
+    if Renamed = nil then
+      raise EWriteError.CreateFmt('Cannot rename document: %s', [NewName]);
+    Document := Renamed;
+    Result := JStringToString(Renamed.toString);
+    if Describe(Result).Name <> NewName then
+      raise EWriteError.CreateFmt('Document provider changed filename: %s', [NewName]);
+  end;
+
+begin
+  var Current := FindChild(FolderUri, Name, False);
+  var TargetName := Name;
+  if Current.Location <> '' then
+    TargetName := Current.Name;
+  var BackupName := PreviousDocumentName(Name);
+  var Previous := FindChild(FolderUri, BackupName, False);
+  var Backup: Jnet_Uri := nil;
+  if Previous.Location <> '' then
+    Backup := ParseUri(Previous.Location);
+  var Staged := CreateChild(FolderUri, 'retromul-stage-' + TGUID.NewGuid.ToString.Trim(['{', '}']) +
+    ExtractFileExt(TargetName), MimeType);
+  try
+    var Output := OpenWriteUri(JStringToString(Staged.toString));
+    try
+      Stream.Position := 0;
+      Output.CopyFrom(Stream, Stream.Size);
+    finally
+      Output.Free;
+    end;
+    if Current.Location <> '' then
+    begin
+      if (Backup <> nil) and not TJDocumentsContract.JavaClass.deleteDocument(Resolver, Backup) then
+        raise EWriteError.Create('Cannot remove previous document backup');
+      Backup := ParseUri(Current.Location);
+      try
+        Rename(Backup, BackupName);
+      except
+        // A provider may rename successfully but choose a different name.
+        // Restore the original name whenever its document still exists.
+        try
+          if Describe(JStringToString(Backup.toString)).Name <> TargetName then
+            Rename(Backup, TargetName);
+        except
+          // Preserve the backed up document if its provider cannot restore it.
+        end;
+        raise;
+      end;
+    end;
+    try
+      Result := Rename(Staged, TargetName);
+    except
+      if Backup <> nil then
+      try
+        Rename(Backup, TargetName);
+      except
+          // Leave a complete copy available under the recovery name.
+      end;
+      raise;
+    end;
+    Staged := nil;
+    DeleteIfPossible(Backup);
+  finally
+    DeleteIfPossible(Staged);
+  end;
 end;
 
 class function TAndroidStorage.ModifiedTime(const Uri: string): TDateTime;

@@ -19,20 +19,23 @@ type
   TSnesSA1 = class
   private
     FRead: TSa1ReadROM;
+    FDirectROM: TBytes;
+    FRomMask: Cardinal;
     FCPU: TSnesCPU;
     FDirty, FNMILevel: Boolean;
     FHostMemory, FLastMemory: Byte;
     FHostFast: Boolean;
-    function MemoryType(Address: Cardinal; SA: Boolean): Byte;
-    procedure CPUCycle;
+    function MemoryType(Address: Cardinal; SA: Boolean): Byte; inline;
+    procedure CPUCycle; inline;
     procedure ControlIdle(PC: Word; Jump: Boolean);
     function CPURead(Address: Cardinal): Byte;
     procedure CPUWrite(Address: Cardinal; Value: Byte);
     procedure Idle(Clocks: Integer);
     function Vector(Address: Word): Word;
-    function RomAddress(Address: Cardinal): Cardinal;
+    function RomAddress(Address: Cardinal): Cardinal; inline;
     function BwAddress(Address: Cardinal; SA: Boolean; out Bitmap: Boolean): Cardinal;
     function ReadBus(Address: Cardinal; OpenBus: Byte; SA: Boolean): Byte;
+    function ReadMapped(Address: Cardinal; OpenBus: Byte; SA: Boolean; Kind: Byte): Byte;
     procedure WriteBus(Address: Cardinal; Value: Byte; SA: Boolean);
     procedure WriteRegister(Address: Word; Value: Byte; SA: Boolean);
     function ReadRegister(Address: Word; OpenBus: Byte; SA: Boolean): Byte;
@@ -47,14 +50,14 @@ type
     State: TSa1State;
     IRAM: array[0..$7FF] of Byte;
     BWRAM: TBytes;
-    constructor Create(ReadROM: TSa1ReadROM; RamSize: Integer);
+    constructor Create(ReadROM: TSa1ReadROM; RamSize: Integer; const ROM: TBytes = nil);
     destructor Destroy; override;
     procedure Reset;
     procedure RunUntil(MasterClock: UInt64);
     function Read(Address: Cardinal; OpenBus: Byte): Byte;
     procedure Write(Address: Cardinal; Value: Byte);
     procedure HostAccess(Address: Cardinal; Fast: Boolean);
-    function IRQ: Boolean;
+    function IRQ: Boolean; inline;
     procedure SerializeState(Archive: TStateArchive);
     function Battery: TBytes;
     procedure LoadBattery(const Data: TBytes);
@@ -64,7 +67,7 @@ type
 
 implementation
 
-constructor TSnesSA1.Create(ReadROM: TSa1ReadROM; RamSize: Integer);
+constructor TSnesSA1.Create(ReadROM: TSa1ReadROM; RamSize: Integer; const ROM: TBytes);
 var
   ReadCallback: TSnesRead;
   WriteCallback: TSnesWrite;
@@ -74,6 +77,11 @@ var
 begin
   inherited Create;
   FRead := ReadROM;
+  if (Length(ROM) > 0) and (Length(ROM) and (Length(ROM) - 1) = 0) then
+  begin
+    FDirectROM := ROM;
+    FRomMask := Length(ROM) - 1;
+  end;
   SetLength(BWRAM, RamSize);
   ReadCallback := Self.CPURead;
   WriteCallback := Self.CPUWrite;
@@ -108,24 +116,22 @@ function TSnesSA1.MemoryType(Address: Cardinal; SA: Boolean): Byte;
 begin
   var Bank := Address shr 16 and $FF;
   var Offset := Address and $FFFF;
-  Result := 0;
-  if (Bank and $7F) < $40 then
-  begin
-    if ((Offset >= $3000) and (Offset <= $3FFF)) or (SA and (Offset < $1000)) then
-      Exit(3);
-    if (Offset >= $2000) and (Offset <= $2FFF) then
-      Exit(4);
-    if (Offset >= $6000) and (Offset <= $7FFF) and (Length(BWRAM) > 0) then
-      Exit(2);
-    if Offset >= $8000 then
-      Exit(1);
-  end;
-
   if Bank >= $C0 then
     Exit(1);
-
-  if (Length(BWRAM) > 0) and ((Bank in [$40..$4F]) or (SA and (Bank in [$50..$6F]))) then
+  if (Bank and $7F) < $40 then
+  begin
+    if Offset >= $8000 then
+      Exit(1);
+    if ((Offset and $F000) = $3000) or (SA and (Offset < $1000)) then
+      Exit(3);
+    if (Offset and $F000) = $2000 then
+      Exit(4);
+    if (Offset and $E000 = $6000) and (Length(BWRAM) > 0) then
+      Exit(2);
+  end;
+  if (Length(BWRAM) > 0) and (Bank >= $40) and ((Bank < $50) or (SA and (Bank < $70))) then
     Exit(2);
+  Result := 0;
 end;
 
 procedure TSnesSA1.HostAccess(Address: Cardinal; Fast: Boolean);
@@ -235,26 +241,33 @@ end;
 
 function TSnesSA1.ReadBus(Address: Cardinal; OpenBus: Byte; SA: Boolean): Byte;
 begin
-  Address := Address and $FFFFFF;
-  var Bank := Address shr 16;
+  Result := ReadMapped(Address and $FFFFFF, OpenBus, SA, MemoryType(Address, SA));
+end;
+
+function TSnesSA1.ReadMapped(Address: Cardinal; OpenBus: Byte; SA: Boolean; Kind: Byte): Byte;
+begin
   var Offset := Address and $FFFF;
-  if ((Bank and $7F) < $40) then
+  if Kind = 1 then
   begin
-    if ((Offset >= $3000) and (Offset <= $3FFF)) or (SA and (Offset < $1000)) then
+    if not SA and (Address < $10000) then
     begin
-      if (Offset and $800) <> 0 then
-        Exit(0);
-      Exit(IRAM[Offset and $7FF]);
+      if ((Offset = $FFEA) or (Offset = $FFEB)) and ((State.Registers[9] and $10) <> 0) then
+        Exit(State.Registers[$C + (Offset and 1)]);
+      if ((Offset = $FFEE) or (Offset = $FFEF)) and ((State.Registers[9] and $40) <> 0) then
+        Exit(State.Registers[$E + (Offset and 1)]);
     end;
-
-    if (Offset >= $2200) and (Offset <= $23FF) then
-      Exit(ReadRegister(Offset, OpenBus, SA));
+    Exit(FRead(RomAddress(Address)));
   end;
-  if (Bank in [$40..$4F]) or (SA and (Bank in [$50..$6F])) or (((Bank and $7F) < $40) and (Offset >= $6000) and (Offset < $8000)) then
+  if Kind = 3 then
   begin
-    if Length(BWRAM) = 0 then
-      Exit(OpenBus);
-
+    if (Offset and $800) <> 0 then
+      Exit(0);
+    Exit(IRAM[Offset and $7FF]);
+  end;
+  if (Kind = 4) and (Offset and $FE00 = $2200) then
+    Exit(ReadRegister(Offset, OpenBus, SA));
+  if Kind = 2 then
+  begin
     var Bitmap: Boolean;
     var A := BwAddress(Address, SA, Bitmap);
     if not SA and State.ConvertActive then
@@ -278,19 +291,6 @@ begin
       end;
     Exit((BWRAM[A mod Cardinal(Length(BWRAM))] shr Shift) and Mask);
   end;
-  if (Bank >= $C0) or (((Bank and $7F) < $40) and (Offset >= $8000)) then
-  begin
-    if (Bank = 0) and not SA then
-    begin
-      if ((Offset = $FFEA) or (Offset = $FFEB)) and ((State.Registers[9] and $10) <> 0) then
-        Exit(State.Registers[$C + (Offset and 1)]);
-
-      if ((Offset = $FFEE) or (Offset = $FFEF)) and ((State.Registers[9] and $40) <> 0) then
-        Exit(State.Registers[$E + (Offset and 1)]);
-    end;
-    Exit(FRead(RomAddress(Address)));
-  end;
-
   Result := OpenBus;
 end;
 
@@ -362,8 +362,18 @@ end;
 function TSnesSA1.CPURead(Address: Cardinal): Byte;
 begin
   CPUCycle;
-  Result := ReadBus(Address, State.OpenBus, True);
   var Kind := MemoryType(Address, True);
+  Address := Address and $FFFFFF;
+  if (Kind = 1) and (FDirectROM <> nil) then
+    Result := FDirectROM[RomAddress(Address) and FRomMask]
+  else if Kind = 3 then
+  begin
+    Result := 0;
+    if Address and $800 = 0 then
+      Result := IRAM[Address and $7FF];
+  end
+  else
+    Result := ReadMapped(Address, State.OpenBus, True, Kind);
   if Kind <> 0 then
   begin
     FLastMemory := Kind;
@@ -385,8 +395,9 @@ end;
 
 procedure TSnesSA1.Interrupts;
 begin
-  FCPU.State.IRQ := ((State.SaRequest and State.Registers[$A] and $80) <> 0) or ((State.SaRequest and State.Registers[$A] and $20) <> 0);
-  var NMI := (State.SaRequest and State.Registers[$A] and $10) <> 0;
+  var Pending := State.SaRequest and State.Registers[$A];
+  FCPU.State.IRQ := Pending and $A0 <> 0;
+  var NMI := Pending and $10 <> 0;
   if NMI and not FNMILevel then
     FCPU.State.NMI := True;
   FNMILevel := NMI;

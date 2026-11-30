@@ -69,6 +69,7 @@ type
     FBSXHidden: Byte;
     FBSXPSRAM: TBytes;
     FData, FSRAM: TBytes;
+    FRomMask: Integer;
     FSufamiSlotA: TBytes;
     FHasSufami: Boolean;
     FHeader: TSnesHeader;
@@ -85,8 +86,8 @@ type
     FSPC7110: TSnesSPC7110;
     FST018: TSnesST018;
     FST: Boolean;
-    FDSPFrequency: Integer;
-    FDSPTarget: Int64;
+    FDSPFrequency, FDSPMasterRate: Integer;
+    FDSPMasterClock: Int64;
     procedure UpdateSRTC(ResetTime: Boolean = False);
     function ReadSRTC: Byte;
     procedure WriteSRTC(Value: Byte);
@@ -101,11 +102,17 @@ type
     function CX4Map(Address: Cardinal): TCx4Memory;
     function CX4Read(Address: Cardinal): Byte;
     procedure CX4Write(Address: Cardinal; Value: Byte);
-    function GetCoprocessorIRQ: Boolean;
+    function GetCoprocessorIRQ: Boolean; inline;
+    function GetHasSA1: Boolean; inline;
+    function GetHasGSU: Boolean; inline;
+    function GetClockedCoprocessor: Boolean;
+    procedure RunNecDSP;
     function DSPAddress(Address: Cardinal; out Status: Boolean): Boolean;
     function GetBatteryDirty: Boolean;
     function ReadSDD1ROM(Address: Cardinal): Byte;
-    function Mirror(Address: Integer): Integer;
+    procedure SetRomMask;
+    function Mirror(Address: Integer): Integer; inline;
+    function MirrorNonPowerOfTwo(Address: Integer): Integer;
     function SRAMAddress(Address: Cardinal): Integer;
     function Obc1Address(Address: Cardinal): Integer;
   public
@@ -125,6 +132,9 @@ type
     property Data: TBytes read FData;
     property Header: TSnesHeader read FHeader;
     property CoprocessorIRQ: Boolean read GetCoprocessorIRQ;
+    property HasSA1: Boolean read GetHasSA1;
+    property HasGSU: Boolean read GetHasGSU;
+    property ClockedCoprocessor: Boolean read GetClockedCoprocessor;
     property ActionReplay: Boolean read FActionReplay;
   end;
 
@@ -386,6 +396,7 @@ begin
         FHeader.Mapping := LoROM;
         FHeader.Offset := SNES_ROM_HEADER_OFFSET;
         FData := Copy(Data, CopierSize, Length(Data) - CopierSize);
+        SetRomMask;
         if Length(SufamiSlotA) <> 0 then
         begin
           if DetectSufamiTurbo(SufamiSlotA, CopierSize) <> TSufamiImage.Cartridge then
@@ -404,6 +415,7 @@ begin
     raise EReadError.Create('Invalid SNES ROM header');
 
   FData := Copy(Data, FHeader.CopierSize, Length(Data) - FHeader.CopierSize);
+  SetRomMask;
   Dec(FHeader.Offset, FHeader.CopierSize);
   FActionReplay := IsActionReplayBIOS(FData, 0);
   if FActionReplay then
@@ -456,14 +468,14 @@ begin
   if HasCX4 then
     FCX4 := TSnesCX4.Create(CX4Read, CX4Write, CX4Map);
   if HasSA1 then
-    FSA1 := TSnesSA1.Create(ReadRawROM, Length(FSRAM));
+    FSA1 := TSnesSA1.Create(ReadRawROM, Length(FSRAM), FData);
 
   if HasGSU then
   begin
     var RamSize := $10000;
     if (FData[FHeader.Offset + SNES_ROM_LICENSEE_OFFSET] = $33) and (FData[FHeader.Offset + SNES_ROM_EXPANSION_RAM_SIZE_OFFSET] in [1..7]) then
       RamSize := 1024 shl FData[FHeader.Offset + SNES_ROM_EXPANSION_RAM_SIZE_OFFSET];
-    FGSU := TSnesGSU.Create(ReadRawROM, RamSize);
+    FGSU := TSnesGSU.Create(ReadRawROM, RamSize, FData);
   end;
   if HasSPC then
   begin
@@ -483,6 +495,7 @@ begin
     begin
       DSPFirmware := Copy(FData, Length(FData) - EmbeddedSize, EmbeddedSize);
       SetLength(FData, Length(FData) - EmbeddedSize);
+      SetRomMask;
     end;
     if Length(DSPFirmware) = 0 then
       DSPFirmware := SnesResourceFirmware(FirmwareName);
@@ -540,7 +553,7 @@ begin
     FSPC7110.Reset;
   if FST018 <> nil then
     FST018.Reset;
-  FDSPTarget := 0;
+  FDSPMasterClock := 0;
   if FDSP <> nil then
     FDSP.Reset;
   if FSDD1 <> nil then
@@ -557,7 +570,11 @@ begin
     FST018.RunUntil(UInt64(MasterClock));
   if FCX4 <> nil then
   begin
-    FCX4Target := UInt64((MasterClock div MasterRate) * 20000000 + (MasterClock mod MasterRate) * 20000000 div MasterRate);
+    if UInt64(MasterClock) <= UInt64(High(Int64) div 20000000) then
+      FCX4Target := UInt64((MasterClock * 20000000) div MasterRate)
+    else
+      FCX4Target := UInt64((MasterClock div MasterRate) * 20000000 +
+        (MasterClock mod MasterRate) * 20000000 div MasterRate);
 
     // CX4 can assert IRQ while the CPU is running, so synchronize at each instruction/access.
     FCX4.RunUntil(FCX4Target);
@@ -565,16 +582,46 @@ begin
   if FDSP = nil then
     Exit;
 
-  // Split the quotient to avoid overflowing Int64 in long-running sessions.
-  FDSPTarget := (MasterClock div MasterRate) * FDSPFrequency +
-    (MasterClock mod MasterRate) * FDSPFrequency div MasterRate;
+  // The NEC DSP is observed through its own ports and at the end of a frame.
+  // Keep the latest master time so ordinary S-CPU accesses need no division.
+  FDSPMasterClock := MasterClock;
+  FDSPMasterRate := MasterRate;
   if Run then
-    FDSP.RunUntil(FDSPTarget);
+    RunNecDSP;
+end;
+
+procedure TSnesCartridge.RunNecDSP;
+begin
+  var Target: Int64 := 0;
+  if FDSPMasterClock <> 0 then
+    Target := (FDSPMasterClock div FDSPMasterRate) * FDSPFrequency +
+      (FDSPMasterClock mod FDSPMasterRate) * FDSPFrequency div FDSPMasterRate;
+  FDSP.RunUntil(Target);
+end;
+
+function TSnesCartridge.GetHasSA1: Boolean;
+begin
+  Result := FSA1 <> nil;
+end;
+
+function TSnesCartridge.GetHasGSU: Boolean;
+begin
+  Result := FGSU <> nil;
+end;
+
+function TSnesCartridge.GetClockedCoprocessor: Boolean;
+begin
+  Result := (FSA1 <> nil) or (FGSU <> nil) or (FST018 <> nil) or
+    (FCX4 <> nil) or (FDSP <> nil);
 end;
 
 function TSnesCartridge.GetCoprocessorIRQ: Boolean;
 begin
-  Result := ((FCX4 <> nil) and FCX4.IRQ) or ((FSA1 <> nil) and FSA1.IRQ) or ((FGSU <> nil) and FGSU.State.SFR.IRQ);
+  if FSA1 <> nil then
+    Exit(FSA1.IRQ);
+  if FGSU <> nil then
+    Exit(FGSU.State.SFR.IRQ);
+  Result := (FCX4 <> nil) and FCX4.IRQ;
 end;
 
 function TSnesCartridge.ReadRawROM(Address: Cardinal): Byte;
@@ -716,7 +763,23 @@ begin
   end;
 end;
 
+procedure TSnesCartridge.SetRomMask;
+begin
+  var Size := Length(FData);
+  FRomMask := -1;
+  if (Size > 0) and (Size and (Size - 1) = 0) then
+    FRomMask := Size - 1;
+end;
+
 function TSnesCartridge.Mirror(Address: Integer): Integer;
+begin
+  if FRomMask >= 0 then
+    Result := Address and FRomMask
+  else
+    Result := MirrorNonPowerOfTwo(Address);
+end;
+
+function TSnesCartridge.MirrorNonPowerOfTwo(Address: Integer): Integer;
 begin
   // Hardware folds non-power-of-two ROMs by the highest address line.
   var Size := Length(FData);
@@ -1056,7 +1119,7 @@ begin
   var Status: Boolean;
   if DSPAddress(Address, Status) then
   begin
-    FDSP.RunUntil(FDSPTarget);
+    RunNecDSP;
     if FST and ((Address and $F0000) >= $80000) then
       Exit(FDSP.ReadRAMByte(Address));
 
@@ -1184,7 +1247,7 @@ begin
   var Status: Boolean;
   if DSPAddress(Address, Status) then
   begin
-    FDSP.RunUntil(FDSPTarget);
+    RunNecDSP;
     if FST and ((Address and $F0000) >= $80000) then
       FDSP.WriteRAMByte(Address, Value)
     else

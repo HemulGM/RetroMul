@@ -856,7 +856,17 @@ begin
     if FState.Help.View <> nil then
       FView.ControlsHelpClose(FView)
     else if FState.Settings.View <> nil then
-      FView.SettingsClose(FView)
+    begin
+      var Keyboard: IFMXVirtualKeyboardService;
+      if TPlatformServices.Current.SupportsPlatformService(IFMXVirtualKeyboardService, Keyboard) and
+        (TVirtualKeyboardState.Visible in Keyboard.VirtualKeyboardState) then
+      begin
+        FView.Focused := nil;
+        Keyboard.HideVirtualKeyboard;
+      end
+      else
+        FView.SettingsClose(FView);
+    end
     else if not FState.Browser.ViewingLibrary then
     begin
       Key := 0;

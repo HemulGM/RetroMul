@@ -399,11 +399,12 @@ end;
 
 procedure TSnesNecDSP.RunUntil(Target: Int64);
 begin
+  while not State.Waiting and (State.Cycles < Target) do
+    Step;
+  // The taken handshake branch jumps to itself. Once it sets Waiting, only
+  // a host data access can change the condition.
   if State.Waiting then
-    State.Cycles := Target
-  else
-    while State.Cycles < Target do
-      Step;
+    State.Cycles := Target;
 end;
 
 function TSnesNecDSP.Read(Status: Boolean): Byte;

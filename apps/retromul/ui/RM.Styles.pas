@@ -21,6 +21,7 @@ const
   GBAEmulationModeDescription = 'Fast reduces CPU scheduling and background rendering overhead while preserving hardware timing.';
   GBEmulationModeDescription = 'Fast processes several hardware clocks together where timing allows.';
   NesEmulationModeDescription = 'Fast batches CPU instructions and scanline work where the cartridge allows it, and uses simpler audio filtering.';
+  SnesEmulationModeDescription = 'Fast batches hardware clocks, sprite evaluation and Mode 7 rendering while preserving timing.';
 
 type
   TFormStyles = class(TForm)
@@ -270,6 +271,7 @@ begin
   Lang.Original.Add('Hard reset');
   Lang.Original.Add('Emulation mode');
   Lang.Original.Add(NesEmulationModeDescription);
+  Lang.Original.Add(SnesEmulationModeDescription);
   Lang.Original.Add(GBEmulationModeDescription);
   Lang.Original.Add(GBAEmulationModeDescription);
   Lang.Original.Add('Cycle-accurate');
@@ -279,6 +281,8 @@ begin
     'При запуске из сохранения игра встанет на паузу и откроется меню. Новая игра запускается сразу.';
   Lang.LangStr['ru'].Values['Hard reset'] := 'Жесткий сброс';
   Lang.LangStr['ru'].Values['Emulation mode'] := 'Режим эмуляции';
+  Lang.LangStr['ru'].Values[SnesEmulationModeDescription] :=
+    'Быстрый режим обрабатывает такты, спрайты и изображение Mode 7 пакетами, сохраняя аппаратные тайминги.';
   Lang.LangStr['ru'].Values[NesEmulationModeDescription] :=
     'Быстрый режим обрабатывает инструкции процессора и строки изображения пакетами, если это позволяет картридж, ' +
     'и использует упрощённую фильтрацию звука.';
@@ -294,6 +298,8 @@ begin
   Lang.LangStr['pt'].Values['Hard reset'] := 'Reinicialização completa';
   Lang.LangStr['pt'].Values[GBAEmulationModeDescription] :=
     'O modo rápido reduz o trabalho de processamento de instruções e camadas de fundo, preservando a temporização do hardware.';
+  Lang.LangStr['pt'].Values[SnesEmulationModeDescription] :=
+    'O modo rápido agrupa ciclos, a avaliação de sprites e a renderização do Modo 7, preservando a temporização do hardware.';
   Lang.LangStr['pt'].Values[GBEmulationModeDescription] :=
     'O modo rápido processa vários ciclos de hardware juntos quando a temporização permite.';
 end;

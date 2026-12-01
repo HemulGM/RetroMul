@@ -4519,6 +4519,7 @@
         <Base>true</Base>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base)'!=''">
+        <DCC_Define Condition="Exists('$(MSBuildProjectDirectory)\..\..\credentials\ScreenScraper.Application.inc')">RETROMUL_SCREENSCRAPER_APPLICATION;$(DCC_Define)</DCC_Define>
         <DCC_DcuOutput>$(Platform)\$(Config)_dcu</DCC_DcuOutput>
         <DCC_ExeOutput>$(Platform)\$(Config)</DCC_ExeOutput>
         <DCC_E>false</DCC_E>

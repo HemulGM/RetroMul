@@ -735,7 +735,7 @@ begin
       KeyChar := #0;
       Exit;
     end
-    else if Code = vkF1 then
+    else if (Code = vkF1) and (not (KeyboardActive and Policy.GuestF1) or (ssCtrl in Shift)) then
     begin
       FView.ControlsHelpClick(FView);
       Key := 0;

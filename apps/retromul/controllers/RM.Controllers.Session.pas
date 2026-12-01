@@ -1450,7 +1450,7 @@ begin
         FView.SwitchFullScreen;
     end;
     FView.SyncActivity;
-    FView.SetStatus(FState.Session.Emulation.Name + ' - ' + FState.Session.RomDisplayName);
+    FView.SetStatus(Translate(FState.Session.Emulation.Name) + ' - ' + FState.Session.RomDisplayName);
   except
     FView.StopOnError;
     raise;
@@ -1724,7 +1724,7 @@ begin
       FState.Browser.GameFPS.Text := Format('%.1f FPS   ·   %s   ·   %d × %d',
         [Frame.FramesPerSecond, UpperCase(FState.Input.SystemId), Frame.Width, Frame.Height]);
     {$IFDEF ISMOBILE}
-    var FrameStatus := Format('%s - %.1f FPS', [FState.Session.Emulation.Name, Frame.FramesPerSecond]);
+    var FrameStatus := Format('%s - %.1f FPS', [Translate(FState.Session.Emulation.Name), Frame.FramesPerSecond]);
     if FView.LabelStatus.Text <> FrameStatus then
       FView.SetStatus(FrameStatus);
     {$ENDIF}

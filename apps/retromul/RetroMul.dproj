@@ -339,6 +339,7 @@
         <DCCReference Include="..\..\source\platforms\intellivision\RM.Platforms.Intellivision.pas"/>
         <DCCReference Include="..\..\source\cores\bk\BK.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\bk\BK.Media.pas"/>
+        <DCCReference Include="..\..\source\cores\bk\BK.Floppy.pas"/>
         <DCCReference Include="..\..\source\cores\bk\BK.Machine.pas"/>
         <DCCReference Include="..\..\source\platforms\bk\Core.Platforms.BK.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\bk\RM.Platforms.BK.pas"/>

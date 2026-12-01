@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots, BK.CPU,
-  BK.Media;
+  BK.Media, BK.Floppy;
 
 const
   BKWidth = 512;
@@ -33,6 +33,9 @@ type
       end;
   private
     FCPU: TBKCPU;
+    FFloppy: TBKFloppy;
+    FDiskROM: TBytes;
+    FIOBase: Word;
     FModel: TBKModel;
     FRAM: array[0..$1FFFF] of Byte;
     FROM: TBKFirmware;
@@ -44,10 +47,11 @@ type
     procedure TickTimer;
     function Speaker: Integer;
   public
-    constructor Create(Model: TBKModel; const Firmware: TBKFirmware; const AProgram: TBKProgram);
+    constructor Create(Model: TBKModel; const Firmware: TBKFirmware; const AProgram: TBKProgram; const DiskImage: TBytes = nil; const DiskROM: TBytes = nil; const DiskOverlay: TBytes = nil; DiskWriteProtected: Boolean = False);
     destructor Destroy; override;
     procedure Reset;
     procedure ResetDevices; override;
+    function TapeRequest(Address: Word): Boolean; override;
     function TakeInterrupt(Maskable: Boolean): Word; override;
     function Read(Address: Word; ByteAccess: Boolean): Word; override;
     procedure Write(Address, Value: Word; ByteAccess: Boolean); override;
@@ -57,6 +61,7 @@ type
     procedure RunFrame(out Samples: TArray<SmallInt>);
     function Render(Color: Boolean): TArray<TAlphaColor>;
     procedure TransferState(State: TStateArchive);
+    function ChangedDiskImage: TBytes;
     property CPU: TBKCPU read FCPU;
     property FrameNumber: UInt64 read FDevice.FrameNumber;
   end;
@@ -64,6 +69,7 @@ type
 implementation
 
 const
+  TapeBootName = 'SOURCE'; // BASIC's CLOAD uses a six-character filename.
   PortKeyboardStatus = $FFB0; // 177660
   PortKeyboardData = $FFB2;
   PortScroll = $FFB4;
@@ -92,18 +98,29 @@ const
     ($FF000000, $FFFFFF00, $FF00FF00, $FFFFFFFF),
     ($FF000000, $FF00FFFF, $FF00FF00, $FFFFFFFF));
 
-constructor TBKMachine.Create(Model: TBKModel; const Firmware: TBKFirmware; const AProgram: TBKProgram);
+constructor TBKMachine.Create(Model: TBKModel; const Firmware: TBKFirmware; const AProgram: TBKProgram; const DiskImage, DiskROM, DiskOverlay: TBytes; DiskWriteProtected: Boolean);
 begin
   inherited Create;
   FModel := Model;
   FROM := Firmware;
   FProgram := AProgram;
   FCPU := TBKCPU.Create(Self);
+  FIOBase := $FF80;
+  if Length(DiskImage) > 0 then
+  begin
+    FIOBase := $F000;
+    FDiskROM := DiskROM;
+    if Model = TBKModel.BK0011M then
+      FFloppy := TBKFloppy.Create(DiskImage, 4000000, DiskOverlay, DiskWriteProtected)
+    else
+      FFloppy := TBKFloppy.Create(DiskImage, 3000000, DiskOverlay, DiskWriteProtected);
+  end;
   Reset;
 end;
 
 destructor TBKMachine.Destroy;
 begin
+  FFloppy.Free;
   FCPU.Free;
   inherited;
 end;
@@ -122,12 +139,16 @@ begin
     FDevice.SystemInput := $C0C0;
   FDevice.TimerReload := $1200;
   FDevice.TimerCounter := $FFFF;
+  if FFloppy <> nil then
+    FFloppy.Reset(True);
   ResetDevices;
   FCPU.Reset(FDevice.SystemInput and $FF00);
 end;
 
 procedure TBKMachine.ResetDevices;
 begin
+  if FFloppy <> nil then
+    FFloppy.Reset;
   // INIT stops the timer and preserves the counter and reload registers.
   FDevice.TimerControl := $FF00;
   FDevice.TimerPrescaler := 0;
@@ -144,6 +165,23 @@ end;
 function TBKMachine.MemoryIndex(Address: Word; out ROMBank: Integer): Integer;
 begin
   ROMBank := -1;
+  if FFloppy <> nil then
+  begin
+    if Address >= $E000 then
+    begin
+      ROMBank := Length(FROM);
+      Exit(Address - $E000);
+    end;
+    if (FModel <> TBKModel.BK0011M) and (Address >= $A000) and (Address < $E000) then
+      case FFloppy.Command and $C of
+        $8:
+          raise EBKBusTimeout.Create('Disabled BK floppy expansion window');
+        $C:
+          ;
+      else
+        Exit(Address - $2000);
+      end;
+  end;
   if FModel <> TBKModel.BK0011M then
   begin
     if Address < $8000 then
@@ -178,6 +216,13 @@ end;
 
 function TBKMachine.ReadPort(Address: Word): Word;
 begin
+  if FFloppy <> nil then
+    case Address of
+      $FE58:
+        Exit(FFloppy.ReadStatus); // 177130
+        $FE5A:
+        Exit(FFloppy.ReadData);   // 177132
+    end;
   case Address of
     PortKeyboardStatus:
       Result := FDevice.KeyboardStatus;
@@ -216,6 +261,19 @@ end;
 
 procedure TBKMachine.WritePort(Address, Value, Mask: Word);
 begin
+  if FFloppy <> nil then
+    case Address of
+      $FE58:
+        begin
+          FFloppy.WriteCommand(Value, Mask);
+          Exit;
+        end;
+      $FE5A:
+        begin
+          FFloppy.WriteData(Value, Mask);
+          Exit;
+        end;
+    end;
   case Address of
     PortKeyboardStatus:
       FDevice.KeyboardStatus := (FDevice.KeyboardStatus and not (Mask and $40)) or (Value and $40);
@@ -255,7 +313,7 @@ end;
 
 function TBKMachine.Read(Address: Word; ByteAccess: Boolean): Word;
 begin
-  if Address >= $FF80 then
+  if Address >= FIOBase then
   begin
     var HighByte := ByteAccess and Odd(Address);
     Result := ReadPort(Address and $FFFE);
@@ -278,17 +336,22 @@ begin
   end
   else
   begin
-    if Index + Ord(not ByteAccess) >= Length(FROM[ROMBank]) then
+    var Bank: TBytes;
+    if ROMBank = Length(FROM) then
+      Bank := FDiskROM
+    else
+      Bank := FROM[ROMBank];
+    if Index + Ord(not ByteAccess) >= Length(Bank) then
       raise EBKBusTimeout.Create('Unmapped BK ROM');
-    Result := FROM[ROMBank][Index];
+    Result := Bank[Index];
     if not ByteAccess then
-      Result := Result or (Word(FROM[ROMBank][Index + 1]) shl 8);
+      Result := Result or (Word(Bank[Index + 1]) shl 8);
   end;
 end;
 
 procedure TBKMachine.Write(Address, Value: Word; ByteAccess: Boolean);
 begin
-  if Address >= $FF80 then
+  if Address >= FIOBase then
   begin
     if not ByteAccess then
       WritePort(Address and $FFFE, Value, $FFFF)
@@ -310,22 +373,137 @@ begin
     FRAM[Index + 1] := Value shr 8;
 end;
 
+function TBKMachine.TapeRequest(Address: Word): Boolean;
+begin
+  Result := False;
+  if (FFloppy <> nil) or (FModel = TBKModel.BK0011M) or (Address > $7FD6) or
+    ((FProgram.TapeProgram = TBKTapeProgram.None) and (FProgram.Companions = nil)) then
+    Exit;
+  var Handler := Read($18, False);
+  if (Handler < $8000) or (Handler >= $A000) then
+    Exit;
+
+  var Command := Read(Address, True);
+  if Command > 4 then
+    Exit;
+  Result := True;
+  if Command in [0, 1] then
+  begin
+    Write(Address + 1, 0, True);
+    Exit;
+  end;
+  if Command = 2 then
+  begin
+    Write(Address + 1, 3, True); // The attached program is read-only.
+    Exit;
+  end;
+
+  var TapeName: string;
+  SetLength(TapeName, 16);
+  for var Index := 1 to 16 do
+    TapeName[Index] := Char(Read(Address + 5 + Index, True));
+  TapeName := TapeName.Trim;
+  var FileData: TBytes := nil;
+  var FileAddress: Word := 0;
+  if (FProgram.TapeProgram <> TBKTapeProgram.None) and
+    ((TapeName = '') or SameText(ChangeFileExt(TapeName, ''), TapeBootName)) then
+  begin
+    FileData := FProgram.Data;
+    FileAddress := FProgram.LoadAddress;
+  end;
+  if TapeName <> '' then
+    for var FileImage in FProgram.Companions do
+      if SameText(TapeName, FileImage.Name) or
+        SameText(TapeName, ChangeFileExt(FileImage.Name, '')) then
+      begin
+        FileData := FileImage.Data;
+        FileAddress := FileImage.LoadAddress;
+        Break;
+      end;
+  if FileData = nil then
+  begin
+    Write(Address + 1, 1, True);
+    Exit;
+  end;
+  var LoadAddress := Read(Address + 2, False);
+  if LoadAddress = 0 then
+    LoadAddress := FileAddress;
+  if LoadAddress + Length(FileData) > $8000 then
+  begin
+    Write(Address + 1, 2, True);
+    Exit;
+  end;
+
+  Write(Address + $16, FileAddress, False);
+  Write(Address + $18, Length(FileData), False);
+  for var Index := 0 to 15 do
+    Write(Address + $1A + Index, Read(Address + 6 + Index, True), True);
+  if Command = 3 then
+    for var Index := 0 to High(FileData) do
+      Write(Integer(LoadAddress) + Index, FileData[Index], True);
+  Write(Address + 1, 0, True);
+end;
+
 procedure TBKMachine.BootProgram;
 const
   StackBase = $0200;   // 01000 on the BK-0010 monitor
   UserMap = $4102;    // 040402 in the BK-0011M BOS workspace
   UserSP = $4110;     // 040420
   BOSGo = $C230;      // 141060
+var
+  Samples: TArray<SmallInt>;
+
+  procedure EnterCommand(const Command: AnsiString);
+  begin
+    var Key := Default(TBKKey);
+    for var Ch in Command do
+    begin
+      Key.Code := Ord(Ch);
+      Key.Pressed := True;
+      KeyEvent(Key);
+      for var Tick := 1 to 5 do
+        RunFrame(Samples);
+      Key.Pressed := False;
+      KeyEvent(Key);
+      RunFrame(Samples);
+    end;
+  end;
+
 begin
+  if FFloppy <> nil then
+  begin
+    if FModel <> TBKModel.BK0011M then
+    begin
+      var BootState := FCPU.State;
+      BootState.Registers[6] := StackBase;
+      FCPU.State := BootState;
+      FCPU.StartProgram($E000);
+    end;
+    Exit;
+  end;
   if Length(FProgram.Data) = 0 then
     Exit;
 
-  var Samples: TArray<SmallInt>;
   if FModel = TBKModel.BK0011M then
     FDevice.SystemInput := FDevice.SystemInput and not $40;
   for var Frame := 1 to 100 do
     RunFrame(Samples);
   FDevice.SystemInput := FDevice.SystemInput or $40;
+
+  if FProgram.TapeProgram <> TBKTapeProgram.None then
+  begin
+    if FProgram.TapeProgram = TBKTapeProgram.Basic then
+      EnterCommand('CLOAD"' + TapeBootName + '"' + #10)
+    else
+      EnterCommand('L G ' + TapeBootName + #10);
+    for var Frame := 1 to 50 do
+      RunFrame(Samples);
+    if FProgram.TapeProgram = TBKTapeProgram.Basic then
+      EnterCommand('RUN' + #10)
+    else
+      EnterCommand('G' + #10);
+    Exit;
+  end;
 
   var SystemMap := FDevice.MemoryPages;
   if FModel = TBKModel.BK0011M then
@@ -485,6 +663,8 @@ begin
         Elapsed := Target - Cycle;
       if Elapsed > 128 - FDevice.TimerPhase then
         Elapsed := 128 - FDevice.TimerPhase;
+      if FFloppy <> nil then
+        FFloppy.Advance(Elapsed);
       Inc(Area, Speaker * Elapsed);
       Inc(Cycle, Elapsed);
       Dec(FDevice.CyclesRemaining, Elapsed);
@@ -558,6 +738,14 @@ begin
     Result[Index] := $FF000000;
 end;
 
+function TBKMachine.ChangedDiskImage: TBytes;
+begin
+  if FFloppy <> nil then
+    Result := FFloppy.ChangedImage
+  else
+    Result := nil;
+end;
+
 procedure TBKMachine.TransferState(State: TStateArchive);
 begin
   var Registers := FCPU.State;
@@ -570,13 +758,19 @@ begin
   State.Field(Devices, SizeOf(Devices));
   State.Field(RAM[0], Length(RAM));
   if not State.Loading then
+  begin
+    if FFloppy <> nil then
+      FFloppy.TransferState(State);
     Exit;
+  end;
   if (Devices.TimerPhase < 0) or (Devices.TimerPhase >= 128) or
     (Devices.CyclesRemaining < 0) or (Devices.CyclesRemaining > 1140) or
     (Devices.SampleRemainder < 0) or (Devices.SampleRemainder >= 1000000) or
     (Devices.SampleArea < 0) or (Devices.SampleArea > 256 * 7000) or
     (Devices.KeyboardReadyDelay < 0) or (Devices.KeyboardReadyDelay > 900) then
     raise EReadError.Create('Invalid BK device state');
+  if FFloppy <> nil then
+    FFloppy.TransferState(State);
   FCPU.State := Registers;
   FDevice := Devices;
   Move(RAM[0], FRAM, SizeOf(FRAM));

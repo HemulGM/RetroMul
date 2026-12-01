@@ -631,7 +631,7 @@ begin
       begin
         Brand := platform.Brand;
         var Header := TListBoxGroupHeader.Create(ListBoxHelpPlatforms);
-        Header.Text := Brand;
+        Header.Text := Translate(Brand);
         Header.Height := 36;
         Header.HitTest := False;
         Header.Selectable := False;
@@ -649,7 +649,7 @@ begin
 
     for var platform in SettingsPlatforms.Matching('') do
     begin
-      var I := ComboBoxHelpPlatforms.Items.AddObject(platform.Brand + ' · ' + Translate(platform.Name), platform);
+      var I := ComboBoxHelpPlatforms.Items.AddObject(Translate(platform.Brand) + ' · ' + Translate(platform.Name), platform);
       if platform.PageId = FHelpPlatformId then
         ComboBoxHelpPlatforms.ItemIndex := I;
     end;

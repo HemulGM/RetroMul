@@ -200,7 +200,7 @@ begin
   try
     var Search := Query.Trim.ToLower;
     for var Item in FItems do
-      if (Search = '') or (Translate(Item.Name) + ' ' + Item.Name + ' ' + Item.Brand + ' ' + Item.CoreId + ' ' +
+      if (Search = '') or (Translate(Item.Name) + ' ' + Item.Name + ' ' + Translate(Item.Brand) + ' ' + Item.Brand + ' ' + Item.CoreId + ' ' +
         Item.SearchTerms).ToLower.Contains(Search) then
         Matches.Add(Item);
     Matches.Sort(TComparer<TSettingsPlatform>.Construct(

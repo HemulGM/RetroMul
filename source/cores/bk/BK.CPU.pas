@@ -13,6 +13,7 @@ type
     function Read(Address: Word; ByteAccess: Boolean): Word; virtual; abstract;
     procedure Write(Address, Value: Word; ByteAccess: Boolean); virtual; abstract;
     procedure ResetDevices; virtual; abstract;
+    function TapeRequest(Address: Word): Boolean; virtual;
     function TakeInterrupt(Maskable: Boolean): Word; virtual; abstract;
   end;
 
@@ -66,6 +67,11 @@ const
   SourceCycles: array[0..7] of Integer = (0, 12, 12, 24, 16, 20, 20, 28);
   DestinationCycles: array[0..7] of Integer = (0, 20, 20, 32, 24, 36, 32, 40);
   BothMemoryCycles: array[0..7] of Integer = (4, 16, 20, 24, 16, 24, 24, 36);
+
+function TBKBus.TapeRequest(Address: Word): Boolean;
+begin
+  Result := False;
+end;
 
 constructor TBKCPU.Create(Bus: TBKBus);
 begin
@@ -510,7 +516,8 @@ begin
       end;
     $8800..$89FF:
       begin
-        Trap($18 + ((Opcode shr 8) and 1) * 4);
+        if (Opcode <> $881E) or not FBus.TapeRequest(FState.Registers[1]) then
+          Trap($18 + ((Opcode shr 8) and 1) * 4);
         Exit(68);
       end;
   end;

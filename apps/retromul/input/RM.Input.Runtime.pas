@@ -18,9 +18,10 @@ type
 
   TInputKeyPolicy = record
     KeyboardActive, ForwardWithManager: Boolean;
-    ReserveCaptureShortcuts, AllowSnapshotsWithKeyboard: Boolean;
+    ReserveCaptureShortcuts, AllowSnapshotsWithKeyboard, GuestF1: Boolean;
     ControlKeys: set of Byte;
     function IsControlKey(Code: Word): Boolean;
+    function ControlsHelpKey: string;
   end;
 
   // Stateless handlers operate on the calling view's state. Registration is static.
@@ -241,6 +242,14 @@ end;
 procedure TInputRuntimeContext.SetData(const Key: string; const Value: IInterface);
 begin
   Host.SetData(Key, Value);
+end;
+
+function TInputKeyPolicy.ControlsHelpKey: string;
+begin
+  if KeyboardActive and GuestF1 then
+    Result := 'Ctrl+F1'
+  else
+    Result := 'F1';
 end;
 
 function TInputKeyPolicy.IsControlKey(Code: Word): Boolean;

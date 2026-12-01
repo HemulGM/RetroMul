@@ -2571,7 +2571,7 @@ begin
         Header.TextSettings.WordWrap := False;
         Header.TextSettings.Trimming := TTextTrimming.Character;
         Header.Parent := ListBoxPlatforms;
-        Header.Text := Brand;
+        Header.Text := Translate(Brand);
         Header.Height := 36;
         Header.HitTest := False;
         Header.Selectable := False;
@@ -2594,7 +2594,7 @@ begin
     // The compact selector remains complete even when the sidebar is filtered.
     for var Match in SettingsPlatforms.Matching('') do
     begin
-      var Index := FPlatformPicker.Items.AddObject(Match.Brand + ' · ' + Translate(Match.Name), Match);
+      var Index := FPlatformPicker.Items.AddObject(Translate(Match.Brand) + ' · ' + Translate(Match.Name), Match);
       if Match.PageId = FCorePage then
         FPlatformPicker.ItemIndex := Index;
     end;

@@ -262,12 +262,12 @@ begin
     if not SameSession then
       Exit;
     if Assigned(Completed) then
-      FView.SetStatus(FState.Session.Emulation.Name)
+      FView.SetStatus(Translate(FState.Session.Emulation.Name))
     else
     begin
       FView.FormDeactivate(FView);
       FView.FormActivate(FView);
-      FView.SetStatus(FState.Session.Emulation.Name);
+      FView.SetStatus(Translate(FState.Session.Emulation.Name));
     end;
     if FSnapshotCancelled then
       Exit;

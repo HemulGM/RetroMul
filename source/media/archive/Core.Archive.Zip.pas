@@ -12,9 +12,10 @@ function OpenZip(Input: TStream; const Storage: IStorage): IArchiveContainer;
 implementation
 
 uses
-  System.SysUtils, System.StrUtils, System.Zip, System.ZLib;
+  System.SysUtils, System.StrUtils, System.Zip, System.ZLib, Z7.Archive.Lzma;
 
 const
+  ZipLzmaMethod = 14;
   // Space for a dual-layer DVD and the ZIP records around it.
   MaxZipDVDBytes = Int64(9) shl 30;
 
@@ -44,7 +45,7 @@ type
     FInput, FZipInput: TStream;
     FZip: TZipFile;
     FDataEnd: Int64;
-    function OpenLargeMember(const Header: TZipHeader): TStream;
+    function OpenPackedMember(const Header: TZipHeader): TStream;
     procedure OpenDirectory(Input: TStream);
     function ByteLimit: Int64;
   protected
@@ -314,7 +315,7 @@ begin
   inherited;
 end;
 
-function TZipContainer.OpenLargeMember(const Header: TZipHeader): TStream;
+function TZipContainer.OpenPackedMember(const Header: TZipHeader): TStream;
 begin
   // ZIP64 streaming writers may leave the local sizes unset. The central
   // directory supplies the payload bounds and the CRC checked by EnsureEntry.
@@ -335,13 +336,7 @@ begin
   var PackedSize := Header.CompressedSize64;
   if (DataAt > FDataEnd) or (PackedSize > UInt64(FDataEnd - DataAt)) then
     raise EReadError.Create('ZIP64 member exceeds data bounds');
-  if local.Compression = Word(Ord(zcStored)) then
-  begin
-    if PackedSize <> Header.UncompressedSize64 then
-      raise EReadError.Create('Invalid stored ZIP64 member size');
-    Exit(TZipReadView.Create(Source, DataAt, Int64(PackedSize)));
-  end;
-  Result := TZDecompressionStream.Create(TZipReadView.Create(Source, DataAt, Int64(PackedSize)), -15, True);
+  Result := TZipReadView.Create(Source, DataAt, Int64(PackedSize));
 end;
 
 procedure TZipContainer.Extract(Index: Integer; Output: TStream);
@@ -349,8 +344,43 @@ begin
   var Input: TStream;
   var Header := FZip.FileInfo[Index];
   var Size := Header.UncompressedSize64;
+  if Header.CompressionMethod = ZipLzmaMethod then
+  begin
+    Input := OpenPackedMember(Header);
+    try
+      var Prefix: array[0..3] of Byte;
+      ReadArchiveBuffer(Input, Prefix[0], SizeOf(Prefix));
+      var PropertySize := Integer(Prefix[2]) or (Integer(Prefix[3]) shl 8);
+      if PropertySize <> 5 then
+        raise EReadError.Create('Invalid ZIP LZMA properties size');
+      var Properties: TBytes;
+      SetLength(Properties, PropertySize);
+      ReadArchiveBuffer(Input, Properties[0], PropertySize);
+      DecodeLzma(Input, Output, Input.Size - Input.Position, Int64(Size), Properties, False,
+        function: Boolean
+        begin
+          TStorage.CheckReadCancelled;
+          Result := False;
+        end);
+    finally
+      Input.Free;
+    end;
+    Exit;
+  end;
   if (Size >= UInt64(MaxArchiveBytes)) and (Header.CompressionMethod in [Ord(zcStored), Ord(zcDeflate)]) then
-    Input := OpenLargeMember(Header)
+  begin
+    Input := OpenPackedMember(Header);
+    if Header.CompressionMethod = Word(Ord(zcStored)) then
+    begin
+      if UInt64(Input.Size) <> Size then
+      begin
+        Input.Free;
+        raise EReadError.Create('Invalid stored ZIP64 member size');
+      end;
+    end
+    else
+      Input := TZDecompressionStream.Create(Input, -15, True);
+  end
   else
     FZip.Read(Index, Input, Header, True);
   try

@@ -41,7 +41,7 @@ implementation
 
 uses
   System.SysUtils, System.Classes, System.Math, System.UITypes, FMX.Types,
-  FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles
+  FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles, RM.Input.Runtime
   {$IFDEF ISMOBILE}
     , RM.Settings
   {$ENDIF}
@@ -269,7 +269,9 @@ begin
       FState.Browser.CoinTool.Text := Translate('Insert coin');
     FState.Browser.Tools[3].Text := '';
     FState.Browser.Tools[4].Text := '';
-    FState.Browser.HelpTool.Text := 'F1';
+    var InputContext := Default(TInputRuntimeContext);
+    InputContext.Host := FPlatformHost;
+    FState.Browser.HelpTool.Text := PlatformInputHandler(FState.Input.SystemId).KeyPolicy(InputContext).ControlsHelpKey;
     for var i := 0 to High(Actions) do
     begin
       if Compact or ((Actions[i] = FState.Browser.CoinTool) and (Actions[i].Width < 180)) then

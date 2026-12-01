@@ -11,9 +11,10 @@ type
 implementation
 
 uses
-  System.Classes, System.SysUtils, System.UITypes, FMXInput, RM.Input,
-  Core.Emulation, Core.EmulatorRegistry, Core.Platforms, Core.PlatformServices,
-  Core.Snapshots, BK.Media, Core.Platforms.BK.Adapter, RM.Settings.Platform,
+  System.Classes, System.SysUtils, System.UITypes, System.StrUtils, FMXInput,
+  RM.Input, Core.Emulation, Core.EmulatorRegistry, Core.Platforms,
+  Core.PlatformServices, Core.Snapshots, Core.Storage, Core.Archive.Container,
+  BK.Media, BK.Floppy, Core.Platforms.BK.Adapter, RM.Settings.Platform,
   RM.Settings.Builder, RM.Settings.Catalog, RM.Settings.Runtime,
   RM.Settings.Callouts, RM.Settings.Devices, RM.Input.Runtime, RM.Input.Gamepads,
   RM.Keyboard, RM.Keyboard.Input, RM.Keyboard.Session, RM.Session.Runtime,
@@ -54,17 +55,26 @@ type
     procedure Configuration(Context: TSettingsPageBuilder); override;
     procedure Video(Context: TSettingsPageBuilder); override;
     procedure Peripherals(Context: TSettingsPageBuilder); override;
+    function PortOptions(Port: Integer): TSettingsPortOptions; override;
   end;
 
   TBKKeyboard = class(TScreenKeyboard)
   protected
     function RowCount: Integer; override;
     procedure BuildLayout; override;
+    function KeyCaption(const Caption: string): string; override;
   end;
 
   TBKInputHandler = class(TKeyboardInputHandler)
   public
     class function KeyPolicy(const Context: TInputRuntimeContext): TInputKeyPolicy; override;
+  end;
+
+  TBKSessionHandler = class(TKeyboardSessionHandler)
+  public
+    class function ExclusiveInput(const Context: TSessionRuntimeContext): Boolean; override;
+    class function VirtualToggleTargetsPeripheral(const Context: TSessionRuntimeContext): Boolean; override;
+    class function ShowPauseShortcut(const Context: TSessionRuntimeContext): Boolean; override;
   end;
 
   TBKGamepad = class(TPlatformGamepad)
@@ -75,6 +85,8 @@ type
   TBKHelp = class(TPlatformControlsHelp)
   public
     class function Info(const Context: TControlsHelpContext): TControlsHelpInfo; override;
+    class function StandardShortcutAvailable(const Context: TControlsHelpContext; const Id: string): Boolean; override;
+    class function Shortcuts(const Context: TControlsHelpContext): TArray<TControlsHelpShortcut>; override;
   end;
 
 function TBKSettings.HasConfiguration: Boolean;
@@ -84,10 +96,16 @@ end;
 
 procedure TBKSettings.Configuration(Context: TSettingsPageBuilder);
 begin
+  Context.Heading('GroupBKSystem', 'System');
   Context.AddChoice('ChoiceBKModel', 'Computer model',
     'Applies to BIN programs. Reopen the program to switch models.',
-    'Hardware', 'Model', SettingChoices(['БК-0010 (Фокал)', 'БК-0010-01 (Бейсик)', 'БК-0011М'],
+    'Hardware', 'Model', SettingChoices(['BK-0010 (FOCAL)', 'BK-0010-01 (BASIC)', 'BK-0011M'],
       ['BK-0010', 'BK-0010-01', 'BK-0011M']), 'BK-0010-01', True)
+    .ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddChoice('ChoiceBKDiskModel', 'Floppy computer model',
+    'Reopen the disk to switch models.',
+    'Hardware', 'DiskModel', SettingChoices(['BK-0011M', 'BK-0010-01'],
+      ['BK-0011M', 'BK-0010-01']), 'BK-0011M', True)
     .ApplyMode := TSettingsApplyMode.OnNextLoad;
 end;
 
@@ -100,9 +118,23 @@ end;
 
 procedure TBKSettings.Peripherals(Context: TSettingsPageBuilder);
 begin
+  Context.Heading('GroupBKKeyboard', 'Keyboard');
   Context.AddBoolean('ToggleBKKeyboard', 'Keyboard',
     'Send keyboard input to the emulated computer.',
     'Ports', 'KeyboardEnabled', True, True);
+  Context.Heading('GroupBKDiskDrives', 'Disk drives');
+  Context.AddBoolean('ToggleBKFloppyWriteProtect', 'Write-protect floppy disk',
+    'Block writes to the mounted floppy disk. Reopen the disk to apply.',
+    'Hardware', 'DiskWriteProtected', False, True)
+    .ApplyMode := TSettingsApplyMode.OnNextLoad;
+end;
+
+function TBKSettings.PortOptions(Port: Integer): TSettingsPortOptions;
+begin
+  Result := inherited;
+  Result.Caption := 'BK joystick';
+  Result.Description := 'Connect a joystick to the BK parallel port.';
+  Result.Labels := ['Joystick', 'None'];
 end;
 
 function TBKKeyboard.RowCount: Integer;
@@ -114,11 +146,11 @@ procedure TBKKeyboard.BuildLayout;
 const
   Rows: array[0..3] of string = ('1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM');
 begin
-  AddKey(vkEscape, 'СТОП', 0, 0, 3.2);
-  AddKey(vkF1, 'РУС', 0, 3.2, 3.2);
-  AddKey(vkF2, 'ЛАТ', 0, 6.4, 3.2);
-  AddKey(vkF3, 'ПОВТ', 0, 9.6, 3.2);
-  AddKey(vkF4, 'СБР', 0, 12.8, 3.2);
+  AddKey(vkEscape, 'Stop', 0, 0, 3.2);
+  AddKey(vkF1, 'RUS', 0, 3.2, 3.2);
+  AddKey(vkF2, 'LAT', 0, 6.4, 3.2);
+  AddKey(vkF3, 'Repeat', 0, 9.6, 3.2);
+  AddKey(vkF4, 'Clear', 0, 12.8, 3.2);
   for var Row := Low(Rows) to High(Rows) do
     for var Col := 1 to Length(Rows[Row]) do
       AddKey(Ord(Rows[Row][Col]), Rows[Row][Col], Row + 1, (Col - 1) * 1.2, 1.2);
@@ -129,17 +161,37 @@ begin
   AddKey(vkRightBracket, ']', 2, 13.2, 1.2);
   AddKey(vkTab, 'Tab', 2, 14.4, 1.6);
   AddKey(vkSemicolon, ';', 3, 10.8, 1.2);
-  AddKey(vkReturn, 'ВВОД', 3, 12, 4);
+  AddKey(vkReturn, 'Enter', 3, 12, 4);
   AddKey(vkComma, ',', 4, 8.4, 1.2);
   AddKey(vkPeriod, '.', 4, 9.6, 1.2);
   AddKey(vkSlash, '/', 4, 10.8, 1.2);
-  AddKey(vkShift, 'ВР', 4, 12, 2, True);
-  AddKey(vkControl, 'АР2', 4, 14, 2, True);
-  AddKey(vkSpace, 'ПРОБЕЛ', 5, 0, 8);
+  AddKey(vkShift, 'Shift', 4, 12, 2, True);
+  AddKey(vkControl, 'AR2', 4, 14, 2, True);
+  AddKey(vkSpace, 'Space', 5, 0, 8);
   AddKey(vkLeft, '←', 5, 8, 2);
   AddKey(vkUp, '↑', 5, 10, 2);
   AddKey(vkDown, '↓', 5, 12, 2);
   AddKey(vkRight, '→', 5, 14, 2);
+end;
+
+function TBKKeyboard.KeyCaption(const Caption: string): string;
+begin
+  Result := Translate(Caption);
+end;
+
+class function TBKSessionHandler.ExclusiveInput(const Context: TSessionRuntimeContext): Boolean;
+begin
+  Result := inherited ExclusiveInput(Context) and not Context.Host.Activity.HideVirtualPeripheral;
+end;
+
+class function TBKSessionHandler.VirtualToggleTargetsPeripheral(const Context: TSessionRuntimeContext): Boolean;
+begin
+  Result := inherited ExclusiveInput(Context);
+end;
+
+class function TBKSessionHandler.ShowPauseShortcut(const Context: TSessionRuntimeContext): Boolean;
+begin
+  Result := not Context.Host.Input.Ports.KeyboardEnabled;
 end;
 
 procedure TBKGamepad.BuildLayout;
@@ -153,33 +205,185 @@ class function TBKInputHandler.KeyPolicy(const Context: TInputRuntimeContext): T
 begin
   Result := inherited KeyPolicy(Context);
   Result.AllowSnapshotsWithKeyboard := True;
+  Result.GuestF1 := True;
   Result.ControlKeys := [vkEscape, vkPause];
 end;
 
 class function TBKHelp.Info(const Context: TControlsHelpContext): TControlsHelpInfo;
 begin
   Result := inherited;
-  Result.ControllerTitle := 'Электроника БК';
-  Result.Note := Translate('Esc or Pause sends STOP. F1 selects Russian, F2 selects Latin, and Ctrl acts as AR2.');
+  Result.ControllerTitle := Translate('Elektronika BK');
+  Result.Note := Translate('Pause sends STOP. F1 selects Russian, F2 selects Latin, and Ctrl acts as AR2.');
+end;
+
+class function TBKHelp.StandardShortcutAvailable(const Context: TControlsHelpContext; const Id: string): Boolean;
+begin
+  if Context.KeyboardPeripheral then
+  begin
+    if Id = 'help' then
+      Exit(False);
+    if (Id = 'save') or (Id = 'load') then
+      Exit(True);
+  end;
+  Result := inherited StandardShortcutAvailable(Context, Id);
+end;
+
+class function TBKHelp.Shortcuts(const Context: TControlsHelpContext): TArray<TControlsHelpShortcut>;
+begin
+  Result := inherited Shortcuts(Context);
+  if Context.KeyboardPeripheral then
+    Result := Result + [TControlsHelpShortcut.Create('bk-help', 'Show controls help', 'Ctrl+F1')];
+end;
+
+function ArchivedTapeFiles(Context: TCoreLoadContext): TArray<TBKTapeFile>;
+begin
+  Result := nil;
+  if not (Context.Stream is TArchiveImageStream) then
+    Exit;
+  var Archive := TArchiveImageStream(Context.Stream).Container;
+  if Archive = nil then
+    Exit;
+  var Name := Context.SourceName.Replace(Char(92), '/');
+  var Folder := Name.Substring(0, Name.LastIndexOf('/') + 1);
+  for var Index := 0 to Archive.Count - 1 do
+  begin
+    var Entry := Archive.Entries[Index];
+    var Member := Entry.Name.Replace(Char(92), '/');
+    if Entry.IsDirectory or not SameText(ExtractFileExt(Member), '.ovl') or
+      (Entry.Size > BKMaxBINSize) or
+      not SameText(Member.Substring(0, Member.LastIndexOf('/') + 1), Folder) then
+      Continue;
+    TStorage.CheckReadCancelled;
+    var Data: TBytes;
+    Archive.Read(Index, Data);
+    try
+      var Image := TBKProgram.Decode(Data);
+      var FileImage: TBKTapeFile;
+      FileImage.Name := Member.Substring(Member.LastIndexOf('/') + 1);
+      FileImage.LoadAddress := Image.LoadAddress;
+      FileImage.Data := Image.Data;
+      Result := Result + [FileImage];
+    except
+      on E: EArgumentException do
+        Continue;
+    end;
+  end;
 end;
 
 function RecognizeBK(Context: TCoreLoadContext): TCoreMatch;
 begin
   Result := nil;
   var Profile := Context.HasExtension(['.bk']);
+  var Limit := BKMaxBINSize;
+  var Disk := Context.HasExtension(['.bkd', '.img', '.dsk']);
+  var TapeProgram := TBKTapeProgram.None;
+  if Context.HasExtension(['.cod']) then
+    TapeProgram := TBKTapeProgram.Basic
+  else if Context.HasExtension(['.foc']) then
+    TapeProgram := TBKTapeProgram.Focal;
   if Profile then
   begin
     if (Context.Stream.Size < 7) or (Context.Stream.Size > 64) then
       Exit;
   end
-  else if not Context.HasExtension(['.bin']) or
+  else if Disk then
+  begin
+    Limit := BKFloppyMaxSize;
+    if not TBKFloppy.ValidSize(Context.Stream.Size) then
+      Exit;
+    if not Context.HasExtension(['.bkd']) and (Context.Stream.Size < 200 * 1024) and
+      not SameText(Context.SelectedPlatform, BKPlatformId) then
+      Exit;
+  end
+  else if not Context.HasExtension(['.bin', '.cod', '.foc']) or
     not TBKProgram.Recognize(Context.Prefix(4), Context.Stream.Size) then
     Exit;
   Result := ImageMatch(Context, BKCoreId,
     function(const Data: TBytes; Input: TStream): IEmulationCore
     begin
-      Result := TBKCoreAdapter.Create(Data, Context.EffectiveStorage, Context.RomName, Profile);
-    end, False, BKPlatformId, '', BKMaxBINSize);
+      var Companions: TArray<TBKTapeFile> := nil;
+      if not Disk and not Profile then
+        Companions := ArchivedTapeFiles(Context);
+      Result := TBKCoreAdapter.Create(Data, Context.EffectiveStorage, Context.RomName, Profile, Disk, TapeProgram, Companions);
+    end, False, BKPlatformId, '', Limit);
+  if Disk and not Context.HasExtension(['.bkd']) then
+    Result.Confidence := TCoreMatchConfidence.Hint;
+end;
+
+function RecognizeBKArchive(Context: TCoreLoadContext): TCoreMatch;
+begin
+  Result := nil;
+  var Archive := Context.Archive;
+  if (Archive = nil) or SameText(Context.ExcludedPlatform, BKPlatformId) then
+    Exit;
+  var Path := ('/' + Context.RomName.Replace(Char(92), '/') + '/').ToLowerInvariant;
+  if (Context.SelectedPlatform <> BKPlatformId) and
+    ((Context.SelectedPlatform <> '') or not (Path.Contains('/bk/') or
+    Path.Contains('/bk0010/') or Path.Contains('/bk0011m/'))) then
+    Exit;
+
+  var ArchiveName := ChangeFileExt(ExtractFileName(Path.TrimRight(['/'])), '');
+  var Best := -1;
+  var BestScore := -1;
+  var Selected: TBytes;
+  var SelectedName: string;
+  for var Index := 0 to Archive.Count - 1 do
+  begin
+    TStorage.CheckReadCancelled;
+    var Entry := Archive.Entries[Index];
+    var Ext := ExtractFileExt(Entry.Name).ToLowerInvariant;
+    if Entry.IsDirectory or not MatchText(Ext, ['', '.bin', '.cod', '.foc', '.bkd', '.img', '.dsk']) or
+      (Entry.Size > BKFloppyMaxSize) then
+      Continue;
+    var Data: TBytes;
+    Archive.Read(Index, Data);
+    var Score: Integer;
+    var CandidateName := Entry.Name;
+    if MatchText(Ext, ['.bkd', '.img', '.dsk']) then
+    begin
+      if not TBKFloppy.ValidSize(Length(Data)) then
+        Continue;
+      Score := 30;
+    end
+    else
+    begin
+      try
+        var ProgramImage := TBKProgram.Decode(Data);
+        if MatchText(Ext, ['.cod', '.foc']) then
+          Score := 20
+        else
+          Score := 10 + 3 * Ord(ProgramImage.Entry < $4000);
+        if Ext = '' then
+        begin
+          Dec(Score);
+          if (ProgramImage.LoadAddress = $03EA) and (Length(ProgramImage.Data) >= 6) and
+            (ProgramImage.Data[2] = 0) and (ProgramImage.Data[3] = 0) and
+            (ProgramImage.Data[4] = Ord('C')) and (ProgramImage.Data[5] = Ord(':')) then
+            CandidateName := CandidateName + '.foc'
+          else
+            CandidateName := CandidateName + '.bin';
+        end;
+      except
+        on E: EArgumentException do
+          Continue;
+      end;
+    end;
+    var MemberName := ChangeFileExt(ExtractFileName(Entry.Name.Replace('/', Char(92))), '').ToLowerInvariant;
+    if (Length(MemberName) >= 3) and ArchiveName.StartsWith(MemberName) then
+      Inc(Score, 2);
+    if (Score > BestScore) or ((Score = BestScore) and
+      (CompareText(Entry.Name, Archive.Entries[Best].Name) < 0)) then
+    begin
+      Best := Index;
+      BestScore := Score;
+      Selected := Data;
+      SelectedName := CandidateName;
+    end;
+  end;
+  if Best < 0 then
+    Exit;
+  Context.LoadArchiveEntry(Selected, SelectedName);
+  Result := RecognizeBK(Context);
 end;
 
 procedure LoadGamepadPreset(Input: TInputManager; Port: Integer);
@@ -192,14 +396,15 @@ end;
 
 class procedure TBKPlatform.RegisterPlatform;
 begin
-  TPlatformRegistry.RegisterPlatform(BKPlatformId, 'Электроника БК', 'БК', 'Электроника',
+  TPlatformRegistry.RegisterPlatform(BKPlatformId, 'Elektronika BK', 'BK', 'Elektronika',
     'Elektronika BK БК БК-0010 БК-0011М', BKPlatformId,
-    ['bk', 'bk0010', 'bk0011m', 'Электроника БК'], ['.bin', '.bk'], 'BK', BKPlatformId, 1);
-  var Registration := TEmulationCoreRegistration.Create(BKCoreId, ['.bin', '.bk']);
-  Registration.MaxArchiveImageSize := BKMaxBINSize;
+    ['bk', 'bk0010', 'bk0011m', 'Электроника БК'], ['.bin', '.bk', '.bkd', '.img', '.dsk', '.cod', '.foc'], 'BK', BKPlatformId, 1);
+  var Registration := TEmulationCoreRegistration.Create(BKCoreId, ['.bin', '.bk', '.bkd', '.img', '.dsk', '.cod', '.foc']);
+  Registration.MaxArchiveImageSize := BKFloppyMaxSize;
   Registration.Add(TCoreLoadStage.Header, 65, RecognizeBK);
+  Registration.Add(TCoreLoadStage.Container, 65, RecognizeBKArchive);
   RegisterEmulationCore(Registration);
-  RegisterSnapshotPolicy(BKCoreId, TSnapshotPolicy.Create(1, $30000));
+  RegisterSnapshotPolicy(BKCoreId, TSnapshotPolicy.Create(1, $110000));
 
   var Services := Default(TPlatformServices);
   for var Name in BKFirmwareNames do
@@ -214,10 +419,10 @@ begin
   RegisterPlatformServices(BKPlatformId, Services);
   RegisterPlatformPresentation(BKPlatformId, BKPlatformId, BKIcon);
   RegisterSettingsProfile('BK', TBKSettings,
-    'BK firmware is built in. Optional ROM files next to the program or in bios/bk override it.');
+    'BK firmware is built in. ROMs next to the program, in the BK library folder, or in bios/bk override it.');
   RegisterPlatformKeyboard(BKPlatformId, TBKKeyboard);
   RegisterPlatformInputHandler(BKPlatformId, TBKInputHandler);
-  RegisterPlatformSessionHandler(BKPlatformId, TKeyboardSessionHandler);
+  RegisterPlatformSessionHandler(BKPlatformId, TBKSessionHandler);
   RegisterPlatformControlsHelp(BKPlatformId, TBKHelp);
   RegisterPlatformSettingsDevices(BKPlatformId, TPlatformSettingsDevices);
   RegisterPlatformDeviceCallouts(BKPlatformId, TPlatformDeviceCallouts);
@@ -226,6 +431,8 @@ begin
   RegisterPlatformGamepads(BKPlatformId, TBKGamepad, []);
   var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
       TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B]);
+  Definition.ButtonNames[TEmulatorButton.A] := '1';
+  Definition.ButtonNames[TEmulatorButton.B] := '2';
   Definition.LoadGamepadPreset := LoadGamepadPreset;
   RegisterPlatformInput(BKPlatformId, Definition);
 end;

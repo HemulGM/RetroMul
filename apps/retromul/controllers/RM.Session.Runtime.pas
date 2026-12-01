@@ -31,6 +31,7 @@ type
     class function InputControls(const Context: TSessionRuntimeContext): TArray<TSessionInputControl>; virtual;
     class function CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean; virtual;
     class function ExclusiveInput(const Context: TSessionRuntimeContext): Boolean; virtual;
+    class function VirtualToggleTargetsPeripheral(const Context: TSessionRuntimeContext): Boolean; virtual;
     class function ShowPauseShortcut(const Context: TSessionRuntimeContext): Boolean; virtual;
     class function TouchControl(const Context: TSessionRuntimeContext): TSessionInputControl; virtual;
     class procedure SyncActivity(const Context: TSessionRuntimeContext); virtual;
@@ -320,6 +321,11 @@ end;
 class function TPlatformSessionHandler.CanToggleVirtualDevice(const Context: TSessionRuntimeContext): Boolean;
 begin
   Result := True;
+end;
+
+class function TPlatformSessionHandler.VirtualToggleTargetsPeripheral(const Context: TSessionRuntimeContext): Boolean;
+begin
+  Result := ExclusiveInput(Context);
 end;
 
 class function TPlatformSessionHandler.ExclusiveInput(const Context: TSessionRuntimeContext): Boolean;

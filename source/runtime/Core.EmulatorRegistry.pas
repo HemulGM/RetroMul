@@ -116,6 +116,7 @@ type
     property ArchiveEntry: Boolean read FArchiveEntry;
     property HeaderRecognized: Boolean read FHeaderRecognized;
     property SelectedPlatform: string read FSelectedPlatform;
+    property ExcludedPlatform: string read FExcludedPlatform;
   end;
 
   TCoreRecognitionRule = record

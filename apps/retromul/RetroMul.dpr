@@ -332,6 +332,7 @@ uses
   RM.Platforms.Intellivision in '..\..\source\platforms\intellivision\RM.Platforms.Intellivision.pas',
   BK.CPU in '..\..\source\cores\bk\BK.CPU.pas',
   BK.Media in '..\..\source\cores\bk\BK.Media.pas',
+  BK.Floppy in '..\..\source\cores\bk\BK.Floppy.pas',
   BK.Machine in '..\..\source\cores\bk\BK.Machine.pas',
   Core.Platforms.BK.Adapter in '..\..\source\platforms\bk\Core.Platforms.BK.Adapter.pas',
   RM.Platforms.BK in '..\..\source\platforms\bk\RM.Platforms.BK.pas',

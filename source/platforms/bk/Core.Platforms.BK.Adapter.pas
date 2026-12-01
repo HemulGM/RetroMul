@@ -14,8 +14,8 @@ const
 type
   TBKConfig = class(TEmulatorConfigBase)
   private
-    FModel: TBKModel;
-    FColor: Boolean;
+    FModel, FDiskModel: TBKModel;
+    FColor, FDiskWriteProtected: Boolean;
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
@@ -50,6 +50,9 @@ type
     FSettings: TBKConfig;
     FFirmware: TBKFirmware;
     FProgram: TBKProgram;
+    FDiskImage, FDiskROM: TBytes;
+    FDiskSavePath: string;
+    FDiskWriteProtected: Boolean;
     FModel: TBKModel;
     FIdentity: TBytes;
     FSnapshotDirectory, FError, FAudioError: string;
@@ -59,7 +62,7 @@ type
     procedure LoadFirmware(const RomName: string);
     procedure UpdateKey(Code: Byte);
   public
-    constructor Create(const Data: TBytes; const Storage: IStorage; const RomName: string; BootProfile: Boolean);
+    constructor Create(const Data: TBytes; const Storage: IStorage; const RomName: string; BootProfile: Boolean; FloppyImage: Boolean = False; TapeProgram: TBKTapeProgram = TBKTapeProgram.None; const Companions: TArray<TBKTapeFile> = nil);
     destructor Destroy; override;
     function GetSystemId: string;
     function GetName: string;
@@ -96,11 +99,10 @@ implementation
 
 uses
   System.UITypes, System.Diagnostics, System.Hash, System.IOUtils, System.Math,
-  Core.CD.Disc, Core.SavePaths, Core.PerformanceHints, Core.EmulatorRegistry,
-  PCM.Audio;
+  BK.Floppy, Core.CD.Disc, Core.SavePaths, Core.PerformanceHints,
+  Core.EmulatorRegistry, PCM.Audio;
 
 const
-  ModelNames: array[TBKModel] of string = ('БК-0010', 'БК-0010-01', 'БК-0011М');
   ModelKeys: array[TBKModel] of string = ('BK-0010', 'BK-0010-01', 'BK-0011M');
 
 function ParseModel(const Name: string): TBKModel;
@@ -118,16 +120,22 @@ begin
   for var Model := Low(TBKModel) to High(TBKModel) do
     if SameText(ConfiguredModel, ModelKeys[Model]) then
       FModel := Model;
+  FDiskModel := TBKModel.BK0011M;
+  if SameText(Ini.ReadString('Hardware', 'DiskModel', ModelKeys[FDiskModel]), ModelKeys[TBKModel.BK0010Basic]) then
+    FDiskModel := TBKModel.BK0010Basic;
   FColor := Ini.ReadBool('Video', 'Color', False);
+  FDiskWriteProtected := Ini.ReadBool('Hardware', 'DiskWriteProtected', False);
 end;
 
 procedure TBKConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
   Ini.WriteString('Hardware', 'Model', ModelKeys[FModel]);
+  Ini.WriteString('Hardware', 'DiskModel', ModelKeys[FDiskModel]);
   Ini.WriteBool('Video', 'Color', FColor);
+  Ini.WriteBool('Hardware', 'DiskWriteProtected', FDiskWriteProtected);
 end;
 
-constructor TBKCoreAdapter.Create(const Data: TBytes; const Storage: IStorage; const RomName: string; BootProfile: Boolean);
+constructor TBKCoreAdapter.Create(const Data: TBytes; const Storage: IStorage; const RomName: string; BootProfile, FloppyImage: Boolean; TapeProgram: TBKTapeProgram; const Companions: TArray<TBKTapeFile>);
 begin
   inherited Create;
   FLock := TCriticalSection.Create;
@@ -138,11 +146,18 @@ begin
   FStorage := Storage;
   FSettings := TBKConfig.Create(Storage.ConfigFile(BKPlatformId), Storage);
   FSettings.FModel := TBKModel.BK0010Basic;
+  FSettings.FDiskModel := TBKModel.BK0011M;
   FConfig := FSettings;
   FConfig.Load;
   FInputPorts := LoadCoreInputPorts(Storage, BKPlatformId, FConfig.FileName);
   FModel := FSettings.FModel;
-  if BootProfile then
+  if FloppyImage then
+  begin
+    FModel := FSettings.FDiskModel;
+    FDiskImage := Data;
+    FDiskWriteProtected := FSettings.FDiskWriteProtected;
+  end
+  else if BootProfile then
     FModel := ParseModel(TEncoding.UTF8.GetString(Data).Trim.TrimLeft([#$FEFF]).Trim)
   else
   try
@@ -152,6 +167,14 @@ begin
       raise ECoreInvalidMedia.Create(E.Message);
   end;
 
+  FProgram.TapeProgram := TapeProgram;
+  FProgram.Companions := Companions;
+  case TapeProgram of
+    TBKTapeProgram.Basic:
+      FModel := TBKModel.BK0010Basic;
+    TBKTapeProgram.Focal:
+      FModel := TBKModel.BK0010;
+  end;
   if (FModel <> TBKModel.BK0011M) and (FProgram.LoadAddress + Length(FProgram.Data) > $8000) then
     raise ECoreInvalidMedia.Create('BK BIN program does not fit in the selected computer''s RAM.');
   LoadFirmware(RomName);
@@ -162,8 +185,25 @@ begin
   for var Bank in FFirmware do
     if Length(Bank) > 0 then
       Hash.Update(Bank);
+  if TapeProgram <> TBKTapeProgram.None then
+  begin
+    var TapeKind := Byte(Ord(TapeProgram));
+    Hash.Update(TapeKind, SizeOf(TapeKind));
+  end;
+  if FDiskROM <> nil then
+    Hash.Update(FDiskROM);
+  for var FileImage in Companions do
+  begin
+    Hash.Update(TEncoding.UTF8.GetBytes(FileImage.Name + #0));
+    Hash.Update(FileImage.LoadAddress, SizeOf(FileImage.LoadAddress));
+    var Size := Length(FileImage.Data);
+    Hash.Update(Size, SizeOf(Size));
+    Hash.Update(FileImage.Data);
+  end;
   FIdentity := Hash.HashAsBytes;
   FSnapshotDirectory := Storage.GameSnapshots(BKPlatformId, RomName, Hash.HashAsString);
+  if FloppyImage then
+    FDiskSavePath := Storage.GameSave(BKPlatformId, RomName, Hash.HashAsString);
   ApplyLiveSettings;
 end;
 
@@ -224,6 +264,8 @@ var
 begin
   BIOS := TPath.Combine(FStorage.Root, 'bios');
   Folder := FStorage.RomFolder(BKPlatformId);
+  if FDiskImage <> nil then
+    FDiskROM := ReadFirmware(High(BKFirmwareNames), $1000);
   case FModel of
     TBKModel.BK0010:
       begin
@@ -315,7 +357,18 @@ begin
   var Hints: TEmulationPerformanceHints := nil;
   try
     try
-      FMachine := TBKMachine.Create(FOwner.FModel, FOwner.FFirmware, FOwner.FProgram);
+      var Overlay: TBytes := nil;
+      if (FOwner.FDiskSavePath <> '') and FOwner.FStorage.Exists(FOwner.FDiskSavePath) then
+      begin
+        var Input := FOwner.FStorage.OpenRead(FOwner.FDiskSavePath);
+        try
+          Overlay := ReadRomData(Input, BKFloppyMaxSize);
+        finally
+          Input.Free;
+        end;
+      end;
+      FMachine := TBKMachine.Create(FOwner.FModel, FOwner.FFirmware, FOwner.FProgram,
+        FOwner.FDiskImage, FOwner.FDiskROM, Overlay, FOwner.FDiskWriteProtected);
       FMachine.BootProgram;
       Hints := TEmulationPerformanceHints.Create(BKFrameMicroseconds * 1000, BKCoreId);
       var Format: TPCMAudioFormat;
@@ -440,6 +493,24 @@ begin
   finally
     Hints.Free;
     Audio.Free;
+    try
+      if (FMachine <> nil) and (FOwner.FDiskSavePath <> '') and not FOwner.FDiskWriteProtected then
+      begin
+        var Data := FMachine.ChangedDiskImage;
+        if Data <> nil then
+          FOwner.FStorage.WriteBytes(FOwner.FDiskSavePath, Data);
+      end;
+    except
+      on E: Exception do
+      begin
+        FOwner.FLock.Acquire;
+        try
+          FOwner.FError := 'BK floppy save: ' + E.Message;
+        finally
+          FOwner.FLock.Release;
+        end;
+      end;
+    end;
     FMachine.Free;
   end;
 end;
@@ -783,7 +854,7 @@ end;
 
 function TBKCoreAdapter.GetName: string;
 begin
-  Result := ModelNames[FModel];
+  Result := ModelKeys[FModel];
 end;
 
 function TBKCoreAdapter.GetHasKeyboard: Boolean;

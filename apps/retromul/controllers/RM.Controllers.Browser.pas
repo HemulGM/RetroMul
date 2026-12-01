@@ -222,7 +222,7 @@ begin
     FView.LabelMobileMenuTitle.Text := Translate('Game');
   if Parent <> nil then
     FView.LabelMobileMenuTitle.Text := Parent.Text;
-  FView.LabelMobileMenuStatus.Text := Translate('Paused') + ' · ' + FState.Session.Emulation.Name;
+  FView.LabelMobileMenuStatus.Text := Translate('Paused') + ' · ' + Translate(FState.Session.Emulation.Name);
   var TwoColumns := not FMenuPortrait and (Parent = nil);
   var Left := FView.LayoutMobileMenuLeft;
   var Right := FView.LayoutMobileMenuRight;
@@ -692,7 +692,7 @@ begin
   var Context := Default(TSessionRuntimeContext);
   Context.Host := FPlatformHost;
   var Handler := PlatformSessionHandler(FState.Input.SystemId);
-  Exclusive := Handler.ExclusiveInput(Context);
+  Exclusive := Handler.VirtualToggleTargetsPeripheral(Context);
   Shown := False;
   if not Handler.CanToggleVirtualDevice(Context) then
     Exit(False);
@@ -1001,7 +1001,7 @@ begin
   begin
     FState.Browser.GamePlatform.Text := LibrarySystemName(FState.Input.SystemId);
     if FState.Session.Emulation <> nil then
-      FState.Browser.GamePlatform.Text := FState.Session.Emulation.Name;
+      FState.Browser.GamePlatform.Text := Translate(FState.Session.Emulation.Name);
   end;
   if FState.Browser.GameStatus <> nil then
   begin
@@ -1062,6 +1062,12 @@ begin
   end;
   if FState.Browser.HelpTool <> nil then
   begin
+    var InputContext := Default(TInputRuntimeContext);
+    InputContext.Host := FPlatformHost;
+    var Policy := PlatformInputHandler(FState.Input.SystemId).KeyPolicy(InputContext);
+    FState.Browser.HelpTool.Hint := Translate('Controls and shortcuts') + ' · ' + Policy.ControlsHelpKey;
+    if FState.Browser.HelpTool.Text <> '' then
+      FState.Browser.HelpTool.Text := Policy.ControlsHelpKey;
     FState.Browser.HelpTool.Enabled := (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom and not FState.Help.Closing;
     if FState.Help.View <> nil then
       FState.Browser.HelpTool.StyleLookup := 'buttonstyle_accent'

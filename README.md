@@ -18,6 +18,7 @@ The table lists registered systems. Supported files and ROM sets can also be loa
 | Atari Jaguar CD | `.cue`, `.chd`, `.cdi`, `.mds`, `.nrg`, `.ccd`, multi-disc `.m3u` |
 | Atari Lynx | `.lnx`, `.lyx`, BS93 `.o` / `.com` / `.bll`; BIOS embedded |
 | Intellivision | `.int`, `.itv`, `.rom`, `.bin`, `.cc3`, `.luigi`, `.playcable`, .kiosk |
+| Elektronika BK (BK-0010 / BK-0010-01 / BK-0011M) | `.bin`, `.bk` boot profiles |
 | Intellivision System Changer | `.systemchanger`; Atari 2600 `.a26`, `.bin`, `.rom` in the System Changer folder |
 | ColecoVision | `.col`, `.cv`, `.rom`, `.bin` |
 | NES / Famicom | `.nes`; Famicom Disk System `.fds`, `.qd` |

@@ -337,6 +337,11 @@
         <DCCReference Include="..\..\source\cores\intellivision\INTV.Emulation.pas"/>
         <DCCReference Include="..\..\source\platforms\intellivision\Core.Platforms.Intellivision.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\intellivision\RM.Platforms.Intellivision.pas"/>
+        <DCCReference Include="..\..\source\cores\bk\BK.CPU.pas"/>
+        <DCCReference Include="..\..\source\cores\bk\BK.Media.pas"/>
+        <DCCReference Include="..\..\source\cores\bk\BK.Machine.pas"/>
+        <DCCReference Include="..\..\source\platforms\bk\Core.Platforms.BK.Adapter.pas"/>
+        <DCCReference Include="..\..\source\platforms\bk\RM.Platforms.BK.pas"/>
         <DCCReference Include="RetroMul.Platforms.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.ARM.pas"/>
         <DCCReference Include="..\..\source\media\audio\codecs\atrac3\Audio.ATRAC3.Decoder.pas"/>

@@ -335,6 +335,11 @@ uses
   INTV.Emulation in '..\..\source\cores\intellivision\INTV.Emulation.pas',
   Core.Platforms.Intellivision.Adapter in '..\..\source\platforms\intellivision\Core.Platforms.Intellivision.Adapter.pas',
   RM.Platforms.Intellivision in '..\..\source\platforms\intellivision\RM.Platforms.Intellivision.pas',
+  BK.CPU in '..\..\source\cores\bk\BK.CPU.pas',
+  BK.Media in '..\..\source\cores\bk\BK.Media.pas',
+  BK.Machine in '..\..\source\cores\bk\BK.Machine.pas',
+  Core.Platforms.BK.Adapter in '..\..\source\platforms\bk\Core.Platforms.BK.Adapter.pas',
+  RM.Platforms.BK in '..\..\source\platforms\bk\RM.Platforms.BK.pas',
   RetroMul.Platforms in '..\retromul\RetroMul.Platforms.pas',
   HW.Sound.Y8950 in '..\..\source\hardware\audio\HW.Sound.Y8950.pas',
 

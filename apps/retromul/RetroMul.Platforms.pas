@@ -15,7 +15,7 @@ uses
   RM.Platforms.NGP, RM.Platforms.PCE, RM.Platforms.PS1, RM.Platforms.PS2,
   RM.Platforms.PSP, RM.Platforms.Saturn, RM.Platforms.SG1000, RM.Platforms.SMS,
   RM.Platforms.SNES, RM.Platforms.ZX, RM.Platforms.ColecoVision,
-  RM.Platforms.Intellivision;
+  RM.Platforms.Intellivision, RM.Platforms.BK;
 
 initialization
   TFlashPlatform.RegisterPlatform;
@@ -31,6 +31,7 @@ initialization
   TA2600Platform.RegisterPlatform;
   TColecoVisionPlatform.RegisterPlatform;
   TIntvPlatform.RegisterPlatform;
+  TBKPlatform.RegisterPlatform;
   TCPSPlatform.RegisterPlatform;
   TDCPlatform.RegisterPlatform;
   TGWPlatform.RegisterPlatform;

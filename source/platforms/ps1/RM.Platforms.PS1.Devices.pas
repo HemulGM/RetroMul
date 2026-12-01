@@ -22,13 +22,23 @@ implementation
 
 uses
   RM.Platforms.PS1.Input, Core.Platforms.PS1.Adapter, FMX.Types, RM.Gamepad,
-  RM.Input;
+  Core.Emulation, RM.Input;
 
 class function TPS1SettingsDevices.Assignments(const Context: TSettingsDeviceContext): TArray<TSettingsDeviceBinding>;
 begin
   Result := inherited Assignments(Context);
-  for var Extra := Low(TPS1Extra) to High(TPS1Extra) do
-    if (Extra = TPS1Extra.L2) or (Context.Device = 'pad-analog') then
+  var RightShoulder := PadAction(Context.Port, TEmulatorButton.Z);
+  var LeftTriggerIndex := Length(Result);
+  for var I := 0 to High(Result) do
+    if Result[I].Action = RightShoulder then
+    begin
+      LeftTriggerIndex := I;
+      Break;
+    end;
+  Insert([TSettingsDeviceBinding.Create(PS1Action(Context.Port, TPS1Extra.L2),
+        PS1ExtraName(TPS1Extra.L2))], Result, LeftTriggerIndex);
+  if Context.Device = 'pad-analog' then
+    for var Extra := Succ(TPS1Extra.L2) to High(TPS1Extra) do
       Result := Result + [TSettingsDeviceBinding.Create(PS1Action(Context.Port, Extra), PS1ExtraName(Extra))];
 end;
 

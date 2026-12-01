@@ -48,13 +48,16 @@ type
     function Read(UpdateActivity: Boolean = True): Byte;
     procedure Play(const FileName: string);
     procedure LoadTape(const FileName: string; AllowMissing: Boolean = False);
+    function ReadTape(const FileName: string; AllowMissing: Boolean): TBytes;
+    procedure MountTape(const Data: TBytes; const FileName: string);
     procedure ResumeTape;
     procedure SeekRelative(ByteOffset: Int64);
     procedure RecordTape(const FileName: string);
+    procedure RecordInMemory;
     procedure Stop;
     procedure SaveCopy(const FileName: string);
     procedure Reset(DiscardRecording: Boolean = False);
-    procedure SerializeState(State: TNesStateArchive);
+    procedure SerializeState(State: TNesStateArchive; IncludeHostPath: Boolean = True);
     function GetProgress: TTapeProgress;
     property Connected: Boolean read FConnected write FConnected;
     property Playing: Boolean read FPlaying;
@@ -245,7 +248,14 @@ begin
   // Flush a recording before reopening the same cassette from disk.
   if FRecording and SameFileName(FileName, FPath) then
     Stop;
-  var Data: TBytes;
+  MountTape(ReadTape(FileName, AllowMissing), FileName);
+end;
+
+function TFamicomDataRecorder.ReadTape(const FileName: string; AllowMissing: Boolean): TBytes;
+begin
+  if FStorage = nil then
+    FStorage := TStorage.Default;
+  Result := nil;
   if not AllowMissing or FStorage.Exists(FileName) then
   begin
     var Input := FStorage.OpenRead(FileName);
@@ -253,15 +263,22 @@ begin
       if Input.Size > MAX_TAPE_BYTES then
         raise EReadError.Create('Virtual tape is too large');
 
-      SetLength(Data, Input.Size);
-      if Length(Data) > 0 then
-        Input.ReadBuffer(Data[0], Length(Data));
+      SetLength(Result, Input.Size);
+      if Length(Result) > 0 then
+        Input.ReadBuffer(Result[0], Length(Result));
     finally
       Input.Free;
     end;
   end;
+end;
+
+procedure TFamicomDataRecorder.MountTape(const Data: TBytes; const FileName: string);
+begin
+  if not FConnected then
+    raise EInvalidOperation.Create('No data recorder connected');
+  // Each transport owns its buffer, including while recording over this tape.
   Stop;
-  FData := Data;
+  FData := Copy(Data);
   FPath := FileName;
   FSampleCount := 0;
   ClearActivity;
@@ -320,8 +337,16 @@ begin
   if FileName = '' then
     raise EArgumentException.Create('A tape filename is required');
 
-  Stop;
+  RecordInMemory;
   FPath := FileName;
+end;
+
+procedure TFamicomDataRecorder.RecordInMemory;
+begin
+  if not FConnected then
+    raise EInvalidOperation.Create('No data recorder connected');
+  Stop;
+  FPath := '';
   FData := nil;
   FSampleCount := 0;
   FSampleClock := FClock;
@@ -342,7 +367,8 @@ begin
       Capture(FOutput);
     // Preserve the final partial byte; Mesen drops it on stop.
     var Data := Copy(FData, 0, (FSampleCount + 7) div 8);
-    FStorage.WriteBytes(FPath, Data);
+    if FPath <> '' then
+      FStorage.WriteBytes(FPath, Data);
     FRecording := False;
     SetLength(FData, Length(Data));
     FPlaybackOffset := FSampleCount;
@@ -391,7 +417,7 @@ begin
   ClearActivity;
 end;
 
-procedure TFamicomDataRecorder.SerializeState(State: TNesStateArchive);
+procedure TFamicomDataRecorder.SerializeState(State: TNesStateArchive; IncludeHostPath: Boolean);
 begin
   State.Field(FConnected, SizeOf(FConnected));
   State.Field(FEnabled, SizeOf(FEnabled));
@@ -412,7 +438,9 @@ begin
     SetLength(FData, Size);
   if Size > 0 then
     State.Field(FData[0], Size);
-  var PathData := TEncoding.UTF8.GetBytes(FPath);
+  var PathData: TBytes;
+  if IncludeHostPath then
+    PathData := TEncoding.UTF8.GetBytes(FPath);
   Size := Length(PathData);
   State.MemoryLength(Size);
 
@@ -437,7 +465,7 @@ begin
       (Int64(FSampleCount) > Int64(Length(FData)) * 8) or
       (FStartClock > FClock) or
       (FSampleClock > FClock) or
-      (FRecording and ((FPath = '') or FPlaying)) then
+      (FRecording and FPlaying) then
       raise EReadError.Create('Invalid tape state');
 
     if FPlaybackOffset > UInt64(Length(FData)) * 8 then

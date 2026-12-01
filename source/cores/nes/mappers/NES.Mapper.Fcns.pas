@@ -71,6 +71,8 @@ type
     function IrqPending: Boolean; override;
     procedure WriteExpansionPad(Value, Joypad: Byte);
     function ReadExpansionPad(A: Boolean): Byte;
+    class function UpdateHostKey(Code: UInt32; Pressed: Boolean; var Keypad, Alternate: Word): Boolean; static;
+    procedure ApplyHostKeys(Keypad, Alternate: Word);
     function SetHostKey(Code: UInt32; Pressed: Boolean): Boolean;
     procedure ClearInput;
     procedure Reset; override;
@@ -489,16 +491,27 @@ begin
 end;
 
 function TMapperFcns.SetHostKey(Code: UInt32; Pressed: Boolean): Boolean;
+begin
+  Result := UpdateHostKey(Code, Pressed, FKeypad, FAlternateKeys);
+end;
+
+procedure TMapperFcns.ApplyHostKeys(Keypad, Alternate: Word);
+begin
+  FKeypad := Keypad;
+  FAlternateKeys := Alternate;
+end;
+
+class function TMapperFcns.UpdateHostKey(Code: UInt32; Pressed: Boolean; var Keypad, Alternate: Word): Boolean;
 var
   BitIndex: Integer;
   Keys: ^Word;
 begin
-  Keys := @FKeypad;
+  Keys := @Keypad;
   if (Code >= vk0) and (Code <= vk9) then
     BitIndex := Integer(Code - vk0)
   else if (Code >= vkNumpad0) and (Code <= vkNumpad9) then
   begin
-    Keys := @FAlternateKeys;
+    Keys := @Alternate;
     BitIndex := Integer(Code - vkNumpad0);
   end
   else
@@ -511,7 +524,7 @@ begin
         BitIndex := 12;
       vkDecimal:
         begin
-          Keys := @FAlternateKeys;
+          Keys := @Alternate;
           BitIndex := 12;
         end;
       vkDelete:

@@ -141,6 +141,11 @@ begin
   var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
       TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
       TEmulatorButton.C, TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode]);
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.X,
+    TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Select, TEmulatorButton.Start,
+    TEmulatorButton.Mode);
   Definition.ButtonNames[TEmulatorButton.A] := '1';
   Definition.ButtonNames[TEmulatorButton.B] := '2';
   Definition.ButtonNames[TEmulatorButton.C] := '3';

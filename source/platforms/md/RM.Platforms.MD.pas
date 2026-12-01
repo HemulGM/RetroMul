@@ -41,6 +41,12 @@ uses
   RM.Window.Layout, RM.Settings.Runtime, RM.ControlsHelp.Content,
   RM.Settings.Callouts, RM.Settings.Devices, System.Classes;
 
+type
+  TMDSettingsDevices = class(TPlatformSettingsDevices)
+  public
+    class function Assignments(const Context: TSettingsDeviceContext): TArray<TSettingsDeviceBinding>; override;
+  end;
+
 const
   PlatformIcon =
     'M69.6999969482422,50.5 C69.6999969482422,52.8195953369141 67.8195953369141,54.7000007629395 65.5,54.7000007629' +
@@ -95,6 +101,21 @@ const
     '789 27.2999992370605,43.4000015258789 L31.7999992370605,43.4000015258789 C32.2000007629395,43.2999992370605 32' +
     '.5,43.7000007629395 32.5,44 Z ';
   MD_IMAGE_MAX_SIZE = 64 * 1024 * 1024;
+
+class function TMDSettingsDevices.Assignments(const Context: TSettingsDeviceContext): TArray<TSettingsDeviceBinding>;
+const
+  ButtonOrder: array[0..11] of TEmulatorButton = (
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.X,
+    TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Start, TEmulatorButton.Mode);
+begin
+  Result := nil;
+  var Buttons := CoreButtons(Context.SystemId, Context.Device);
+  for var Button in ButtonOrder do
+    if Button in Buttons then
+      Result := Result + [TSettingsDeviceBinding.Create(PadAction(Context.Port, Button),
+        CoreButtonName(Context.SystemId, Button))];
+end;
 
 class procedure TMDPlatform.LoadGamepadPreset(Input: TInputManager; Port: Integer);
 begin
@@ -218,9 +239,9 @@ begin
     'Assign separate folders to Mega Drive, Sega CD and 32X. Sega CD uses disc images, so keep ' +
     'descriptors and tracks together. Choose the control type for the game, such as a three- ' +
     'or six-button pad.');
-  RegisterPlatformSettingsDevices('md', TPlatformSettingsDevices);
-  RegisterPlatformSettingsDevices('segacd', TPlatformSettingsDevices);
-  RegisterPlatformSettingsDevices('sega32x', TPlatformSettingsDevices);
+  RegisterPlatformSettingsDevices('md', TMDSettingsDevices);
+  RegisterPlatformSettingsDevices('segacd', TMDSettingsDevices);
+  RegisterPlatformSettingsDevices('sega32x', TMDSettingsDevices);
   RegisterPlatformDeviceCallouts('md', TPlatformDeviceCallouts);
   RegisterPlatformDeviceCallouts('segacd', TPlatformDeviceCallouts);
   RegisterPlatformDeviceCallouts('sega32x', TPlatformDeviceCallouts);

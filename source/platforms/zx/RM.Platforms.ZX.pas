@@ -175,6 +175,10 @@ begin
       TEmulatorButton.Mode]);
   Definition.PadDevicesOnly := False;
   Definition.Devices := TArray<TInputDeviceVariant>.Create(TInputDeviceVariant.Create('none', []));
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.B,
+    TEmulatorButton.Mode);
   Definition.ButtonNames[TEmulatorButton.A] := 'Fire';
   Definition.ButtonNames[TEmulatorButton.B] := 'Tape play/pause';
   Definition.ButtonNames[TEmulatorButton.Select] := '1';

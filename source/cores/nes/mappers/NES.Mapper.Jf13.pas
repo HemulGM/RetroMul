@@ -31,6 +31,7 @@ type
   public
     constructor Create(const Prg, Chr: NES.Types.TByteArray; HasChrRam: Boolean; MirrorMode: TMirrorMode; Submapper: Integer; const SpeechRom: TBytes);
     destructor Destroy; override;
+    function RecordingsIdentity: string;
     procedure LoadRecordings(const Storage: IStorage; const RomName: string);
     procedure Reset; override;
     procedure SetRegion(Region: TNesRegion); override;
@@ -67,6 +68,11 @@ destructor TMapperJf13.Destroy;
 begin
   FChip.Free;
   inherited;
+end;
+
+function TMapperJf13.RecordingsIdentity: string;
+begin
+  Result := SpeechRecordingsIdentity(FRecorded);
 end;
 
 procedure TMapperJf13.LoadRecordings(const Storage: IStorage; const RomName: string);

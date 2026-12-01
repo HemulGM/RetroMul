@@ -30,6 +30,7 @@ type
   public
     constructor Create(const Rom: TBytes);
     destructor Destroy; override;
+    function RecordingsIdentity: string;
     procedure LoadRecordings(const Storage: IStorage; const RomName, Pack: string);
     procedure Reset(ResetHigh: Boolean);
     procedure SetRegion(Region: TNesRegion);
@@ -79,6 +80,11 @@ destructor TJalecoSpeech.Destroy;
 begin
   FChip.Free;
   inherited;
+end;
+
+function TJalecoSpeech.RecordingsIdentity: string;
+begin
+  Result := SpeechRecordingsIdentity(FRecordings);
 end;
 
 procedure TJalecoSpeech.LoadRecordings(const Storage: IStorage; const RomName, Pack: string);

@@ -48,7 +48,7 @@ type
     FMicrophone: IMicrophoneSource;
     function RunMemoryInstruction: Boolean;
     procedure ClockStandardNtsc;
-    procedure SerializeState(Stream: TStream; Loading: Boolean; Version: Integer = NES_SNAPSHOT_VERSION; LegacyMapper: Integer = -1);
+    procedure SerializeState(Stream: TStream; Loading: Boolean; Version: Integer = NES_SNAPSHOT_VERSION; LegacyMapper: Integer = -1; IncludeHostPaths: Boolean = True);
     procedure UpdateKaraokeMicrophone;
     procedure ResetMachine(ColdStart: Boolean);
     function GetRomIdentity: string;
@@ -64,6 +64,7 @@ type
     function SetFcnsHostKey(Code: UInt32; Pressed: Boolean): Boolean;
     procedure ClearFcnsInput;
     function UsesFcnsController: Boolean;
+    procedure ApplyFcnsKeys(Keypad, Alternate: Word);
     function UsesGameinisInfrared: Boolean;
     procedure SetGameinisInfrared(Active, FallingEdge: Boolean);
     procedure ApplyInputPorts(const Ports: TCoreInputPorts);
@@ -76,6 +77,12 @@ type
     procedure SetDiskWriteProtection(Value: Boolean);
     procedure ConfigureOptions(const Options: TNesOptions);
     procedure OpenDisk(const FileName, SaveDirectory: string);
+    function PrepareDisk(const FileName: string): TNesDiskImage;
+    procedure MountDisk(Image: TNesDiskImage);
+    function NetplayIdentity: string;
+    // Raw state for an identical loaded cartridge and snapshot version.
+    procedure SaveMemoryState(Stream: TStream; IncludeHostPaths: Boolean = True);
+    procedure LoadMemoryState(Stream: TStream);
     procedure SaveSnapshot(const FileName: string; const AchievementProgress: TBytes = nil);
     procedure LoadSnapshot(const FileName: string); overload;
     procedure LoadSnapshot(const FileName: string; out AchievementProgress: TBytes); overload;
@@ -90,6 +97,8 @@ type
     procedure Clock;
     function UsesKaraokeMicrophone: Boolean;
     procedure SetMicrophoneSource(const Source: IMicrophoneSource);
+    function SampleMicrophoneLevel(const Source: IMicrophoneSource): Byte;
+    procedure ApplyMicrophoneLevel(Level: Byte);
     procedure RunFrame;
     procedure CheckCpuState;
     function HasCartridge: Boolean;
@@ -165,7 +174,7 @@ begin
   Result := FController2.PowerPadEnabled or (FBus.FamilyTrainer <> TFamilyTrainerMode.ftDisconnected);
 end;
 
-procedure TNesConsole.SerializeState(Stream: TStream; Loading: Boolean; Version: Integer; LegacyMapper: Integer);
+procedure TNesConsole.SerializeState(Stream: TStream; Loading: Boolean; Version: Integer; LegacyMapper: Integer; IncludeHostPaths: Boolean);
 begin
   var State := TNesStateArchive.Create(Stream, Loading, Version);
   try
@@ -231,7 +240,7 @@ begin
       FFamicomKeyboard.Reset;
     end;
     if Version >= 13 then
-      FDataRecorder.SerializeState(State)
+      FDataRecorder.SerializeState(State, IncludeHostPaths)
     else if Loading then
       FDataRecorder.Reset(True);
     if Version >= 16 then
@@ -252,6 +261,35 @@ begin
   finally
     State.Free;
   end;
+end;
+
+function TNesConsole.NetplayIdentity: string;
+begin
+  Result := FCartridge.NetplayIdentity + Format('/%d/%d/%d/%d/%d',
+    [Ord(FRegion), Ord(FBus.FourScoreEnabled), Ord(FZapper.Enabled), Ord(FZapper.SerialMouse),
+      Ord(FZapper.DrawingTablet)]);
+  for var Index := 0 to 3 do
+  begin
+    var Device := FInputPorts.Devices[Index];
+    if Device = 'paddendy' then
+      Device := 'pad';
+    Result := Result + '/' + Device;
+  end;
+  Result := Result + '/' + FInputPorts.Expansion;
+end;
+
+procedure TNesConsole.SaveMemoryState(Stream: TStream; IncludeHostPaths: Boolean);
+begin
+  if not HasCartridge then
+    raise ENesException.Create('No game loaded');
+  SerializeState(Stream, False, NES_SNAPSHOT_VERSION, -1, IncludeHostPaths);
+end;
+
+procedure TNesConsole.LoadMemoryState(Stream: TStream);
+begin
+  if not HasCartridge then
+    raise ENesException.Create('No game loaded');
+  SerializeState(Stream, True);
 end;
 
 procedure TNesConsole.SaveSnapshot(const FileName: string; const AchievementProgress: TBytes);
@@ -652,10 +690,26 @@ begin
   Result := FCartridge.Mapper is TMapperFcns;
 end;
 
+procedure TNesConsole.ApplyFcnsKeys(Keypad, Alternate: Word);
+begin
+  if FCartridge.Mapper is TMapperFcns then
+    TMapperFcns(FCartridge.Mapper).ApplyHostKeys(Keypad, Alternate);
+end;
+
 procedure TNesConsole.ClearFcnsInput;
 begin
   if FCartridge.Mapper is TMapperFcns then
     TMapperFcns(FCartridge.Mapper).ClearInput;
+end;
+
+function TNesConsole.PrepareDisk(const FileName: string): TNesDiskImage;
+begin
+  Result := FCartridge.PrepareDisk(FileName);
+end;
+
+procedure TNesConsole.MountDisk(Image: TNesDiskImage);
+begin
+  FCartridge.MountDisk(Image);
 end;
 
 procedure TNesConsole.LoadBattery(const DirectoryName: string);
@@ -1077,18 +1131,30 @@ begin
 end;
 
 procedure TNesConsole.UpdateKaraokeMicrophone;
+begin
+  if (FMicrophone <> nil) and UsesKaraokeMicrophone then
+    ApplyMicrophoneLevel(SampleMicrophoneLevel(FMicrophone));
+end;
+
+procedure TNesConsole.ApplyMicrophoneLevel(Level: Byte);
+begin
+  if UsesKaraokeMicrophone then
+    TMapperKaraokeMicrophone(FCartridge.Mapper).SetMicrophoneLevel(Level);
+end;
+
+function TNesConsole.SampleMicrophoneLevel(const Source: IMicrophoneSource): Byte;
 var
   Samples: array[0..MICROPHONE_SAMPLE_RATE div 48 - 1] of SmallInt;
 begin
-  if (FMicrophone = nil) or not UsesKaraokeMicrophone then
-    Exit;
+  if Source = nil then
+    Exit(0);
 
   var Wanted := Min(Length(Samples), Round(MICROPHONE_SAMPLE_RATE / FrameRate(FRegion)));
-  var Count := FMicrophone.ReadSamples(Slice(Samples, Wanted));
+  var Count := Source.ReadSamples(Slice(Samples, Wanted));
   var Peak := 0;
   for var Index := 0 to Count - 1 do
     Peak := Max(Peak, Abs(Integer(Samples[Index])));
-  TMapperKaraokeMicrophone(FCartridge.Mapper).SetMicrophoneLevel((Min(Peak, High(SmallInt)) * 63) div High(SmallInt));
+  Result := (Min(Peak, High(SmallInt)) * 63) div High(SmallInt);
 end;
 
 function TNesConsole.RunMemoryInstruction: Boolean;

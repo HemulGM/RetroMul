@@ -42,6 +42,7 @@ type
     PadDevicesOnly: Boolean;
     Devices: TArray<TInputDeviceVariant>;
     ButtonNames, LegacyKeyNames: TInputButtonNames;
+    AssignmentButtonOrder: TArray<TEmulatorButton>;
     LegacyPorts: Integer;
     LegacySection: string;
     LegacyButtons: TEmulatorButtons;
@@ -95,7 +96,7 @@ function CoreButtons(const SystemId, Device: string): TEmulatorButtons;
 
 function CoreButtonName(const SystemId: string; Button: TEmulatorButton): string;
 
-procedure LoadInputBindings(Input: TInputManager; Ini: TCustomIniFile; const SystemId: string);
+function LoadInputBindings(Input: TInputManager; Ini: TCustomIniFile; const SystemId: string): Boolean;
 
 procedure SaveInputBindings(Input: TInputManager; Ini: TCustomIniFile);
 
@@ -119,7 +120,7 @@ implementation
 
 uses
   System.Generics.Collections, System.Generics.Defaults, Core.Platforms,
-  System.Math, FMX.Types, RM.Input.Gamepads;
+  System.Math, System.RegularExpressions, FMX.Types, RM.Input.Gamepads;
 
 var
   PlatformInputs: TDictionary<string, TPlatformInputDefinition>;
@@ -155,6 +156,7 @@ begin
     raise EArgumentException.Create('Duplicate platform input: ' + Id);
   var Item := Definition;
   Item.Devices := Copy(Definition.Devices);
+  Item.AssignmentButtonOrder := Copy(Definition.AssignmentButtonOrder);
   for var I := 0 to High(Item.Devices) do
   begin
     if Item.Devices[I].DeviceId = '' then
@@ -179,7 +181,10 @@ function TryPlatformInput(const PlatformId: string; out Definition: TPlatformInp
 begin
   Result := FindPlatformInput(PlatformId, Definition);
   if Result then
+  begin
     Definition.Devices := Copy(Definition.Devices);
+    Definition.AssignmentButtonOrder := Copy(Definition.AssignmentButtonOrder);
+  end;
 end;
 
 procedure ReadRelativeMouse(Input: TInputManager; out DX, DY: Integer; out Buttons: Byte);
@@ -480,7 +485,7 @@ begin
   Result := Definition.ButtonNames[Button];
 end;
 
-procedure SaveInputBindings(Input: TInputManager; Ini: TCustomIniFile);
+procedure WriteInputBindings(Input: TInputManager; Ini: TCustomIniFile);
 begin
   var Stream := TMemoryStream.Create;
   try
@@ -491,9 +496,117 @@ begin
     if Length(Bytes) > 0 then
       Stream.ReadBuffer(Bytes[0], Length(Bytes));
     Ini.WriteString('FMXInput', 'Bindings', TEncoding.UTF8.GetString(Bytes));
-    Ini.WriteInteger('FMXInput', 'PeripheralVersion', 1);
   finally
     Stream.Free;
+  end;
+end;
+
+procedure SaveInputBindings(Input: TInputManager; Ini: TCustomIniFile);
+begin
+  WriteInputBindings(Input, Ini);
+  Ini.WriteInteger('FMXInput', 'PeripheralVersion', 1);
+end;
+
+function LegacyBluetoothModel(const Id: string): string;
+begin
+  var Match := TRegEx.Match(Id,
+    '^linux:physical:/sys/devices/virtual/misc/uhid/0005:([0-9A-F]{4}:[0-9A-F]{4})\.[0-9A-F]+:controller$',
+    [roIgnoreCase]);
+  Result := '';
+  if Match.Success then
+    Result := Match.Groups[1].Value.ToUpperInvariant;
+end;
+
+function MigrateBluetoothInputIds(Input: TInputManager; Ini: TCustomIniFile): Boolean;
+const
+  BluetoothPrefix = 'linux:physical:bt:';
+  LegacyPrefix = 'linux:physical:/sys/devices/virtual/misc/uhid/0005:';
+begin
+  Result := False;
+  var Bindings := Input.Bindings;
+  var Sources := TStringList.Create;
+  var ExistingIds := TDictionary<string, string>.Create;
+  var Replacements := TDictionary<string, string>.Create;
+  try
+    Ini.ReadSectionValues('Ports', Sources);
+    for var I := 0 to Sources.Count - 1 do
+      if Sources.Names[I].StartsWith('Source', True) then
+        ExistingIds.TryAdd(Sources.ValueFromIndex[I], '');
+    for var Binding in Bindings do
+      ExistingIds.TryAdd(Binding.DeviceId, '');
+
+    var HasLegacy := False;
+    for var Id in ExistingIds.Keys.ToArray do
+      if Id.StartsWith(LegacyPrefix, True) then
+      begin
+        var Model := LegacyBluetoothModel(Id);
+        ExistingIds[Id] := Model;
+        HasLegacy := HasLegacy or (Model <> '');
+      end;
+    if not HasLegacy then
+      Exit;
+
+    Input.Refresh;
+    var Devices := Input.Devices;
+    for var Saved in ExistingIds do
+    begin
+      if Saved.Value = '' then
+        Continue;
+      // Two old IDs for this model could belong to separate controllers.
+      var SavedCount := 0;
+      for var Model in ExistingIds.Values do
+        if Model = Saved.Value then
+          Inc(SavedCount);
+      if SavedCount <> 1 then
+        Continue;
+
+      var StablePrefix := BluetoothPrefix + Saved.Value + ':';
+      var Candidate := '';
+      var Matches := 0;
+      for var Device in Devices do
+        if Device.Id.StartsWith(StablePrefix) then
+        begin
+          Inc(Matches);
+          if Device.Available then
+            Candidate := Device.Id;
+        end
+        else if Device.Id.StartsWith(LegacyPrefix + Saved.Value + '.', True) then
+          Inc(Matches);
+      if (Matches = 1) and (Candidate <> '') and not ExistingIds.ContainsKey(Candidate) then
+        Replacements.Add(Saved.Key, Candidate);
+    end;
+
+    if Replacements.Count = 0 then
+      Exit;
+    var BindingsChanged := False;
+    for var I := 0 to High(Bindings) do
+    begin
+      var StableId: string;
+      if Replacements.TryGetValue(Bindings[I].DeviceId, StableId) then
+      begin
+        Bindings[I].DeviceId := StableId;
+        BindingsChanged := True;
+      end;
+    end;
+    if BindingsChanged then
+    begin
+      Input.ClearBindings;
+      for var Binding in Bindings do
+        Input.AddBinding(Binding);
+      WriteInputBindings(Input, Ini);
+    end;
+    for var I := 0 to Sources.Count - 1 do
+      if Sources.Names[I].StartsWith('Source', True) then
+      begin
+        var StableId: string;
+        if Replacements.TryGetValue(Sources.ValueFromIndex[I], StableId) then
+          Ini.WriteString('Ports', Sources.Names[I], StableId);
+      end;
+    Result := True;
+  finally
+    Replacements.Free;
+    ExistingIds.Free;
+    Sources.Free;
   end;
 end;
 
@@ -505,7 +618,7 @@ begin
         TInputValue.Create(SystemKeyboardId, TInputElementKind.Key, Hid, 1)));
 end;
 
-procedure LoadInputBindings(Input: TInputManager; Ini: TCustomIniFile; const SystemId: string);
+function LoadInputBindings(Input: TInputManager; Ini: TCustomIniFile; const SystemId: string): Boolean;
 begin
   Input.CancelCapture;
   Input.ClearBindings;
@@ -522,8 +635,9 @@ begin
     finally
       Stream.Free;
     end;
-  end
-  else if Registered then
+  end;
+  Result := MigrateBluetoothInputIds(Input, Ini);
+  if (JSON = '') and Registered then
   begin
     var Keys := Default(TPlatformInputKeyMap);
     if Assigned(Definition.LoadLegacyKeys) then

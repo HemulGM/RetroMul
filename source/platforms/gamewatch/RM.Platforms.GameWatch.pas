@@ -160,6 +160,11 @@ begin
       TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Select, TEmulatorButton.Start,
       TEmulatorButton.C, TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Mode]);
   Definition.PadDevicesOnly := False;
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.Z,
+    TEmulatorButton.Mode, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.X,
+    TEmulatorButton.Y);
   Definition.ButtonNames[TEmulatorButton.Select] := 'Time';
   Definition.ButtonNames[TEmulatorButton.Start] := 'Game A';
   Definition.ButtonNames[TEmulatorButton.C] := 'X';

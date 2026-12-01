@@ -503,6 +503,7 @@
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Apple.AudioQueue.pas"/>
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Null.pas"/>
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Factory.pas"/>
+        <DCCReference Include="..\..\source\runtime\Core.Netplay.pas"/>
         <DCCReference Include="..\..\source\runtime\Core.Snapshots.pas"/>
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.pas"/>
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Backend.pas"/>
@@ -859,6 +860,7 @@
         <DCCReference Include="..\..\source\cores\nes\NES.AudioDiagnostics.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Bus.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Cartridge.pas"/>
+        <DCCReference Include="..\..\source\cores\nes\NES.Netplay.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Console.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Consts.pas"/>
         <DCCReference Include="..\..\source\cores\nes\mappers\NES.Mapper.Multicart.pas"/>

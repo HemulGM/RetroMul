@@ -140,6 +140,10 @@ begin
   var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left,
       TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Start,
       TEmulatorButton.C, TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z]);
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Right, TEmulatorButton.Down, TEmulatorButton.Left,
+    TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.C,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Start);
   Definition.ButtonNames[TEmulatorButton.Up] := 'X1 / Up';
   Definition.ButtonNames[TEmulatorButton.Right] := 'X2 / Right';
   Definition.ButtonNames[TEmulatorButton.Down] := 'X3 / Down';

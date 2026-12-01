@@ -4,7 +4,7 @@ interface
 
 uses
   Core.Storage, System.Classes, System.SysUtils, NES.Types, NES.Mapper,
-  NES.DiskSystem;
+  NES.DiskSystem, NES.Mapper.Yuxing;
 
 {$SCOPEDENUMS ON}
 
@@ -37,6 +37,18 @@ type
     MiscRomCount, DefaultExpansionDevice: Byte;
   end;
 
+  TNesDiskImage = class
+  private
+    FFds: TFdsMedia;
+    FFloppy: TByteArray;
+    FFileName: string;
+    FDigest: TBytes;
+    function TakeFds: TFdsMedia;
+  public
+    destructor Destroy; override;
+    property Digest: TBytes read FDigest;
+  end;
+
   TCartridge = class
   private
     FMapper: TMapper;
@@ -47,17 +59,22 @@ type
     FRomIdentity, FPreSpeechRomIdentity, FPreTrainerRomIdentity, FSaveFileName: string;
     FRomFileName: string;
     FSaveSize: Integer;
+    FNetplayImage, FNetplayFirmware: string;
     FLastSaveMemory: TByteArray;
     FAchievementROM: TBytes;
     FStorage: IStorage;
     FFdsBiosFile: string;
     FFdsBiosConfigured: Boolean;
+    function GetNetplayIdentity: string;
+    procedure AddFirmwareIdentity(const Data; Count: Integer);
     function LoadTurboGameDoctorBios(const RomName: string): TByteArray;
     function LoadFdsBios(const RomName: string): TByteArray;
     procedure LoadStudyBoxTape(Stream: TStream; const RomName: string);
     function LoadStudyBoxBios(const RomName: string): TByteArray;
     function LoadFcnsFirmware(const RomName: string; const Names: array of string; Size: Integer): TBytes;
     procedure DescribeStudyBox;
+    function FloppyDrive: TYuxingFloppy;
+    function ReadFloppyImage(Stream: TStream): TByteArray;
     function ReadFdsMedia(Stream: TStream; const FileName: string; out Data: TBytes): TFdsMedia;
     procedure LoadDisk(Stream: TStream; const RomName: string);
     procedure LoadBufferedRom(Stream: TStream; const RomName: string; Mmc3IrqRevision: TMmc3IrqRevision);
@@ -72,10 +89,13 @@ type
     function DiskSystem: TMapperFds;
     procedure ConfigureFdsBIOS(const FileName: string);
     procedure OpenDisk(const FileName, SaveDirectory: string);
+    function PrepareDisk(const FileName: string): TNesDiskImage;
+    procedure MountDisk(Image: TNesDiskImage);
     function MatchesSnapshotIdentity(const Identity: string; Version: Integer): Boolean;
     function MatchesSnapshotSubmapper(Submapper, Version: Integer): Boolean;
     function CanMigrateSnapshotMapper(MapperId: Integer): Boolean;
     property AchievementROM: TBytes read FAchievementROM;
+    property NetplayIdentity: string read GetNetplayIdentity;
     property RomIdentity: string read FRomIdentity;
     property SaveFileName: string read FSaveFileName;
     property Mapper: TMapper read FMapper;
@@ -94,7 +114,7 @@ uses
   NES.Audio.Jaleco, NES.Mapper.Discrete, NES.Mapper.Cnrom, NES.Mapper.Uxrom,
   NES.Mapper.Mxm1, NES.Mapper.FlameCyclone, NES.Mapper.Bandai, NES.Mapper.Nrom,
   NES.Firmware, NES.Mapper.Jf13, NES.Mapper.GameDoctor, NES.Mapper.MagicCard,
-  NES.Mapper.Yuxing, NES.Mapper.ExtendedDiscrete, NES.Mapper.ExtendedMemory,
+  NES.Mapper.ExtendedDiscrete, NES.Mapper.ExtendedMemory,
   NES.Mapper.ExtendedMmc3, NES.Mapper.ExtendedIrq, NES.Mapper.Jy,
   NES.Mapper.Mmc1, NES.Mapper.Fcns, NES.Mapper.Vrc, NES.Mapper.Mmc3,
   NES.Mapper.Mmc3Variants, NES.Mapper.Mmc5, NES.Mapper.OneBus, NES.Mapper.Flash,
@@ -393,9 +413,35 @@ begin
   Result := HasLargeNesHeader(Header, FileSize);
 end;
 
+function TCartridge.GetNetplayIdentity: string;
+begin
+  Result := Format('%d/%d/%d/%s/%s/%s/%s',
+    [Ord(FMetadata.Format), FMapperId, FMetadata.Submapper, FMapper.ClassName,
+      FRomIdentity, FNetplayImage, FNetplayFirmware]);
+  if FMapper is TMapperAerobicsStudio then
+    Result := Result + '/' + TMapperAerobicsStudio(FMapper).RecordingsIdentity
+  else if FMapper is TMapperJalecoJfSpeech then
+    Result := Result + '/' + TMapperJalecoJfSpeech(FMapper).Speech.RecordingsIdentity
+  else if FMapper is TMapperJalecoIrqSpeech then
+    Result := Result + '/' + TMapperJalecoIrqSpeech(FMapper).Speech.RecordingsIdentity
+  else if FMapper is TMapperJf13 then
+    Result := Result + '/' + TMapperJf13(FMapper).RecordingsIdentity
+  else if FMapper is TMapperHaratylerMp then
+    Result := Result + '/' + TMapperHaratylerMp(FMapper).AudioIdentity;
+end;
+
+procedure TCartridge.AddFirmwareIdentity(const Data; Count: Integer);
+begin
+  var Hash := THashSHA2.Create;
+  Hash.Update(Data, Count);
+  FNetplayFirmware := FNetplayFirmware + '/' + Hash.HashAsString;
+end;
+
 procedure TCartridge.LoadFromStream(Stream: TStream; const RomName: string; Mmc3IrqRevision: TMmc3IrqRevision);
 begin
   FAchievementROM := nil;
+  FNetplayImage := '';
+  FNetplayFirmware := '';
   // Large images can be parsed directly from a seekable stream.
   var FileSize: Int64 := -1;
   if Stream <> nil then
@@ -415,6 +461,11 @@ begin
       HasLargeNesHeader(Header, FileSize) then
     begin
       LoadBufferedRom(Stream, RomName, Mmc3IrqRevision);
+      // The decoded ROM identity covers the full program; the raw header
+      // identifies board wiring even when PRG and CHR bytes are identical.
+      var Hash := THashSHA2.Create;
+      Hash.Update(Header, SizeOf(Header));
+      FNetplayImage := IntToStr(FileSize) + '/' + Hash.HashAsString;
       if (FMetadata.Format in [TRomFormat.INES, TRomFormat.NES20]) and (DiskSystem = nil) then
       begin
         // RA hashes at most 64 MiB after the iNES header.
@@ -431,6 +482,12 @@ begin
     end;
   end;
   var Data := ReadRomData(Stream, NES_ROM_FILE_MAX_SIZE);
+  if Length(Data) > 0 then
+  begin
+    var Hash := THashSHA2.Create;
+    Hash.Update(Data[0], Length(Data));
+    FNetplayImage := Hash.HashAsString;
+  end;
   var Input := TBytesStream.Create(Data);
   try
     LoadBufferedRom(Input, RomName, Mmc3IrqRevision);
@@ -1445,6 +1502,7 @@ begin
       end;
       SetLength(Result, $800);
       ReadExact(Input, Result[0], Length(Result));
+      AddFirmwareIdentity(Result[0], Length(Result));
     finally
       Input.Free;
     end;
@@ -1606,6 +1664,7 @@ begin
           raise ENesException.CreateFmt('Invalid FCNS firmware size: %s', [Path]);
         SetLength(Result, Size);
         ReadExact(Input, Result[0], Size);
+        AddFirmwareIdentity(Result[0], Size);
       finally
         Input.Free;
       end;
@@ -1618,6 +1677,7 @@ end;
 procedure TCartridge.LoadStudyBoxTape(Stream: TStream; const RomName: string);
 begin
   var Bios := LoadStudyBoxBios(RomName);
+  AddFirmwareIdentity(Bios[0], Length(Bios));
   var Media := TStudyBoxMedia.Load(Stream, Bios);
   FMapper := TMapperStudyBox.Create(Bios, Media);
   FRomIdentity := Media.Identity;
@@ -1637,6 +1697,7 @@ end;
 procedure TCartridge.LoadDisk(Stream: TStream; const RomName: string);
 begin
   var Bios := LoadFdsBios(RomName);
+  AddFirmwareIdentity(Bios[0], Length(Bios));
   var Media := ReadFdsMedia(Stream, RomName, FAchievementROM);
   try
     FMapper := TMapperFds.Create(Media, Bios);
@@ -1658,23 +1719,43 @@ begin
   FValid := True;
 end;
 
+function TNesDiskImage.TakeFds: TFdsMedia;
+begin
+  Result := FFds;
+  FFds := nil;
+end;
+
+destructor TNesDiskImage.Destroy;
+begin
+  FFds.Free;
+  inherited;
+end;
+
+function TCartridge.FloppyDrive: TYuxingFloppy;
+begin
+  if FMapper is TMapperYuxing then
+    Exit(TMapperYuxing(FMapper).Floppy);
+  if FMapper is TMapperSuborSb2000 then
+    Exit(TMapperSuborSb2000(FMapper).Floppy);
+  Result := nil;
+end;
+
+function TCartridge.ReadFloppyImage(Stream: TStream): TByteArray;
+begin
+  if (Stream.Size <> 737280) and (Stream.Size <> 1228800) and (Stream.Size <> 1474560) then
+    raise ENesException.Create('Unsupported NES floppy size');
+  SetLength(Result, Integer(Stream.Size));
+  ReadExact(Stream, Result[0], Length(Result));
+end;
+
 procedure TCartridge.OpenDisk(const FileName, SaveDirectory: string);
 begin
-  var Floppy: TYuxingFloppy := nil;
-  if FMapper is TMapperYuxing then
-    Floppy := TMapperYuxing(FMapper).Floppy
-  else if FMapper is TMapperSuborSb2000 then
-    Floppy := TMapperSuborSb2000(FMapper).Floppy;
+  var Floppy := FloppyDrive;
   if Floppy <> nil then
   begin
     var Input := FStorage.OpenRead(FileName);
     try
-      if (Input.Size <> 737280) and (Input.Size <> 1228800) and (Input.Size <> 1474560) then
-        raise ENesException.Create('Unsupported NES floppy size');
-      var Image: TByteArray;
-      SetLength(Image, Integer(Input.Size));
-      ReadExact(Input, Image[0], Length(Image));
-      Floppy.Mount(Image, ExtractFileName(FileName));
+      Floppy.Mount(ReadFloppyImage(Input), ExtractFileName(FileName));
     finally
       Input.Free;
     end;
@@ -1704,6 +1785,47 @@ begin
     Media.Free;
     Stream.Free;
   end;
+end;
+
+function TCartridge.PrepareDisk(const FileName: string): TNesDiskImage;
+begin
+  if (DiskSystem = nil) and (FloppyDrive = nil) then
+    raise ENesException.Create('No NES disk drive is connected');
+  var Image := TNesDiskImage.Create;
+  try
+    var Input := FStorage.OpenRead(FileName);
+    try
+      var Data: TBytes;
+      var Hash := THashSHA2.Create;
+      if FloppyDrive <> nil then
+      begin
+        Image.FFloppy := ReadFloppyImage(Input);
+        Data := TBytes(Image.FFloppy);
+      end
+      else
+      begin
+        Image.FFds := ReadFdsMedia(Input, FileName, Data);
+        Hash.Update(Image.FFds.Identity);
+      end;
+      Hash.Update(Data);
+      Image.FDigest := Hash.HashAsBytes;
+      Image.FFileName := FileName;
+    finally
+      Input.Free;
+    end;
+    Result := Image;
+  except
+    Image.Free;
+    raise;
+  end;
+end;
+
+procedure TCartridge.MountDisk(Image: TNesDiskImage);
+begin
+  if Image.FFds <> nil then
+    DiskSystem.ReplaceMedia(Image.TakeFds)
+  else
+    FloppyDrive.Mount(Image.FFloppy, ExtractFileName(Image.FFileName));
 end;
 
 function TCartridge.ReadFdsMedia(Stream: TStream; const FileName: string; out Data: TBytes): TFdsMedia;

@@ -2,6 +2,7 @@
 
 uses
   System.StartUpCopy,
+  System.Classes,
   FMX.Forms,
   {$IF Defined(ANDROID) or Defined(IOS)}
   FMX.Skia,
@@ -460,6 +461,7 @@ uses
   {$ENDIF }
   PCM.Audio.Null in '..\..\dependencies\PCMAudio\PCM.Audio.Null.pas',
   PCM.Audio.Factory in '..\..\dependencies\PCMAudio\PCM.Audio.Factory.pas',
+  Core.Netplay in '..\..\source\runtime\Core.Netplay.pas',
   Core.Snapshots in '..\..\source\runtime\Core.Snapshots.pas',
   PCM.Audio in '..\..\dependencies\PCMAudio\PCM.Audio.pas',
   PCM.Audio.Backend in '..\..\dependencies\PCMAudio\PCM.Audio.Backend.pas',
@@ -811,6 +813,7 @@ uses
   NES.AudioDiagnostics in '..\..\source\cores\nes\NES.AudioDiagnostics.pas',
   NES.Bus in '..\..\source\cores\nes\NES.Bus.pas',
   NES.Cartridge in '..\..\source\cores\nes\NES.Cartridge.pas',
+  NES.Netplay in '..\..\source\cores\nes\NES.Netplay.pas',
   NES.Console in '..\..\source\cores\nes\NES.Console.pas',
   NES.Consts in '..\..\source\cores\nes\NES.Consts.pas',
   NES.Mapper.Multicart in '..\..\source\cores\nes\mappers\NES.Mapper.Multicart.pas',
@@ -1158,6 +1161,13 @@ begin
   {$ENDIF}
   Application.Initialize;
   Application.CreateForm(TFormMain, FormMain);
+  {$IF not Defined(ANDROID) and not Defined(IOS)}
+  TThread.ForceQueue(nil,
+    procedure
+    begin
+      FormMain.StartLanFromCommandLine;
+    end);
+  {$ENDIF}
   Application.Run;
 end.
 

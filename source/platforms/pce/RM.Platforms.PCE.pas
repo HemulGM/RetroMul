@@ -349,6 +349,10 @@ begin
     TInputDeviceVariant.Create('pad6', [TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left,
         TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Select, TEmulatorButton.Start,
         TEmulatorButton.C, TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z]));
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.X, TEmulatorButton.Y,
+    TEmulatorButton.C, TEmulatorButton.Z, TEmulatorButton.Select, TEmulatorButton.Start);
   Definition.ButtonNames[TEmulatorButton.A] := 'I';
   Definition.ButtonNames[TEmulatorButton.B] := 'II';
   Definition.ButtonNames[TEmulatorButton.Start] := 'Run';

@@ -52,6 +52,7 @@ type
     procedure StartSpeech;
   public
     constructor Create(const Prg, Chr: NES.Types.TByteArray; MirrorMode: TMirrorMode);
+    function RecordingsIdentity: string;
     procedure LoadRecordings(const Storage: IStorage; const RomName: string);
     procedure Reset; override;
     procedure SetRegion(Region: TNesRegion); override;
@@ -181,6 +182,11 @@ constructor TMapperAerobicsStudio.Create(const Prg, Chr: NES.Types.TByteArray; M
 begin
   inherited Create(Prg, Chr, False, MirrorMode);
   SetRegion(TNesRegion.NTSC);
+end;
+
+function TMapperAerobicsStudio.RecordingsIdentity: string;
+begin
+  Result := SpeechRecordingsIdentity(FRecordings);
 end;
 
 procedure TMapperAerobicsStudio.LoadRecordings(const Storage: IStorage; const RomName: string);

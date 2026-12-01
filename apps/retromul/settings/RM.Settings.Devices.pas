@@ -54,7 +54,7 @@ implementation
 
 uses
   System.SysUtils, System.Generics.Collections, System.Generics.Defaults,
-  FMX.Types, Core.Platforms, RM.Gamepad, RM.Input;
+  FMX.Types, Core.Emulation, Core.Platforms, RM.Gamepad, RM.Input;
 
 var
   Providers: TDictionary<string, TPlatformSettingsDevicesClass>;
@@ -133,10 +133,28 @@ begin
 end;
 
 class function TPlatformSettingsDevices.Assignments(const Context: TSettingsDeviceContext): TArray<TSettingsDeviceBinding>;
+const
+  DefaultButtonOrder: array[TEmulatorButton] of TEmulatorButton = (
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.X,
+    TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Select, TEmulatorButton.Start,
+    TEmulatorButton.Mode);
 begin
   Result := nil;
-  for var Button in CoreButtons(Context.SystemId, Context.Device) do
-    Result := Result + [TSettingsDeviceBinding.Create(PadAction(Context.Port, Button), CoreButtonName(Context.SystemId, Button))];
+  var Buttons := CoreButtons(Context.SystemId, Context.Device);
+  var Definition: TPlatformInputDefinition;
+  if TryPlatformInput(Context.SystemId, Definition) then
+    for var Button in Definition.AssignmentButtonOrder do
+      if Button in Buttons then
+      begin
+        Result := Result + [TSettingsDeviceBinding.Create(PadAction(Context.Port, Button),
+          Definition.ButtonNames[Button])];
+        Exclude(Buttons, Button);
+      end;
+  for var Button in DefaultButtonOrder do
+    if Button in Buttons then
+      Result := Result + [TSettingsDeviceBinding.Create(PadAction(Context.Port, Button),
+        CoreButtonName(Context.SystemId, Button))];
 end;
 
 class function TPlatformSettingsDevices.Selection(const Context: TSettingsDeviceContext; Control: TControl): TSettingsDeviceBinding;

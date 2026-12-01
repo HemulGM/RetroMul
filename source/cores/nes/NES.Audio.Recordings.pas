@@ -15,10 +15,13 @@ type
 
 function LoadSpeechRecordings(const Storage: IStorage; const RomName, Pack: string; TrackCount: Integer; var Recordings: TNesSpeechRecordings): Boolean;
 
+function SpeechRecordingsIdentity(const Recordings: TNesSpeechRecordings): string;
+
 implementation
 
 uses
-  System.Classes, System.SysUtils, System.IOUtils, System.Math, Audio.Format.WAV;
+  System.Classes, System.SysUtils, System.IOUtils, System.Math, System.Hash,
+  Audio.Format.WAV;
 
 function LoadSpeechRecordings(const Storage: IStorage; const RomName, Pack: string; TrackCount: Integer; var Recordings: TNesSpeechRecordings): Boolean;
 begin
@@ -77,6 +80,22 @@ begin
       end;
     end;
   end;
+end;
+
+function SpeechRecordingsIdentity(const Recordings: TNesSpeechRecordings): string;
+begin
+  var Hash := THashSHA2.Create;
+  for var Track := Low(Recordings) to High(Recordings) do
+  begin
+    var Count := Length(Recordings[Track].Samples);
+    Hash.Update(Count, SizeOf(Count));
+    if Count <> 0 then
+    begin
+      Hash.Update(Recordings[Track].Rate, SizeOf(Recordings[Track].Rate));
+      Hash.Update(Recordings[Track].Samples[0], Count * SizeOf(SmallInt));
+    end;
+  end;
+  Result := Hash.HashAsString;
 end;
 
 end.

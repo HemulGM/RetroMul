@@ -21,12 +21,20 @@ type
 implementation
 
 uses
-  RM.Platforms.N64.Input, FMX.Types, RM.Gamepad, RM.Input;
+  RM.Platforms.N64.Input, FMX.Types, Core.Emulation, RM.Gamepad, RM.Input;
 
 class function TN64SettingsDevices.Assignments(const Context: TSettingsDeviceContext): TArray<TSettingsDeviceBinding>;
 begin
   Result := inherited Assignments(Context);
-  Result := Result + [TSettingsDeviceBinding.Create(N64LAction + Context.Port, 'L')];
+  var RightShoulder := PadAction(Context.Port, TEmulatorButton.Mode);
+  var LeftShoulderIndex := Length(Result);
+  for var I := 0 to High(Result) do
+    if Result[I].Action = RightShoulder then
+    begin
+      LeftShoulderIndex := I;
+      Break;
+    end;
+  Insert([TSettingsDeviceBinding.Create(N64LAction + Context.Port, 'L')], Result, LeftShoulderIndex);
   for var Direction := Low(TN64StickDirection) to High(TN64StickDirection) do
     Result := Result + [TSettingsDeviceBinding.Create(N64StickActionOf(Context.Port, Direction), N64StickName(Direction))];
 end;

@@ -218,6 +218,9 @@ begin
   Definition.Devices := [TInputDeviceVariant.Create('pad', JoystickButtons),
       TInputDeviceVariant.Create('pad-analog', Definition.Buttons)];
   Definition.PadDevicesOnly := True;
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Start, TEmulatorButton.Select);
   Definition.ButtonNames[TEmulatorButton.Start] := 'Reset';
   Definition.ButtonNames[TEmulatorButton.Select] := 'Select';
   Definition.ButtonNames[TEmulatorButton.A] := 'Fire';

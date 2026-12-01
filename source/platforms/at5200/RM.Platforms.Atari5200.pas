@@ -169,6 +169,10 @@ class procedure TA5200Platform.RegisterInput;
 begin
   var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Mode, TEmulatorButton.Start, TEmulatorButton.Select]);
   Definition.PadDevicesOnly := True;
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Start, TEmulatorButton.Select,
+    TEmulatorButton.Mode);
   Definition.ButtonNames[TEmulatorButton.Start] := 'Start';
   Definition.ButtonNames[TEmulatorButton.Mode] := 'Reset';
   Definition.ButtonNames[TEmulatorButton.B] := 'Top fire';

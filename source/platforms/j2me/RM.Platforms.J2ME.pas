@@ -596,6 +596,9 @@ begin
   var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
       TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
       TEmulatorButton.Select, TEmulatorButton.Start]);
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.B);
   Definition.ButtonNames[TEmulatorButton.A] := 'Fire';
   Definition.ButtonNames[TEmulatorButton.B] := '0';
   Definition.ButtonNames[TEmulatorButton.Select] := 'Left soft key';

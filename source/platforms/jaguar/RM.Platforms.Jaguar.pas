@@ -200,6 +200,10 @@ begin
         TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
         TEmulatorButton.C, TEmulatorButton.Start, TEmulatorButton.Select,
         TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z]);
+    Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+      TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+      TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.X,
+      TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Start, TEmulatorButton.Select);
     Definition.ButtonNames[TEmulatorButton.A] := 'A';
     Definition.ButtonNames[TEmulatorButton.B] := 'B';
     Definition.ButtonNames[TEmulatorButton.C] := 'C';

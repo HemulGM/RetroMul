@@ -7,7 +7,7 @@ interface
 uses
   RM.BitmapShaders, RM.Platforms.Presentation, System.Classes, System.SysUtils,
   FMX.Types, Core.Emulation, Core.EmulatorRegistry, RM.Controllers.Base,
-  RM.Session.Runtime, RA.Connection, RA.Protocol;
+  RM.Session.Runtime, RA.Connection, RA.Protocol, Core.Netplay;
 
 type
   TSessionController = class(TMainController)
@@ -41,13 +41,14 @@ type
     procedure UpdateVirtualButtons;
     procedure EndCoreLoading;
     procedure CancelCoreLoading;
-    procedure BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId: string = ''; const PreferredPlatformId: string = ''; OfferAutosave: Boolean = False);
+    procedure BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId: string = ''; const PreferredPlatformId: string = ''; OfferAutosave: Boolean = False; const ConfigureCore: TProc<IEmulationCore> = nil);
     procedure OfferAutosaveChoice(Core: IEmulationCore; FileName, DisplayName, Path, PlatformId: string; StartPaused: Boolean);
     procedure LaunchLoadedCore(const Core: IEmulationCore; const FileName, DisplayName, Snapshot, PlatformId: string; StartPaused: Boolean);
     procedure ChoosePlatform(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const Platforms: TArray<TCorePlatformOption>; const FailedPlatformId, LoadError: string; OfferAutosave: Boolean);
     procedure InstallCore(const NewEmulation: IEmulationCore; const FileName, DisplayName: string; StartPaused: Boolean);
     procedure StopCurrentCore;
     procedure FinishStop;
+    function IsNetplayActive: Boolean;
     procedure StartForceCloseTimer;
     procedure ForceCloseTimerTick(Sender: TObject);
     procedure ClearForceClosePrompt;
@@ -69,6 +70,7 @@ type
     procedure SelectDocument(const FileName: string = '');
     procedure FinishFileSelection;
     function CanAcceptRomDrop(const Data: TDragObject): Boolean;
+    procedure StartLanFromCommandLine;
     procedure LoadRom(const FileName: string; const DisplayName: string = ''; StartPaused: Boolean = False; const SnapshotName: string = ''; const LibraryPlatformId: string = '');
     procedure ResetConsole(Hard: Boolean);
     procedure HardRestart;
@@ -242,10 +244,16 @@ begin
   end;
 end;
 
+function TSessionController.IsNetplayActive: Boolean;
+begin
+  var Netplay: INetplayCore;
+  Result := Supports(FState.Session.Emulation, INetplayCore, Netplay) and Netplay.IsNetplayActive;
+end;
+
 procedure TSessionController.OpenAchievementSession;
 begin
   var Core: IEmulationAchievements;
-  if (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted or
+  if IsNetplayActive or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted or
     not Supports(FState.Session.Emulation, IEmulationAchievements, Core) then
     Exit;
 
@@ -497,7 +505,8 @@ begin
     Exit;
 
   {$IFNDEF ISMOBILE}
-  if FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus and not FState.Browser.ViewingLibrary and not FState.Session.Reporting and
+  if not IsNetplayActive and FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus and
+    not FState.Browser.ViewingLibrary and not FState.Session.Reporting and
     not RetroDialogVisible(FView) and (FState.Settings.View = nil) and
     (FState.Session.Emulation <> nil) and not FState.Session.EmulationFaulted and not FState.Session.Emulation.IsPaused then
   begin
@@ -579,7 +588,7 @@ begin
       (FState.Settings.View = nil) and (FState.Help.View = nil) then
     begin
       {$IFNDEF ISMOBILE}
-      if FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus then
+      if not IsNetplayActive and FState.Preferences.PauseOnFocusLoss and not FView.HostInputHasFocus then
         FState.Session.AutoPaused := True
       else
       {$ENDIF}
@@ -982,6 +991,45 @@ begin
   EndCoreLoading;
 end;
 
+procedure TSessionController.StartLanFromCommandLine;
+begin
+  var Options: TNetplayOptions;
+  var RomIndex: Integer;
+  if SameText(ParamStr(1), '--netplay-host') then
+  begin
+    Options.Role := TNetplayRole.Host;
+    RomIndex := 2;
+  end
+  else if SameText(ParamStr(1), '--netplay-join') then
+  begin
+    Options.Role := TNetplayRole.Guest;
+    Options.Address := ParamStr(2);
+    RomIndex := 3;
+  end
+  else
+    Exit;
+
+  var Port := NETPLAY_DEFAULT_PORT;
+  if (ParamCount < RomIndex) or (ParamCount > RomIndex + 1) or
+    ((ParamCount = RomIndex + 1) and not TryStrToInt(ParamStr(RomIndex + 1), Port)) or
+    (Port < 1) or (Port > High(Word)) then
+  begin
+    ShowRetroMessage(FView, '--netplay-host <ROM> [port]' + sLineBreak +
+      '--netplay-join <host IPv4> <ROM> [port]');
+    Exit;
+  end;
+  Options.Port := Port;
+  Inc(FLoadGeneration);
+  BeginGameLoading(ExpandFileName(ParamStr(RomIndex)), '', False, '', 'nes', '', False,
+    procedure(Core: IEmulationCore)
+    begin
+      var Netplay: INetplayCore;
+      if not Supports(Core, INetplayCore, Netplay) then
+        raise ENetplay.Create('The selected core does not support LAN netplay');
+      Netplay.ConfigureNetplay(Options);
+    end);
+end;
+
 procedure TSessionController.LoadRom(const FileName: string; const DisplayName: string; StartPaused: Boolean; const SnapshotName, LibraryPlatformId: string);
 begin
   if FState.Session.SnapshotBusy or FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
@@ -1085,7 +1133,7 @@ end;
 
 procedure TSessionController.ResetConsole(Hard: Boolean);
 begin
-  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
+  if (Hard and IsNetplayActive) or FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
     FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice or FState.Browser.ViewingLibrary or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) then
     Exit;
@@ -1115,7 +1163,7 @@ end;
 
 procedure TSessionController.HardRestart;
 begin
-  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
+  if IsNetplayActive or FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
     FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
     Exit;
 
@@ -1181,7 +1229,7 @@ begin
   end;
 end;
 
-procedure TSessionController.BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId, PreferredPlatformId: string; OfferAutosave: Boolean);
+procedure TSessionController.BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId, PreferredPlatformId: string; OfferAutosave: Boolean; const ConfigureCore: TProc<IEmulationCore>);
 begin
   FState.Session.LastReportRom := FileName;
   FState.Session.LastReportFilename := FState.Session.Storage.Describe(FileName).Name;
@@ -1215,6 +1263,7 @@ begin
   var Paused := StartPaused;
   var TargetPlatform := PlatformId;
   var PreferredPlatform := PreferredPlatformId;
+  var Configure := ConfigureCore;
   var Generation := FLoadGeneration;
   var CheckCancelled := NewLoadCancellation(FCancelLoad);
   FLoadingCore := True;
@@ -1253,6 +1302,8 @@ begin
             end;
             Core := CreateEmulationCore(Stream, Storage, Path, TargetPlatform, PreferredPlatform);
             CheckCancelled();
+            if Assigned(Configure) then
+              Configure(Core);
           finally
             Stream.Free;
           end;
@@ -1262,9 +1313,14 @@ begin
         except
           on E: ECoreSelectionRequired do
           begin
-            Platforms := Copy(E.Platforms);
-            FailedPlatformId := E.FailedPlatformId;
-            LoadError := E.LoadError;
+            if Assigned(Configure) then
+              ErrorText := E.Message
+            else
+            begin
+              Platforms := Copy(E.Platforms);
+              FailedPlatformId := E.FailedPlatformId;
+              LoadError := E.LoadError;
+            end;
           end;
           on E: Exception do
             ErrorText := E.Message;
@@ -1706,7 +1762,7 @@ end;
 
 procedure TSessionController.SwitchPause;
 begin
-  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted then
+  if IsNetplayActive or FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted then
     Exit;
 
   FState.Session.UserPaused := not (FState.Session.UserPaused or FState.Session.AutoPaused);

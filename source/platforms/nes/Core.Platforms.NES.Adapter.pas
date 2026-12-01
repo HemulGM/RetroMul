@@ -7,7 +7,7 @@ uses
   System.SysUtils, System.Types, Core.Storage, Core.Emulation,
   Core.Emulation.Types, NES.Emulation, NES.Input, NES.Types, NES.Controller,
   NES.FamicomKeyboardDevice, NES.FamicomDataRecorder, NES.MiraclePianoDevice,
-  NES.Options;
+  NES.Options, Core.Netplay;
 
 type
   TNesZapperMask = NES.Types.TNesZapperMask;
@@ -31,6 +31,7 @@ type
     function Zapper: TZapper;
     function ReadZapperLight(const Mask: TNesZapperMask; X, Y: Integer): Boolean;
     procedure SetZapperPositionReader(const ReadPosition: TFunc<TPoint>);
+    procedure SetZapperTrigger(Pressed: Boolean);
     function UsesPowerPad: Boolean;
     function UsesFcnsController: Boolean;
     function SetGameinisInfrared(Active: Boolean): Boolean;
@@ -128,13 +129,14 @@ type
     procedure SetOptions(const Value: TNesOptions);
   end;
 
-  TNesCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, INesSuborKeyboardCore, INesPeripheralCore, INesTapeCore, INesMiraclePianoCore, INesSenarioCore, IEmulationDiscControl, IEmulationMicrophoneInput, IEmulationAchievements)
+  TNesCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, INesSuborKeyboardCore, INesPeripheralCore, INesTapeCore, INesMiraclePianoCore, INesSenarioCore, IEmulationDiscControl, IEmulationMicrophoneInput, IEmulationAchievements, INetplayCore)
   private
     FThread: TNesEmulationThread;
     FGamepadInput: TEmulatorInput;
     FDendyPads: array[0..3] of Boolean;
     FPresentedLeft, FPresentedTop, FPresentedWidth, FPresentedHeight: Integer;
     FPresentedScale: Integer;
+    FNetplayZapperPosition: TFunc<TPoint>;
     FWideFrame: TArray<Cardinal>;
     FConfig: INesEmulatorConfig;
     FFrameNumber: UInt64;
@@ -164,6 +166,8 @@ type
     procedure InsertCoin2;
     property HasCoinAcceptor: Boolean read GetHasCoinAcceptor;
     procedure Start;
+    procedure ConfigureNetplay(const Options: TNetplayOptions);
+    function IsNetplayActive: Boolean;
     function UsesDataRecorder: Boolean;
     function GetTapeState: TTapeState;
     function GetTapeProgress: TTapeProgress;
@@ -200,6 +204,7 @@ type
     function Zapper: TZapper;
     function ReadZapperLight(const Mask: TNesZapperMask; X, Y: Integer): Boolean;
     procedure SetZapperPositionReader(const ReadPosition: TFunc<TPoint>);
+    procedure SetZapperTrigger(Pressed: Boolean);
     function UsesPowerPad: Boolean;
     function UsesFcnsController: Boolean;
     function SetGameinisInfrared(Active: Boolean): Boolean;
@@ -458,7 +463,7 @@ end;
 
 function TNesCoreAdapter.GetSupportsSnapshots: Boolean;
 begin
-  Result := True;
+  Result := not FThread.IsNetplayActive;
 end;
 
 function TNesCoreAdapter.GetHasCoinAcceptor: Boolean;
@@ -546,7 +551,18 @@ end;
 
 procedure TNesCoreAdapter.SetAchievementObserver(const Observer: IEmulationAchievementObserver);
 begin
-  FThread.SetAchievementObserver(Observer);
+  if not FThread.IsNetplayActive then
+    FThread.SetAchievementObserver(Observer);
+end;
+
+function TNesCoreAdapter.IsNetplayActive: Boolean;
+begin
+  Result := FThread.IsNetplayActive;
+end;
+
+procedure TNesCoreAdapter.ConfigureNetplay(const Options: TNetplayOptions);
+begin
+  FThread.ConfigureNetplay(Options);
 end;
 
 procedure TNesCoreAdapter.Start;
@@ -640,27 +656,52 @@ procedure TNesCoreAdapter.SetZapperPositionReader(const ReadPosition: TFunc<TPoi
 begin
   if not Assigned(ReadPosition) then
   begin
-    Zapper.OnReadLight := nil;
-    Zapper.OnReadPosition := nil;
+    FNetplayZapperPosition := nil;
+    if FThread.IsNetplayActive then
+      FThread.SetNetplayPointer(Point(-1, -1), False)
+    else
+    begin
+      Zapper.OnReadLight := nil;
+      Zapper.OnReadPosition := nil;
+    end;
     Exit;
   end;
   var ReadPixel: TFunc<TPoint> := ReadPosition;
-  Zapper.OnReadPosition :=
+  var ReadPpuPosition: TFunc<TPoint> :=
     function: TPoint
     begin
       Result := ReadPixel();
-      if (Result.X < 0) or (Result.Y < 0) or
+      if (FPresentedScale <= 0) or (Result.X < 0) or (Result.Y < 0) or
         (Result.X >= FPresentedWidth) or (Result.Y >= FPresentedHeight) then
         Exit(TPoint.Create(-1, -1));
       Result.X := Result.X div FPresentedScale + FPresentedLeft;
       Result.Y := Result.Y div FPresentedScale + FPresentedTop;
     end;
+  if FThread.IsNetplayActive then
+  begin
+    FNetplayZapperPosition := ReadPpuPosition;
+    Exit;
+  end;
+  Zapper.OnReadPosition := ReadPpuPosition;
   Zapper.OnReadLight :=
     function(const Mask: TNesZapperMask): Boolean
     begin
       var Pixel: TPoint := ReadPixel();
       Result := ReadZapperLight(Mask, Pixel.X, Pixel.Y);
     end;
+end;
+
+procedure TNesCoreAdapter.SetZapperTrigger(Pressed: Boolean);
+begin
+  if FThread.IsNetplayActive then
+  begin
+    var Pixel := Point(-1, -1);
+    if Assigned(FNetplayZapperPosition) then
+      Pixel := FNetplayZapperPosition();
+    FThread.SetNetplayPointer(Pixel, Pressed);
+  end
+  else
+    Zapper.TriggerPressed := Pressed;
 end;
 
 function TNesCoreAdapter.SetGameinisInfrared(Active: Boolean): Boolean;

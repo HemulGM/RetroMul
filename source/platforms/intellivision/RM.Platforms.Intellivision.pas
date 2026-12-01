@@ -333,6 +333,10 @@ begin
       TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
       TEmulatorButton.C, TEmulatorButton.Start, TEmulatorButton.Select, TEmulatorButton.X, TEmulatorButton.Y]);
   Definition.PadDevicesOnly := False;
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.X,
+    TEmulatorButton.Y, TEmulatorButton.Select, TEmulatorButton.Start);
   Definition.ButtonNames[TEmulatorButton.A] := 'Top';
   Definition.ButtonNames[TEmulatorButton.B] := 'Lower left';
   Definition.ButtonNames[TEmulatorButton.C] := 'Lower right';

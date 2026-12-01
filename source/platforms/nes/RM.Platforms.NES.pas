@@ -242,6 +242,10 @@ begin
   Definition.Devices := TArray<TInputDeviceVariant>.Create(TInputDeviceVariant.Create('paddendy',
       [TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A,
         TEmulatorButton.B, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.X, TEmulatorButton.Y]));
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Y, TEmulatorButton.X,
+    TEmulatorButton.Select, TEmulatorButton.Start);
   Definition.ButtonNames[TEmulatorButton.X] := 'Turbo B';
   Definition.ButtonNames[TEmulatorButton.Y] := 'Turbo A';
   Definition.LegacyPorts := 4;

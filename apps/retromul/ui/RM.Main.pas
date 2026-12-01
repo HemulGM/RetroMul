@@ -278,6 +278,7 @@ type
     procedure DragDrop(const Data: TDragObject; const Point: TPointF); override;
     procedure SaveSnapshot(const Name: string); virtual;
     procedure LoadSnapshot(const Name: string); virtual;
+    procedure StartLanFromCommandLine;
     procedure LoadRom(const FileName: string; const DisplayName: string = ''; StartPaused: Boolean = False; const SnapshotName: string = ''; const LibraryPlatformId: string = ''); virtual;
     procedure ResetConsole(Hard: Boolean); virtual;
     procedure ResetClick(Sender: TObject); virtual;
@@ -1475,6 +1476,11 @@ end;
 procedure TFormMain.HardRestart;
 begin
   TMainControllers(FControllers).Session.HardRestart;
+end;
+
+procedure TFormMain.StartLanFromCommandLine;
+begin
+  TMainControllers(FControllers).Session.StartLanFromCommandLine;
 end;
 
 procedure TFormMain.LoadRom(const FileName: string; const DisplayName: string; StartPaused: Boolean; const SnapshotName, LibraryPlatformId: string);

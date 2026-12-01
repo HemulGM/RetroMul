@@ -142,6 +142,10 @@ begin
   RegisterPlatformSessionHandler('nds', TNDSSessionHandler);
   RegisterPlatformInputHandler('nds', TNDSInputHandler);
   var Definition := TPlatformInputDefinition.Create(NDS_BUTTONS);
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.X, TEmulatorButton.Y,
+    TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.C, TEmulatorButton.Z);
   Definition.ButtonNames[TEmulatorButton.C] := 'L';
   Definition.ButtonNames[TEmulatorButton.Z] := 'R';
   Definition.LegacyPorts := 1;

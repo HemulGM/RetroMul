@@ -597,8 +597,9 @@ begin
   begin
     if Peripheral.Zapper.Enabled or Peripheral.Zapper.SerialMouse or Peripheral.Zapper.DrawingTablet then
     begin
-      Context.Host.Video.TryPointerToFrame(Devices.ZapperPixel);
-      Peripheral.Zapper.TriggerPressed := Context.Host.Input.IsActionPressed(ZapperTriggerAction);
+      if not Context.Host.Video.TryPointerToFrame(Devices.ZapperPixel) then
+        Devices.ZapperPixel := Point(-1, -1);
+      Peripheral.SetZapperTrigger(Context.Host.Input.IsActionPressed(ZapperTriggerAction));
     end;
   end;
 end;
@@ -629,9 +630,9 @@ begin
   begin
     if Peripheral.SetGameinisInfrared(Pressed) then
       Exit;
-    if Pressed then
-      Context.Host.Video.TryLocalToFrame(PointF(X, Y), Devices.ZapperPixel);
-    Peripheral.Zapper.TriggerPressed := Pressed;
+    if Pressed and not Context.Host.Video.TryLocalToFrame(PointF(X, Y), Devices.ZapperPixel) then
+      Devices.ZapperPixel := Point(-1, -1);
+    Peripheral.SetZapperTrigger(Pressed);
   end;
 end;
 

@@ -4,10 +4,10 @@ interface
 
 uses
   Core.Storage, Core.Microphone, Core.Emulation.Types, System.Classes,
-  System.SysUtils, System.SyncObjs, NES.Types, NES.Console, NES.Input, PCM.Audio,
-  NES.AudioDiagnostics, NES.Controller, Core.InputConfig,
+  System.Types, System.SysUtils, System.SyncObjs, NES.Types, NES.Console,
+  NES.Input, PCM.Audio, NES.AudioDiagnostics, NES.Controller, Core.InputConfig,
   NES.FamicomKeyboardDevice, NES.FamicomDataRecorder, NES.MiraclePianoDevice,
-  NES.Options;
+  NES.Options, Core.Netplay, NES.Netplay;
 
 const
   NES_SAMPLE_RATE = 44100;
@@ -36,6 +36,16 @@ type
   TNesEmulationThread = class(TThread)
   private
     FConsole: TNesConsole;
+    FNetplayOptions: TNetplayOptions;
+    FNetplay: TNesNetplay;
+    FNetplaySubor: TSuborKeyboard;
+    FNetplayFamicom: TFamicomKeyboard;
+    FNetplayPointer: TPoint;
+    FNetplayTrigger, FNetplayReset: Boolean;
+    FNetplayDiskChange: SmallInt;
+    FNetplayTapeAction: Byte;
+    FNetplayFcnsKeys, FNetplayFcnsAlternateKeys: Word;
+    FMmc3IrqRevision: TMmc3IrqRevision;
     FAchievementObserver: IEmulationAchievementObserver;
     FPendingAchievementProgress: TBytes;
     FInputPortsCommand: TInputPortsCommand;
@@ -84,6 +94,11 @@ type
     FStatus: TEmulationStatus;
     FRunFrameMs: Double;
     FPaused: Boolean;
+    function NetplayActive: Boolean;
+    function LocalFamicomKeyboard: TFamicomKeyboard;
+    function LocalSuborKeyboard: TSuborKeyboard;
+    function CapturePowerPadButtons: TPowerPadButtons;
+    function CaptureNetplayInput(const Microphone: IMicrophoneSource): TNesNetplayInput;
     procedure RequestCoin(Player: Integer);
     function GetPaused: Boolean;
     procedure RunEmulation;
@@ -108,6 +123,8 @@ type
     procedure ConfigureAudio(Volume: Single);
     procedure ConfigureDiskWriteProtection(Value: Boolean);
     procedure ConfigureOptions(const Options: TNesOptions);
+    procedure ConfigureNetplay(const Options: TNetplayOptions);
+    procedure SetNetplayPointer(const Position: TPoint; Trigger: Boolean);
     procedure StopAndSave;
     procedure SetKey(Code: UInt32; Pressed: Boolean; const Keys, Keys2: TKeyMap); overload;
     procedure SetKey(Code: UInt32; Pressed: Boolean; const Keys, Keys2, Keys3, Keys4: TKeyMap); overload;
@@ -151,6 +168,7 @@ type
     property UsesMiraclePiano: Boolean read FUsesMiraclePiano;
     property UsesFamicomKeyboard: Boolean read FUsesFamicomKeyboard;
     property IsPausd: Boolean read GetPaused;
+    property IsNetplayActive: Boolean read NetplayActive;
     property Console: TNesConsole read FConsole;
     property InputPorts: TCoreInputPorts read GetInputPorts write SetInputPorts;
   end;
@@ -159,7 +177,8 @@ implementation
 
 uses
   System.Diagnostics, System.Math, System.IOUtils, System.UITypes, NES.Consts,
-  Core.SavePaths, Core.Snapshots, Core.PerformanceHints, PCM.Audio.Null;
+  Core.SavePaths, Core.Snapshots, Core.PerformanceHints, PCM.Audio.Null,
+  NES.Mapper.Fcns;
 
 constructor TNesEmulationThread.Create(const FileName: string; FourScoreEnabled: Boolean; RegionOverride: TRegionOverride; AudioEnabled: Boolean; AudioVolume: Single; const SaveDirectory, SnapshotRoot, InputConfigFile: string);
 begin
@@ -209,7 +228,8 @@ begin
   try
     FDiskWriteProtected := PortIni.ReadBool('FDS', 'WriteProtected', False);
     FConsole.ConfigureDiskSystem(PortIni.ReadString('FDS', 'BIOSFile', ''), FDiskWriteProtected);
-    FConsole.LoadRom(Stream, RomName, RegionOverride, ReadMmc3IrqRevision(PortIni));
+    FMmc3IrqRevision := ReadMmc3IrqRevision(PortIni);
+    FConsole.LoadRom(Stream, RomName, RegionOverride, FMmc3IrqRevision);
     FOptions.Load(PortIni);
     FConsole.Ppu.SetCustomPalette(LoadNesPalette(FStorage, FOptions.PaletteFile));
     FConsole.ConfigureOptions(FOptions);
@@ -315,6 +335,19 @@ procedure TNesEmulationThread.ChangeDisc(Index: Integer);
 begin
   if (Index < -1) or (Index >= GetDiscCount) then
     raise EArgumentOutOfRangeException.Create('FDS side index');
+  if NetplayActive then
+  begin
+    FLock.Enter;
+    try
+      if Index < 0 then
+        FNetplayDiskChange := -1
+      else
+        FNetplayDiskChange := Index + 1;
+    finally
+      FLock.Leave;
+    end;
+    Exit;
+  end;
   WorkerCommand(IntToStr(Index), False, False, TapeStop, True);
 end;
 
@@ -346,8 +379,122 @@ begin
   FWake.SetEvent;
 end;
 
+function TNesEmulationThread.NetplayActive: Boolean;
+begin
+  Result := FNetplayOptions.Role <> TNetplayRole.Disabled;
+end;
+
+procedure TNesEmulationThread.ConfigureNetplay(const Options: TNetplayOptions);
+begin
+  if not Suspended or Finished or NetplayActive then
+    raise ENetplay.Create('Configure LAN netplay before starting the NES core');
+  if (Options.Role = TNetplayRole.Disabled) or (Options.Port = 0) then
+    raise ENetplay.Create('Invalid LAN netplay endpoint');
+  if not FConsole.HasCartridge then
+    raise ENetplay.Create('No NES game is loaded');
+  if FUsesSuborKeyboard then
+  begin
+    FNetplaySubor := TSuborKeyboard.Create;
+    FNetplaySubor.Model := FConsole.SuborKeyboard.Model;
+  end;
+  if FUsesFamicomKeyboard then
+    FNetplayFamicom := TFamicomKeyboard.Create;
+  FNetplayPointer := Point(-1, -1);
+  FDiskWriteProtected := False;
+  FConsole.SetDiskWriteProtection(False);
+  FOptions := TNesOptions.Defaults;
+  FOptions.CoreMode := TNesCoreMode.CycleAccurate;
+  FOptionsPending := False;
+  FConsole.ConfigureOptions(FOptions);
+  FConsole.Ppu.SetCustomPalette(nil);
+  FNetplayOptions := Options;
+end;
+
+procedure TNesEmulationThread.SetNetplayPointer(const Position: TPoint; Trigger: Boolean);
+begin
+  FLock.Enter;
+  try
+    FNetplayPointer := Position;
+    FNetplayTrigger := Trigger;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TNesEmulationThread.LocalSuborKeyboard: TSuborKeyboard;
+begin
+  Result := FNetplaySubor;
+  if Result = nil then
+    Result := FConsole.SuborKeyboard;
+end;
+
+function TNesEmulationThread.LocalFamicomKeyboard: TFamicomKeyboard;
+begin
+  Result := FNetplayFamicom;
+  if Result = nil then
+    Result := FConsole.FamicomKeyboard;
+end;
+
+function TNesEmulationThread.CaptureNetplayInput(const Microphone: IMicrophoneSource): TNesNetplayInput;
+begin
+  Result := Default(TNesNetplayInput);
+  FLock.Enter;
+  try
+    for var Button := Low(TNesButton) to High(TNesButton) do
+    begin
+      if FInput.IsPressed(1, Button) then
+        Result.Pad := Result.Pad or (1 shl Ord(Button));
+      if FInput.IsPressed(2, Button) then
+        Result.ExtraPad := Result.ExtraPad or (1 shl Ord(Button));
+    end;
+    if FConsole.UsesPowerPad then
+      Result.PowerPad := CapturePowerPadButtons;
+    if FUsesSuborKeyboard then
+      Result.SuborKeys := LocalSuborKeyboard.GetPressedKeys;
+    if FUsesFamicomKeyboard then
+      Result.FamicomKeys := LocalFamicomKeyboard.GetPressedKeys;
+    if FUsesMiraclePiano then
+      Result.PianoKeys := FMiracleKeys + FConsole.MiraclePiano.GetPressedKeys;
+    Result.FcnsKeys := FNetplayFcnsKeys;
+    Result.FcnsAlternateKeys := FNetplayFcnsAlternateKeys;
+    if (FNetplayPointer.X >= 0) and (FNetplayPointer.X <= High(SmallInt)) and
+      (FNetplayPointer.Y >= 0) and (FNetplayPointer.Y <= High(SmallInt)) then
+    begin
+      Result.Flags := Result.Flags or NES_NETPLAY_POINTER;
+      Result.PointerX := FNetplayPointer.X;
+      Result.PointerY := FNetplayPointer.Y;
+    end;
+    if FNetplayTrigger then
+      Result.Flags := Result.Flags or NES_NETPLAY_TRIGGER;
+    if FGameinisIrActive then
+      Result.Flags := Result.Flags or NES_NETPLAY_IR_ACTIVE;
+    if FGameinisIrFell then
+      Result.Flags := Result.Flags or NES_NETPLAY_IR_FELL;
+    if FNetplayReset then
+      Result.Flags := Result.Flags or NES_NETPLAY_RESET;
+    FGameinisIrFell := False;
+    FNetplayReset := False;
+    for var Player := Low(FPendingCoins) to High(FPendingCoins) do
+      if FPendingCoins[Player] > 0 then
+      begin
+        Result.Coins := Result.Coins or (1 shl Player);
+        Dec(FPendingCoins[Player]);
+      end;
+    Result.DiskChange := FNetplayDiskChange;
+    FNetplayDiskChange := 0;
+    Result.TapeAction := FNetplayTapeAction;
+    FNetplayTapeAction := 0;
+  finally
+    FLock.Leave;
+  end;
+  if Microphone <> nil then
+    Result.Microphone := FConsole.SampleMicrophoneLevel(Microphone);
+end;
+
 procedure TNesEmulationThread.ConfigureOptions(const Options: TNesOptions);
 begin
+  if NetplayActive then
+    Exit;
   FLock.Enter;
   try
     FOptions := Options;
@@ -361,6 +508,8 @@ end;
 
 procedure TNesEmulationThread.ConfigureDiskWriteProtection(Value: Boolean);
 begin
+  if NetplayActive then
+    Exit;
   FLock.Enter;
   try
     FDiskWriteProtected := Value;
@@ -378,8 +527,11 @@ begin
   WaitFor;
   // Retry on the caller after joining, propagating any disk error to the UI.
   // Execute's final save also covers owners that just destroy the thread.
-  FConsole.SaveBattery;
-  FConsole.DataRecorder.Stop;
+  if not NetplayActive then
+  begin
+    FConsole.SaveBattery;
+    FConsole.DataRecorder.Stop;
+  end;
 end;
 
 destructor TNesEmulationThread.Destroy;
@@ -389,6 +541,8 @@ begin
   Terminate;
   inherited;
   FInputPortsCommand.Free;
+  FNetplaySubor.Free;
+  FNetplayFamicom.Free;
   FConsole.Free;
   FDiagnostics.Free;
   FInput.Free;
@@ -405,6 +559,8 @@ end;
 
 procedure TNesEmulationThread.SetInputPorts(const Ports: TCoreInputPorts);
 begin
+  if NetplayActive then
+    Exit;
   FInputPortsCommand.Apply(Self, Ports, FWake);
 end;
 
@@ -430,6 +586,18 @@ begin
   if not FUsesDataRecorder then
     raise ENesException.Create('No data recorder connected');
 
+  if NetplayActive and (Action <= TapeForward) then
+  begin
+    if (FileName <> '') and (Action = TapePlay) then
+      raise ENetplay.Create('Select the cassette on both computers before playing it');
+    FLock.Enter;
+    try
+      FNetplayTapeAction := Ord(Action) + 1;
+    finally
+      FLock.Leave;
+    end;
+    Exit;
+  end;
   WorkerCommand(FileName, False, True, Action);
 end;
 
@@ -455,6 +623,9 @@ end;
 
 procedure TNesEmulationThread.WorkerCommand(const Name: string; Loading, Tape: Boolean; Action: TTapeAction; Disk: Boolean);
 begin
+  if NetplayActive and not ((Disk and Loading) or
+    (Tape and (Action in [TapeSaveAs, TapeSelectFile, TapeDefaultFile]))) then
+    raise ENetplay.Create('Snapshots are unavailable during LAN netplay');
   FSnapshotLock.Enter;
   try
     if Suspended or Terminated or Finished then
@@ -462,6 +633,8 @@ begin
 
     FLock.Enter;
     try
+      if NetplayActive and (FStatus.FrameNumber = 0) then
+        raise ENetplay.Create('Connect the other player before changing media');
       FSnapshotDone.ResetEvent;
       FSnapshotName := Name;
       FSnapshotLoading := Loading;
@@ -522,7 +695,12 @@ begin
     if Disk then
     begin
       if Loading then
-        FConsole.OpenDisk(Name, FSaveDirectory)
+      begin
+        if NetplayActive then
+          FNetplay.SelectDisk(Name)
+        else
+          FConsole.OpenDisk(Name, FSaveDirectory);
+      end
       else if FConsole.PcFloppy <> nil then
         FConsole.PcFloppy.Inserted := StrToInt(Name) >= 0
       else if FConsole.DiskSystem = nil then
@@ -561,7 +739,11 @@ begin
         TapeStop:
           FConsole.DataRecorder.Stop;
         TapeSaveAs:
-          FConsole.DataRecorder.SaveCopy(Name);
+          begin
+            if NetplayActive and FConsole.DataRecorder.Recording then
+              raise ENetplay.Create('Stop the recording before exporting the cassette');
+            FConsole.DataRecorder.SaveCopy(Name);
+          end;
         TapeRewind, TapeForward:
           begin
             var Progress := FConsole.DataRecorder.GetProgress;
@@ -577,12 +759,19 @@ begin
             if Name = '' then
               raise ENesException.Create('A cassette filename is required');
 
-            FConsole.DataRecorder.LoadTape(Name, True);
+            if NetplayActive then
+              FNetplay.SelectTape(Name, False)
+            else
+              FConsole.DataRecorder.LoadTape(Name, True);
             FSelectedTapeFile := Name;
           end;
         TapeDefaultFile:
           begin
-            FConsole.DataRecorder.LoadTape(TPath.Combine(FTapeDirectory, 'data.tape'), True);
+            var DefaultTape := TPath.Combine(FTapeDirectory, 'data.tape');
+            if NetplayActive then
+              FNetplay.SelectTape(DefaultTape, True)
+            else
+              FConsole.DataRecorder.LoadTape(DefaultTape, True);
             FSelectedTapeFile := '';
           end;
       end;
@@ -663,7 +852,13 @@ begin
 
   FLock.Enter;
   try
-    if FConsole.SetFcnsHostKey(Code, Pressed) then
+    if NetplayActive then
+    begin
+      if FConsole.UsesFcnsController and TMapperFcns.UpdateHostKey(Code, Pressed,
+        FNetplayFcnsKeys, FNetplayFcnsAlternateKeys) then
+        Exit;
+    end
+    else if FConsole.SetFcnsHostKey(Code, Pressed) then
       Exit;
     if FUsesMiraclePiano then
     begin
@@ -703,10 +898,10 @@ begin
     end;
 
     if FUsesSuborKeyboard then
-      FConsole.SuborKeyboard.SetHostKey(Code, Pressed);
+      LocalSuborKeyboard.SetHostKey(Code, Pressed);
 
     if FUsesFamicomKeyboard then
-      FConsole.FamicomKeyboard.SetHostKey(Code, Pressed);
+      LocalFamicomKeyboard.SetHostKey(Code, Pressed);
 
     FInput.SetKey(1, Code, Pressed, Keys);
     FInput.SetKey(2, Code, Pressed, Keys2);
@@ -733,7 +928,7 @@ begin
   FLock.Enter;
   try
     if FUsesSuborKeyboard then
-      FConsole.SuborKeyboard.SetScreenKeys(Keys);
+      LocalSuborKeyboard.SetScreenKeys(Keys);
   finally
     FLock.Leave;
   end;
@@ -765,7 +960,7 @@ begin
   FLock.Enter;
   try
     if FUsesFamicomKeyboard then
-      FConsole.FamicomKeyboard.SetScreenKeys(Keys);
+      LocalFamicomKeyboard.SetScreenKeys(Keys);
   finally
     FLock.Leave;
   end;
@@ -775,7 +970,7 @@ function TNesEmulationThread.GetFamicomKeys: TFamicomKeys;
 begin
   FLock.Enter;
   try
-    Result := FConsole.FamicomKeyboard.GetPressedKeys;
+    Result := LocalFamicomKeyboard.GetPressedKeys;
   finally
     FLock.Leave;
   end;
@@ -814,12 +1009,28 @@ begin
     FInput.Clear;
     FMiracleKeys := [];
     FConsole.MiraclePiano.ClearInput;
-    FConsole.ClearFcnsInput;
+    if NetplayActive then
+    begin
+      FNetplayFcnsKeys := 0;
+      FNetplayFcnsAlternateKeys := 0;
+      FNetplayPointer := Point(-1, -1);
+      FNetplayTrigger := False;
+      if FGameinisIrActive then
+        FGameinisIrFell := True;
+      if FNetplaySubor <> nil then
+        FNetplaySubor.Clear;
+      if FNetplayFamicom <> nil then
+        FNetplayFamicom.Clear;
+    end
+    else
+    begin
+      FConsole.ClearFcnsInput;
+      FConsole.SuborKeyboard.Clear;
+      FConsole.FamicomKeyboard.Clear;
+      FGameinisIrFell := False;
+    end;
     FGameinisIrActive := False;
-    FGameinisIrFell := False;
     FScreenPowerPad := [];
-    FConsole.SuborKeyboard.Clear;
-    FConsole.FamicomKeyboard.Clear;
     FillChar(FPowerPad, SizeOf(FPowerPad), 0);
     FillChar(FPowerPadShortcuts, SizeOf(FPowerPadShortcuts), 0);
   finally
@@ -862,7 +1073,7 @@ function TNesEmulationThread.GetSuborKeys: TSuborKeys;
 begin
   FLock.Enter;
   try
-    Result := FConsole.SuborKeyboard.GetPressedKeys;
+    Result := LocalSuborKeyboard.GetPressedKeys;
   finally
     FLock.Leave;
   end;
@@ -878,17 +1089,22 @@ begin
   end;
 end;
 
+function TNesEmulationThread.CapturePowerPadButtons: TPowerPadButtons;
+begin
+  Result := FScreenPowerPad;
+  for var Button := Low(FPowerPad) to High(FPowerPad) do
+    if FPowerPad[Button] then
+      Include(Result, Button);
+  for var Button := Low(FPowerPadShortcuts) to High(FPowerPadShortcuts) do
+    if FPowerPadShortcuts[Button] then
+      Include(Result, Button);
+end;
+
 function TNesEmulationThread.GetPowerPadButtons: TPowerPadButtons;
 begin
   FLock.Enter;
   try
-    Result := FScreenPowerPad;
-    for var Button := Low(FPowerPad) to High(FPowerPad) do
-      if FPowerPad[Button] then
-        Include(Result, Button);
-    for var Button := Low(FPowerPadShortcuts) to High(FPowerPadShortcuts) do
-      if FPowerPadShortcuts[Button] then
-        Include(Result, Button);
+    Result := CapturePowerPadButtons;
   finally
     FLock.Leave;
   end;
@@ -956,6 +1172,11 @@ procedure TNesEmulationThread.RequestReset;
 begin
   FLock.Enter;
   try
+    if NetplayActive then
+    begin
+      FNetplayReset := True;
+      Exit;
+    end;
     FillChar(FPendingCoins, SizeOf(FPendingCoins), 0);
     FResetRequested := True;
     FRequestedPaused := False;
@@ -971,6 +1192,8 @@ end;
 
 procedure TNesEmulationThread.RequestPause;
 begin
+  if NetplayActive then
+    Exit;
   FLock.Enter;
   try
     FPauseRequested := True;
@@ -1085,7 +1308,14 @@ begin
     Exit;
 
   try
-    FConsole.LoadBattery(FSaveDirectory);
+    if NetplayActive then
+      FNetplay := TNesNetplay.Create(FConsole, FNetplayOptions, FMmc3IrqRevision,
+        function: Boolean
+        begin
+          Result := Terminated;
+        end)
+    else
+      FConsole.LoadBattery(FSaveDirectory);
     try
       // Native backends may require initialization and teardown on the same thread.
       if FAudioEnabled then
@@ -1108,12 +1338,18 @@ begin
         FreeAndNil(FAudio);
       end;
     finally
-      FConsole.SaveBattery;
-      FConsole.DataRecorder.Stop;
+      FreeAndNil(FNetplay);
+      if not NetplayActive then
+      begin
+        FConsole.SaveBattery;
+        FConsole.DataRecorder.Stop;
+      end;
     end;
   except
     on E: Exception do
     begin
+      if NetplayActive and Terminated then
+        Exit;
       FLock.Enter;
       try
         FStatus.Error := E.Message;
@@ -1219,22 +1455,21 @@ begin
           FPauseRequested := False;
           ResumeRequested := FResumeRequested;
           FResumeRequested := False;
-          FInput.Apply(1, FConsole.Controller1);
-          FInput.Apply(2, FConsole.Controller2);
-          if FUsesMiraclePiano then
+          if not NetplayActive then
           begin
-            for var Button := Low(TNesButton) to High(TNesButton) do
-              FConsole.Controller2.SetButton(Button, FInput.IsPressed(1, Button) or FInput.IsPressed(2, Button));
-          end;
-          PianoKeys := FMiracleKeys + FConsole.MiraclePiano.GetPressedKeys;
-          FInput.Apply(3, FConsole.Controller3);
-          FInput.Apply(4, FConsole.Controller4);
-          for var Button := Low(FPowerPad) to High(FPowerPad) do
-          begin
-            var PadPressed := FPowerPad[Button] or (Button in FScreenPowerPad);
-            if Button <= High(FPowerPadShortcuts) then
-              PadPressed := PadPressed or FPowerPadShortcuts[Button];
-            FConsole.Controller2.SetPowerPadButton(Button, PadPressed);
+            FInput.Apply(1, FConsole.Controller1);
+            FInput.Apply(2, FConsole.Controller2);
+            if FUsesMiraclePiano then
+            begin
+              for var Button := Low(TNesButton) to High(TNesButton) do
+                FConsole.Controller2.SetButton(Button, FInput.IsPressed(1, Button) or FInput.IsPressed(2, Button));
+            end;
+            PianoKeys := FMiracleKeys + FConsole.MiraclePiano.GetPressedKeys;
+            FInput.Apply(3, FConsole.Controller3);
+            FInput.Apply(4, FConsole.Controller4);
+            var Panels := CapturePowerPadButtons;
+            for var Button := Low(TPowerPadButton) to High(TPowerPadButton) do
+              FConsole.Controller2.SetPowerPadButton(Button, Button in Panels);
           end;
         finally
           FLock.Leave;
@@ -1305,7 +1540,13 @@ begin
           end
           else
             DefaultMicrophone := nil;
-          FConsole.SetMicrophoneSource(Microphone);
+          if NetplayActive then
+          begin
+            if UseDefaultMicrophone then
+              Microphone := DefaultMicrophone;
+          end
+          else
+            FConsole.SetMicrophoneSource(Microphone);
         end;
 
         // Fast loading changes only the host deadline. Every CPU/PPU/disk
@@ -1331,32 +1572,37 @@ begin
         if Terminated then
           Break;
 
+        if FNetplay <> nil then
+          FNetplay.ApplyFrame(CaptureNetplayInput(Microphone));
+
         FrameHints.TargetDurationNanos := Round(1000000000.0 / (FrameRate(FConsole.Region) * Speed));
         FrameHints.BeginWork;
-        // Consume one request per slot per emulated frame. Pausing keeps requests.
-        FLock.Enter;
-        try
-          if FUsesGameinisInfrared then
-          begin
-            FConsole.SetGameinisInfrared(FGameinisIrActive, FGameinisIrFell);
-            FGameinisIrFell := False;
+        if FNetplay = nil then
+        begin
+          // Consume one request per slot per emulated frame. Pausing keeps requests.
+          FLock.Enter;
+          try
+            if FUsesGameinisInfrared then
+            begin
+              FConsole.SetGameinisInfrared(FGameinisIrActive, FGameinisIrFell);
+              FGameinisIrFell := False;
+            end;
+            if FPendingCoins[0] > 0 then
+            begin
+              FConsole.InsertCoin1;
+              Dec(FPendingCoins[0]);
+            end;
+            if FPendingCoins[1] > 0 then
+            begin
+              FConsole.InsertCoin2;
+              Dec(FPendingCoins[1]);
+            end;
+          finally
+            FLock.Leave;
           end;
-          if FPendingCoins[0] > 0 then
-          begin
-            FConsole.InsertCoin1;
-            Dec(FPendingCoins[0]);
-          end;
-          if FPendingCoins[1] > 0 then
-          begin
-            FConsole.InsertCoin2;
-            Dec(FPendingCoins[1]);
-          end;
-        finally
-          FLock.Leave;
+          if FUsesMiraclePiano then
+            FConsole.MiraclePiano.ApplyKeys(PianoKeys);
         end;
-
-        if FUsesMiraclePiano then
-          FConsole.MiraclePiano.ApplyKeys(PianoKeys);
 
         var T1 := TStopwatch.GetTimeStamp;
         FConsole.RunFrame;
@@ -1370,7 +1616,7 @@ begin
         // Automatic changes originate inside BIOS assistance. Preserve the
         // same persistence boundary as the manual side-change command.
         var CurrentDisk := FConsole.DiskSystem;
-        if (CurrentDisk <> nil) and (CurrentDisk.Side <> LastDiskSide) then
+        if not NetplayActive and (CurrentDisk <> nil) and (CurrentDisk.Side <> LastDiskSide) then
         begin
           FConsole.SaveBattery;
           LastDiskSide := CurrentDisk.Side;
@@ -1400,7 +1646,7 @@ begin
         FrameHints.EndWork;
         Inc(Frames);
         ClockNow := TStopwatch.GetTimeStamp;
-        if ClockNow >= NextSave then
+        if not NetplayActive and (ClockNow >= NextSave) then
         begin
           FConsole.SaveBattery;
           NextSave := ClockNow + TStopwatch.Frequency * 5;
@@ -1436,6 +1682,8 @@ begin
       except
         on E: Exception do
         begin
+          if NetplayActive then
+            raise;
           FrameHints.Pause;
           FAudio.Clear;
           FPaused := True;

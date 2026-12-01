@@ -437,14 +437,17 @@ begin
     FState.Input.PrimarySourceId := Ini.ReadString('Ports', 'Source1', '');
     if FState.Input.Manager = nil then
       Exit;
+    var AnalogMigrated: Boolean;
     var Legacy := FState.Session.Storage.ReadConfig(FState.Session.Storage.ConfigFile('config'));
     try
-      if MigrateAnalogControlSettings(Ini, Legacy) then
-        FState.Session.Storage.WriteConfig(Ini);
+      AnalogMigrated := MigrateAnalogControlSettings(Ini, Legacy);
     finally
       Legacy.Free;
     end;
-    LoadInputBindings(FState.Input.Manager, Ini, FState.Input.SystemId);
+    var BluetoothMigrated := LoadInputBindings(FState.Input.Manager, Ini, FState.Input.SystemId);
+    if AnalogMigrated or BluetoothMigrated then
+      FState.Session.Storage.WriteConfig(Ini);
+    FState.Input.PrimarySourceId := Ini.ReadString('Ports', 'Source1', '');
     FilterInputBindings(FState.Input.Manager, Ini, FState.Input.SystemId);
     FState.Input.PollingFailed := False;
   finally

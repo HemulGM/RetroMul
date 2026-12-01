@@ -158,6 +158,10 @@ begin
       TInputDeviceVariant.Create('driving', [TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A]),
       TInputDeviceVariant.Create('roller', [TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left,
           TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B])];
+  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
+    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
+    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.X, TEmulatorButton.Y,
+    TEmulatorButton.Start, TEmulatorButton.Select);
   Definition.ButtonNames[TEmulatorButton.A] := 'L';
   Definition.ButtonNames[TEmulatorButton.B] := 'R';
   Definition.ButtonNames[TEmulatorButton.Start] := '1';

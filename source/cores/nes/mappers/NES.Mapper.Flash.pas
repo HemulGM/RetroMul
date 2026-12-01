@@ -85,6 +85,7 @@ type
     const
       BitCycles = 1000;
       PcmBlockFrames = 1024;
+      MaxTrackBytes = 32 * 1024 * 1024;
   private
     FStorage: IStorage;
     FAudioFolder: string;
@@ -106,6 +107,7 @@ type
     procedure AdvanceSample;
     function QueryByte: Byte;
   public
+    function AudioIdentity: string;
     constructor Create(const Prg, Chr: TByteArray; MirrorMode: TMirrorMode; const AudioFolder: string; const Storage: IStorage);
     procedure Reset; override;
     procedure ClockCpu; override;
@@ -120,7 +122,7 @@ procedure WriteNorFlash(var Image: TByteArray; Offset, SectorSize: Integer; Valu
 implementation
 
 uses
-  System.IOUtils, System.Math, Audio.MP3.Source, NES.Consts;
+  System.Hash, System.IOUtils, System.Math, Audio.MP3.Source, NES.Consts;
 
 constructor TMapperFlash.Create(Board: Integer; const Prg, Chr: TByteArray; MirrorMode: TMirrorMode; Submapper: Integer; Battery: Boolean);
 begin
@@ -867,9 +869,46 @@ begin
   FHighCut := 0;
 end;
 
+function TMapperHaratylerMp.AudioIdentity: string;
+begin
+  Result := '';
+  if (FAudioFolder = '') or (FStorage = nil) or not FStorage.FolderExists(FAudioFolder) then
+    Exit;
+  var Tracks := TStringList.Create;
+  try
+    Tracks.Sorted := True;
+    Tracks.LineBreak := #10;
+    for var Folder in FStorage.Folders(FAudioFolder) do
+    begin
+      var FolderName := FStorage.Describe(Folder).Name;
+      var FolderNumber: Integer;
+      if not TryStrToInt(FolderName, FolderNumber) or (FolderNumber < 1) or
+        (FolderNumber > 256) or (FolderName <> Format('%.2d', [FolderNumber])) then
+        Continue;
+      for var FileName in FStorage.Files(Folder) do
+      begin
+        var TrackName := FStorage.Describe(FileName).Name;
+        var TrackNumber: Integer;
+        if not TryStrToInt(ChangeFileExt(TrackName, ''), TrackNumber) or (TrackNumber < 0) or
+          (TrackNumber > 255) or not SameText(TrackName, Format('%.3d.mp3', [TrackNumber])) then
+          Continue;
+        var Input := FStorage.OpenRead(FileName);
+        try
+          if (Input.Size > 0) and (Input.Size <= MaxTrackBytes) then
+            Tracks.Add(FolderName + '/' + LowerCase(TrackName) + ':' + THashSHA2.GetHashString(Input));
+        finally
+          Input.Free;
+        end;
+      end;
+    end;
+    if Tracks.Count > 0 then
+      Result := THashSHA2.GetHashString(Tracks.Text);
+  finally
+    Tracks.Free;
+  end;
+end;
+
 function TMapperHaratylerMp.OpenTrack(Folder, Track: Byte): Boolean;
-const
-  MaxTrackBytes = 32 * 1024 * 1024;
 begin
   StopTrack;
   if (FAudioFolder = '') or (FStorage = nil) then

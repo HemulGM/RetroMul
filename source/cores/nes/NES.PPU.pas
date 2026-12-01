@@ -138,6 +138,7 @@ type
     FCanBatchVisibleDots: Boolean;
     FMmc5Renderer: TMapperMmc5;
     FMmc3Background: TMapperMmc3;
+    FMmc3TimedPixels: Boolean;
     procedure BuildOneBusColors;
     function OneBusPaletteIndex(Index: Byte): Byte; inline;
     function OneBusPatternPixel(Address: Word; Kind: TOneBusFetch; Eva, Column: Byte; HighPlanesAsPixels: Boolean = False): Byte;
@@ -171,8 +172,9 @@ type
     function VblankStartLine: Integer; inline;
     procedure CaptureSplitState;
     function SampleBackgroundPixel(X, Y: Integer; out PaletteIndex: UInt8; Debug: Boolean = False): UInt8;
-    function SampleSpritePixel(X, Y: Integer; out PaletteIndex: UInt8; out PriorityBehindBg: Boolean; out IsSpriteZero: Boolean): UInt8;
+    function SampleSpritePixel(X, Y: Integer; out PaletteIndex: UInt8; out PriorityBehindBg: Boolean; out IsSpriteZero: Boolean; FirstCandidate: Integer = 0): UInt8;
     procedure BuildSpriteLine(out Pixels: TSpriteLinePixels);
+    procedure SelectLineSprites(Mask, Ctrl: UInt8);
     procedure RenderScanline;
     procedure RenderCachedScanline(Y: Integer; const Colors: array of UInt32; const SpritePixels: TSpriteLinePixels);
     procedure RenderVt369Line;
@@ -466,10 +468,12 @@ begin
     not FMapperHasRenderCallbacks and not Assigned(FObservePpuBusRead);
   if not FStandardFetchAvailable then
     FFastTiming := False;
-  // The scanline renderer needs MMC5's in-frame flag from the attribute fetch.
+  FMmc3TimedPixels := FStandardFetchAvailable and not FMapperHasRenderCallbacks and
+    (AMapper is TMapperMmc3);
   FMmc3Background := nil;
   if (AMapper <> nil) and (AMapper.ClassType = TMapperMmc3) then
     FMmc3Background := TMapperMmc3(AMapper);
+  // The scanline renderer needs MMC5's in-frame flag from the attribute fetch.
   FMmc5Renderer := nil;
   if (AMapper <> nil) and (AMapper.ClassType = TMapperMmc5) then
     FMmc5Renderer := TMapperMmc5(AMapper);
@@ -1186,17 +1190,22 @@ begin
     IncrementDataAddress;
 end;
 
+function ZapperPixelLit(Color: UInt32): Byte; inline;
+begin
+  var Luma := (299 * Integer((Color shr 16) and $FF) + 587 * Integer((Color shr 8) and $FF) +
+    114 * Integer(Color and $FF)) div 1000;
+  Result := Ord(Luma >= 128);
+end;
+
 function TPPU.GetZapperMask: PNesZapperMask;
 const
   LIGHT_SCANLINES = 26;
-  LIGHT_THRESHOLD = 128;
 begin
   if not FZapperMaskValid then
   begin
     FillChar(FZapperMask, SizeOf(FZapperMask), 0);
-    // Rendering emits a complete line at dot 1. Include only recently drawn
-    // lines, including the previous frame's tail during early scanlines.
-    // This approximates persistence; it is not an analog photodiode model.
+    // Include recently drawn lines and the previous frame's tail during
+    // early scanlines to approximate persistence.
     var LastLine := FScanline;
     if FCycle <= FRenderScanlineDot then
       Dec(LastLine);
@@ -1206,12 +1215,11 @@ begin
       if Y >= NES_HEIGHT then
         Continue;
 
-      for var X := 0 to NES_WIDTH - 1 do
-      begin
-        var Color := FDrawingFrame[X, Y];
-        var Luma := (299 * Integer((Color shr 16) and $FF) + 587 * Integer((Color shr 8) and $FF) + 114 * Integer(Color and $FF)) div 1000;
-        FZapperMask[X, Y] := Ord(Luma >= LIGHT_THRESHOLD);
-      end;
+      var LastX := NES_WIDTH - 1;
+      if FMmc3TimedPixels and (Y = FScanline) and (FCycle <= NES_WIDTH) then
+        LastX := FCycle - 2;
+      for var X := 0 to LastX do
+        FZapperMask[X, Y] := ZapperPixelLit(FDrawingFrame[X, Y]);
     end;
     FZapperMaskValid := True;
   end;
@@ -1412,6 +1420,7 @@ begin
     if Background = 0 then
       PaletteAddress := 0;
   end;
+  var SpriteFound := False;
   if ((Mask and $10) <> 0) and ((X >= 8) or ((Mask and 4) <> 0)) then
     for var Slot := 0 to 7 do
       if ((FPixel.Counting and (1 shl Slot)) = 0) or ((X = 0) and FPixel.DotSkipped) then
@@ -1423,11 +1432,23 @@ begin
           (((FPixel.SpriteHigh[Slot] shr Shift) and 1) shl 1);
         if Pixel <> 0 then
         begin
+          SpriteFound := True;
           if (Background = 0) or ((FPixel.SpriteAttr[Slot] and $20) = 0) then
             PaletteAddress := $10 or ((FPixel.SpriteAttr[Slot] and 3) shl 2) or Pixel;
           Break;
         end;
       end;
+  // The presentation option may add sprites beyond the eight hardware
+  // slots. Those sprites cannot affect the timed fetches or sprite zero.
+  if not SpriteFound and FMmc3TimedPixels and FRemoveSpriteLimit and
+    (FLineSpriteCount > 8) and ((Mask and $10) <> 0) and ((X >= 8) or ((Mask and 4) <> 0)) then
+  begin
+    var SpritePalette: Byte;
+    var BehindBackground, SpriteZero: Boolean;
+    var Pixel := SampleSpritePixel(X, FScanline, SpritePalette, BehindBackground, SpriteZero, 8);
+    if (Pixel <> 0) and ((Background = 0) or not BehindBackground) then
+      PaletteAddress := (SpritePalette shl 2) or Pixel;
+  end;
   var Color: Byte;
   if FUm6578 <> nil then
     Color := FUmPalette[PaletteAddress] and $3F
@@ -1435,7 +1456,9 @@ begin
     Color := FPaletteRam[PaletteAddress] and $3F;
   if (Mask and 1) <> 0 then
     Color := Color and $30;
-  if Length(FCustomPalette) = 512 then
+  if FUseVs2C04DPalette then
+    FDrawingFrame[X, FScanline] := NES_VS_2C04D_PALETTE[Color]
+  else if Length(FCustomPalette) = 512 then
     FDrawingFrame[X, FScanline] := FCustomPalette[((Mask and $E0) shl 1) or Color]
   else if Length(FCustomPalette) = 64 then
     FDrawingFrame[X, FScanline] := FCustomPalette[Color]
@@ -1511,7 +1534,21 @@ begin
   if (FScanline < 240) and (FCycle >= 1) and (FCycle <= 256) then
   begin
     var X := FCycle - 1;
-    if FFastTiming then
+    // MMC3 bank writes can change CHR between prefetch and the visible
+    // dots. Compose from the timed shifters before advancing them.
+    if FMmc3TimedPixels then
+    begin
+      if (X = 0) and FRemoveSpriteLimit then
+      begin
+        FRenderCtrl := FCtrl;
+        FRenderMask := FPixel.Mask;
+        SelectLineSprites(FRenderMask, FRenderCtrl);
+      end;
+      DrawTimedPixel(X);
+      if FZapperMaskValid then
+        FZapperMask[X, FScanline] := ZapperPixelLit(FDrawingFrame[X, FScanline]);
+    end;
+    if FFastTiming and not FMmc3TimedPixels then
       ClockSpriteZero(X, Rendering)
     else
     begin
@@ -1948,7 +1985,7 @@ procedure TPPU.ClockFast(Dots: Integer);
 begin
   if (FScanline >= 240) and TryClockBlankSpan(Dots) then
     Exit;
-  if ((FMmc5Renderer <> nil) or FCanBatchVisibleDots) and InsideRenderedLine(Dots) and (FCycle + Dots <= 241) and
+  if not FMmc3TimedPixels and ((FMmc5Renderer <> nil) or FCanBatchVisibleDots) and InsideRenderedLine(Dots) and (FCycle + Dots <= 241) and
     not FOamEval.CorruptPending and not FPixel.DotSkipped and not FPixel.HitPending and
     (((FStatus and $40) <> 0) or not FPixel.SpriteZero[0]) then
   begin
@@ -1964,14 +2001,12 @@ end;
 
 procedure TPPU.ClockInstructionSpan(Dots: Integer);
 begin
-  if (FCanBatchVisibleDots or (FMmc3Background <> nil)) and (FScanline < 240) and (FCycle > FRenderScanlineDot) and
+  if not FMmc3TimedPixels and FCanBatchVisibleDots and (FScanline < 240) and (FCycle > FRenderScanlineDot) and
     (FCycle + Dots <= 255) and ((FPixel.Mask and $18) <> 0) and
     (FPixel.MaskDelay = 0) and (FPixel.AddressDelay = 0) and (FPixel.ReadDelay = 0) and
     (FNmiDelay = 0) and not FOamEval.CorruptPending and not FPixel.DotSkipped and
     not FPixel.HitPending and (((FStatus and $40) <> 0) or not FPixel.SpriteZero[0] or
-    ((FPixel.SpriteLow[0] or FPixel.SpriteHigh[0]) = 0)) and
-    ((FMmc3Background = nil) or ((FCycle >= 8) and
-    FMmc3Background.TryBackgroundSpan(FCycle, Dots, FPpuClock, (FCtrl and $10) <> 0, True))) then
+    ((FPixel.SpriteLow[0] or FPixel.SpriteHigh[0]) = 0)) then
   begin
     ClockVisibleSpan(Dots);
     Exit;
@@ -2011,7 +2046,7 @@ begin
       ClockOam;
     // Refresh the two background shifters before they can feed the next
     // scanline, and keep timed sprite-zero output whenever it can set $2002.
-    var SkipPixelData := (FCycle <= 240) and (FCanBatchVisibleDots or (FMmc5Renderer <> nil)) and
+    var SkipPixelData := not FMmc3TimedPixels and (FCycle <= 240) and (FCanBatchVisibleDots or (FMmc5Renderer <> nil)) and
       not FPixel.DotSkipped and not FPixel.HitPending and
       (((FStatus and $40) <> 0) or not FPixel.SpriteZero[0]);
     ClockStandardFetch(SkipPixelData);
@@ -2082,7 +2117,7 @@ begin
     if FCycle = 330 then
       FUm6578.ClockVideoTimer;
   end
-  else if (FMxm1 = nil) and (FScanline < 240) and (FCycle = FRenderScanlineDot) then
+  else if (FMxm1 = nil) and not FMmc3TimedPixels and (FScanline < 240) and (FCycle = FRenderScanlineDot) then
   begin
     if (Length(FWideDrawing) <> 0) and FOneBus.WideVideoEnabled then
       RenderVt389Line
@@ -2647,7 +2682,7 @@ begin
   Result := (((Hi shr BitPosition) and 1) shl 1) or ((Lo shr BitPosition) and 1);
 end;
 
-function TPPU.SampleSpritePixel(X, Y: Integer; out PaletteIndex: UInt8; out PriorityBehindBg: Boolean; out IsSpriteZero: Boolean): UInt8;
+function TPPU.SampleSpritePixel(X, Y: Integer; out PaletteIndex: UInt8; out PriorityBehindBg: Boolean; out IsSpriteZero: Boolean; FirstCandidate: Integer): UInt8;
 begin
   if FMapper <> nil then
     FMapper.SetPpuFetchKind(True, X, Y);
@@ -2679,9 +2714,9 @@ begin
   else
     SpriteHeight := 8;
 
-  // RenderScanline selected all sprites intersecting this row in OAM order.
+  // The candidates intersect this row and are ordered by OAM index.
   // Keep pattern reads here: mapper latches/fetch context can change per pixel.
-  for var Candidate := 0 to FLineSpriteCount - 1 do
+  for var Candidate := FirstCandidate to FLineSpriteCount - 1 do
   begin
     var i: Integer := FLineSprites[Candidate];
     if FMapper <> nil then
@@ -2699,6 +2734,8 @@ begin
       Continue;
 
     Row := Y - SpriteTop;
+    if (Row < 0) or (Row >= SpriteHeight) then
+      Continue;
     Column := X - SpriteX;
     if (Attributes and $80) <> 0 then
       Row := SpriteHeight - 1 - Row;
@@ -3284,6 +3321,25 @@ begin
   end;
 end;
 
+procedure TPPU.SelectLineSprites(Mask, Ctrl: UInt8);
+begin
+  FLineSpriteCount := 0;
+  if (Mask and $10) = 0 then
+    Exit;
+
+  var Height := 8;
+  if (Ctrl and $20) <> 0 then
+    Height := 16;
+  for var i := 0 to 63 do
+    if (FScanline > FOam[i * 4]) and (FScanline <= Integer(FOam[i * 4]) + Height) then
+    begin
+      FLineSprites[FLineSpriteCount] := i;
+      Inc(FLineSpriteCount);
+      if (FLineSpriteCount = 8) and not FRemoveSpriteLimit then
+        Break;
+    end;
+end;
+
 procedure TPPU.RenderScanline;
 begin
   var BgPixel: UInt8;
@@ -3362,21 +3418,7 @@ begin
 
   // Presentation enhancements do not change OAM evaluation, overflow, sprite
   // zero hits or timed mapper bus fetches in the hardware pipeline.
-  FLineSpriteCount := 0;
-  if (FRenderMask and $10) <> 0 then
-  begin
-    var SpriteHeight: Integer := 8;
-    if (FRenderCtrl and $20) <> 0 then
-      SpriteHeight := 16;
-    for var i := 0 to 63 do
-      if (Y > FOam[i * 4]) and (Y <= Integer(FOam[i * 4]) + SpriteHeight) then
-      begin
-        FLineSprites[FLineSpriteCount] := i;
-        Inc(FLineSpriteCount);
-        if (FLineSpriteCount = 8) and not FRemoveSpriteLimit then
-          Break;
-      end;
-  end;
+  SelectLineSprites(FRenderMask, FRenderCtrl);
   var BatchSprites := BatchMmc5 or (FCacheBackground and not FMapperHasRenderCallbacks);
   var SpritePixels: TSpriteLinePixels;
   try

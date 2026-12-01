@@ -145,10 +145,9 @@ type
     // The concrete controller types are private to the implementation.
     FControllers: TObject;
     {$IF Defined(LINUX) and not Defined(ANDROID)}
-    FFrameClockEnabled: Boolean;
-    FFrameClockModule: NativeUInt;
-    FFrameClockWidget: Pointer;
-    FFrameClockTickId: Cardinal;
+    FFramePollEnabled: Boolean;
+    FFramePollModule: NativeUInt;
+    FFramePollSourceId: Cardinal;
     {$ENDIF}
     FAchievementNoticeRevision: UInt64;
     FAchievementNoticeQueue: TQueue<TAchievementNotice>;
@@ -160,9 +159,9 @@ type
     FHelpResumeCore: IEmulationCore;
     {$ENDIF}
     {$IF Defined(LINUX) and not Defined(ANDROID)}
-    class function GtkFrameTick(Widget, FrameClock, Data: Pointer): Integer; cdecl; static;
-    procedure AttachFrameClock;
-    procedure DetachFrameClock;
+    class function GtkFramePoll(Data: Pointer): Integer; cdecl; static;
+    procedure AttachFramePoll;
+    procedure DetachFramePoll;
     {$ENDIF}
     procedure ResetAchievementNoticeBadge;
     procedure LoadAchievementNoticeBadge(const BadgeURL: string);
@@ -270,8 +269,8 @@ type
     {$ENDIF}
   public
     {$IF Defined(LINUX) and not Defined(ANDROID)}
-    procedure SetFrameClockEnabled(Enabled: Boolean);
-    function HasFrameClock: Boolean;
+    procedure SetFramePollEnabled(Enabled: Boolean);
+    function HasFramePoll: Boolean;
     {$ENDIF}
     procedure KeyDown(var Key: Word; var KeyChar: WideChar; Shift: TShiftState); override;
     procedure DragOver(const Data: TDragObject; const Point: TPointF; var Operation: TDragOperation); override;
@@ -875,7 +874,7 @@ end;
 destructor TFormMain.Destroy;
 begin
   {$IF Defined(LINUX) and not Defined(ANDROID)}
-  SetFrameClockEnabled(False);
+  SetFramePollEnabled(False);
   {$ENDIF}
   if TMethod(Application.OnException).Data = Self then
     Application.OnException := State.Session.PreviousExceptionHandler;
@@ -1181,22 +1180,26 @@ begin
 end;
 
 {$IF Defined(LINUX) and not Defined(ANDROID)}
-class function TFormMain.GtkFrameTick(Widget, FrameClock, Data: Pointer): Integer;
+class function TFormMain.GtkFramePoll(Data: Pointer): Integer;
 begin
   Result := 1;
   var Form := TFormMain(Data);
   try
-    TMainControllers(Form.FControllers).Session.FrameClockTick;
+    TMainControllers(Form.FControllers).Session.FramePollTick;
   except
     Application.HandleException(Form);
   end;
 end;
 
-procedure TFormMain.AttachFrameClock;
+procedure TFormMain.AttachFramePoll;
+const
+  G_PRIORITY_DEFAULT = 0;
+  // Milliseconds between checks of the core's frame mailbox.
+  FRAME_POLL_INTERVAL = 1;
 type
-  TGtkTickCallback = function(Widget, FrameClock, Data: Pointer): Integer; cdecl;
+  TGSourceFunc = function(Data: Pointer): Integer; cdecl;
 
-  TGtkAddTickCallback = function(Widget: Pointer; Callback: TGtkTickCallback; Data, Notify: Pointer): Cardinal; cdecl;
+  TGTimeoutAddFull = function(Priority: Integer; Interval: Cardinal; Callback: TGSourceFunc; Data, Notify: Pointer): Cardinal; cdecl;
 
   TGtkListWindows = function: Pointer; cdecl;
 
@@ -1204,12 +1207,12 @@ type
 
   TGListFree = procedure(List: Pointer); cdecl;
 var
-  AddTick: TGtkAddTickCallback;
+  AddTimeout: TGTimeoutAddFull;
   ListWindows: TGtkListWindows;
   ListFind: TGListFind;
   ListFree: TGListFree;
 begin
-  if not FFrameClockEnabled or HasFrameClock or not IsHandleAllocated or not Visible then
+  if not FFramePollEnabled or HasFramePoll or not IsHandleAllocated or not Visible then
     Exit;
   var LinuxHandle := FormToHandle(Self);
   var Widget := LinuxHandle.NativeHandle;
@@ -1222,13 +1225,13 @@ begin
   if Module = 0 then
     Exit;
   try
-    @AddTick := dlsym(Module, 'gtk_widget_add_tick_callback');
+    @AddTimeout := dlsym(Module, 'g_timeout_add_full');
     @ListWindows := dlsym(Module, 'gtk_window_list_toplevels');
     @ListFind := dlsym(Module, 'g_list_find');
     @ListFree := dlsym(Module, 'g_list_free');
-    if not Assigned(AddTick) or not Assigned(ListWindows) or
+    if not Assigned(AddTimeout) or not Assigned(ListWindows) or
       not Assigned(ListFind) or not Assigned(ListFree) or
-      (dlsym(Module, 'gtk_widget_remove_tick_callback') = nil) then
+      (dlsym(Module, 'g_source_remove') = nil) then
       Exit;
 
     var Windows := ListWindows();
@@ -1239,11 +1242,13 @@ begin
       ListFree(Windows);
     end;
 
-    FFrameClockTickId := AddTick(Widget, GtkFrameTick, Self, nil);
-    if FFrameClockTickId <> 0 then
+    // Read ready frames independently of the GTK frame clock. Under some
+    // compositors the clock runs near 60 Hz and can miss published frames.
+    // GTK still schedules the requested repaint in its own frame cycle.
+    FFramePollSourceId := AddTimeout(G_PRIORITY_DEFAULT, FRAME_POLL_INTERVAL, GtkFramePoll, Self, nil);
+    if FFramePollSourceId <> 0 then
     begin
-      FFrameClockWidget := Widget;
-      FFrameClockModule := Module;
+      FFramePollModule := Module;
       Module := 0;
     end;
   finally
@@ -1252,50 +1257,49 @@ begin
   end;
 end;
 
-procedure TFormMain.DetachFrameClock;
+procedure TFormMain.DetachFramePoll;
 var
-  RemoveTick: procedure(Widget: Pointer; TickId: Cardinal); cdecl;
+  RemoveSource: function(SourceId: Cardinal): Integer; cdecl;
 begin
-  if not HasFrameClock then
+  if not HasFramePoll then
     Exit;
-  var TickId := FFrameClockTickId;
-  FFrameClockTickId := 0;
-  @RemoveTick := dlsym(FFrameClockModule, 'gtk_widget_remove_tick_callback');
-  RemoveTick(FFrameClockWidget, TickId);
-  FFrameClockWidget := nil;
-  dlclose(FFrameClockModule);
-  FFrameClockModule := 0;
+  var SourceId := FFramePollSourceId;
+  FFramePollSourceId := 0;
+  @RemoveSource := dlsym(FFramePollModule, 'g_source_remove');
+  RemoveSource(SourceId);
+  dlclose(FFramePollModule);
+  FFramePollModule := 0;
 end;
 
-procedure TFormMain.SetFrameClockEnabled(Enabled: Boolean);
+procedure TFormMain.SetFramePollEnabled(Enabled: Boolean);
 begin
-  FFrameClockEnabled := Enabled;
+  FFramePollEnabled := Enabled;
   if Enabled then
-    AttachFrameClock
+    AttachFramePoll
   else
-    DetachFrameClock;
+    DetachFramePoll;
 end;
 
-function TFormMain.HasFrameClock: Boolean;
+function TFormMain.HasFramePoll: Boolean;
 begin
-  Result := FFrameClockTickId <> 0;
+  Result := FFramePollSourceId <> 0;
 end;
 
 procedure TFormMain.CreateHandle;
 begin
   inherited;
-  AttachFrameClock;
+  AttachFramePoll;
 end;
 
 procedure TFormMain.DestroyHandle;
 begin
-  DetachFrameClock;
+  DetachFramePoll;
   inherited;
 end;
 
 procedure TFormMain.DoHide;
 begin
-  DetachFrameClock;
+  DetachFramePoll;
   inherited;
 end;
 {$ENDIF}
@@ -1312,7 +1316,7 @@ begin
   {$ENDIF}
   inherited;
   {$IF Defined(LINUX) and not Defined(ANDROID)}
-  AttachFrameClock;
+  AttachFramePoll;
   {$ENDIF}
   if FControllers <> nil then
     TMainControllers(FControllers).Window.SyncLibrarySystemUI;

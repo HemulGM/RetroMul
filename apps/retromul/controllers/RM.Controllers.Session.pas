@@ -39,6 +39,8 @@ type
     procedure ShowAchievementNotice(const Text: string; const Caption: string = 'RetroAchievements'; const BadgeURL: string = '');
     function RuntimeContext: TSessionRuntimeContext;
     procedure UpdateVirtualButtons;
+    procedure ShowFrameRate(const Frame: TEmulatorFrame);
+    function PresentFrame(const Frame: TEmulatorFrame): Boolean;
     procedure EndCoreLoading;
     procedure CancelCoreLoading;
     procedure BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId: string = ''; const PreferredPlatformId: string = ''; OfferAutosave: Boolean = False; const ConfigureCore: TProc<IEmulationCore> = nil);
@@ -1662,10 +1664,9 @@ begin
   try
     FView.PollMotionSensor;
     FView.UpdatePeripheralFeedback;
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
-    if not FView.HasFrameClock then
-    {$ENDIF}
-      FView.UpdateFrame;
+    // With the Linux frame poll this mostly finds no new frame, but it still
+    // collects core errors, achievements and platform status.
+    FView.UpdateFrame;
     FView.PollAutosave;
   except
     FView.StopOnError;
@@ -1681,7 +1682,13 @@ begin
     (FState.Settings.View <> nil) then
     Exit;
   try
-    FView.UpdateFrame;
+    // Runs every millisecond: only take a finished frame and present it.
+    var Frame: TEmulatorFrame;
+    if FState.Session.Emulation.TryGetFrame(Frame) then
+    begin
+      ShowFrameRate(Frame);
+      PresentFrame(Frame);
+    end;
   except
     FView.StopOnError;
     raise;
@@ -1719,21 +1726,28 @@ begin
   end;
 
   if not FState.Session.EmulationFaulted and NewFrame then
-  begin
-    if FState.Browser.GameFPS <> nil then
-      FState.Browser.GameFPS.Text := Format('%.1f FPS   ·   %s   ·   %d × %d',
-        [Frame.FramesPerSecond, UpperCase(FState.Input.SystemId), Frame.Width, Frame.Height]);
-    {$IFDEF ISMOBILE}
-    var FrameStatus := Format('%s - %.1f FPS', [Translate(FState.Session.Emulation.Name), Frame.FramesPerSecond]);
-    if FView.LabelStatus.Text <> FrameStatus then
-      FView.SetStatus(FrameStatus);
-    {$ENDIF}
-  end;
+    ShowFrameRate(Frame);
   PollAchievements;
   PlatformSessionHandler(FState.Input.SystemId).FrameStatus(RuntimeContext);
-  if not NewFrame then
-    Exit;
+  if NewFrame then
+    Result := PresentFrame(Frame);
+end;
 
+procedure TSessionController.ShowFrameRate(const Frame: TEmulatorFrame);
+begin
+  if FState.Browser.GameFPS <> nil then
+    FState.Browser.GameFPS.Text := Format('%.1f FPS   ·   %s   ·   %d × %d',
+      [Frame.FramesPerSecond, UpperCase(FState.Input.SystemId), Frame.Width, Frame.Height]);
+  {$IFDEF ISMOBILE}
+  var FrameStatus := Format('%s - %.1f FPS', [Translate(FState.Session.Emulation.Name), Frame.FramesPerSecond]);
+  if FView.LabelStatus.Text <> FrameStatus then
+    FView.SetStatus(FrameStatus);
+  {$ENDIF}
+end;
+
+function TSessionController.PresentFrame(const Frame: TEmulatorFrame): Boolean;
+begin
+  Result := False;
   if (FView.ImageCanvas.Bitmap.Width <> Frame.Width) or (FView.ImageCanvas.Bitmap.Height <> Frame.Height) then
   begin
     FView.ImageCanvas.Bitmap.SetSize(Frame.Width, Frame.Height);

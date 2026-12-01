@@ -834,14 +834,18 @@ begin
   var Values := Input.Values;
   var Raw := TDictionary<Integer, TActionTravel>.Create;
   try
+    // Runs on every host input poll for every binding and every published
+    // value (a desktop keyboard alone publishes all of its keys). Index the
+    // array instead of copying each record, and compare the integer fields
+    // before the device id string.
     for var B in Bindings do
-      for var V in Values do
-        if (V.DeviceId = B.DeviceId) and (V.Kind = B.Kind) and (V.Code = B.Code) then
+      for var I := 0 to High(Values) do
+        if (Values[I].Code = B.Code) and (Values[I].Kind = B.Kind) and (Values[I].DeviceId = B.DeviceId) then
         begin
           var Travel: TActionTravel;
           if not Raw.TryGetValue(B.Action, Travel) then
             Travel := Default(TActionTravel);
-          AccumulateTravel(B, V, Travel);
+          AccumulateTravel(B, Values[I], Travel);
           Raw.AddOrSetValue(B.Action, Travel);
         end;
     var Pads: array[0..EmulatorMaxPlayers - 1] of TEmulatorButtons;

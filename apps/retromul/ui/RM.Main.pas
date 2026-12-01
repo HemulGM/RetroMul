@@ -147,7 +147,6 @@ type
     {$IF Defined(LINUX) and not Defined(ANDROID)}
     FFrameClockEnabled: Boolean;
     FFrameClockModule: NativeUInt;
-    FFrameClockWidget: Pointer;
     FFrameClockTickId: Cardinal;
     {$ENDIF}
     FAchievementNoticeRevision: UInt64;
@@ -160,7 +159,7 @@ type
     FHelpResumeCore: IEmulationCore;
     {$ENDIF}
     {$IF Defined(LINUX) and not Defined(ANDROID)}
-    class function GtkFrameTick(Widget, FrameClock, Data: Pointer): Integer; cdecl; static;
+    class function GtkFrameTick(Data: Pointer): Integer; cdecl; static;
     procedure AttachFrameClock;
     procedure DetachFrameClock;
     {$ENDIF}
@@ -1181,7 +1180,7 @@ begin
 end;
 
 {$IF Defined(LINUX) and not Defined(ANDROID)}
-class function TFormMain.GtkFrameTick(Widget, FrameClock, Data: Pointer): Integer;
+class function TFormMain.GtkFrameTick(Data: Pointer): Integer;
 begin
   Result := 1;
   var Form := TFormMain(Data);
@@ -1193,10 +1192,14 @@ begin
 end;
 
 procedure TFormMain.AttachFrameClock;
+const
+  G_PRIORITY_DEFAULT = 0;
+  // Milliseconds between checks of the core's frame mailbox.
+  FRAME_POLL_INTERVAL = 1;
 type
-  TGtkTickCallback = function(Widget, FrameClock, Data: Pointer): Integer; cdecl;
+  TGSourceFunc = function(Data: Pointer): Integer; cdecl;
 
-  TGtkAddTickCallback = function(Widget: Pointer; Callback: TGtkTickCallback; Data, Notify: Pointer): Cardinal; cdecl;
+  TGTimeoutAddFull = function(Priority: Integer; Interval: Cardinal; Callback: TGSourceFunc; Data, Notify: Pointer): Cardinal; cdecl;
 
   TGtkListWindows = function: Pointer; cdecl;
 
@@ -1204,7 +1207,7 @@ type
 
   TGListFree = procedure(List: Pointer); cdecl;
 var
-  AddTick: TGtkAddTickCallback;
+  AddTimeout: TGTimeoutAddFull;
   ListWindows: TGtkListWindows;
   ListFind: TGListFind;
   ListFree: TGListFree;
@@ -1222,13 +1225,13 @@ begin
   if Module = 0 then
     Exit;
   try
-    @AddTick := dlsym(Module, 'gtk_widget_add_tick_callback');
+    @AddTimeout := dlsym(Module, 'g_timeout_add_full');
     @ListWindows := dlsym(Module, 'gtk_window_list_toplevels');
     @ListFind := dlsym(Module, 'g_list_find');
     @ListFree := dlsym(Module, 'g_list_free');
-    if not Assigned(AddTick) or not Assigned(ListWindows) or
+    if not Assigned(AddTimeout) or not Assigned(ListWindows) or
       not Assigned(ListFind) or not Assigned(ListFree) or
-      (dlsym(Module, 'gtk_widget_remove_tick_callback') = nil) then
+      (dlsym(Module, 'g_source_remove') = nil) then
       Exit;
 
     var Windows := ListWindows();
@@ -1239,10 +1242,16 @@ begin
       ListFree(Windows);
     end;
 
-    FFrameClockTickId := AddTick(Widget, GtkFrameTick, Self, nil);
+    // Do not sample frames on the GTK frame clock. Under Xwayland (KWin,
+    // gamescope) the window manager does not support _NET_WM_FRAME_DRAWN, so
+    // GDK ticks on a fixed 16.667 ms timer that is unrelated to vblank and to
+    // the core clock (60.0988 Hz for NTSC NES). Two frames completed within
+    // one tick drop one of them, and the following tick repeats the old one.
+    // Present each frame as soon as the core publishes it; GTK still paints
+    // the requested redraw in its own frame cycle.
+    FFrameClockTickId := AddTimeout(G_PRIORITY_DEFAULT, FRAME_POLL_INTERVAL, GtkFrameTick, Self, nil);
     if FFrameClockTickId <> 0 then
     begin
-      FFrameClockWidget := Widget;
       FFrameClockModule := Module;
       Module := 0;
     end;
@@ -1254,15 +1263,14 @@ end;
 
 procedure TFormMain.DetachFrameClock;
 var
-  RemoveTick: procedure(Widget: Pointer; TickId: Cardinal); cdecl;
+  RemoveSource: function(SourceId: Cardinal): Integer; cdecl;
 begin
   if not HasFrameClock then
     Exit;
-  var TickId := FFrameClockTickId;
+  var SourceId := FFrameClockTickId;
   FFrameClockTickId := 0;
-  @RemoveTick := dlsym(FFrameClockModule, 'gtk_widget_remove_tick_callback');
-  RemoveTick(FFrameClockWidget, TickId);
-  FFrameClockWidget := nil;
+  @RemoveSource := dlsym(FFrameClockModule, 'g_source_remove');
+  RemoveSource(SourceId);
   dlclose(FFrameClockModule);
   FFrameClockModule := 0;
 end;

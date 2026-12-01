@@ -658,20 +658,20 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="$(ProjectName).Artwork\Android\FM_VectorizedSplashDark.xml" Condition="'$(Config)'=='Release'">
-            <RemoteDir>RetroMul\res\drawable-night-anydpi-v21\</RemoteDir>
-            <RemoteName>splash_vector.xml</RemoteName>
-            <DeployClass>Android_VectorizedSplashDark</DeployClass>
-            <Operation>1</Operation>
-            <LocalCommand/>
-            <RemoteCommand/>
-            <Overwrite>True</Overwrite>
-        </DeployFile>
         <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEPush.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\assets\internal\</RemoteDir>
             <RemoteName>PS2GSHLEPush.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="$(ProjectName).Artwork\Android\FM_VectorizedSplashDark.xml" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\res\drawable-night-anydpi-v21\</RemoteDir>
+            <RemoteName>splash_vector.xml</RemoteName>
+            <DeployClass>Android_VectorizedSplashDark</DeployClass>
+            <Operation>1</Operation>
             <LocalCommand/>
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
@@ -793,20 +793,20 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="Android64\Debug\colors.xml" Condition="'$(Config)'=='Debug'">
-            <RemoteDir>RetroMul\res\values\</RemoteDir>
-            <RemoteName>colors.xml</RemoteName>
-            <DeployClass>Android_Colors</DeployClass>
-            <Operation>1</Operation>
-            <LocalCommand/>
-            <RemoteCommand/>
-            <Overwrite>True</Overwrite>
-        </DeployFile>
         <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEPush.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\assets\internal\</RemoteDir>
             <RemoteName>PSPGEHLEPush.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="Android64\Debug\colors.xml" Condition="'$(Config)'=='Debug'">
+            <RemoteDir>RetroMul\res\values\</RemoteDir>
+            <RemoteName>colors.xml</RemoteName>
+            <DeployClass>Android_Colors</DeployClass>
+            <Operation>1</Operation>
             <LocalCommand/>
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
@@ -3185,9 +3185,45 @@
     </ItemGroup>
     <ItemGroup Condition="'$(Platform)'=='Win64x'"/>
     <ItemGroup Condition="'$(Platform)'=='Linux64'">
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSDirectBlend.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSDirectBlend.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
         <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEPush.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>PSPGEHLEPush.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSPackedPage.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSPackedPage.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSDecodeImage.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSDecodeImage.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSColorLoad2.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSColorLoad2.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3215,6 +3251,42 @@
         <DeployFile Include="..\..\source\gpu\shaders\PSPGERaster.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>PSPGERaster.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLETriangleInputs.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLETriangleInputs.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSDepthPack.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSDepthPack.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLETriangleMath.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLETriangleMath.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLETypes.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLETypes.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3277,9 +3349,27 @@
             <Overwrite>True</Overwrite>
             <Required>True</Required>
         </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLESprite.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLESprite.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
         <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEFragment.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>PSPGEHLEFragment.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLETriangleResolve.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLETriangleResolve.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3295,9 +3385,72 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEFrag.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSHLEFrag.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLETables.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLETables.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEVert.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSHLEVert.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
         <DeployFile Include="..\..\source\cores\cps\CPS.RomData.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>CPS.RomData.inc</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEFragment.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSHLEFragment.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLETriangleShade.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLETriangleShade.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEBlendFrag.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSHLEBlendFrag.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSPaletteHybrid.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSPaletteHybrid.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3313,6 +3466,33 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEUpload.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSHLEUpload.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSLLEPixel.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSLLEPixel.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEPush.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSHLEPush.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
         <DeployFile Include="Linux64\Release\RetroMul" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>RetroMul</RemoteName>
@@ -3322,6 +3502,24 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
             <Required>True</Required>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSMirrorDecode.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSMirrorDecode.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\PS2GSDirectColor.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS2GSDirectColor.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
         </DeployFile>
         <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEBlendFrag.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>

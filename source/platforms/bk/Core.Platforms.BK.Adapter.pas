@@ -182,9 +182,9 @@ begin
   var Model := Byte(Ord(FModel));
   Hash.Update(Model, SizeOf(Model));
   Hash.Update(Data);
-  for var Bank in FFirmware do
-    if Length(Bank) > 0 then
-      Hash.Update(Bank);
+  for var Index := Low(FFirmware) to High(FFirmware) do
+    if Length(FFirmware[Index]) > 0 then
+      Hash.Update(FFirmware[Index]);
   if TapeProgram <> TBKTapeProgram.None then
   begin
     var TapeKind := Byte(Ord(TapeProgram));
@@ -886,4 +886,3 @@ begin
 end;
 
 end.
-

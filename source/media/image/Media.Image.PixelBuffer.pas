@@ -233,8 +233,9 @@ var
 begin
   InverseAlpha := 256 - (Source shr 24);
   Result := 0;
-  for Shift in [0, 8, 16, 24] do
+  for var Component := 0 to 3 do
   begin
+    Shift := Component * 8;
     Channel := ((Source shr Shift) and $FF) +
       ((((Dest shr Shift) and $FF) * InverseAlpha) shr 8);
     Result := Result or ((Channel and $FF) shl Shift);

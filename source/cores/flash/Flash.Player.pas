@@ -142,6 +142,13 @@ type
 
   PFlashPixels = ^TFlashPixels;
 
+  TFlashSampleBuffers = record
+    Index: TArray<Integer>;
+    Pixels: TList<Integer>;
+    Colors: TArray<Cardinal>;
+    function ByteCapacity: Int64;
+  end;
+
   PFlashRenderState = ^TFlashRenderState;
 
   TFlashRenderState = record
@@ -157,9 +164,7 @@ type
     SampleCount: Integer;
     FullCoverage: Word;
     SampleX, SampleY: array[0..15] of Double;
-    DetailIndex: TArray<Integer>;
-    DetailPixels: TList<Integer>;
-    DetailColors: TArray<Cardinal>;
+    Samples: TFlashSampleBuffers;
     Color: TSWFColorTransform;
     Coverage, MaskOutput: TBytes;
   end;
@@ -272,7 +277,14 @@ type
     FAVM2PointerDown: Boolean;
     FFrameNumber: UInt64;
     FRender: TFlashRenderState;
+    FSamplePool: array[0..3] of TFlashSampleBuffers;
+    FSamplePoolCount: Integer;
+    FSamplePoolBytes: Int64;
+{$IFDEF CPUX86}
     FShapeRasters: array[0..127] of TFlashShapeRaster;
+{$ELSE}
+    FShapeRasters: array[0..255] of TFlashShapeRaster;
+{$ENDIF}
     FShapeRasterSpanCount: Integer;
     FTextureSamples: array[0..3] of TFlashTextureSamples;
     FTextureSampleUse: UInt64;
@@ -297,6 +309,7 @@ type
     procedure SetAVM2CollectionObserver(const Observer: TAVM2CollectionObserver);
     procedure SetAVM2ReclaimObserver(const Observer: TAVM2ReclaimObserver);
     procedure ConfigureSamples;
+    procedure ReleaseSamples(var Buffers: TFlashSampleBuffers);
     procedure BeginRender(Width, Height: Integer; const Stage: TSWFRect; Color: TSWFColorTransform; WithAlpha: Boolean; Quality: TFlashQuality; out Previous: TFlashRenderState);
     procedure EndRender(const Previous: TFlashRenderState);
     procedure ResolveSamples(var Pixels: TArray<Cardinal>);
@@ -473,9 +486,14 @@ uses
 
 const
   FlashLibraryMemoryLimit = 256 * 1024 * 1024;
+  FlashSamplePoolLimit = 32 * 1024 * 1024;
   AVM2ScriptDepth = 65536;
   FlashCachedShapeMinEdges = 24;
+{$IFDEF CPUX86}
   FlashCachedShapeWays = 4;
+{$ELSE}
+  FlashCachedShapeWays = 8;
+{$ENDIF}
   FlashCachedShapeTotalSpans = 2 * 1024 * 1024;
   FlashCachedShapeStyleLimit = 512;
   FlashCachedShapeSpanLimit = 131072;
@@ -2775,6 +2793,8 @@ end;
 
 destructor TFlashPlayer.Destroy;
 begin
+  for var Index := 0 to FSamplePoolCount - 1 do
+    FSamplePool[Index].Pixels.Free;
   FViewportQuad.Free;
   FUnloads.Free;
   FLevels.Free;
@@ -6195,8 +6215,12 @@ begin
     if Index <> C.Frame then
     begin
       if Index < C.Frame then
+      begin
         FAudio.StopStream(C);
-      ApplyFrame(C, Index);
+        SeekBack(C, Index);
+      end
+      else
+        ApplyFrame(C, Index);
     end;
     ApplyPendingSeeks(C);
   end;
@@ -7592,16 +7616,20 @@ begin
 end;
 
 procedure TFlashPlayer.RenderStaticText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>);
+var
+  RecordValue: ^TSWFTextRecord;
 begin
   var Text := C.Character;
-  for var RecordValue in Text.TextRecords do
+  for var RecordIndex := 0 to High(Text.TextRecords) do
   begin
+    RecordValue := @Text.TextRecords[RecordIndex];
     var Font: TSWFCharacter;
     if not C.MovieLibrary.Movie.Characters.TryGetValue(RecordValue.FontId, Font) then
       raise ESWFError.Create('Missing static text font');
     var X := RecordValue.X;
-    for var G in RecordValue.Glyphs do
+    for var GlyphIndex := 0 to High(RecordValue.Glyphs) do
     begin
+      var G := RecordValue.Glyphs[GlyphIndex];
       if (G.Index < 0) or (G.Index >= Font.Glyphs.Count) then
         raise ESWFError.Create('Invalid text glyph index');
       var Scale := RecordValue.Height / 1024.0;
@@ -8122,6 +8150,19 @@ begin
     Result := C;
 end;
 
+{$IFNDEF CPUX86}
+function ClippedRasterCeil(const Value: Double; Limit: Integer): Integer; inline;
+begin
+  if Value <= 0 then
+    Exit(0);
+  if Value >= Limit then
+    Exit(Limit);
+  Result := Integer(Trunc(Value));
+  if Value > Result then
+    Inc(Result);
+end;
+{$ENDIF}
+
 // Each 16-bit lane contains a channel product no greater than 255 * 255.
 function DivideColorLanesBy255(Value: Cardinal): Cardinal; inline;
 begin
@@ -8188,17 +8229,17 @@ function TFlashPlayer.EnsureSampleDetail(Index: Integer; Color: Cardinal): Integ
 var
   Sample, Required: Integer;
 begin
-  Result := FRender.DetailIndex[Index] - 1;
+  Result := FRender.Samples.Index[Index] - 1;
   if Result >= 0 then
     Exit;
-  Result := FRender.DetailPixels.Count * FRender.SampleCount;
+  Result := FRender.Samples.Pixels.Count * FRender.SampleCount;
   Required := Result + FRender.SampleCount;
-  if Required > Length(FRender.DetailColors) then
-    SetLength(FRender.DetailColors, Max(Required, Length(FRender.DetailColors) + Max(256, Length(FRender.DetailColors) div 2)));
+  if Required > Length(FRender.Samples.Colors) then
+    SetLength(FRender.Samples.Colors, Max(Required, Length(FRender.Samples.Colors) + Max(256, Length(FRender.Samples.Colors) div 2)));
   for Sample := 0 to FRender.SampleCount - 1 do
-    FRender.DetailColors[Result + Sample] := Color;
-  FRender.DetailPixels.Add(Index);
-  FRender.DetailIndex[Index] := Result + 1;
+    FRender.Samples.Colors[Result + Sample] := Color;
+  FRender.Samples.Pixels.Add(Index);
+  FRender.Samples.Index[Index] := Result + 1;
 end;
 
 function TFlashPlayer.CoverageAt(Index: Integer): Word;
@@ -8253,7 +8294,7 @@ begin
     Blend(Pixels[Index], Color, Opacity, FRender.WithAlpha);
     Exit;
   end;
-  Detail := FRender.DetailIndex[Index] - 1;
+  Detail := FRender.Samples.Index[Index] - 1;
   if (Coverage = FRender.FullCoverage) and (Detail < 0) then
   begin
     Blend(Pixels[Index], Color, Opacity, FRender.WithAlpha);
@@ -8268,12 +8309,12 @@ begin
   begin
     for Sample := 0 to FRender.SampleCount - 1 do
       if Coverage and (Word(1) shl Sample) <> 0 then
-        FRender.DetailColors[Detail + Sample] := Color;
+        FRender.Samples.Colors[Detail + Sample] := Color;
   end
   else
     for Sample := 0 to FRender.SampleCount - 1 do
       if Coverage and (Word(1) shl Sample) <> 0 then
-        Blend(FRender.DetailColors[Detail + Sample], Color, Opacity, FRender.WithAlpha);
+        Blend(FRender.Samples.Colors[Detail + Sample], Color, Opacity, FRender.WithAlpha);
 end;
 
 type
@@ -8655,7 +8696,7 @@ var
     PixelColor: Cardinal;
   begin
     if (Opacity = 1) and not TransformPaint and (FRender.Coverage = nil) and
-      ((FRender.DetailPixels = nil) or (FRender.DetailPixels.Count = 0)) then
+      ((FRender.Samples.Pixels = nil) or (FRender.Samples.Pixels.Count = 0)) then
     begin
       if SourceOpaque then
       begin
@@ -8738,10 +8779,17 @@ begin
     MinY := Min(MinY, V);
     MaxY := Max(MaxY, V);
   end;
+{$IFDEF CPUX86}
   Left := Ceil(EnsureRange(MinX - FRender.SampleY[FRender.SampleCount - 1], 0.0, Double(FRender.Width)));
   Right := Ceil(EnsureRange(MaxX - FRender.SampleY[0], 0.0, Double(FRender.Width)));
   Top := Ceil(EnsureRange(MinY - FRender.SampleY[FRender.SampleCount - 1], 0.0, Double(FRender.Height)));
   Bottom := Ceil(EnsureRange(MaxY - FRender.SampleY[0], 0.0, Double(FRender.Height)));
+{$ELSE}
+  Left := ClippedRasterCeil(MinX - FRender.SampleY[FRender.SampleCount - 1], FRender.Width);
+  Right := ClippedRasterCeil(MaxX - FRender.SampleY[0], FRender.Width);
+  Top := ClippedRasterCeil(MinY - FRender.SampleY[FRender.SampleCount - 1], FRender.Height);
+  Bottom := ClippedRasterCeil(MaxY - FRender.SampleY[0], FRender.Height);
+{$ENDIF}
   Inc(FRender.Work, Int64(Right - Left) * (Bottom - Top));
   if FRender.Work > FlashRenderWorkLimit then
     raise ESWFError.Create('Flash frame rendering work limit');
@@ -8840,10 +8888,23 @@ begin
     (Length(Shape.Edges) < FlashCachedShapeMinEdges) or (Length(Shape.Fills) = 0) or
     (Length(Shape.Fills) > FlashCachedShapeStyleLimit) then
     Exit;
+{$IFDEF CPUX86}
   Hash := NativeUInt(@Shape.Fills[0]) shr 4;
+{$ENDIF}
   Move(Matrix.TX, TX, SizeOf(TX));
   Move(Matrix.TY, TY, SizeOf(TY));
+{$IFDEF CPUX86}
   Hash := Hash xor (Hash shr 7) xor NativeUInt(TX shr 36) xor NativeUInt(TY shr 39);
+{$ELSE}
+  // Authored shapes should use the same buckets across different heap layouts.
+  Hash := NativeUInt(Shape.Id);
+  if Shape.Id = 0 then
+    Hash := NativeUInt(@Shape.Fills[0]) shr 4;
+  Hash := (Hash and $FFFFFFFF) * $C2B2AE3D xor
+    UInt64(Cardinal(TX) xor Cardinal(TX shr 32)) * $9E3779B1 xor
+    UInt64(Cardinal(TY) xor Cardinal(TY shr 32)) * $85EBCA77;
+  Hash := Hash xor (Hash shr 32) xor (Hash shr 16);
+{$ENDIF}
   Bucket := Integer(Hash and (Length(FShapeRasters) div FlashCachedShapeWays - 1)) * FlashCachedShapeWays;
   Replacement := @FShapeRasters[Bucket];
   for var I := Bucket to Bucket + FlashCachedShapeWays - 1 do
@@ -8882,9 +8943,15 @@ type
   end;
 
   TScanEdge = record
+{$IFDEF CPUX86}
     Edge: TSWFEdge;
     FirstRow, EndRow, Winding: Integer;
     MinY, MaxY: Double;
+{$ELSE}
+    MinY, MaxY, X1, Y1: Double;
+    DX, DY: Double;
+    FirstRow, EndRow, Winding: Integer;
+{$ENDIF}
   end;
 
   TStyleGeometry = record
@@ -8975,11 +9042,22 @@ var
     Entry.MaxY := Max(E.Y1, E.Y2);
     if Entry.MinY = Entry.MaxY then
       Exit;
+{$IFDEF CPUX86}
     Entry.FirstRow := Ceil(EnsureRange(Entry.MinY - FRender.SampleY[FRender.SampleCount - 1], 0.0, Double(FRender.Height)));
     Entry.EndRow := Ceil(EnsureRange(Entry.MaxY - FRender.SampleY[0], 0.0, Double(FRender.Height)));
     if Entry.FirstRow >= Entry.EndRow then
       Exit;
     Entry.Edge := E;
+{$ELSE}
+    Entry.FirstRow := ClippedRasterCeil(Entry.MinY - FRender.SampleY[FRender.SampleCount - 1], FRender.Height);
+    Entry.EndRow := ClippedRasterCeil(Entry.MaxY - FRender.SampleY[0], FRender.Height);
+    if Entry.FirstRow >= Entry.EndRow then
+      Exit;
+    Entry.X1 := E.X1;
+    Entry.Y1 := E.Y1;
+    Entry.DX := E.X2 - E.X1;
+    Entry.DY := E.Y2 - E.Y1;
+{$ENDIF}
     if E.Y2 > E.Y1 then
       Entry.Winding := 1
     else
@@ -8995,12 +9073,12 @@ var
     begin
       if (Color shr 24 = 255) and (Opacity = 1) then
       begin
-        if (FRender.DetailPixels = nil) or (FRender.DetailPixels.Count = 0) then
+        if (FRender.Samples.Pixels = nil) or (FRender.Samples.Pixels.Count = 0) then
           for Index := First to Stop - 1 do
             Pixels[Index] := Color
         else
           for Index := First to Stop - 1 do
-            if FRender.DetailIndex[Index] = 0 then
+            if FRender.Samples.Index[Index] = 0 then
               Pixels[Index] := Color
             else
               PlotPixel(Index, Color, Opacity, Pixels, Coverage);
@@ -9169,7 +9247,7 @@ var
     CacheWholeRow := (TextureSamples <> nil) and (X0 = 0) and (XEnd = FRender.Width);
     if (TextureSamples <> nil) and (TextureSamples.Rows[Y] <> trUnfilled) and not TransformPaint and
       (Opacity = 1) and (Coverage = FRender.FullCoverage) and (FRender.Coverage = nil) and
-      ((FRender.DetailPixels = nil) or (FRender.DetailPixels.Count = 0)) then
+      ((FRender.Samples.Pixels = nil) or (FRender.Samples.Pixels.Count = 0)) then
     begin
       if TextureSamples.Rows[Y] = trOpaque then
         Move(TextureSamples.Colors[RowStart + X0], Pixels[RowStart + X0], (XEnd - X0) * SizeOf(Cardinal))
@@ -9331,8 +9409,13 @@ var
     X0, XEnd: Integer;
     Bit: Word;
   begin
+{$IFDEF CPUX86}
     X0 := Ceil(EnsureRange(Left - FRender.SampleX[Sample], 0.0, Double(FRender.Width)));
     XEnd := Ceil(EnsureRange(Right - FRender.SampleX[Sample], 0.0, Double(FRender.Width)));
+{$ELSE}
+    X0 := ClippedRasterCeil(Left - FRender.SampleX[Sample], FRender.Width);
+    XEnd := ClippedRasterCeil(Right - FRender.SampleX[Sample], FRender.Width);
+{$ENDIF}
     if XEnd <= X0 then
       Exit;
     if FRender.SampleCount = 1 then
@@ -9404,9 +9487,11 @@ var
     Scan, Start: Double;
     Count, Winding: Integer;
   begin
+{$IFDEF CPUX86}
     Charge(ActiveCount);
     if ActiveCount < 2 then
       Exit;
+{$ENDIF}
     Scan := Y + FRender.SampleY[Sample];
     Count := 0;
     for var I := 0 to ActiveCount - 1 do
@@ -9414,8 +9499,12 @@ var
       Entry := @SortedEdges[Active[I]];
       if (Scan >= Entry.MinY) and (Scan < Entry.MaxY) then
       begin
+{$IFDEF CPUX86}
         Crossings[Count].X := Entry.Edge.X1 + (Scan - Entry.Edge.Y1) *
           (Entry.Edge.X2 - Entry.Edge.X1) / (Entry.Edge.Y2 - Entry.Edge.Y1);
+{$ELSE}
+        Crossings[Count].X := Entry.X1 + (Scan - Entry.Y1) * Entry.DX / Entry.DY;
+{$ENDIF}
         Crossings[Count].Winding := Entry.Winding;
         Inc(Count);
       end;
@@ -9482,8 +9571,15 @@ var
       FirstX := FRender.Width;
       EndX := -1;
       BoundaryCount := 0;
+{$IFDEF CPUX86}
       for Sample := 0 to FRender.SampleCount - 1 do
         CrossRow(Y, Sample, EvenOdd);
+{$ELSE}
+      Charge(Int64(ActiveCount) * FRender.SampleCount);
+      if ActiveCount >= 2 then
+        for Sample := 0 to FRender.SampleCount - 1 do
+          CrossRow(Y, Sample, EvenOdd);
+{$ENDIF}
       if EndX >= 0 then
         PaintRow(Y);
       Inc(Y);
@@ -10230,21 +10326,21 @@ var
   Index, Offset, I, SA, SR, SG, SB, Alpha, Weight, Shift: Integer;
   Color, RedBlue, AlphaGreen, Rounding: Cardinal;
 begin
-  if (FRender.DetailPixels = nil) or (FRender.DetailPixels.Count = 0) then
+  if (FRender.Samples.Pixels = nil) or (FRender.Samples.Pixels.Count = 0) then
     Exit;
   Offset := 0;
   if not (FRender.Quality in [fq8x8Linear, fq16x16Linear]) then
   begin
     Shift := SampleShifts[FRender.Quality];
     Rounding := Cardinal(FRender.SampleCount div 2) * $00010001;
-    for Index in FRender.DetailPixels do
+    for Index in FRender.Samples.Pixels do
     begin
       // Sum two channels per word pair. At most 16 samples fit independently in each half.
       RedBlue := Rounding;
       AlphaGreen := Rounding;
       for I := 0 to FRender.SampleCount - 1 do
       begin
-        Color := FRender.DetailColors[Offset + I];
+        Color := FRender.Samples.Colors[Offset + I];
         Inc(RedBlue, Color and ChannelMask);
         Inc(AlphaGreen, (Color shr 8) and ChannelMask);
       end;
@@ -10260,7 +10356,7 @@ begin
 
   for I := 0 to 255 do
     Linear[I] := Round(GradientLinearComponent(I) * 4095);
-  for Index in FRender.DetailPixels do
+  for Index in FRender.Samples.Pixels do
   begin
     SR := 0;
     SG := 0;
@@ -10268,7 +10364,7 @@ begin
     SA := 0;
     for I := 0 to FRender.SampleCount - 1 do
     begin
-      Color := FRender.DetailColors[Offset + I];
+      Color := FRender.Samples.Colors[Offset + I];
       Weight := 1;
       if FRender.WithAlpha then
       begin
@@ -10304,6 +10400,36 @@ begin
   end;
 end;
 
+function TFlashSampleBuffers.ByteCapacity: Int64;
+begin
+  Result := Int64(Length(Index)) * SizeOf(Integer) +
+    Int64(Pixels.Capacity) * SizeOf(Integer) + Int64(Length(Colors)) * SizeOf(Cardinal);
+end;
+
+procedure TFlashPlayer.ReleaseSamples(var Buffers: TFlashSampleBuffers);
+begin
+  if Buffers.Pixels = nil then
+    Exit;
+
+  var Bytes := Buffers.ByteCapacity;
+  if (FSamplePoolCount < Length(FSamplePool)) and (FSamplePoolBytes + Bytes <= FlashSamplePoolLimit) then
+  begin
+    // Only pixels recorded in the list can have a nonzero index.
+    if Buffers.Pixels.Count > Length(Buffers.Index) div 8 then
+      FillChar(Buffers.Index[0], Length(Buffers.Index) * SizeOf(Integer), 0)
+    else
+      for var I := 0 to Buffers.Pixels.Count - 1 do
+        Buffers.Index[Buffers.Pixels[I]] := 0;
+    Buffers.Pixels.Clear;
+    FSamplePool[FSamplePoolCount] := Buffers;
+    Inc(FSamplePoolCount);
+    Inc(FSamplePoolBytes, Bytes);
+  end
+  else
+    Buffers.Pixels.Free;
+  Buffers := Default(TFlashSampleBuffers);
+end;
+
 procedure TFlashPlayer.BeginRender(Width, Height: Integer; const Stage: TSWFRect; Color: TSWFColorTransform; WithAlpha: Boolean; Quality: TFlashQuality; out Previous: TFlashRenderState);
 begin
   // Updating a bound TextField may run an AVM1 getter that draws another bitmap.
@@ -10318,14 +10444,23 @@ begin
   ConfigureSamples;
   if FRender.SampleCount > 1 then
   begin
-    SetLength(FRender.DetailIndex, Width * Height);
-    FRender.DetailPixels := TList<Integer>.Create;
+    if FSamplePoolCount <> 0 then
+    begin
+      Dec(FSamplePoolCount);
+      FRender.Samples := FSamplePool[FSamplePoolCount];
+      FSamplePool[FSamplePoolCount] := Default(TFlashSampleBuffers);
+      Dec(FSamplePoolBytes, FRender.Samples.ByteCapacity);
+    end
+    else
+      FRender.Samples.Pixels := TList<Integer>.Create;
+    if Length(FRender.Samples.Index) < Width * Height then
+      SetLength(FRender.Samples.Index, Width * Height);
   end;
 end;
 
 procedure TFlashPlayer.EndRender(const Previous: TFlashRenderState);
 begin
-  FRender.DetailPixels.Free;
+  ReleaseSamples(FRender.Samples);
   FRender := Previous;
 end;
 
@@ -10381,14 +10516,18 @@ begin
     if Mode = bbErase then
       SourceAlpha := 255 - SourceAlpha;
     Result := 0;
-    for Shift in [0, 8, 16, 24] do
+    for var Component := 0 to 3 do
+    begin
+      Shift := Component * 8;
       Result := Result or (Cardinal((Integer((Dest shr Shift) and 255) * SourceAlpha + 127) div 255) shl Shift);
+    end;
     Exit;
   end;
   Alpha := SourceAlpha + (DestAlpha * (255 - SourceAlpha) + 127) div 255;
   Result := Cardinal(Alpha) shl 24;
-  for Shift in [0, 8, 16] do
+  for var Component := 0 to 2 do
   begin
+    Shift := Component * 8;
     S := (Source shr Shift) and 255;
     D := (Dest shr Shift) and 255;
     case Mode of
@@ -10653,8 +10792,8 @@ var
   Width, Height, X, Y, Sample, Index, GroupIndex, LocalDetail, GroupDetail, ParentDetail, ParentIndex: Integer;
   ParentX, ParentY, ParentXOffset, ParentYOffset: Integer;
   Previous: TFlashRenderState;
-  Layer, LayerDetailColors: TArray<Cardinal>;
-  LayerDetailIndex: TArray<Integer>;
+  Layer: TArray<Cardinal>;
+  LayerSamples: TFlashSampleBuffers;
   Coverage: Word;
   PreviousCoverage: TBytes;
   Source, Back, LayerBack: Cardinal;
@@ -10684,7 +10823,7 @@ var
     ParentIndex := ParentY * FRender.ParentLayer^.Width + ParentX;
     LayerBack := FRender.ParentLayerPixels^[ParentIndex];
     if FRender.SampleCount > 1 then
-      ParentDetail := FRender.ParentLayer^.DetailIndex[ParentIndex] - 1;
+      ParentDetail := FRender.ParentLayer^.Samples.Index[ParentIndex] - 1;
   end;
 
 begin
@@ -10778,58 +10917,58 @@ begin
       end;
     end;
   end;
-  if Layer = nil then
-  begin
-    SetLength(Layer, Width * Height);
-    try
-      BeginRender(Width, Height, Stage, InputColor, True, FRender.Quality, Previous);
-      FRender.Work := Previous.Work;
-      FRender.DrawableRoot := Previous.DrawableRoot;
-      FRender.DrawableMatrix := Previous.DrawableMatrix;
-      FRender.IsLayer := (Mode = bbLayer) and not Filtered;
-      if not (FRender.IsLayer or Filtered) then
-      begin
-        if Previous.IsLayer then
+  PreviousCoverage := FRender.Coverage;
+  try
+    if Layer = nil then
+    begin
+      SetLength(Layer, Width * Height);
+      try
+        BeginRender(Width, Height, Stage, InputColor, True, FRender.Quality, Previous);
+        FRender.Work := Previous.Work;
+        FRender.DrawableRoot := Previous.DrawableRoot;
+        FRender.DrawableMatrix := Previous.DrawableMatrix;
+        FRender.IsLayer := (Mode = bbLayer) and not Filtered;
+        if not (FRender.IsLayer or Filtered) then
         begin
-          FRender.ParentLayer := @Previous;
-          FRender.ParentLayerPixels := @Pixels;
+          if Previous.IsLayer then
+          begin
+            FRender.ParentLayer := @Previous;
+            FRender.ParentLayerPixels := @Pixels;
+          end
+          else
+          begin
+            FRender.ParentLayer := Previous.ParentLayer;
+            FRender.ParentLayerPixels := Previous.ParentLayerPixels;
+          end;
+        end;
+        if Filtered then
+        begin
+          // Filter the resolved cache in stage pixels before applying the
+          // instance color transform and its masks at composition time.
+          RenderClipBody(C, C.WithScrollOffset(InputMatrix), Opacity, Layer);
+          ResolveSamples(Layer);
+          FilterLayer(C, Layer, Width, Height, FilterContent, Filters, State, FRender.Work - Previous.Work);
         end
         else
         begin
-          FRender.ParentLayer := Previous.ParentLayer;
-          FRender.ParentLayerPixels := Previous.ParentLayerPixels;
+          RenderClipWithMask(C, Matrix, Opacity, Layer);
+          LayerSamples := FRender.Samples;
+          FRender.Samples := Default(TFlashSampleBuffers);
         end;
+        Previous.Work := FRender.Work;
+      finally
+        EndRender(Previous);
       end;
-      if Filtered then
-      begin
-        // Filter the resolved cache in stage pixels before applying the
-        // instance color transform and its masks at composition time.
-        RenderClipBody(C, C.WithScrollOffset(InputMatrix), Opacity, Layer);
-        ResolveSamples(Layer);
-        FilterLayer(C, Layer, Width, Height, FilterContent, Filters, State, FRender.Work - Previous.Work);
-      end
-      else
-      begin
-        RenderClipWithMask(C, Matrix, Opacity, Layer);
-        LayerDetailIndex := FRender.DetailIndex;
-        LayerDetailColors := FRender.DetailColors;
-      end;
-      Previous.Work := FRender.Work;
-    finally
-      EndRender(Previous);
     end;
-  end;
 
-  ParentXOffset := 0;
-  ParentYOffset := 0;
-  LayerBack := 0;
-  if UseParentLayer then
-  begin
-    ParentXOffset := (FRender.Stage.Left - FRender.ParentLayer^.Stage.Left) div 20;
-    ParentYOffset := (FRender.Stage.Top - FRender.ParentLayer^.Stage.Top) div 20;
-  end;
-  PreviousCoverage := FRender.Coverage;
-  try
+    ParentXOffset := 0;
+    ParentYOffset := 0;
+    LayerBack := 0;
+    if UseParentLayer then
+    begin
+      ParentXOffset := (FRender.Stage.Left - FRender.ParentLayer^.Stage.Left) div 20;
+      ParentYOffset := (FRender.Stage.Top - FRender.ParentLayer^.Stage.Top) div 20;
+    end;
     if Filtered then
     begin
       if C.Masker <> nil then
@@ -10844,8 +10983,8 @@ begin
       begin
         Source := Layer[GroupIndex];
         GroupDetail := -1;
-        if LayerDetailIndex <> nil then
-          GroupDetail := LayerDetailIndex[GroupIndex] - 1;
+        if LayerSamples.Index <> nil then
+          GroupDetail := LayerSamples.Index[GroupIndex] - 1;
         Inc(GroupIndex);
         if TransformOutput then
           Source := PremultiplyBitmapColor(OutputColor.Apply(UnpremultiplyBitmapColor(Source)), True);
@@ -10860,7 +10999,7 @@ begin
           SetParentSample;
         LocalDetail := -1;
         if FRender.SampleCount > 1 then
-          LocalDetail := FRender.DetailIndex[Index] - 1;
+          LocalDetail := FRender.Samples.Index[Index] - 1;
         if (Coverage = FRender.FullCoverage) and (GroupDetail < 0) and (LocalDetail < 0) and (ParentDetail < 0) then
         begin
           Back := Pixels[Index];
@@ -10879,20 +11018,21 @@ begin
           if Coverage and (Word(1) shl Sample) = 0 then
             Continue;
           if GroupDetail >= 0 then
-            Source := LayerDetailColors[GroupDetail + Sample];
+            Source := LayerSamples.Colors[GroupDetail + Sample];
           if Source shr 24 = 0 then
             Continue;
-          Back := FRender.DetailColors[LocalDetail + Sample];
+          Back := FRender.Samples.Colors[LocalDetail + Sample];
           if ParentDetail >= 0 then
-            Back := FRender.ParentLayer^.DetailColors[ParentDetail + Sample]
+            Back := FRender.ParentLayer^.Samples.Colors[ParentDetail + Sample]
           else if UseParentLayer then
             Back := LayerBack;
-          FRender.DetailColors[LocalDetail + Sample] := BlendBitmapLayer(Back, Source, Mode);
+          FRender.Samples.Colors[LocalDetail + Sample] := BlendBitmapLayer(Back, Source, Mode);
         end;
       end;
     end;
   finally
     FRender.Coverage := PreviousCoverage;
+    ReleaseSamples(LayerSamples);
   end;
 end;
 

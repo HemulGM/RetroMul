@@ -28,6 +28,7 @@ type
     FLinkRAM: TBytes;
     FSpriteTime: Int64;
     FFramePixels: TArray<TAlphaColor>;
+    FFramePixelsShared: Boolean;
     FAudioSamples: TArray<SmallInt>;
     FFrameWidth: Integer;
     FInterrupts: TS32Interrupts;
@@ -85,6 +86,7 @@ type
     property Drive: TS32DriveBoard read FDrive;
     property SubBoard: TS32Console read FSubBoard;
     property FrameWidth: Integer read FFrameWidth;
+    function ShareFramePixels: TArray<TAlphaColor>;
     property FramePixels: TArray<TAlphaColor> read FFramePixels;
     property AudioSamples: TArray<SmallInt> read FAudioSamples;
     property Clock: Int64 read FTime;
@@ -239,6 +241,7 @@ begin
   FSpriteTime := -1;
   FFrameWidth := FVideo.Width;
   FFramePixels := Copy(FVideo.Pixels);
+  FFramePixelsShared := False;
   FAudioSamples := nil;
   FillChar(FLinkRAM[0], Length(FLinkRAM), 0);
   if FSubBoard <> nil then
@@ -1029,6 +1032,13 @@ begin
     Exit;
   end;
   Inc(FFrameWidth, FSubBoard.Video.Width);
+  if FFramePixelsShared then
+  begin
+    // Published pixels may still be read by the frontend. The next frame
+    // overwrites the entire buffer, so it only needs a fresh allocation.
+    FFramePixels := nil;
+    FFramePixelsShared := False;
+  end;
   SetLength(FFramePixels, FFrameWidth * 224);
   for var Y := 0 to 223 do
   begin
@@ -1043,6 +1053,12 @@ begin
       Inc(V, FSubBoard.Sound.Samples[I]);
     FAudioSamples[I] := V div 2;
   end;
+end;
+
+function TS32Console.ShareFramePixels: TArray<TAlphaColor>;
+begin
+  FFramePixelsShared := FSubBoard <> nil;
+  Result := FFramePixels;
 end;
 
 procedure TS32Console.RunFrame;

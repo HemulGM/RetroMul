@@ -392,7 +392,8 @@ end;
 procedure TPSPAudio.MixTick;
 begin
   var Mixed := 0;
-  var Woken: TArray<Integer> := nil;
+  var Woken: array[0..PSPAudioChannelCount - 1] of Integer;
+  var WokenCount := 0;
   FillChar(FBlock, SizeOf(FBlock), 0);
   for var Ch := 0 to High(FCh) do
     if FCh[Ch].Playing then
@@ -405,7 +406,10 @@ begin
         FCh[Ch].Playing := False;
         FCh[Ch].Buffer := 0;
         if FCh[Ch].Waiter <> nil then
-          Woken := Woken + [Ch];
+        begin
+          Woken[WokenCount] := Ch;
+          Inc(WokenCount);
+        end;
       end;
     end;
   if Mixed = 0 then
@@ -422,8 +426,8 @@ begin
       FKernel.BusyUntil := Busy;
     WakeAt := Busy + AudioWakeNs;
   end;
-  for var Ch in Woken do
-    InstallWaiter(Ch, WakeAt);
+  for var Index := 0 to WokenCount - 1 do
+    InstallWaiter(Woken[Index], WakeAt);
   var Pos := FMixStartPos + FMixTick * PSPAudioBlock;
   for var i := 0 to PSPAudioBlock - 1 do
     AddRing(Pos + i, FBlock[i * 2], FBlock[i * 2 + 1]);

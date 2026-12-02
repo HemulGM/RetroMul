@@ -83,6 +83,7 @@ type
     SyncAcquired: Boolean;
     EntryInitialization: TJVMClass;
     InitPhase: Integer;
+    procedure Reset;
     procedure Push(const V: TJVMValue);
     function Pop: TJVMValue;
     function U1: Byte;
@@ -123,6 +124,8 @@ type
     FExceptionDiagnosticsDropped: UInt64;
     FContexts: TObjectDictionary<Integer, TJVMExecutionContext>;
     FFrames: TObjectList<TJVMFrame>;
+    FFreeFrames: array[0..15] of TJVMFrame;
+    FFreeFrameCount, FFreeFrameReplace: Integer;
     FNow: Int64;
     FNextRef, FNextGC, FMaxObjects, FMaxArrayLength, FQuantumScale: Integer;
     FStopRequested: Integer;
@@ -144,11 +147,14 @@ type
     function Allocate(Obj: TJVMObject): Integer;
     procedure Mark(Ref: Integer; Pending: TList<Integer>);
     function ResolveField(C: TJVMClass; const Name, Descriptor: string; out Owner: TJVMClass): TJVMField;
-    procedure PushCall(M: TJVMMethod; const Args: TArray<TJVMValue>);
+    function AcquireCallFrame(LocalCount, StackCount: Integer): TJVMFrame;
+    procedure ReleaseTopFrame;
+    procedure PushCall(M: TJVMMethod; const Args: array of TJVMValue);
     procedure ReturnFromCall(Value: TJVMValue; HasValue: Boolean);
     function InitializeClass(C: TJVMClass): Boolean;
     procedure DispatchException(Ref: Integer);
     procedure Step;
+    procedure InvokeInstruction(F: TJVMFrame; Op: Byte);
     function ConstantValue(C: TJVMClass; Index: Integer): TJVMValue;
     function FieldKey(C: TJVMClass; F: TJVMField): string;
     function ArrayObject(Ref, Index: Integer): TJVMObject;
@@ -490,6 +496,32 @@ begin
   Reference := Ref;
 end;
 
+procedure TJVMFrame.Reset;
+begin
+  Method := nil;
+  PC := 0;
+  InstructionPC := 0;
+  SP := 0;
+  StackSlots := 0;
+  Initializing := nil;
+  NativeArguments := nil;
+  NativeResult := Default(TJVMValue);
+  NativeContinuation := Default(TJVMValue);
+  NativeGuestResult := Default(TJVMValue);
+  NativeEntered := False;
+  NativeRetry := False;
+  NativeAwaitingGuest := False;
+  NativeGuestReady := False;
+  DeadlineSet := False;
+  NativeDeadline := 0;
+  NativeInterruptClass := '';
+  NativeRetryInterrupted := False;
+  SyncMonitor := 0;
+  SyncAcquired := False;
+  EntryInitialization := nil;
+  InitPhase := 0;
+end;
+
 procedure TJVMFrame.Push(const V: TJVMValue);
 begin
   if (SP >= Length(Stack)) or (StackSlots + V.Slots > Method.MaxStack) then
@@ -602,6 +634,8 @@ end;
 
 destructor TJVM.Destroy;
 begin
+  for var Index := 0 to FFreeFrameCount - 1 do
+    FFreeFrames[Index].Free;
   FExceptionDiagnostics.Free;
   FContexts.Free;
   FThreadErrors.Free;
@@ -1494,7 +1528,59 @@ begin
   end;
 end;
 
-procedure TJVM.PushCall(M: TJVMMethod; const Args: TArray<TJVMValue>);
+function TJVM.AcquireCallFrame(LocalCount, StackCount: Integer): TJVMFrame;
+begin
+  for var Index := FFreeFrameCount - 1 downto 0 do
+  begin
+    Result := FFreeFrames[Index];
+    if (Length(Result.Locals) = LocalCount) and (Length(Result.Stack) = StackCount) then
+    begin
+      Dec(FFreeFrameCount);
+      FFreeFrames[Index] := FFreeFrames[FFreeFrameCount];
+      FFreeFrames[FFreeFrameCount] := nil;
+      if LocalCount <> 0 then
+        FillChar(Result.Locals[0], LocalCount * SizeOf(TJVMValue), 0);
+      if StackCount <> 0 then
+        FillChar(Result.Stack[0], StackCount * SizeOf(TJVMValue), 0);
+      Exit;
+    end;
+  end;
+
+  Result := TJVMFrame.Create;
+  try
+    SetLength(Result.Locals, LocalCount);
+    SetLength(Result.Stack, StackCount);
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+procedure TJVM.ReleaseTopFrame;
+begin
+  var Index := FFrames.Count - 1;
+  var Frame := FFrames[Index];
+  if (Frame.Method = nil) or (Length(Frame.Locals) + Length(Frame.Stack) > 1024) then
+    FFrames.Delete(Index)
+  else
+  begin
+    Frame := FFrames.ExtractAt(Index);
+    Frame.Reset;
+    if FFreeFrameCount = Length(FFreeFrames) then
+    begin
+      FFreeFrames[FFreeFrameReplace].Free;
+      FFreeFrames[FFreeFrameReplace] := Frame;
+      FFreeFrameReplace := (FFreeFrameReplace + 1) mod Length(FFreeFrames);
+    end
+    else
+    begin
+      FFreeFrames[FFreeFrameCount] := Frame;
+      Inc(FFreeFrameCount);
+    end;
+  end;
+end;
+
+procedure TJVM.PushCall(M: TJVMMethod; const Args: array of TJVMValue);
 var
   Frame: TJVMFrame;
   I, P, Offset: Integer;
@@ -1513,7 +1599,11 @@ begin
     CheckValue(Args[I + Offset], M.Signature.Arguments[I]);
   if (M.Access and JVM_ACC_ABSTRACT) <> 0 then
     RaiseJava('java/lang/AbstractMethodError');
-  Frame := TJVMFrame.Create;
+  var Native := (M.Access and JVM_ACC_NATIVE) <> 0;
+  if Native then
+    Frame := AcquireCallFrame(0, 0)
+  else
+    Frame := AcquireCallFrame(M.MaxLocals, M.MaxStack);
   try
     Frame.Method := M;
     if (M.Access and $0020) <> 0 then
@@ -1523,12 +1613,14 @@ begin
       else
         Frame.SyncMonitor := Args[0].AsRef;
     end;
-    if (M.Access and JVM_ACC_NATIVE) <> 0 then
-      Frame.NativeArguments := Copy(Args)
+    if Native then
+    begin
+      SetLength(Frame.NativeArguments, Length(Args));
+      if Length(Args) <> 0 then
+        Move(Args[0], Frame.NativeArguments[0], Length(Args) * SizeOf(TJVMValue));
+    end
     else
     begin
-      SetLength(Frame.Locals, M.MaxLocals);
-      SetLength(Frame.Stack, M.MaxStack);
       P := 0;
       for I := 0 to High(Args) do
       begin
@@ -1591,7 +1683,7 @@ begin
   // Native callers pass Frame.NativeResult. Keep a value copy across deletion
   // of its owning frame before publishing the result to the caller or context.
   ReleaseFrameMonitor(Frame);
-  FFrames.Delete(FFrames.Count - 1);
+  ReleaseTopFrame;
   if FFrames.Count = 0 then
   begin
     if FCurrent = FMainThread then
@@ -1684,7 +1776,7 @@ begin
     M := C.FindMethod('<clinit>', '()V');
     if M <> nil then
     begin
-      PushCall(M, nil);
+      PushCall(M, []);
       Exit;
     end;
   end;
@@ -1769,7 +1861,7 @@ begin
       FScheduler.WakeClass(Frame.Initializing.Name);
     end;
     ReleaseFrameMonitor(Frame);
-    FFrames.Delete(FFrames.Count - 1);
+    ReleaseTopFrame;
   end;
   if FCurrent = FMainThread then
   begin
@@ -2051,11 +2143,13 @@ begin
       begin
         if FState in [TJVMState.Faulted, TJVMState.Stopped] then
           Break;
-        if TInterlocked.CompareExchange(FStopRequested, 0, 0) <> 0 then
-        begin
-          StopExecution;
-          Break;
-        end;
+        // Poll cancellation at entry and at most 32 dispatches apart.
+        if ((I - 1) and 31) = 0 then
+          if StopRequested then
+          begin
+            StopExecution;
+            Break;
+          end;
         if (FCurrent.State <> TJVMThreadState.Runnable) or (FCurrent.Quantum <= 0) then
         begin
           Next := FScheduler.NextRunnable(FCurrent.ID, FNow);
@@ -2142,6 +2236,95 @@ begin
   Result := Trunc(X);
 end;
 
+type
+  {$POINTERMATH ON}
+  PJVMArgument = ^TJVMValue;
+  {$POINTERMATH OFF}
+
+procedure TJVM.InvokeInstruction(F: TJVMFrame; Op: Byte);
+var
+  ClassName, Name, Descriptor: string;
+  C: TJVMClass;
+  M: TJVMMethod;
+  O: TJVMObject;
+  I, Offset: Integer;
+  SmallArgs: array[0..15] of TJVMValue;
+  LargeArgs: TArray<TJVMValue>;
+  Args: PJVMArgument;
+begin
+  var MethodIndex := F.U2;
+  var Caller := F.Method.Owner;
+  M := nil;
+  if (MethodIndex < Length(Caller.ResolvedMethods)) and
+    (Caller.ResolvedMethods[MethodIndex].Opcode = Op) then
+  begin
+    M := Caller.ResolvedMethods[MethodIndex].Method;
+    ClassName := Caller.ResolvedMethods[MethodIndex].ClassName;
+  end
+  else
+    Caller.MemberRef(MethodIndex, ClassName, Name, Descriptor);
+  if Op = $B9 then
+  begin
+    I := F.U1;
+    if (I = 0) or (F.U1 <> 0) then
+      raise EJVMFormatError.Create('Invalid invokeinterface operands');
+  end;
+  if M = nil then
+  begin
+    C := FLinker.ResolveClass(ClassName, Caller);
+    M := FLinker.MethodReference(C, Name, Descriptor, Op = $B9);
+    if not ((Name = 'clone') and ClassName.StartsWith('[')) then
+      FLinker.MemberAccess(Caller, M.Owner, M.Access);
+    if Length(Caller.ResolvedMethods) = 0 then
+      SetLength(Caller.ResolvedMethods, Length(Caller.Constants));
+    // Cache symbolic resolution only. Class initialization and dispatch
+    // still depend on the current invocation and receiver.
+    Caller.ResolvedMethods[MethodIndex].ClassName := ClassName;
+    Caller.ResolvedMethods[MethodIndex].Method := M;
+    Caller.ResolvedMethods[MethodIndex].Opcode := Op;
+  end;
+  if ((M.Access and JVM_ACC_STATIC) <> 0) <> (Op = $B8) then
+    JVMLinkFailure('IncompatibleClassChangeError', 'Incorrect method invocation opcode');
+  if (Op = $B8) and not InitializeClass(M.Owner) then
+  begin
+    F.PC := F.InstructionPC;
+    Exit;
+  end;
+  Offset := Ord(Op <> $B8);
+  var ArgCount := Length(M.Signature.Arguments) + Offset;
+  if ArgCount <= Length(SmallArgs) then
+    Args := @SmallArgs[0]
+  else
+  begin
+    SetLength(LargeArgs, ArgCount);
+    Args := @LargeArgs[0];
+  end;
+  for I := ArgCount - 1 downto 0 do
+    Args[I] := F.Pop;
+  if Offset <> 0 then
+  begin
+    O := GetObject(Args[0].AsRef);
+    if not IsAssignable(O.ClassName, ClassName) then
+      JVMLinkFailure('IncompatibleClassChangeError', 'Invalid invocation receiver');
+    if not (O.IsArray and (M.Name = 'clone') and (M.Owner.Name = 'java/lang/Object')) then
+      FLinker.MemberAccess(F.Method.Owner, M.Owner, M.Access, O.ClassName);
+    if Op in [$B6, $B9] then
+    begin
+      if O.IsArray then
+        C := LoadClass('java/lang/Object')
+      else
+        C := LoadClass(O.ClassName);
+      M := FLinker.VirtualMethod(C, M, Op = $B9);
+    end
+    else if Op = $B7 then
+      M := FLinker.SpecialMethod(F.Method.Owner, M);
+  end;
+  if ArgCount <= Length(SmallArgs) then
+    PushCall(M, Slice(SmallArgs, ArgCount))
+  else
+    PushCall(M, LargeArgs);
+end;
+
 procedure TJVM.Step;
 var
   F: TJVMFrame;
@@ -2155,8 +2338,6 @@ var
   ClassName, Name, Descriptor, Component: string;
   C, Owner: TJVMClass;
   Field: TJVMField;
-  M: TJVMMethod;
-  Args: TArray<TJVMValue>;
   O: TJVMObject;
   Dimensions: TArray<Integer>;
 
@@ -2983,69 +3164,7 @@ begin
         end;
       end;
     $B6..$B9:
-      begin
-        var MethodIndex := F.U2;
-        var Caller := F.Method.Owner;
-        M := nil;
-        if (MethodIndex < Length(Caller.ResolvedMethods)) and
-          (Caller.ResolvedMethods[MethodIndex].Opcode = Op) then
-        begin
-          M := Caller.ResolvedMethods[MethodIndex].Method;
-          ClassName := Caller.ResolvedMethods[MethodIndex].ClassName;
-        end
-        else
-          Caller.MemberRef(MethodIndex, ClassName, Name, Descriptor);
-        if Op = $B9 then
-        begin
-          I := F.U1;
-          if (I = 0) or (F.U1 <> 0) then
-            raise EJVMFormatError.Create('Invalid invokeinterface operands');
-        end;
-        if M = nil then
-        begin
-          C := FLinker.ResolveClass(ClassName, Caller);
-          M := FLinker.MethodReference(C, Name, Descriptor, Op = $B9);
-          if not ((Name = 'clone') and ClassName.StartsWith('[')) then
-            FLinker.MemberAccess(Caller, M.Owner, M.Access);
-          if Length(Caller.ResolvedMethods) = 0 then
-            SetLength(Caller.ResolvedMethods, Length(Caller.Constants));
-          // Cache symbolic resolution only. Class initialization and dispatch
-          // still depend on the current invocation and receiver.
-          Caller.ResolvedMethods[MethodIndex].ClassName := ClassName;
-          Caller.ResolvedMethods[MethodIndex].Method := M;
-          Caller.ResolvedMethods[MethodIndex].Opcode := Op;
-        end;
-        if ((M.Access and JVM_ACC_STATIC) <> 0) <> (Op = $B8) then
-          JVMLinkFailure('IncompatibleClassChangeError', 'Incorrect method invocation opcode');
-        if (Op = $B8) and not InitializeClass(M.Owner) then
-        begin
-          F.PC := F.InstructionPC;
-          Exit;
-        end;
-        Offset := Ord(Op <> $B8);
-        SetLength(Args, Length(M.Signature.Arguments) + Offset);
-        for I := High(Args) downto 0 do
-          Args[I] := F.Pop;
-        if Offset <> 0 then
-        begin
-          O := GetObject(Args[0].AsRef);
-          if not IsAssignable(O.ClassName, ClassName) then
-            JVMLinkFailure('IncompatibleClassChangeError', 'Invalid invocation receiver');
-          if not (O.IsArray and (M.Name = 'clone') and (M.Owner.Name = 'java/lang/Object')) then
-            FLinker.MemberAccess(F.Method.Owner, M.Owner, M.Access, O.ClassName);
-          if Op in [$B6, $B9] then
-          begin
-            if O.IsArray then
-              C := LoadClass('java/lang/Object')
-            else
-              C := LoadClass(O.ClassName);
-            M := FLinker.VirtualMethod(C, M, Op = $B9);
-          end
-          else if Op = $B7 then
-            M := FLinker.SpecialMethod(F.Method.Owner, M);
-        end;
-        PushCall(M, Args);
-      end;
+      InvokeInstruction(F, Op);
     $BB:
       begin
         ClassName := F.Method.Owner.ClassName(F.U2);

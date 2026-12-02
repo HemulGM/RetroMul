@@ -407,7 +407,7 @@ begin
       Frame.Width := Console.FrameWidth;
       Frame.Height := S32_HEIGHT;
       Frame.FramesPerSecond := S32_FPS;
-      Frame.Pixels := Copy(Console.FramePixels);
+      Frame.Pixels := Console.ShareFramePixels;
       Frame.FrameNumber := Console.FrameNumber;
       OrientFrame(Frame);
       FLock.Acquire;

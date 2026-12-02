@@ -32,7 +32,7 @@ type
     FDrawingPriority: Byte;
     FPixels: TArray<TAlphaColor>;
     FPartial: TArray<TAlphaColor>;
-    FRendered: Integer;
+    FRendered, FFirstLine, FLastLine: Integer;
     FHigh: array[0..CPS_WIDTH * CPS_HEIGHT - 1] of Boolean;
     FSpriteDrawn: array[0..CPS_WIDTH * CPS_HEIGHT - 1] of Boolean;
     function MapCode(Kind, Code: Integer): Integer;
@@ -40,6 +40,7 @@ type
     procedure Layer(LayerNo: Integer; HighOnly: Boolean);
     procedure Objects;
     procedure Stars;
+    procedure RenderRows(FirstLine, LastLine: Integer);
     procedure BootlegFrame;
     function Base(Reg, Align: Integer): Integer;
   public
@@ -241,7 +242,7 @@ begin
         PaletteBase := $800;
       X := X - 64;
       Y := Y - 16;
-      if (X >= 0) and (X < CPS_WIDTH) and (Y >= 0) and (Y < CPS_HEIGHT) then
+      if (X >= 0) and (X < CPS_WIDTH) and (Y >= FFirstLine) and (Y <= FLastLine) then
         FPixels[Y * CPS_WIDTH + X] := FPalette[PaletteBase + C];
     end;
   end;
@@ -430,7 +431,7 @@ begin
   var TileSize := 4 shl LayerNo;
   var Mask := TileSize * 64 - 1;
   var Address := Base(LayerNo, $4000);
-  for var Y := 0 to CPS_HEIGHT - 1 do
+  for var Y := FFirstLine to FLastLine do
   begin
     var ScreenY := Y + 16;
     var ScrollX := Integer(A[6 + (LayerNo - 1) * 2]) + FScrollOffset;
@@ -531,7 +532,7 @@ begin
 
   // Traverse front to back. Even an opaque sprite hidden by a tile owns its
   // pixel, preventing sprites behind it from leaking through the background.
-  FillChar(FSpriteDrawn, SizeOf(FSpriteDrawn), 0);
+  FillChar(FSpriteDrawn[FFirstLine * CPS_WIDTH], (FLastLine + 1 - FFirstLine) * CPS_WIDTH * SizeOf(Boolean), 0);
   for var j := 0 to Count - 1 do
   begin
     var i := j;
@@ -575,7 +576,7 @@ begin
             Inc(YOff, Output[5]);
           end;
           var Y := ((FObjects[i * 4 + 1] + BY * 16 + PY + YOff) and $1FF) - 16;
-          if (Y < 0) or (Y >= CPS_HEIGHT) then
+          if (Y < FFirstLine) or (Y > FLastLine) then
             Continue;
 
           for var PX := 0 to 15 do
@@ -607,17 +608,21 @@ begin
   end;
 end;
 
-procedure TCPSVideo.Render;
+procedure TCPSVideo.RenderRows(FirstLine, LastLine: Integer);
 begin
+  FFirstLine := FirstLine;
+  FLastLine := LastLine;
   if FBootleg then
     BootlegFrame;
   if FBoard.VideoFlags and $80 <> 0 then
     PaletteDMA;
-  for var i := 0 to High(FPixels) do
+  var FirstPixel := FirstLine * CPS_WIDTH;
+  var PixelCount := (LastLine + 1 - FirstLine) * CPS_WIDTH;
+  for var i := FirstPixel to FirstPixel + PixelCount - 1 do
     FPixels[i] := FPalette[$BFF];
   Stars;
-  FillChar(FHigh, SizeOf(FHigh), 0);
-  FillChar(FDepth, SizeOf(FDepth), 0);
+  FillChar(FHigh[FirstPixel], PixelCount * SizeOf(Boolean), 0);
+  FillChar(FDepth[FirstPixel], PixelCount, 0);
   var Previous := 0;
   if FCPS2 then
   begin
@@ -683,6 +688,11 @@ begin
         Layer(LayerNo, False);
       Previous := LayerNo;
     end;
+end;
+
+procedure TCPSVideo.Render;
+begin
+  RenderRows(0, CPS_HEIGHT - 1);
   if A[$22 div 2] and $8000 <> 0 then
     for var i := 0 to Length(FPixels) div 2 - 1 do
     begin
@@ -714,11 +724,32 @@ begin
   if LastLine < FRendered then
     Exit;
 
-  Render;
-  Move(FPixels[FRendered * CPS_WIDTH], FPartial[FRendered * CPS_WIDTH],
-    (LastLine + 1 - FRendered) * CPS_WIDTH * SizeOf(TAlphaColor));
+  if A[$22 div 2] and $8000 = 0 then
+  begin
+    RenderRows(FRendered, LastLine);
+    Move(FPixels[FRendered * CPS_WIDTH], FPartial[FRendered * CPS_WIDTH],
+      (LastLine + 1 - FRendered) * CPS_WIDTH * SizeOf(TAlphaColor));
+  end
+  else
+  begin
+    // Draw the corresponding native rows, then rotate just the new output band.
+    var FirstNative := CPS_HEIGHT - 1 - LastLine;
+    var LastNative := CPS_HEIGHT - 1 - FRendered;
+    RenderRows(FirstNative, LastNative);
+    var FirstPixel := FRendered * CPS_WIDTH;
+    var LastPixel := (LastLine + 1) * CPS_WIDTH - 1;
+    for var Pixel := FirstPixel to LastPixel do
+      FPartial[Pixel] := FPixels[High(FPixels) - Pixel];
+    Move(FPartial[FirstPixel], FPixels[FirstPixel], (LastPixel + 1 - FirstPixel) * SizeOf(TAlphaColor));
+    // Restore only the previously committed rows overwritten by the native band.
+    var OverlapLast := LastNative;
+    if OverlapLast >= FRendered then
+      OverlapLast := FRendered - 1;
+    if FirstNative <= OverlapLast then
+      Move(FPartial[FirstNative * CPS_WIDTH], FPixels[FirstNative * CPS_WIDTH],
+        (OverlapLast + 1 - FirstNative) * CPS_WIDTH * SizeOf(TAlphaColor));
+  end;
   FRendered := LastLine + 1;
-  Move(FPartial[0], FPixels[0], FRendered * CPS_WIDTH * SizeOf(TAlphaColor));
 end;
 
 procedure TCPSVideo.LatchCPS2(const Data: array of Word);

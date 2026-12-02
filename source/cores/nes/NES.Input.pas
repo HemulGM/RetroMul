@@ -24,6 +24,8 @@ type
       TPlayerStates = array[1..INPUT_PLAYER_COUNT] of TPlayerState;
   private
     FSources: TDictionary<UInt32, TPlayerStates>;
+    FSourceKeys: TArray<UInt32>;
+    FSourceKeysDirty: Boolean;
     procedure CheckPlayer(Player: Integer);
   public
     constructor Create;
@@ -64,7 +66,10 @@ begin
   CheckPlayer(Player);
   var States: TPlayerStates;
   if not FSources.TryGetValue(Source, States) then
+  begin
     FillChar(States, SizeOf(States), 0);
+    FSourceKeysDirty := True;
+  end;
   var Mask: Byte := 1 shl Ord(Button);
   if Pressed then
     States[Player].Buttons := States[Player].Buttons or Mask
@@ -81,7 +86,10 @@ begin
 
   var States: TPlayerStates;
   if not FSources.TryGetValue(Source, States) then
+  begin
     FillChar(States, SizeOf(States), 0);
+    FSourceKeysDirty := True;
+  end;
   var Mask: Byte := 1 shl Ord(Button);
   if Pressed then
   begin
@@ -96,9 +104,15 @@ end;
 
 procedure TNesInput.AdvanceTurbo;
 begin
-  // Updating dictionary values invalidates its enumerator; use a key snapshot.
-  for var Source in FSources.Keys.ToArray do
+  // Updating dictionary values invalidates its enumerator, but leaves the keys intact.
+  if FSourceKeysDirty then
   begin
+    FSourceKeys := FSources.Keys.ToArray;
+    FSourceKeysDirty := False;
+  end;
+  for var Index := 0 to High(FSourceKeys) do
+  begin
+    var Source := FSourceKeys[Index];
     var States := FSources[Source];
     var Changed := False;
     for var Player := 1 to INPUT_PLAYER_COUNT do
@@ -136,12 +150,17 @@ end;
 
 procedure TNesInput.ReleaseSource(Source: UInt32);
 begin
+  var PreviousCount := FSources.Count;
   FSources.Remove(Source);
+  if PreviousCount <> FSources.Count then
+    FSourceKeysDirty := True;
 end;
 
 procedure TNesInput.Clear;
 begin
   FSources.Clear;
+  FSourceKeys := nil;
+  FSourceKeysDirty := False;
 end;
 
 function TNesInput.IsPressed(Player: Integer; Button: TNesButton): Boolean;

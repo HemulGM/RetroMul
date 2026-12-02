@@ -112,6 +112,9 @@ type
 
 implementation
 
+uses
+  System.Math;
+
 const
   // Drawing time in 1/256 CPU cycles, fitted to ps1-tests gpu/bandwidth: per
   // primitive, per drawn row and per pixel (untextured opaque and
@@ -386,21 +389,10 @@ var
   GradX, GradY, Base, Acc: array[0..4] of Int64;
   Planes: array[0..4] of Integer;
 begin
-  var MinX := V0.X;
-  var MaxX := V0.X;
-  var MinY := V0.Y;
-  var MaxY := V0.Y;
-  for var V in [V1, V2] do
-  begin
-    if V.X < MinX then
-      MinX := V.X;
-    if V.X > MaxX then
-      MaxX := V.X;
-    if V.Y < MinY then
-      MinY := V.Y;
-    if V.Y > MaxY then
-      MaxY := V.Y;
-  end;
+  var MinX := Min(V0.X, Min(V1.X, V2.X));
+  var MaxX := Max(V0.X, Max(V1.X, V2.X));
+  var MinY := Min(V0.Y, Min(V1.Y, V2.Y));
+  var MaxY := Max(V0.Y, Max(V1.Y, V2.Y));
   if (MaxX - MinX >= 1024) or (MaxY - MinY >= 512) then
     Exit;
 
@@ -426,9 +418,10 @@ begin
   // Attribute planes relative to the leftmost vertex O: 0..2 color, 3..4
   // texcoords.
   var O := V0;
-  for var V in [V1, V2] do
-    if (V.X < O.X) or ((V.X = O.X) and (V.Y < O.Y)) then
-      O := V;
+  if (V1.X < O.X) or ((V1.X = O.X) and (V1.Y < O.Y)) then
+    O := V1;
+  if (V2.X < O.X) or ((V2.X = O.X) and (V2.Y < O.Y)) then
+    O := V2;
   var PlaneCount := 0;
   var NeedColor := Mode.Shaded and not (Mode.Textured and Mode.Raw) and not FMeasureOnly;
   for var I := 0 to 4 do

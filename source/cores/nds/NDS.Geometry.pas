@@ -86,7 +86,7 @@ type
     FPreparedCount: Integer;
     FRenderReady: Boolean;
     FRenderFlags, FRenderViewport: Cardinal;
-    FBuildingCount: Integer;
+    FBuildingCount, FPendingCount, FRenderingCount: Integer;
     FSwapPending, FStackError: Boolean;
     FPositionResult: array[0..3] of Cardinal;
     procedure SelectCommand(Command: Integer);
@@ -311,7 +311,6 @@ begin
   FGetPage := GetPage;
   FClipY0 := 0;
   FClipY1 := 191;
-  SetLength(FBuilding, 12288);
   Reset;
 end;
 
@@ -365,9 +364,9 @@ begin
   FV := 0;
   FVertexCount := 0;
   FBuildingCount := 0;
-  FPending := nil;
+  FPendingCount := 0;
+  FRenderingCount := 0;
   FSwapPending := False;
-  FRendering := nil;
   FRenderReady := False;
   FRenderFlags := 0;
   FRenderViewport := FViewport;
@@ -642,7 +641,13 @@ begin
       FVertexCount := 0;
     $50:
       begin
-        FPending := Copy(FBuilding, 0, FBuildingCount);
+        if FBuildingCount <> 0 then
+        begin
+          var Reuse := FPending;
+          FPending := FBuilding;
+          FBuilding := Reuse;
+        end;
+        FPendingCount := FBuildingCount;
         FBuildingCount := 0;
         FPendingFlags := FSwapFlags;
         FSwapFlags := P and 3;
@@ -744,8 +749,10 @@ end;
 
 procedure TNDSGeometry.AddTriangle(const A, B, C: TNDSVertex);
 begin
-  if FBuildingCount >= Length(FBuilding) then
+  if FBuildingCount >= 12288 then
     Exit;
+  if FBuildingCount = Length(FBuilding) then
+    SetLength(FBuilding, Min(12288, Max(256, FBuildingCount * 2)));
   var i := FBuildingCount;
   Inc(FBuildingCount);
   FBuilding[i].V[0] := A;
@@ -1369,8 +1376,14 @@ begin
   if not FSwapPending then
     Exit;
   FSwapPending := False;
-  FRendering := FPending;
-  FPending := nil;
+  if FPendingCount <> 0 then
+  begin
+    var Reuse := FRendering;
+    FRendering := FPending;
+    FPending := Reuse;
+  end;
+  FRenderingCount := FPendingCount;
+  FPendingCount := 0;
   FRenderFlags := FPendingFlags;
   FRenderViewport := FViewport;
   FRenderReady := True;
@@ -1424,12 +1437,12 @@ begin
   try
     // Clipping and projection are shared read-only inputs to every strip.
     FPreparedCount := 0;
-    for var Polygon in FRendering do
-      if not Translucent(Polygon) then
-        PreparePolygon(Polygon);
-    for var Polygon in FRendering do
-      if Translucent(Polygon) then
-        PreparePolygon(Polygon);
+    for var Index := 0 to FRenderingCount - 1 do
+      if not Translucent(FRendering[Index]) then
+        PreparePolygon(FRendering[Index]);
+    for var Index := 0 to FRenderingCount - 1 do
+      if Translucent(FRendering[Index]) then
+        PreparePolygon(FRendering[Index]);
     var ClearZ := ClearDepth / 16383.5 - 1;
     for var i := 0 to High(Pixels) do
     begin
@@ -1454,7 +1467,7 @@ begin
         FFogFlags[i] := Z and $8000 <> 0;
       end;
     end;
-    if (Length(FRendering) >= 32) and (TThread.ProcessorCount >= 4) then
+    if (FRenderingCount >= 32) and (TThread.ProcessorCount >= 4) then
     begin
       var StripCount := 4;
       if TThread.ProcessorCount >= 8 then
@@ -1507,7 +1520,7 @@ begin
   finally
     FClipY0 := 0;
     FClipY1 := 191;
-    FRendering := nil;
+    FRenderingCount := 0;
     FPendingFlags := PendingFlags;
     FViewport := Viewport;
   end;
@@ -1769,35 +1782,36 @@ begin
     (FBuildingCount < 0) or (FBuildingCount > 12288) or (IRQMode > 3)) then
     raise EReadError.Create('Invalid NDS snapshot geometry state');
 
+  if State.Loading and (Length(FBuilding) < FBuildingCount) then
+    SetLength(FBuilding, FBuildingCount);
   for var i := 0 to FBuildingCount - 1 do
     Polygon(FBuilding[i]);
-  var Count: Integer := Length(FPending);
-  State.Field(Count, SizeOf(Count));
-  if (Count < 0) or (Count > 12288) then
+
+  State.Field(FPendingCount, SizeOf(FPendingCount));
+  if (FPendingCount < 0) or (FPendingCount > 12288) then
     raise EReadError.Create('Invalid NDS snapshot polygon count');
 
-  if State.Loading then
-    SetLength(FPending, Count);
-  for var i := 0 to Count - 1 do
+  if State.Loading and (Length(FPending) < FPendingCount) then
+    SetLength(FPending, FPendingCount);
+  for var i := 0 to FPendingCount - 1 do
     Polygon(FPending[i]);
   if Version >= 2 then
   begin
     State.Field(FRenderReady, SizeOf(FRenderReady));
     State.Field(FRenderFlags, SizeOf(FRenderFlags));
     State.Field(FRenderViewport, SizeOf(FRenderViewport));
-    Count := Length(FRendering);
-    State.Field(Count, SizeOf(Count));
-    if (Count < 0) or (Count > 12288) or (FRenderFlags > 3) then
+    State.Field(FRenderingCount, SizeOf(FRenderingCount));
+    if (FRenderingCount < 0) or (FRenderingCount > 12288) or (FRenderFlags > 3) then
       raise EReadError.Create('Invalid NDS snapshot render list');
 
-    if State.Loading then
-      SetLength(FRendering, Count);
-    for var i := 0 to Count - 1 do
+    if State.Loading and (Length(FRendering) < FRenderingCount) then
+      SetLength(FRendering, FRenderingCount);
+    for var i := 0 to FRenderingCount - 1 do
       Polygon(FRendering[i]);
   end
   else if State.Loading then
   begin
-    FRendering := nil;
+    FRenderingCount := 0;
     FRenderReady := False;
     FRenderFlags := 0;
     FRenderViewport := FViewport;

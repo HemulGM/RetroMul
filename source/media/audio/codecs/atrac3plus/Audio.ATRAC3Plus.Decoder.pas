@@ -895,10 +895,7 @@ end;
 
 procedure TATAtrac3plusDsp.powerCompensation(Arg_ctx: TATChannelUnitContext; Arg_chIndex: Integer; Arg_sp: TArray<Single>; Arg_rngIndex: Integer; Arg_sb: Integer);
 begin
-  var V_pwcsp: TArray<Single>;
-  var Temporary1: TArray<Single>;
-  SetLength(Temporary1, ATRAC3P_SUBBAND_SAMPLES);
-  V_pwcsp := Temporary1;
+  var V_pwcsp: array[0..ATRAC3P_SUBBAND_SAMPLES - 1] of Single;
   var V_gcv: Integer;
   V_gcv := 0;
   var V_swapCh: Integer;

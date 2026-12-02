@@ -128,8 +128,9 @@ begin
   if Alpha <> 255 then
     MaskAlpha := (Alpha * MaskAlpha) shr 8;
   StraightColor := MaskAlpha shl 24;
-  for Shift in [0, 8, 16] do
+  for var Component := 0 to 2 do
   begin
+    Shift := Component * 8;
     Channel := ((((Source shr Shift) and $FF) * 255) + Alpha div 2) div Alpha;
     StraightColor := StraightColor or (Channel shl Shift);
   end;

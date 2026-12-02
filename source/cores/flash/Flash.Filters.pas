@@ -234,8 +234,9 @@ begin
       Exit(Base);
   end;
   Result := Cardinal(Round((Base shr 24) * BaseWeight + EffectAlpha * 255)) shl 24;
-  for Shift in [0, 8, 16] do
+  for var Component := 0 to 2 do
   begin
+    Shift := Component * 8;
     Channel := Round(((Base shr Shift) and 255) * BaseWeight + ((Color shr Shift) and 255) * EffectAlpha);
     Result := Result or (Cardinal(Min(Channel, 255)) shl Shift);
   end;
@@ -273,8 +274,9 @@ begin
     Upper := Stops[I + 1];
     Fraction := (Ratio - Lower.Ratio) / (Upper.Ratio - Lower.Ratio);
     Ramp[Ratio] := 0;
-    for Shift in [0, 8, 16, 24] do
+    for var Component := 0 to 3 do
     begin
+      Shift := Component * 8;
       A := (Lower.Color shr Shift) and 255;
       B := (Upper.Color shr Shift) and 255;
       Ramp[Ratio] := Ramp[Ratio] or (Cardinal(Round(A + (B - A) * Fraction)) shl Shift);
@@ -623,8 +625,9 @@ var
     BL := Pixels[NextY * Stride + IX];
     BR := Pixels[NextY * Stride + NextX];
     Result := 0;
-    for Shift in [0, 8, 16, 24] do
+    for var Component := 0 to 3 do
     begin
+      Shift := Component * 8;
       A := (TL shr Shift) and 255;
       B := (TR shr Shift) and 255;
       C := (BL shr Shift) and 255;

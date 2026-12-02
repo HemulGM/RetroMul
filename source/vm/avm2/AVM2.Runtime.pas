@@ -2,6 +2,9 @@
 
 {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
   {$DEFINE AVM2_WIN64_JIT}
+  {$IFNDEF AVM2_NO_NUMERIC_IR}
+    {$DEFINE AVM2_BOX2D_AOT}
+  {$ENDIF}
 {$IFEND}
 
 interface
@@ -303,7 +306,6 @@ type
     function GetItem(const Key: string): TAVM2Value;
     procedure SetItem(const Key: string; const Value: TAVM2Value);
   public
-    constructor Create;
     destructor Destroy; override;
     procedure Add(const Key: string; const Value: TAVM2Value);
     procedure AddOrSetValue(const Key: string; const Value: TAVM2Value);
@@ -401,11 +403,11 @@ type
   end;
 
   TAVM2NumericOp = (anLoadLocal, anLoadField, anInt, anUInt, anNumber, anBoolean,
-    anConvert, anNegate, anAdd, anSubtract, anMultiply, anDivide);
+    anConvert, anNegate, anAdd, anSubtract, anMultiply, anDivide, anLoadLocalField);
 
   TAVM2NumericInstruction = record
     Kind: TAVM2NumericOp;
-    Target, Source: Byte;
+    Target, Source: Byte; // Source holds the receiver local for anLoadLocalField.
     Operand: Integer;
     case Boolean of
       False:
@@ -423,9 +425,19 @@ type
   end;
   {$ENDIF}
 
+  {$IFDEF AVM2_BOX2D_AOT}
+  TAVM2Box2DRegion = function(Module: TAVM2Module; Locals, Registers: Pointer;
+    const Code: TArray<TAVM2NumericInstruction>): Boolean;
+  {$ENDIF}
+
   TAVM2NumericRegion = record
     First, Limit, Next, Peak, OutputCount: Integer;
     StoreLocal, StoreField, StoreRegister, Work: Integer;
+    StoreLayout: TAVM2SlotLayout;
+    StoreOffset: Integer;
+    {$IFDEF AVM2_BOX2D_AOT}
+    Box2DCode: TAVM2Box2DRegion;
+    {$ENDIF}
     {$IFDEF AVM2_WIN64_JIT}
     NativeCode: TJitAsm;
     NativeEntry: Pointer;
@@ -449,6 +461,12 @@ type
 
   TAVM2Module = class
     ABC: TABCFile;
+    {$IFDEF AVM2_BOX2D_AOT}
+    Box2DAOT: Boolean;
+    Box2DPasses: Boolean;
+    // 0 is generic, High(Word) is a native kernel, otherwise this is a getter name index.
+    Box2DMethods: TArray<Word>;
+    {$ENDIF}
     Id: Integer;
     Scripts, Classes, NamespaceObjects: TArray<TAVM2Object>;
     Boundaries: TArray<TBytes>;
@@ -587,7 +605,7 @@ type
     function BitmapCall(Method: TAVM2BitmapMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure UpdateBitmapDisplay(Receiver: TAVM2Object);
     procedure InstallMathClass;
-    function MathCall(Method: TAVM2MathMethod; const Args: TArray<TAVM2Value>): TAVM2Value;
+    function MathCall(Method: TAVM2MathMethod; const Args: array of TAVM2Value): TAVM2Value;
     procedure InstallSystemClasses;
     function TransformURI(const Input: string; Decode, Component: Boolean): string;
     function LoaderBytes: TAVM2Value;
@@ -765,6 +783,10 @@ type
     function InvokeClass(ClassObject: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     function InvokeNative(FunctionObject: TAVM2Object; const Receiver: TAVM2Value; const Args: TArray<TAVM2Value>): TAVM2Value;
     function InvokeScript(FunctionObject: TAVM2Object; Receiver: TAVM2Value; const Args: array of TAVM2Value): TAVM2Value;
+    {$IFDEF AVM2_BOX2D_AOT}
+    function TryBox2DMethod(Module: TAVM2Module; MethodIndex: Integer;
+      const Receiver: TAVM2Value; const Outer, Args: array of TAVM2Value; out Value: TAVM2Value): Boolean;
+    {$ENDIF}
     function Execute(Module: TAVM2Module; MethodIndex: Integer; const Receiver: TAVM2Value; Script, OwnerClass: TAVM2Object; const Outer: TArray<TAVM2Value>; const Args: array of TAVM2Value; CurrentFunction: TAVM2Object = nil): TAVM2Value;
   public
     constructor Create(const Trace: TProc<string>; Display: TAVM2DisplayHost = nil; SWFVersion: Integer = 13);
@@ -794,6 +816,7 @@ implementation
 
 uses
   System.RTLConsts, System.Diagnostics, System.Classes, System.Character,
+  {$IFDEF AVM2_BOX2D_AOT}System.Hash,{$ENDIF}
   System.Math, System.RegularExpressionsAPI, System.StrUtils, System.ZLib,
   System.NetEncoding, System.Variants, System.DateUtils, Xml.XMLDoc, Xml.xmldom,
   Xml.OmniXMLDom, AVM1.TextFormat, AVM1.Coercion, AVM1.Strings,
@@ -989,12 +1012,6 @@ begin
     Dest.Text := Source.Text;
 end;
 
-constructor TAVM2Properties.Create;
-begin
-  inherited Create;
-  FIndices := TDictionary<string, Integer>.Create;
-end;
-
 destructor TAVM2Properties.Destroy;
 begin
   FIndices.Free;
@@ -1004,7 +1021,7 @@ end;
 function TAVM2Properties.FindIndex(const Key: string; out Index: Integer): Boolean;
 begin
   Result := ((FDeclaredIndices <> nil) and FDeclaredIndices.TryGetValue(Key, Index)) or
-    FIndices.TryGetValue(Key, Index);
+    ((FIndices <> nil) and FIndices.TryGetValue(Key, Index));
 end;
 
 function TAVM2Properties.RequireIndex(const Key: string): Integer;
@@ -1044,6 +1061,8 @@ begin
     raise EListError.CreateRes(@SGenericDuplicateItem);
   if FCount = Length(FEntries) then
     SetLength(FEntries, Max(4, FCount * 2));
+  if FIndices = nil then
+    FIndices := TDictionary<string, Integer>.Create;
   FIndices.Add(Key, FCount);
   FEntries[FCount].Key := Key;
   if (Key <> '') and CharInSet(Key[Length(Key)], ['0'..'9']) then
@@ -1125,6 +1144,8 @@ begin
     // Materialize its index before rearranging the entries.
     if FDeclaredIndices <> nil then
     begin
+      if FIndices = nil then
+        FIndices := TDictionary<string, Integer>.Create;
       for var Declared in FDeclaredIndices do
         FIndices.Add(Declared.Key, Declared.Value);
       FDeclaredIndices := nil;
@@ -1145,7 +1166,8 @@ end;
 
 procedure TAVM2Properties.Clear;
 begin
-  FIndices.Clear;
+  if FIndices <> nil then
+    FIndices.Clear;
   FDeclaredIndices := nil;
   FEntries := nil;
   FCount := 0;
@@ -1207,10 +1229,39 @@ begin
 end;
 
 constructor TAVM2Module.Create(const Data: TBytes; AId: Integer);
+{$IFDEF AVM2_BOX2D_AOT}
+const
+  NativeMethods: array[0..25] of Integer =
+    (5950, 5951, 5953, 5955, 5966, 6223, 6227, 6239, 7296, 7300, 7305,
+     7312, 7317, 7319, 7412, 7415, 7417, 7629, 7630, 7635, 7636, 7648, 7651, 7657, 8189, 8190);
+  NativeGetters: array[0..12, 0..1] of Word =
+    ((6137, 3625), (6142, 3624), (6144, 3631), (6151, 3626), (6153, 3627),
+     (6184, 3688), (6217, 3313), (6232, 3152), (6234, 3707), (7069, 3313),
+     (7410, 4832), (7419, 4830), (7420, 4831));
+{$ENDIF}
 begin
   inherited Create;
   Id := AId;
   ABC := TABCFile.Create(Data);
+  {$IFDEF AVM2_BOX2D_AOT}
+  // The compiled entry points refer to the exact ABC tables and bytecode.
+  if (Length(Data) = 859484) and (GetEnvironmentVariable('RETROMUL_BOX2D_AOT') <> '0') then
+  begin
+    var Identity := THashSHA2.Create;
+    Identity.Update(Data);
+    Box2DAOT := SameText(Identity.HashAsString,
+      'D6B20452C031663136D8DF96029E03CF6FC6D154922276A745CE0270F17893D6');
+    if Box2DAOT then
+    begin
+      Box2DPasses := GetEnvironmentVariable('RETROMUL_BOX2D_PASSES') <> '0';
+      SetLength(Box2DMethods, Length(ABC.Methods));
+      for var MethodIndex in NativeMethods do
+        Box2DMethods[MethodIndex] := High(Word);
+      for var I := Low(NativeGetters) to High(NativeGetters) do
+        Box2DMethods[NativeGetters[I, 0]] := NativeGetters[I, 1];
+    end;
+  end;
+  {$ENDIF}
   SetLength(Scripts, Length(ABC.Scripts));
   SetLength(Classes, Length(ABC.Classes));
   SetLength(NamespaceObjects, Length(ABC.Namespaces));
@@ -1531,23 +1582,32 @@ var
   Order: Integer;
   L, R: Double;
 begin
-  A := Left;
-  B := Right;
-  if A.Kind = a2Object then
-    A := CoercePrimitive(A, False);
-  if B.Kind = a2Object then
-    B := CoercePrimitive(B, False);
-  if (A.Kind = a2String) and (B.Kind = a2String) then
+  if (Left.Kind in [a2Boolean, a2Int, a2UInt, a2Number]) and
+    (Right.Kind in [a2Boolean, a2Int, a2UInt, a2Number]) then
   begin
-    Order := CompareStr(A.Text, B.Text);
-    if Order < 0 then
-      Exit(arLess);
-    if Order > 0 then
-      Exit(arGreater);
-    Exit(arEqual);
+    L := Left.Number;
+    R := Right.Number;
+  end
+  else
+  begin
+    A := Left;
+    B := Right;
+    if A.Kind = a2Object then
+      A := CoercePrimitive(A, False);
+    if B.Kind = a2Object then
+      B := CoercePrimitive(B, False);
+    if (A.Kind = a2String) and (B.Kind = a2String) then
+    begin
+      Order := CompareStr(A.Text, B.Text);
+      if Order < 0 then
+        Exit(arLess);
+      if Order > 0 then
+        Exit(arGreater);
+      Exit(arEqual);
+    end;
+    L := AsNumber(A);
+    R := AsNumber(B);
   end;
-  L := AsNumber(A);
-  R := AsNumber(B);
   if IsNan(L) or IsNan(R) then
     Exit(arUnordered);
   if L < R then
@@ -3258,7 +3318,7 @@ begin
   end;
 end;
 
-function TAVM2Runtime.MathCall(Method: TAVM2MathMethod; const Args: TArray<TAVM2Value>): TAVM2Value;
+function TAVM2Runtime.MathCall(Method: TAVM2MathMethod; const Args: array of TAVM2Value): TAVM2Value;
 var
   X, Y: Double;
   Value: TAVM2Value;
@@ -3585,9 +3645,10 @@ begin
     RaiseScriptError('TypeError', 1004, 'Incompatible StyleSheet receiver.');
   if Method = atsClear then
   begin
-    for Key in Receiver.Props.FIndices.Keys.ToArray do
-      if StartsStr('css' + #0, Key) then
-        Receiver.Props.Remove(Key);
+    if Receiver.Props.FIndices <> nil then
+      for Key in Receiver.Props.FIndices.Keys.ToArray do
+        if StartsStr('css' + #0, Key) then
+          Receiver.Props.Remove(Key);
     Exit;
   end;
   if (Length(Args) < 1) or ((Method = atsSetStyle) and (Length(Args) < 2)) then
@@ -9839,7 +9900,6 @@ var
   Layout: TAVM2SlotLayout;
   Slot: TPair<Integer, string>;
   Offset, MaxSlot, Limit: Integer;
-  DynamicIndices: TDictionary<string, Integer>;
   CanShareDefaults: Boolean;
 begin
   Layout := Instance.DeclaredSlots;
@@ -9866,7 +9926,7 @@ begin
         if (Slot.Key <= 0) or (Slot.Key > MaxSlot) or
           (Slot.Value = #0 + 'loaderInfo') or StartsStr('#24:', Slot.Value) then
           Continue;
-        Offset := Instance.Props.FIndices[Slot.Value];
+        Offset := Instance.Props.RequireIndex(Slot.Value);
         Layout.Offsets[Slot.Key] := Offset + 1;
         Layout.Flags[Offset] := SlotReadable;
         if (Layout.Types = nil) or not Layout.Types.ContainsKey(Slot.Value) then
@@ -9895,9 +9955,9 @@ begin
     if CanShareDefaults then
     begin
       Layout.Defaults := Copy(Instance.Props.FEntries, 0, Instance.Props.FCount);
-      DynamicIndices := TDictionary<string, Integer>.Create;
       Layout.PropertyIndices := Instance.Props.FIndices;
-      Instance.Props.FIndices := DynamicIndices;
+      // Shared instances need a private index only if a dynamic property is added.
+      Instance.Props.FIndices := nil;
       Instance.Props.FDeclaredIndices := Layout.PropertyIndices;
     end;
   end;
@@ -11009,11 +11069,15 @@ end;
 
 function TAVM2Runtime.CoerceText(const Value: TAVM2Value): string;
 begin
+  if Value.Obj = nil then
+    Exit(AsText(Value));
   Result := AsText(CoercePrimitive(Value, True));
 end;
 
 function TAVM2Runtime.CoerceNumber(const Value: TAVM2Value): Double;
 begin
+  if Value.Obj = nil then
+    Exit(AsNumber(Value));
   Result := AsNumber(CoercePrimitive(Value, False));
 end;
 
@@ -12689,6 +12753,10 @@ begin
     CheckReachableTargets;
 end;
 
+{$IFDEF AVM2_BOX2D_AOT}
+procedure BindBox2DRegions(BodyIndex: Integer; var Method: TAVM2NumericMethod); forward;
+{$ENDIF}
+
 procedure DecodeNumericMethod(Module: TAVM2Module; BodyIndex: Integer; var Budget: Integer);
 const
   MaxMethodBytes = 8192;
@@ -12845,9 +12913,16 @@ begin
           Break;
         if not ReadInstruction then
           Break;
-        // Numeric operations and double constants already leave a Number.
-        // Keep charging the original conversion, including when it is coalesced.
-        if (Instruction.Kind <> anConvert) or (Count = 0) or (Previous.Target <> Instruction.Target) or
+        // Keep the original instruction count and stack peak when coalescing.
+        if (Instruction.Kind = anLoadField) and (Count > 0) and
+          (Previous.Kind = anLoadLocal) and (Previous.Target = Instruction.Target) and
+          (Previous.Operand <= High(Byte)) then
+        begin
+          Instruction.Kind := anLoadLocalField;
+          Instruction.Source := Byte(Previous.Operand);
+          Instructions[Instructions.Count - 1] := Instruction;
+        end
+        else if (Instruction.Kind <> anConvert) or (Count = 0) or (Previous.Target <> Instruction.Target) or
           not (Previous.Kind in [anNumber, anConvert, anNegate, anAdd, anSubtract, anMultiply, anDivide]) then
           Instructions.Add(Instruction);
         Previous := Instruction;
@@ -12916,6 +12991,10 @@ begin
         Dec(Budget, Bytes);
         ProgramCode.Regions := Regions.ToArray;
         ProgramCode.Code := Instructions.ToArray;
+        {$IFDEF AVM2_BOX2D_AOT}
+        if Module.Box2DAOT then
+          BindBox2DRegions(BodyIndex, ProgramCode^);
+        {$ENDIF}
         // Keep all instruction offsets and branch operands identical to ABC.
         // Only entries of compiled regions change in this private stream.
         ProgramCode.EncodedCode := Copy(Body.Code);
@@ -13011,11 +13090,18 @@ begin
       case Instr.Kind of
         anLoadLocal:
           LoadValue(jrSelf, Instr.Operand * SizeOf(TAVM2Value), False);
-        anLoadField:
+        anLoadField, anLoadLocalField:
           begin
             // The declared prefix may be invalidated by removal. Resolve the
             // current storage only after checking its layout and bounds.
-            J.Move(jw64, JT1, Cell(Instr.Target, RegisterObjectOffset));
+            if Instr.Kind = anLoadLocalField then
+            begin
+              RegisterIndex := Instr.Source * SizeOf(TAVM2Value);
+              J.Branch(jcNe, ValueKindWidth, JMem(jrSelf, RegisterIndex + ValueKindOffset), JImm(Ord(a2Object)), Bail);
+              J.Move(jw64, JT1, JMem(jrSelf, RegisterIndex + ValueObjectOffset));
+            end
+            else
+              J.Move(jw64, JT1, Cell(Instr.Target, RegisterObjectOffset));
             J.Branch(jcEq, jw64, JT1, JImm(0), Bail);
             J.Move(jw64, JT0, JImm(NativeInt(Sample.Layout)));
             J.Branch(jcNe, jw64, JMem(jrT1, NativeInt(@TAVM2Object(nil).DeclaredSlots)), JT0, Bail);
@@ -13073,12 +13159,77 @@ begin
 end;
 {$ENDIF}
 
+function FindAVM2DeclaredField(Module: TAVM2Module; Obj: TAVM2Object; NameIndex: Integer; RequiredFlag: Byte): PAVM2Value;
+var
+  Keys: ^TArray<string>;
+  Layout: TAVM2SlotLayout;
+  Binding: ^TAVM2FieldBinding;
+  Index: Integer;
+begin
+  Result := nil;
+  if (Obj = nil) or (Obj.DeclaredSlots = nil) or (Obj.Props.FDeclaredCount = 0) then
+    Exit;
+  Layout := Obj.DeclaredSlots;
+  Binding := @Module.FieldBindings[NameIndex and (FieldBindingCacheSize - 1)];
+  if (Binding.Layout = Layout) and (Binding.NameIndex = NameIndex) then
+    Index := Binding.Offset
+  else
+  begin
+    Keys := @Module.StaticNames[NameIndex];
+    if Keys^ = nil then
+      Exit;
+    // A declared field matching the first name wins over later namespaces.
+    Index := -1;
+    if not Obj.Props.FindIndex(Keys^[0], Index) or (Index >= Obj.Props.FDeclaredCount) or
+      (Layout.Flags[Index] = 0) then
+      Index := -1;
+    Binding.Layout := Layout;
+    Binding.NameIndex := NameIndex;
+    Binding.Offset := Index;
+  end;
+  if (Index >= 0) and (Layout.Flags[Index] and RequiredFlag <> 0) then
+    Result := @Obj.Props.FEntries[Index].Value;
+end;
+
+function LoadNumericRegister(const Source: TAVM2Value; var Dest: TAVM2Runtime.TNumericRegister): Boolean; inline;
+begin
+  Result := Source.Kind in [a2Boolean, a2Int, a2UInt, a2Number, a2Object];
+  if Result then
+  begin
+    Dest.Kind := Source.Kind;
+    Dest.Number := Source.Number;
+    Dest.Obj := Source.Obj;
+  end;
+end;
+
+procedure StoreNumericRegister(const Source: TAVM2Runtime.TNumericRegister; var Dest: TAVM2Value); inline;
+begin
+  if Dest.Text <> '' then
+    Dest.Text := '';
+  Dest.Kind := Source.Kind;
+  Dest.Number := Source.Number;
+  Dest.Obj := Source.Obj;
+end;
+
+{$IFDEF AVM2_BOX2D_AOT}
+{$I AVM2.Box2D.Numeric.inc}
+{$I AVM2.Box2D.Methods.inc}
+{$ENDIF}
+
 function TAVM2Runtime.Execute(Module: TAVM2Module; MethodIndex: Integer; const Receiver: TAVM2Value; Script, OwnerClass: TAVM2Object; const Outer: TArray<TAVM2Value>; const Args: array of TAVM2Value; CurrentFunction: TAVM2Object): TAVM2Value;
 type
   TFrameCells = array[0..4095] of TAVM2Value;
 
   PFrameCells = ^TFrameCells;
+{$IFDEF AVM2_BOX2D_AOT}
+const
+  Box2DSolveMethod = 5756;
+  Box2DSolveTOIMethod = 5757;
+{$ENDIF}
 var
+  {$IFDEF AVM2_BOX2D_AOT}
+  NativeBox2DPass: Boolean;
+  {$ENDIF}
   Body: ^TABCBody;
   Method: ^TABCMethod;
   Code: TABCReader;
@@ -13101,7 +13252,7 @@ var
   Handler: TABCException;
   Scratch: ^TExecutionScratch;
   NumericMethod: ^TAVM2NumericMethod;
-  OwnField, FoundLexical: PAVM2Value;
+  OwnField, FoundLexical, LeftValue, RightValue: PAVM2Value;
   SlotLayout: TAVM2SlotLayout;
   SlotNames: TDictionary<Integer, string>;
   StackLimit, LocalLimit, ScopeLimit, CodeLength: Integer;
@@ -13332,38 +13483,6 @@ var
       ((Keys[0][1] <> '#') or not StartsStr('#24:', Keys[0]));
   end;
 
-  function FindDeclaredField(Obj: TAVM2Object; NameIndex: Integer; RequiredFlag: Byte): PAVM2Value;
-  var
-    Keys: ^TArray<string>;
-    Layout: TAVM2SlotLayout;
-    Binding: ^TAVM2FieldBinding;
-    Index: Integer;
-  begin
-    Result := nil;
-    if (Obj = nil) or (Obj.DeclaredSlots = nil) or (Obj.Props.FDeclaredCount = 0) then
-      Exit;
-    Layout := Obj.DeclaredSlots;
-    Binding := @Module.FieldBindings[NameIndex and (FieldBindingCacheSize - 1)];
-    if (Binding.Layout = Layout) and (Binding.NameIndex = NameIndex) then
-      Index := Binding.Offset
-    else
-    begin
-      Keys := @Module.StaticNames[NameIndex];
-      if Keys^ = nil then
-        Exit;
-      // A declared field matching the first name wins over later namespaces.
-      Index := -1;
-      if not Obj.Props.FindIndex(Keys^[0], Index) or (Index >= Obj.Props.FDeclaredCount) or
-        (Layout.Flags[Index] = 0) then
-        Index := -1;
-      Binding.Layout := Layout;
-      Binding.NameIndex := NameIndex;
-      Binding.Offset := Index;
-    end;
-    if (Index >= 0) and (Layout.Flags[Index] and RequiredFlag <> 0) then
-      Result := @Obj.Props.FEntries[Index].Value;
-  end;
-
   function DeclaredScopeLayout(Obj: TAVM2Object): TAVM2SlotLayout;
   begin
     Result := nil;
@@ -13439,7 +13558,7 @@ var
 
   function FindOwnField(Obj: TAVM2Object; NameIndex: Integer; const Keys: TArray<string>): PAVM2Value;
   begin
-    Result := FindDeclaredField(Obj, NameIndex, SlotReadable);
+    Result := FindAVM2DeclaredField(Module, Obj, NameIndex, SlotReadable);
     if Result = nil then
       Result := FindStaticOwnField(Obj, NameIndex, Keys);
     if (Result = nil) and CanAccessOwn(Obj, Keys) then
@@ -13450,10 +13569,21 @@ var
 
   procedure LoadLocal(Index: Integer);
   var
-    Operand, Position: Integer;
+    Operand, Position, StoreOp: Integer;
     Value, Field: PAVM2Value;
   begin
     Value := @Locals[Index];
+    // A getlocal followed by pushscope has no intermediate consumer.
+    if (Value.Kind = a2Object) and (Value.Obj <> nil) and
+      (StackTop < StackLimit) and (ScopeTop < ScopeLimit) and (FWork > 0) and
+      (Code.Position < CodeLength) and (Code.Data[Code.Position] = $30) then
+    begin
+      CopyValue(Value^, Scopes[ScopeTop]);
+      Inc(ScopeTop);
+      Inc(Code.Position);
+      Dec(FWork);
+      Exit;
+    end;
     // Only existing fields with static names can be read here. If a field
     // requires a getter, a proxy or a lexical lookup, the interpreter handles it.
     while (Value.Obj <> nil) and (StackTop < StackLimit) and (FWork > 0) and
@@ -13473,6 +13603,26 @@ var
       end;
       Dec(FWork);
       Value := Field;
+    end;
+    if (StackTop < StackLimit) and (FWork > 0) and (Code.Position < CodeLength) then
+    begin
+      Position := Code.Position;
+      StoreOp := Code.Data[Position];
+      if StoreOp in [$63, $D4..$D7] then
+      begin
+        Inc(Code.Position);
+        if StoreOp = $63 then
+          Operand := Code.U30
+        else
+          Operand := StoreOp and 3;
+        if Operand < LocalLimit then
+        begin
+          CopyValue(Value^, Locals[Operand]);
+          Dec(FWork);
+          Exit;
+        end;
+        Code.Position := Position;
+      end;
     end;
     Push(Value^);
   end;
@@ -13547,6 +13697,29 @@ var
     // Name lookup sees the original stack layout after consuming the arguments.
     // Script calls copy arguments into their own locals before executing guest code.
     try
+      // An already resolved static name and a declared script method need
+      // neither a temporary name array nor the general property resolver.
+      if not Lexical and (FirstArgument > 0) and (NameIndex > 0) and
+        (NameIndex < Length(Module.StaticNames)) and (Module.StaticNames[NameIndex] <> nil) and
+        (Stack[FirstArgument - 1].Kind = a2Object) then
+      begin
+        FieldValue := FindAVM2DeclaredField(Module, Stack[FirstArgument - 1].Obj, NameIndex, SlotMethod);
+        if FieldValue <> nil then
+        begin
+          FunctionObject := FieldValue.Obj;
+          if (FunctionObject <> nil) and (FunctionObject.Kind = a2Function) and
+            (FunctionObject.Module <> nil) and (FunctionObject.BoundReceiver.Kind = a2Undefined) then
+          begin
+            Dec(StackTop);
+            if ArgumentCount = 0 then
+              Exit(Execute(FunctionObject.Module, FunctionObject.Index, Stack[StackTop], FunctionObject.Script,
+                FunctionObject.ClassObject, FunctionObject.Scope, [], FunctionObject));
+            Exit(Execute(FunctionObject.Module, FunctionObject.Index, Stack[StackTop], FunctionObject.Script,
+              FunctionObject.ClassObject, FunctionObject.Scope, Slice(PFrameCells(@Stack[FirstArgument])^,
+              ArgumentCount), FunctionObject));
+          end;
+        end;
+      end;
       Keys := PropertyNames(NameIndex, Key);
       Receiver := Pop;
       CheckNullReceiver(Receiver, NameIndex, Key);
@@ -13555,7 +13728,7 @@ var
       begin
         if Pointer(Keys) = Pointer(Module.StaticNames[NameIndex]) then
         begin
-          FieldValue := FindDeclaredField(Receiver.Obj, NameIndex, SlotMethod);
+          FieldValue := FindAVM2DeclaredField(Module, Receiver.Obj, NameIndex, SlotMethod);
           if FieldValue = nil then
             FieldValue := FindStaticOwnField(Receiver.Obj, NameIndex, Keys);
         end;
@@ -13578,6 +13751,15 @@ var
         if ArgumentCount = 0 then
           Exit(InvokeScript(FunctionObject, Receiver, []));
         Exit(InvokeScript(FunctionObject, Receiver, Slice(PFrameCells(@Stack[FirstArgument])^, ArgumentCount)));
+      end;
+      if (Proxy = nil) and (FunctionObject <> nil) and (FunctionObject.Kind = a2Function) and
+        (FunctionObject.Index <= MathMethodBase) and (FunctionObject.Index > BitmapMethodBase) then
+      begin
+        var Method := TAVM2MathMethod(MathMethodBase - FunctionObject.Index);
+        // Math consumes an open array synchronously, including any numeric coercions.
+        if ArgumentCount = 0 then
+          Exit(MathCall(Method, []));
+        Exit(MathCall(Method, Slice(PFrameCells(@Stack[FirstArgument])^, ArgumentCount)));
       end;
       SetLength(Args, ArgumentCount);
       for J := 0 to ArgumentCount - 1 do
@@ -13628,36 +13810,26 @@ var
     FieldOwner: TAVM2Object;
     Index: Integer;
     Right: Double;
+    {$IFDEF AVM2_BOX2D_AOT}
+    NativeDone: Boolean;
+    {$ENDIF}
     {$IFDEF AVM2_WIN64_JIT}
     Samples: TArray<TAVM2NumericSample>;
     Capture: Boolean;
     {$ENDIF}
-
-    function Load(const Source: TAVM2Value): Boolean;
-    begin
-      Result := Source.Kind in [a2Boolean, a2Int, a2UInt, a2Number, a2Object];
-      if Result then
-      begin
-        Reg.Kind := Source.Kind;
-        Reg.Number := Source.Number;
-        Reg.Obj := Source.Obj;
-      end;
-    end;
-
-    procedure Write(const Source: TNumericRegister; var Dest: TAVM2Value);
-    begin
-      if Dest.Text <> '' then
-        Dest.Text := '';
-      Dest.Kind := Source.Kind;
-      Dest.Number := Source.Number;
-      Dest.Obj := Source.Obj;
-    end;
 
   begin
     Result := False;
     Region := @NumericMethod.Regions[RegionIndex];
     if (FWork < Region.Work - 1) or (Region.Peak > StackLimit - StackTop) then
       Exit;
+    Instr := @NumericMethod.Code[Region.First];
+    {$IFDEF AVM2_BOX2D_AOT}
+    NativeDone := Assigned(Region.Box2DCode) and
+      Region.Box2DCode(Module, Locals, @Scratch.Numeric[0], NumericMethod.Code);
+    if not NativeDone then
+    begin
+    {$ENDIF}
     {$IFDEF AVM2_WIN64_JIT}
     if (Region.NativeCode = nil) and FNumericJitEnabled and
       (Region.Warmups < NumericJitWarmups) then
@@ -13676,21 +13848,27 @@ var
     {$ENDIF}
       for Index := Region.First to Region.Limit - 1 do
       begin
-        Instr := @NumericMethod.Code[Index];
         Reg := @Scratch.Numeric[Instr.Target];
         case Instr.Kind of
           anLoadLocal:
-            if not Load(Locals[Instr.Operand]) then
+            if not LoadNumericRegister(Locals[Instr.Operand], Reg^) then
               Exit;
-          anLoadField:
+          anLoadField, anLoadLocalField:
             begin
-              FieldOwner := Reg.Obj;
+              if Instr.Kind = anLoadLocalField then
+              begin
+                if Locals[Instr.Source].Kind <> a2Object then
+                  Exit;
+                FieldOwner := Locals[Instr.Source].Obj;
+              end
+              else
+                FieldOwner := Reg.Obj;
               if (FieldOwner <> nil) and (Instr.FieldLayout <> nil) and
                 (FieldOwner.DeclaredSlots = Instr.FieldLayout) and (Instr.FieldSlot < FieldOwner.Props.FDeclaredCount) then
                 Value := @FieldOwner.Props.FEntries[Instr.FieldSlot].Value
               else
               begin
-                Value := FindDeclaredField(FieldOwner, Instr.Operand, SlotReadable);
+                Value := FindAVM2DeclaredField(Module, FieldOwner, Instr.Operand, SlotReadable);
                 if Value <> nil then
                 begin
                   Instr.FieldLayout := FieldOwner.DeclaredSlots;
@@ -13706,7 +13884,7 @@ var
               end;
             {$ENDIF}
               if (Value = nil) or ((Value.Obj <> nil) and (Value.Obj.Kind = a2Function)) or
-                not Load(Value^) then
+                not LoadNumericRegister(Value^, Reg^) then
                 Exit;
             end;
           anInt, anUInt, anNumber, anBoolean:
@@ -13755,20 +13933,36 @@ var
         if Capture then
           Samples[Index - Region.First].Kind := Reg.Kind;
       {$ENDIF}
+        Inc(Instr);
       end;
+    {$IFDEF AVM2_BOX2D_AOT}
+    end
+    else
+      Capture := False;
+    {$ENDIF}
     if Region.StoreField <> 0 then
     begin
       var Target := Scratch.Numeric[Region.StoreRegister - 1].Obj;
-      Value := FindDeclaredField(Target, Region.StoreField, SlotWritable);
-      if Value = nil then
-        Exit;
+      // A declared prefix can disappear independently of the class layout.
+      if (Target <> nil) and (Region.StoreLayout <> nil) and
+        (Target.DeclaredSlots = Region.StoreLayout) and (Region.StoreOffset < Target.Props.FDeclaredCount) then
+        Value := @Target.Props.FEntries[Region.StoreOffset].Value
+      else
+      begin
+        Value := FindAVM2DeclaredField(Module, Target, Region.StoreField, SlotWritable);
+        if Value = nil then
+          Exit;
+        Region.StoreLayout := Target.DeclaredSlots;
+        Region.StoreOffset := (NativeInt(Value) - NativeInt(@Target.Props.FEntries[0].Value)) div
+          SizeOf(Target.Props.FEntries[0]);
+      end;
       Target.Props.NoteReferenceChange(Value^, Scratch.Numeric[Region.StoreRegister].Obj);
-      Write(Scratch.Numeric[Region.StoreRegister], Value^);
+      StoreNumericRegister(Scratch.Numeric[Region.StoreRegister], Value^);
     end
     else if Region.StoreLocal >= 0 then
-      Write(Scratch.Numeric[Region.StoreRegister], Locals[Region.StoreLocal]);
+      StoreNumericRegister(Scratch.Numeric[Region.StoreRegister], Locals[Region.StoreLocal]);
     for Index := 0 to Region.OutputCount - 1 do
-      Write(Scratch.Numeric[Index], Stack[StackTop + Index]);
+      StoreNumericRegister(Scratch.Numeric[Index], Stack[StackTop + Index]);
     Inc(StackTop, Region.OutputCount);
     Dec(FWork, Region.Work - 1); // The dispatcher has charged the first instruction.
     Code.Position := Region.Next;
@@ -13820,6 +14014,76 @@ var
     Result := False;
   end;
 
+  {$IFDEF AVM2_BOX2D_AOT}
+  {$DEFINE AVM2_PASS_PRIMITIVES}
+  procedure PushLexicalProperty(N: Integer; Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_PUSHLEXICALPROPERTY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_PUSHLEXICALPROPERTY}
+  end;
+
+  procedure SetStackProperty(N: Integer; Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_SETSTACKPROPERTY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_SETSTACKPROPERTY}
+  end;
+
+  procedure GetStackProperty(N: Integer);
+  begin
+    {$DEFINE AVM2_OP_GETSTACKPROPERTY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_GETSTACKPROPERTY}
+  end;
+
+  procedure ApplyStackType(N: Integer; Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_APPLYSTACKTYPE}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_APPLYSTACKTYPE}
+  end;
+
+  procedure ApplyBitwise(Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_APPLYBITWISE}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_APPLYBITWISE}
+  end;
+
+  procedure PushEquality(Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_PUSHEQUALITY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_PUSHEQUALITY}
+  end;
+
+  procedure ApplyArithmetic(Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_APPLYARITHMETIC}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_APPLYARITHMETIC}
+  end;
+
+  procedure PushRelation(Op: Byte);
+  begin
+    {$DEFINE AVM2_OP_PUSHRELATION}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_PUSHRELATION}
+  end;
+
+  function TakeBranch(Op: Byte): Boolean;
+  begin
+    {$DEFINE AVM2_OP_TAKEBRANCH}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_TAKEBRANCH}
+    Result := Branch;
+  end;
+  {$UNDEF AVM2_PASS_PRIMITIVES}
+
+  {$I AVM2.Box2D.Passes.inc}
+  {$ENDIF}
+
 begin
   if FDepth >= 128 then
     raise EAVM2Error.Create('AVM2 call depth limit');
@@ -13829,32 +14093,44 @@ begin
   if Method.Body < 0 then
     raise EAVM2Error.Create('AVM2 method has no executable body');
   Body := @Module.ABC.Bodies[Method.Body];
-  if Method.Flags and (NeedsArguments or NeedsRest) = (NeedsArguments or NeedsRest) then
-    raise EAVM2Error.Create('Conflicting AVM2 variadic method flags');
-  if (Body.LocalCount <= Length(Method.ParameterTypes) + Ord(Method.Flags and (NeedsArguments or NeedsRest) <> 0)) or
-    (Body.StackLimit > 4096) or
-    (Body.LocalCount > 4096) or (Body.ScopeLimit - Body.InitialScope > 1024) then
-    raise EAVM2Error.Create('Invalid or excessive AVM2 method frame');
   if Module.Boundaries[Method.Body] = nil then
+  begin
+    // Validate the frame together with its immutable ABC instruction boundaries.
+    if Method.Flags and (NeedsArguments or NeedsRest) = (NeedsArguments or NeedsRest) then
+      raise EAVM2Error.Create('Conflicting AVM2 variadic method flags');
+    if (Body.LocalCount <= Length(Method.ParameterTypes) + Ord(Method.Flags and (NeedsArguments or NeedsRest) <> 0)) or
+      (Body.StackLimit > 4096) or
+      (Body.LocalCount > 4096) or (Body.ScopeLimit - Body.InitialScope > 1024) then
+      raise EAVM2Error.Create('Invalid or excessive AVM2 method frame');
     Module.Boundaries[Method.Body] := ReadBoundaries(Body^, Method.Flags and NeedsActivation <> 0);
+  end;
+  {$IFDEF AVM2_BOX2D_AOT}
+  if Module.Box2DAOT and (Module.Box2DMethods[MethodIndex] <> 0) and (FDepth > 0) and
+    TryBox2DMethod(Module, MethodIndex, Receiver, Outer, Args, Result) then
+    Exit;
+  {$ENDIF}
+  {$IFDEF AVM2_BOX2D_AOT}
+  NativeBox2DPass := Module.Box2DPasses and (Length(Body.Exceptions) = 0) and
+    ((MethodIndex = Box2DSolveMethod) or (MethodIndex = Box2DSolveTOIMethod));
+  {$ENDIF}
   NumericMethod := nil;
   {$IFNDEF AVM2_NO_NUMERIC_IR}
-  NumericMethod := @Module.NumericMethods[Method.Body];
-  if NumericMethod.Calls < 16 then
-  begin
-    Inc(NumericMethod.Calls);
-    if NumericMethod.Calls = 16 then
-      DecodeNumericMethod(Module, Method.Body, FNumericIRBudget);
-  end;
-  if NumericMethod.Offsets = nil then
-    NumericMethod := nil;
+  {$IFDEF AVM2_BOX2D_AOT}
+  if not NativeBox2DPass then
   {$ENDIF}
-  if NumericMethod <> nil then
-    Code.Data := NumericMethod.EncodedCode
-  else
-    Code.Data := Body.Code;
+  begin
+    NumericMethod := @Module.NumericMethods[Method.Body];
+    if NumericMethod.Calls < 16 then
+    begin
+      Inc(NumericMethod.Calls);
+      if NumericMethod.Calls = 16 then
+        DecodeNumericMethod(Module, Method.Body, FNumericIRBudget);
+    end;
+    if NumericMethod.Offsets = nil then
+      NumericMethod := nil;
+  end;
+  {$ENDIF}
   Code.Position := 0;
-  CodeLength := Length(Code.Data);
   StackLimit := Body.StackLimit;
   LocalLimit := Body.LocalCount;
   ScopeLimit := Body.ScopeLimit - Body.InitialScope;
@@ -13878,11 +14154,17 @@ begin
     SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow, exUnderflow, exPrecision]);
   end;
   try
-    Locals[0] := Receiver;
+    // The module owns both immutable code streams for the life of this frame.
+    if NumericMethod <> nil then
+      Pointer(Code.Data) := Pointer(NumericMethod.EncodedCode)
+    else
+      Pointer(Code.Data) := Pointer(Body.Code);
+    CodeLength := Length(Code.Data);
+    CopyValue(Receiver, Locals[0]);
     for I := 0 to High(Method.ParameterTypes) do
     begin
       if I < Length(Args) then
-        Locals[I + 1] := Args[I]
+        CopyValue(Args[I], Locals[I + 1])
       else
       begin
         N := I - Length(Method.ParameterTypes) + Length(Method.DefaultValues);
@@ -13904,6 +14186,16 @@ begin
       end;
       Locals[Length(Method.ParameterTypes) + 1] := TAVM2Value.Ref(Obj);
     end;
+    {$IFDEF AVM2_BOX2D_AOT}
+    if NativeBox2DPass then
+    begin
+      if MethodIndex = Box2DSolveMethod then
+        RunBox2DSolve
+      else
+        RunBox2DSolveTOI;
+      Exit(Default(TAVM2Value));
+    end;
+    {$ENDIF}
     repeat
       try
         while Code.Position < CodeLength do
@@ -13959,38 +14251,9 @@ begin
               begin
                 N := Code.S24;
                 Target := Code.Position + N;
-                Branch := True;
-                if Op = $11 then
-                  Branch := Truth(Pop)
-                else if Op = $12 then
-                  Branch := not Truth(Pop)
-                else if Op <> $10 then
-                begin
-                  B := Pop;
-                  A := Pop;
-                  case Op of
-                    $13, $14, $19, $1A:
-                      begin
-                        Branch := Equal(A, B, Op in [$19, $1A]);
-                        if Op in [$14, $1A] then
-                          Branch := not Branch;
-                      end;
-                  else
-                    Relation := CompareValues(A, B);
-                    case Op of
-                      $0C, $15:
-                        Branch := Relation = arLess;
-                      $0D, $16:
-                        Branch := Relation in [arLess, arEqual];
-                      $0E, $17:
-                        Branch := Relation = arGreater;
-                      $0F, $18:
-                        Branch := Relation in [arGreater, arEqual];
-                    end;
-                    if Op < $10 then
-                      Branch := not Branch;
-                  end;
-                end;
+    {$DEFINE AVM2_OP_TAKEBRANCH}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_TAKEBRANCH}
                 if Branch then
                   JumpTo(Target);
               end;
@@ -14124,7 +14387,7 @@ begin
                   raise EAVM2Error.Create('AVM2 scope stack overflow');
                 A := Pop;
                 CheckNullReceiver(A);
-                Scopes[ScopeTop] := A;
+                CopyValue(A, Scopes[ScopeTop]);
                 Inc(ScopeTop);
               end;
             $32:
@@ -14291,87 +14554,16 @@ begin
             $5D, $5E, $5F, $60:
               begin
                 N := Code.U30;
-                if (N > 0) and (N < Length(Module.ABC.Multinames)) and
-                  (Op = $60) and (Module.ABC.Multinames[N].Kind = $1D) then
-                  Push(TAVM2Value.Ref(ResolveTypeClass(Module, N, 0)))
-                else
-                begin
-                  if (Op = $60) and (ScopeTop > 0) and (N > 0) and (N < Length(Module.StaticNames)) then
-                  begin
-                    OwnField := ReadCapturedField(N);
-                    if OwnField = nil then
-                      OwnField := FindOwnField(Scopes[ScopeTop - 1].Obj, N, Module.StaticNames[N]);
-                    if OwnField <> nil then
-                    begin
-                      Push(OwnField^);
-                      Continue;
-                    end;
-                  end;
-                  Obj := Find(Module, N, Script, Scratch.Scopes, Outer, ScopeTop, Op, FoundLexical);
-                  if Op = $60 then
-                  begin
-                    NamesToTry := Names(Module, N);
-                    OwnField := FindStaticOwnField(Obj, N, NamesToTry, FoundLexical);
-                    if (OwnField <> nil) and ((OwnField.Obj = nil) or (OwnField.Obj.Kind <> a2Function)) then
-                    begin
-                      Push(OwnField^);
-                      if OwnField = FoundLexical then
-                        RememberCapturedField(N, Obj, OwnField);
-                    end
-                    else
-                      Push(ReadProperty(TAVM2Value.Ref(Obj), NamesToTry, False));
-                  end
-                  else
-                    Push(TAVM2Value.Ref(Obj));
-                end;
+    {$DEFINE AVM2_OP_PUSHLEXICALPROPERTY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_PUSHLEXICALPROPERTY}
               end;
             $61, $68:
               begin
                 N := Code.U30;
-                if (StackTop >= 2) and (N > 0) and (N < Length(Module.StaticNames)) then
-                begin
-                  if Module.StaticNames[N] <> nil then
-                  begin
-                    OwnField := FindDeclaredField(Stack[StackTop - 2].Obj, N, SlotWritable);
-                    if OwnField <> nil then
-                    begin
-                      Dec(StackTop, 2);
-                      Stack[StackTop].Obj.Props.StoreValue(OwnField^, Stack[StackTop + 1]);
-                      if Stack[StackTop + 1].Text <> '' then
-                        Stack[StackTop + 1].Text := '';
-                      // The receiver is a plain object and holds no managed text.
-                      Continue;
-                    end;
-                  end
-                  else if Module.ABC.Multinames[N].Kind = $1B then
-                  begin
-                    Obj := NativeIndexedReceiver(N, StackTop - 3, ElementIndex);
-                    if Obj <> nil then
-                    begin
-                      A := Pop;
-                      Dec(StackTop, 2);
-                      if Obj.VectorData <> nil then
-                        SetVectorIndex(Obj, ElementIndex, A)
-                      else
-                        SetArrayElement(Obj.ArrayData, ElementIndex, A);
-                      Continue;
-                    end;
-                  end;
-                end;
-                A := Pop;
-                NamesToTry := PropertyNames(N, Name, Op = $61);
-                if (Length(NamesToTry) = 0) and (DictionaryKey = nil) then
-                  raise EAVM2Error.Create('Empty AVM2 property namespace set');
-                B := Pop;
-                CheckNullReceiver(B, N, Name);
-                if B.Kind <> a2Object then
-                  RejectPrimitiveWrite(B, NamesToTry, False)
-                else if DictionaryKey <> nil then
-                  StoreDictionaryKey(B.Obj, DictionaryKey, A)
-                else if not CanAccessOwn(B.Obj, NamesToTry) or (B.Obj.SlotTypes <> nil) or
-                  ((B.Obj.DeclaredSlots <> nil) and (B.Obj.DeclaredSlots.Types <> nil)) or
-                  not B.Obj.Props.TrySetHinted(NamesToTry[0], Module.PropertyHints[N], A) then
-                  SetProperty(B.Obj, NamesToTry, A);
+    {$DEFINE AVM2_OP_SETSTACKPROPERTY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_SETSTACKPROPERTY}
               end;
             $62:
               LoadLocal(CheckedIndex(LocalLimit));
@@ -14392,52 +14584,9 @@ begin
             $66:
               begin
                 N := Code.U30;
-                if (StackTop > 0) and (N > 0) and (N < Length(Module.StaticNames)) then
-                begin
-                  if Module.StaticNames[N] <> nil then
-                  begin
-                    Obj := Stack[StackTop - 1].Obj;
-                    OwnField := FindDeclaredField(Obj, N, SlotReadable);
-                    if OwnField = nil then
-                      OwnField := FindStaticOwnField(Obj, N, Module.StaticNames[N]);
-                    if (OwnField <> nil) and ((OwnField.Obj = nil) or (OwnField.Obj.Kind <> a2Function)) then
-                    begin
-                      CopyValue(OwnField^, Stack[StackTop - 1]);
-                      Continue;
-                    end;
-                  end
-                  else if Module.ABC.Multinames[N].Kind = $1B then
-                  begin
-                    Obj := NativeIndexedReceiver(N, StackTop - 2, ElementIndex);
-                    if (Obj <> nil) and TryReadNativeIndex(Obj, ElementIndex, A) then
-                    begin
-                      Dec(StackTop);
-                      CopyValue(A, Stack[StackTop - 1]);
-                      Continue;
-                    end;
-                  end;
-                end;
-                NamesToTry := PropertyNames(N, Name, True);
-                if StackTop = 0 then
-                  raise EAVM2Error.Create('AVM2 operand stack underflow');
-                I := StackTop - 1;
-                CheckNullReceiver(Stack[I], N, Name);
-                Obj := Stack[I].Obj;
-                if DictionaryKey <> nil then
-                  Stack[I] := DictionaryValue(Obj, DictionaryKey)
-                else
-                begin
-                  OwnField := nil;
-                  if CanAccessOwn(Obj, NamesToTry) then
-                    OwnField := Obj.Props.FindHinted(NamesToTry[0], Module.PropertyHints[N]);
-                  if (OwnField <> nil) and ((OwnField.Obj = nil) or (OwnField.Obj.Kind <> a2Function)) then
-                    CopyValue(OwnField^, Stack[I])
-                  else
-                  begin
-                    A := Stack[I];
-                    Stack[I] := ReadProperty(A, NamesToTry, False);
-                  end;
-                end;
+    {$DEFINE AVM2_OP_GETSTACKPROPERTY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_GETSTACKPROPERTY}
               end;
             $67:
               Push(Outer[CheckedIndex(Length(Outer))]);
@@ -14523,18 +14672,9 @@ begin
             $80, $86, $B2:
               begin
                 N := Code.U30;
-                if (Op = $80) and CoerceResolvedClass(N) then
-                  Continue;
-                A := Pop;
-                TypeKind := ResolveType(Module, N, TargetClass, TypeName);
-                if Op = $80 then
-                  Push(CoerceValue(A, TypeKind, TargetClass, TypeName))
-                else if Op = $B2 then
-                  PushNumber(Ord(ValueHasType(A, TypeKind, TargetClass)), a2Boolean)
-                else if ValueHasType(A, TypeKind, TargetClass) then
-                  Push(A)
-                else
-                  Push(TAVM2Value.Ref(nil));
+    {$DEFINE AVM2_OP_APPLYSTACKTYPE}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_APPLYSTACKTYPE}
               end;
             $82:
               ; // coerce_a
@@ -14606,117 +14746,27 @@ begin
               PushNumber(Integer(not IntBits(CoerceNumber(Pop))), a2Int);
             $A5..$AA:
               begin
-                B := Pop;
-                A := Pop;
-                LeftBits := IntBits(CoerceNumber(A));
-                RightBits := IntBits(CoerceNumber(B));
-                case Op of
-                  $A5:
-                    LeftBits := LeftBits shl (RightBits and 31);
-                  $A6:
-                    begin
-                      N := Integer(RightBits and 31);
-                      Branch := LeftBits and $80000000 <> 0;
-                      LeftBits := LeftBits shr N;
-                      if Branch and (N <> 0) then
-                        LeftBits := LeftBits or (High(Cardinal) shl (32 - N));
-                    end;
-                  $A7:
-                    LeftBits := LeftBits shr (RightBits and 31);
-                  $A8:
-                    LeftBits := LeftBits and RightBits;
-                  $A9:
-                    LeftBits := LeftBits or RightBits;
-                  $AA:
-                    LeftBits := LeftBits xor RightBits;
-                end;
-                if Op = $A7 then
-                  PushNumber(LeftBits, a2UInt)
-                else
-                  PushNumber(Integer(LeftBits), a2Int);
+    {$DEFINE AVM2_OP_APPLYBITWISE}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_APPLYBITWISE}
               end;
-            $A0..$A4, $AB, $AC, $C5..$C7:
+            $AB, $AC:
               begin
-                if (Op <= $A4) and (StackTop >= 2) and
-                  (Stack[StackTop - 2].Kind in [a2Boolean, a2Int, a2UInt, a2Number]) and
-                  (Stack[StackTop - 1].Kind in [a2Boolean, a2Int, a2UInt, a2Number]) then
-                begin
-                  Dec(StackTop);
-                  L := Stack[StackTop - 1].Number;
-                  R := Stack[StackTop].Number;
-                  case Op of
-                    $A0:
-                      L := L + R;
-                    $A1:
-                      L := L - R;
-                    $A2:
-                      L := L * R;
-                    $A3:
-                      L := L / R;
-                    $A4:
-                      L := FMod(L, R);
-                  end;
-                  Stack[StackTop - 1].Kind := a2Number;
-                  Stack[StackTop - 1].Number := L;
-                  Continue;
-                end;
-                B := Pop;
-                A := Pop;
-                if Op = $A0 then
-                begin
-                  A := CoercePrimitive(A, False);
-                  B := CoercePrimitive(B, False);
-                end;
-                if (Op = $A0) and ((A.Kind = a2String) or (B.Kind = a2String)) then
-                begin
-                  Name := AsText(A);
-                  B.Text := AsText(B);
-                  if Length(Name) > TextLimit - Length(B.Text) then
-                    raise EAVM2Error.Create('AVM2 string size limit');
-                  Push(TAVM2Value.Str(Name + B.Text));
-                end
-                else if Op in [$AB, $AC] then
-                  PushNumber(Ord(Equal(A, B, Op = $AC)), a2Boolean)
-                else
-                begin
-                  L := AsNumber(A);
-                  R := AsNumber(B);
-                  case Op of
-                    $A0:
-                      PushNumber(L + R);
-                    $A1:
-                      PushNumber(L - R);
-                    $A2:
-                      PushNumber(L * R);
-                    $A3:
-                      PushNumber(L / R);
-                    $A4:
-                      PushNumber(FMod(L, R));
-                    $C5:
-                      PushNumber(Integer(Cardinal(UInt64(IntBits(L)) + IntBits(R))), a2Int);
-                    $C6:
-                      PushNumber(Integer(Cardinal(UInt64(IntBits(L)) + UInt64($100000000) - IntBits(R))), a2Int);
-                    $C7:
-                      PushNumber(Integer(Cardinal(UInt64(IntBits(L)) * IntBits(R))), a2Int);
-                  end;
-                end;
+    {$DEFINE AVM2_OP_PUSHEQUALITY}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_PUSHEQUALITY}
+              end;
+            $A0..$A4, $C5..$C7:
+              begin
+    {$DEFINE AVM2_OP_APPLYARITHMETIC}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_APPLYARITHMETIC}
               end;
             $AD..$B0:
               begin
-                B := Pop;
-                A := Pop;
-                Relation := CompareValues(A, B);
-                case Op of
-                  $AD:
-                    Branch := Relation = arLess;
-                  $AE:
-                    Branch := Relation in [arLess, arEqual];
-                  $AF:
-                    Branch := Relation = arGreater;
-                else // greater-or-equal ($B0)
-                  Branch := Relation in [arGreater, arEqual];
-                end;
-                PushNumber(Ord(Branch), a2Boolean);
+    {$DEFINE AVM2_OP_PUSHRELATION}
+    {$I AVM2.Execute.Primitives.inc}
+    {$UNDEF AVM2_OP_PUSHRELATION}
               end;
             $B1:
               begin
@@ -14795,6 +14845,7 @@ begin
       end;
     until False;
   finally
+    Pointer(Code.Data) := nil;
     // There is no live VM frame at this depth after this call returns.
     for I := 0 to StackTop - 1 do
       Stack[I].Text := '';

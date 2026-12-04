@@ -65,7 +65,7 @@ end;
 procedure TSF7000Settings.Hardware(Context: TSettingsPageBuilder);
 begin
   Context.Heading('GroupSegaHardware', 'Sega hardware');
-  Context.AddPath('RowSegaIPL', 'IPL ROM file', 'Required 8 KiB SF-7000 firmware. Leave empty to search beside the disk.', 'Hardware', 'IPL', '', False, True);
+  Context.AddPath('RowSegaIPL', 'IPL ROM file', 'Optional 8 KiB SF-7000 firmware. RetroMul looks beside the disk before using the built-in IPL.', 'Hardware', 'IPL', '', False, True);
   Context.AddBoolean('RowSegaWarmBoot', 'Fast boot', 'Skip the SF-7000 startup memory tests for a faster boot.', 'Hardware', 'WarmBoot', True, True);
 end;
 

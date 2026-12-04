@@ -10,61 +10,62 @@ The table lists registered systems. Supported files and ROM sets can also be loa
 
 | System | Supported formats |
 | --- | --- |
-| Atari 8-bit (400 / 800 / XL / XE / XEGS) | Cartridge images `.car`, `.rom`, `.bin`; disk images `.atr`, `.xfd`; executables `.xex`, `.com` |
-| Atari 2600 | `.a26`; `.bin`, `.rom` in the system folder |
-| Atari 5200 | `.a52`, Atari 5200 `.car`; `.bin`, `.rom` in the system folder; BIOS embedded |
+| Atari 8-bit (400 / 800 / XL / XE / XEGS) | `.car`, `.rom`, `.bin`, `.atr`, `.xfd`, `.xex`, `.com` |
+| Atari 2600 | `.a26`; `.bin`, `.rom` |
+| Atari 5200 | `.a52`, Atari 5200 `.car`; `.bin`, `.rom` |
 | Atari 7800 | `.a78`, `.bin`, `.rom` |
 | Atari Jaguar | `.j64`, `.bin`, `.rom` |
-| Atari Jaguar CD | `.cue`, `.chd`, `.cdi`, `.mds`, `.nrg`, `.ccd`, multi-disc `.m3u` |
-| Atari Lynx | `.lnx`, `.lyx`, BS93 `.o` / `.com` / `.bll`; BIOS embedded |
-| Intellivision | `.int`, `.itv`, `.rom`, `.bin`, `.cc3`, `.luigi`, `.playcable`, .kiosk |
-| Elektronika BK (BK-0010 / BK-0010-01 / BK-0011M) | `.bin`, `.cod`, `.foc`, floppy `.bkd`/`.img`/`.dsk`, `.bk` boot profiles |
-| Intellivision System Changer | `.systemchanger`; Atari 2600 `.a26`, `.bin`, `.rom` in the System Changer folder |
+| Atari Jaguar CD | `.cue`, `.chd`, `.cdi`, `.mds`, `.nrg`, `.ccd`, `.m3u` |
+| Atari Lynx | `.lnx`, `.lyx`, BS93 `.o` / `.com` / `.bll` |
+| Intellivision | `.int`, `.itv`, `.rom`, `.bin`, `.cc3`, `.luigi`, `.playcable`, `.kiosk` |
+| Elektronika BK (BK-0010 / BK-0010-01 / BK-0011M) | `.bin`, `.cod`, `.foc`, `.bkd`/`.img`/`.dsk`, `.bk` |
+| Intellivision System Changer | `.systemchanger`, `.a26`, `.bin`, `.rom` |
 | ColecoVision | `.col`, `.cv`, `.rom`, `.bin` |
 | NES / Famicom | `.nes`; Famicom Disk System `.fds`, `.qd` |
 | Famicom Disk System | `.fds`, `.qd` |
 | Game Boy | `.gb`, `.gbx` |
 | Game Boy Color | `.gbc`, `.gbx` |
-| Game & Watch | `.gw`, `.mgw`, catalogued MAME `.zip` sets with SVG screens |
+| Game & Watch | `.gw`, `.mgw`, `.zip` |
 | Game Boy Advance | `.gba` |
 | Nintendo 64 (experimental) | `.z64`, `.n64`, `.v64` |
-| PlayStation 2 (experimental, no BIOS needed; see [PS2 core](source/cores/ps2/README.md)) | `.iso`, `.mds`/`.mdf`, DVD `.chd`, `.elf` (homebrew) |
-| Nintendo DS (experimental) | `.nds` |
-| Adobe Flash (experimental) | `.swf` with ActionScript 1/2 (AVM1) or limited ActionScript 3 (AVM2) support |
+| PlayStation 2 (experimental) | `.iso`, `.mds`/`.mdf`, DVD `.chd`, `.elf` |
+| Nintendo DS | `.nds` |
+| Adobe Flash (experimental) | `.swf` |
 | Java ME / J2ME (initial implementation) | `.jar`, optional adjacent `.jad`; |
 | SEGA Mega Drive / Genesis | `.md`, `.bin`, `.gen`, `.smd` |
 | SEGA CD / Mega-CD | `.cue`, `.iso`, `.chd`, `.mds`, `.nrg` |
 | SEGA 32X | `.32x`, `.bin`, `.gen`, `.md`, `.smd` |
 | SEGA System 16A / 16B | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
 | SEGA System 18 | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
-| SEGA System 32 (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
-| SEGA SG-1000 | `.sg` (legacy `.sms` images in `sg1000/`) |
+| SEGA System 32 (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` |
+| SEGA SG-1000 | `.sg` (`.sms`) |
 | SEGA SC-3000 | `.sc` |
-| SEGA SF-7000 | `.sf7`, `.sf`, `.dsk` (external IPL required) |
+| SEGA SF-7000 | `.sf7`, `.sf`, `.dsk` |
 | Othello Multivision | `.mv` |
 | SEGA Master System / Mark III | `.sms` |
 | SEGA Game Gear | `.gg` |
 | MSX1 | `.rom`, `.mx1`, `.dsk`, `.cas`, `.wav` |
 | MSX2 | `.rom`, `.mx2`, `.dsk`, `.cas`, `.wav` |
 | MSX2+ | `.rom`, `.mx2`, `.mxp`, `.dsk`, `.cas`, `.wav` |
-| SEGA Saturn | `.iso`, `.cue`, `.chd`, `.mds`, `.nrg`; BIOS images `.bin`, `.rom`, `.bios` |
-| SEGA Dreamcast | `.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`, `.mds`, `.nrg`, homebrew `.elf`, multi-disc `.m3u` |
-| Sony PlayStation (PS1) | `.cue`, `.chd`, `.iso`, `.mds`, `.nrg`, raw `.bin`, PS-X `.exe`, multi-disc `.m3u` |
-| Sony PSP (experimental) | `.elf`, `.prx`, `.pbp`, encrypted executables, ISO9660 `.iso`, CISO v1 `.cso` |
+| SEGA Saturn | `.iso`, `.cue`, `.chd`, `.mds`, `.nrg`; `.bin`, `.rom`, `.bios` |
+| SEGA Dreamcast | `.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`, `.mds`, `.nrg`, `.elf`, `.m3u` |
+| Sony PlayStation (PS1) | `.cue`, `.chd`, `.iso`, `.mds`, `.nrg`, raw `.bin`, PS-X `.exe`, `.m3u` |
+| PS1 Arcade (experimental) | MAME sets |
+| Sony PSP (experimental) | `.elf`, `.prx`, `.pbp`, ISO9660 `.iso`, `.cso` |
 | ZX Spectrum family / clones | `.sna`, `.z80`, `.tap`, `.tzx`, `.trd`, `.scl`, `.dsk`, `.dck`, `.pro`, `.kdi`, `.ide`, `.mmc` |
 | Super Nintendo / Super Famicom | `.sfc`, `.smc`, `.swc`, `.fig` |
-| Neo Geo MVS / AES | Named MAME ROM sets in `.zip`, `.7z`, `.rar`; unencrypted NeoSD `.neo` images |
-| Neo Geo CD / CDZ | `.iso`, `.cue` with BIN/PCM WAV tracks, `.chd`, `.mds`, `.nrg` |
+| Neo Geo MVS / AES | Named MAME ROM sets in `.zip`, `.7z`, `.rar`; `.neo` |
+| Neo Geo CD / CDZ | `.iso`, `.cue`, `.chd`, `.mds`, `.nrg` |
 | Neo Geo Pocket | `.ngp`, `.ngc` |
 | Neo Geo Pocket Color | `.ngp`, `.ngc` |
-| WonderSwan | `.ws`, `.wsc` (model detected from the image) |
+| WonderSwan | `.ws`, `.wsc` |
 | WonderSwan Color | `.wsc`, `.ws` |
 | Capcom Play System I (CPS-1) | Named arcade ROM sets in `.zip`, `.7z`, `.rar` |
 | Capcom Play System II (CPS-2) | Named arcade ROM sets in `.zip`, `.7z`, `.rar` |
 | Capcom Play System III (CPS-3) | Supported SIMM / No-CD ROM sets in `.zip`, `.7z`, `.rar` |
-| PC Engine / TurboGrafx-16 | `.pce`, single-HuCard archives |
-| SuperGrafx | `.sgx`, `.pce`, single-HuCard archives |
-| PC Engine CD / Duo / Arcade Card | `.cue`, `.iso`, `.chd`, `.mds`, `.nrg` (built-in System Cards 1/2/3) |
+| PC Engine / TurboGrafx-16 | `.pce`, single-HuCard |
+| SuperGrafx | `.sgx`, `.pce`, single-HuCard |
+| PC Engine CD / Duo / Arcade Card | `.cue`, `.iso`, `.chd`, `.mds`, `.nrg` |
 
 <details>
 <summary>NES / Famicom mapper support</summary>

@@ -329,9 +329,9 @@ begin
         end;
       end;
       if IPL = '' then
-        raise EReadError.Create('SF-7000 needs its 8 KiB IPL ROM. Select it in SF-7000 settings or place ipl.rom beside the disk.');
-
-      FBootROM := FStorage.ReadBytes(IPL);
+        FBootROM := LoadBuiltinSF7000IPL
+      else
+        FBootROM := FStorage.ReadBytes(IPL);
       var Disk := Media.Floppy.DSK.TDSKImage.Create(FData);
       Disk.Free;
     end;

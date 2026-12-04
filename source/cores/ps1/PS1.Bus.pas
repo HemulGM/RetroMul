@@ -58,6 +58,7 @@ type
     FRAMWindow: Cardinal;
     FRAS0Size: Cardinal;
     FIsolated: Boolean;
+    FRAMMask, FBIOSMask: Cardinal;
     FBIOSRead: array[1..4] of Integer;
     function DeviceWindow(Index: Integer): Cardinal;
     function ReadMemControl(Address: Cardinal): Cardinal;
@@ -74,11 +75,11 @@ type
     RAMControl: Cardinal;
     POST: Byte;
     Scratchpad: array[0..PS1ScratchpadSize - 1] of Byte;
-    RAM: array[0..PS1RAMSize - 1] of Byte;
-    BIOS: array[0..PS1BIOSSize - 1] of Byte;
-    IO: TPS1IOHandler;
+    RAM: TBytes;
+    BIOS: TBytes;
+    IO, Expansion: TPS1IOHandler;
     OnTTY: TPS1TTYOutput;
-    constructor Create;
+    constructor Create(RAMSize: Integer = PS1RAMSize);
     procedure Reset;
     procedure LoadBIOS(const Data: TBytes);
     procedure RebuildMaps;
@@ -93,6 +94,7 @@ type
     function FetchAllowed(Address: Cardinal): Boolean;
     procedure SerializeState(State: TStateArchive);
     property Isolated: Boolean read FIsolated;
+    property RAMMask: Cardinal read FRAMMask;
     property RAMWindow: Cardinal read FRAMWindow;
   end;
 
@@ -104,6 +106,9 @@ const
   MemControlWritable: TPS1MemControl = ($00FFFFFF, $00FFFFFF, $FFFFFFFF, $FFFFFFFF,
     $FFFFFFFF, $FFFFFFFF, $FFFFFFFF, $FFFFFFFF, $0000FFFF);
 
+  // Arcade PSX boards mirror the populated RAM within the decoded window.
+  ArcadeRAMWindowMiB: array[0..15] of Byte = (1, 1, 4, 4, 2, 4, 4, 8, 2, 2, 8, 8, 4, 8, 8, 16);
+
   // Delay register index for each device window.
   DelayDEV0 = 2;
   DelayDEV1 = 3;
@@ -112,18 +117,28 @@ const
   DelayDEV5 = 6;
   DelayDEV8 = 7;
 
-constructor TPS1Bus.Create;
+constructor TPS1Bus.Create(RAMSize: Integer);
 begin
   inherited Create;
+  if (RAMSize <> PS1RAMSize) and (RAMSize <> 4 * 1024 * 1024) then
+    raise EPS1Error.Create('Unsupported PS1 RAM size');
+  FRAMMask := RAMSize - 1;
+  SetLength(RAM, RAMSize);
+  SetLength(BIOS, PS1BIOSSize);
+  FBIOSMask := PS1BIOSMask;
   Reset;
 end;
 
 procedure TPS1Bus.Reset;
 begin
-  FillChar(RAM, SizeOf(RAM), 0);
+  FillChar(RAM[0], Length(RAM), 0);
   FillChar(Scratchpad, SizeOf(Scratchpad), 0);
   MemControl := MemControlReset;
   RAMControl := $00000B88;
+  if Length(RAM) > PS1RAMSize then
+    RAMControl := $00000C88;
+  if Length(BIOS) > PS1BIOSSize then
+    MemControl[DelayDEV2] := (MemControl[DelayDEV2] and not Cardinal($1F0000)) or $160000;
   CacheControl := 0;
   POST := 0;
   FIsolated := False;
@@ -132,10 +147,14 @@ end;
 
 procedure TPS1Bus.LoadBIOS(const Data: TBytes);
 begin
-  if Length(Data) <> PS1BIOSSize then
-    raise EPS1Error.Create('PS1 BIOS must contain exactly 512 KiB');
-
-  Move(Data[0], BIOS[0], PS1BIOSSize);
+  if (Length(Data) <> PS1BIOSSize) and
+    ((Length(RAM) = PS1RAMSize) or (Length(Data) <> 4 * 1024 * 1024)) then
+    raise EPS1Error.Create('Invalid PS1 boot ROM size');
+  BIOS := Copy(Data);
+  FBIOSMask := Length(BIOS) - 1;
+  if Length(BIOS) > PS1BIOSSize then
+    MemControl[DelayDEV2] := (MemControl[DelayDEV2] and not Cardinal($1F0000)) or $160000;
+  RebuildMaps;
 end;
 
 function TPS1Bus.DeviceWindow(Index: Integer): Cardinal;
@@ -196,9 +215,9 @@ end;
 function TPS1Bus.RAMOffset(Physical: Cardinal): Cardinal;
 begin
   if Physical < FRAS0Size then
-    Result := Physical and PS1RAMMask
+    Result := Physical and FRAMMask
   else
-    Result := (Physical - FRAS0Size) and PS1RAMMask;
+    Result := (Physical - FRAS0Size) and FRAMMask;
 end;
 
 procedure TPS1Bus.RebuildMaps;
@@ -209,6 +228,11 @@ begin
   FRAMWindow := FRAS0Size;
   if (RAMControl and $400) <> 0 then
     Inc(FRAMWindow, Cardinal($100000) shl ((((RAMControl shr 8) and 1) shl 1) or Bit0));
+  if Length(RAM) > PS1RAMSize then
+  begin
+    FRAMWindow := Cardinal(ArcadeRAMWindowMiB[(RAMControl shr 8) and $F]) shl 20;
+    FRAS0Size := FRAMWindow;
+  end;
   for var Size := 1 to 4 do
     FBIOSRead[Size] := DeviceCycles(DelayDEV2, Size, False);
 
@@ -251,7 +275,7 @@ begin
       begin
         PageKind[Page] := TPS1PageKind.BIOS;
         if not (Cached and FIsolated) then
-          ReadMap[Page] := @BIOS[(Address - PS1PhysBIOS) and PS1BIOSMask];
+          ReadMap[Page] := @BIOS[(Address - PS1PhysBIOS) and FBIOSMask];
       end;
     end;
   end;
@@ -349,6 +373,11 @@ begin
 
   if Physical < PS1PhysScratchpad then
   begin
+    if Expansion <> nil then
+    begin
+      Cycles := DeviceCycles(DelayDEV0, Size, False);
+      Exit(Expansion.ReadIO(Physical, Size, Value));
+    end;
     if Physical - PS1PhysDEV0 >= DeviceWindow(DelayDEV0) then
       Exit;
     Cycles := DeviceCycles(DelayDEV0, Size, False);
@@ -401,6 +430,11 @@ begin
 
   if (Physical >= PS1PhysDEV1) and (Physical < PS1PhysBIOS) then
   begin
+    if Expansion <> nil then
+    begin
+      Cycles := DeviceCycles(DelayDEV1, Size, False);
+      Exit(Expansion.ReadIO(Physical, Size, Value));
+    end;
     if Physical - PS1PhysDEV1 >= DeviceWindow(DelayDEV1) then
       Exit;
     Cycles := DeviceCycles(DelayDEV1, Size, False);
@@ -412,7 +446,7 @@ begin
   begin
     if Physical - PS1PhysBIOS >= DeviceWindow(DelayDEV2) then
       Exit;
-    Value := ReadBytes(@BIOS[(Physical - PS1PhysBIOS) and PS1BIOSMask], Size);
+    Value := ReadBytes(@BIOS[(Physical - PS1PhysBIOS) and FBIOSMask], Size);
     Cycles := FBIOSRead[Size];
     Exit(True);
   end;
@@ -449,6 +483,11 @@ begin
 
   if Physical < PS1PhysScratchpad then
   begin
+    if Expansion <> nil then
+    begin
+      Cycles := DeviceCycles(DelayDEV0, Size, True);
+      Exit(Expansion.WriteIO(Physical, Value, Size));
+    end;
     if Physical - PS1PhysDEV0 >= DeviceWindow(DelayDEV0) then
       Exit;
     Cycles := DeviceCycles(DelayDEV0, Size, True);
@@ -500,6 +539,11 @@ begin
 
   if (Physical >= PS1PhysDEV1) and (Physical < PS1PhysBIOS) then
   begin
+    if Expansion <> nil then
+    begin
+      Cycles := DeviceCycles(DelayDEV1, Size, True);
+      Exit(Expansion.WriteIO(Physical, Value, Size));
+    end;
     if Physical - PS1PhysDEV1 >= DeviceWindow(DelayDEV1) then
       Exit;
     Cycles := DeviceCycles(DelayDEV1, Size, True);
@@ -517,7 +561,7 @@ end;
 
 procedure TPS1Bus.SerializeState(State: TStateArchive);
 begin
-  State.Field(RAM, SizeOf(RAM));
+  State.Field(RAM[0], Length(RAM));
   State.Field(Scratchpad, SizeOf(Scratchpad));
   State.Field(MemControl, SizeOf(MemControl));
   State.Field(RAMControl, SizeOf(RAMControl));

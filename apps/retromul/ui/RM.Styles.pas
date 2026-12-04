@@ -289,6 +289,7 @@ procedure TFormStyles.Loaded;
 
 begin
   inherited;
+
   AddTranslation('Platform grouping', 'Группировка платформ', 'Agrupamento de plataformas');
   AddTranslation('Group platforms in the library sidebar.', 'Группировать платформы в левом меню библиотеки.', 'Agrupar plataformas na barra lateral da biblioteca.');
   AddTranslation('By manufacturer', 'По производителю', 'Por fabricante');

@@ -25,9 +25,7 @@ const
 type
   EPS1Error = class(Exception);
 
-  TPS1VRAM = array[0..PS1VRAMWidth * PS1VRAMHeight - 1] of Word;
-
-  PPS1VRAM = ^TPS1VRAM;
+  TPS1VRAM = TArray<Word>;
 
   // Fixed scheduler slots. The declaration order breaks ties between events
   // that are due on the same cycle, so it is part of the emulated behavior.

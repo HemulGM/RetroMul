@@ -577,6 +577,8 @@
         <DCCReference Include="..\..\source\hardware\cpu\HW.TLCS900H.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.M68k.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.Z80.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.H8_300H.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Namco.C352.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6502.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6507.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6510.pas"/>
@@ -973,6 +975,14 @@
         <DCCReference Include="..\..\source\cores\ps1\PS1.CDROM.Audio.pas"/>
         <DCCReference Include="..\..\source\cores\ps1\PS1.CDROM.pas"/>
         <DCCReference Include="..\..\source\cores\ps1\PS1.Console.pas"/>
+        <DCCReference Include="..\..\source\cores\ps1\PS1.Arcade.pas"/>
+        <DCCReference Include="..\..\source\cores\ps1\PS1.Arcade.ROMs.pas"/>
+        <DCCReference Include="..\..\source\cores\ps1\PS1.Arcade.NamcoSound.pas"/>
+        <DCCReference Include="..\..\source\cores\ps1\PS1.Arcade.ZNSound.pas"/>
+        <DCCReference Include="..\..\source\platforms\ps1\Core.Platforms.PSArcade.Adapter.pas"/>
+        <DCCReference Include="..\..\source\platforms\ps1\RM.Platforms.PSArcade.pas"/>
+        <None Include="..\..\source\cores\ps1\PS1.Arcade.ROMData.inc"/>
+        <None Include="..\..\source\cores\ps1\PS1.Arcade.Firmware.rc"/>
         <DCCReference Include="..\..\source\cores\ps1\PS1.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\ps1\PS1.DMA.pas"/>
         <DCCReference Include="..\..\source\cores\ps1\PS1.Exe.pas"/>
@@ -1074,7 +1084,7 @@
         <DCCReference Include="..\..\source\cores\snes\SNES.ST018.pas"/>
         <DCCReference Include="..\..\source\cores\snes\SNES.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\snes\SNES.Console.pas"/>
-        <DCCReference Include="..\..\source\cores\snes\SNES.CPU.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.W65C816.pas"/>
         <DCCReference Include="..\..\source\cores\snes\SNES.CX4.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.Console.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.DivStorage.pas"/>

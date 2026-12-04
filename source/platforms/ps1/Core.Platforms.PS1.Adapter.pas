@@ -84,8 +84,6 @@ type
     FAudio: TPS1AudioPlayback;
     FAudioFailed: Boolean;
     FPublishPixels: array[0..1] of TArray<TAlphaColor>;
-    FSourceColumns: TArray<Integer>;
-    FSourceWidth: Integer;
     FRate: TEmulationFrameRate;
     FDeadline: Double;
     FClockGuest: Int64;
@@ -485,53 +483,12 @@ begin
   end;
 end;
 
-// The picture is resampled to its shape on a 4:3 screen: the width follows
-// the display aspect, and lines are doubled when the source is wider than
-// that would allow (hi-res modes keep their horizontal detail).
 procedure TPS1Worker.Publish(Console: TPS1Console);
 begin
-  var Width := Console.FrameWidth;
-  var Height := Console.FrameHeight;
-  var Aspect := Console.DisplayAspect;
-  var Lines := 1;
-  if (Height < 400) and (Width > Round(Height * Aspect * 1.05)) then
-    Lines := 2;
-  var OutHeight := Height * Lines;
-  var OutWidth := EnsureRange(Round(OutHeight * Aspect), 16, 1024);
   var Frame: TEmulatorFrame;
-  Frame.Width := OutWidth;
-  Frame.Height := OutHeight;
-  var Source := Console.Pixels;
   var BufferIndex := Integer(Console.FrameNumber and 1);
-  // Resize before sharing the buffer. SetLength makes it unique if a
-  // frontend still owns an earlier frame using the same buffer.
-  SetLength(FPublishPixels[BufferIndex], OutWidth * OutHeight);
+  Console.CopyDisplayPixels(FPublishPixels[BufferIndex], Frame.Width, Frame.Height);
   Frame.Pixels := FPublishPixels[BufferIndex];
-  var RowBytes := OutWidth * SizeOf(Source[0]);
-  if (OutWidth = Width) and (Lines = 1) then
-    Move(Source[0], Frame.Pixels[0], RowBytes * Height)
-  else
-  begin
-    if (OutWidth <> Width) and ((FSourceWidth <> Width) or (Length(FSourceColumns) <> OutWidth)) then
-    begin
-      FSourceWidth := Width;
-      SetLength(FSourceColumns, OutWidth);
-      for var X := 0 to OutWidth - 1 do
-        FSourceColumns[X] := X * Width div OutWidth;
-    end;
-    for var Y := 0 to Height - 1 do
-    begin
-      var Row := Y * Width;
-      var Target := Y * Lines * OutWidth;
-      if OutWidth = Width then
-        Move(Source[Row], Frame.Pixels[Target], RowBytes)
-      else
-        for var X := 0 to OutWidth - 1 do
-          Frame.Pixels[Target + X] := Source[Row + FSourceColumns[X]];
-      if Lines = 2 then
-        Move(Frame.Pixels[Target], Frame.Pixels[Target + OutWidth], RowBytes);
-    end;
-  end;
   Frame.FrameNumber := Console.FrameNumber;
   Frame.FramesPerSecond := FRate.Update(Frame.FrameNumber, TStopwatch.GetTimeStamp, TStopwatch.Frequency);
   FLock.Acquire;

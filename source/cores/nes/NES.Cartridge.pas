@@ -71,7 +71,7 @@ type
     function LoadFdsBios(const RomName: string): TByteArray;
     procedure LoadStudyBoxTape(Stream: TStream; const RomName: string);
     function LoadStudyBoxBios(const RomName: string): TByteArray;
-    function LoadFcnsFirmware(const RomName: string; const Names: array of string; Size: Integer): TBytes;
+    function LoadFcnsFirmware(const RomName: string; const Names: array of string; Size: Integer; Kanji: Boolean): TBytes;
     procedure DescribeStudyBox;
     function FloppyDrive: TYuxingFloppy;
     function ReadFloppyImage(Stream: TStream): TByteArray;
@@ -1010,9 +1010,9 @@ begin
       not ChrRam or HasTrainer or (FMetadata.MiscRomCount <> 0) then
       raise ENesException.Create('Unsupported FCNS card hardware');
     var Kanji := LoadFcnsFirmware(RomName, ['lh5323m1.bin',
-        '[BIOS] LH5323M1 Kanji Graphic ROM (Japan).bin'], FCNS_KANJI_SIZE);
+        '[BIOS] LH5323M1 Kanji Graphic ROM (Japan).bin'], FCNS_KANJI_SIZE, True);
     var Cpu2Rom := LoadFcnsFirmware(RomName, ['rf5a18.bin',
-        '[BIOS] RF5A18 CPU2 ROM (Japan).bin'], FCNS_CPU2_ROM_SIZE);
+        '[BIOS] RF5A18 CPU2 ROM (Japan).bin'], FCNS_CPU2_ROM_SIZE, False);
     var FirmwareHash := THashSHA1.Create;
     FirmwareHash.Update(Kanji[0], Length(Kanji));
     var KanjiHash := LowerCase(FirmwareHash.HashAsString);
@@ -1639,7 +1639,7 @@ begin
     (FPreSpeechRomIdentity <> '') and (Identity = FPreSpeechRomIdentity));
 end;
 
-function TCartridge.LoadFcnsFirmware(const RomName: string; const Names: array of string; Size: Integer): TBytes;
+function TCartridge.LoadFcnsFirmware(const RomName: string; const Names: array of string; Size: Integer; Kanji: Boolean): TBytes;
 begin
   var FileName := RomName;
   {$IFDEF MSWINDOWS}
@@ -1671,7 +1671,8 @@ begin
       Exit;
     end;
   end;
-  raise ENesException.CreateFmt('FCNS requires %s beside the card, in Firmware, or in the BIOS folder', [Names[0]]);
+  Result := TBytes(LoadBuiltinFcnsFirmware(Kanji));
+  AddFirmwareIdentity(Result[0], Length(Result));
 end;
 
 procedure TCartridge.LoadStudyBoxTape(Stream: TStream; const RomName: string);

@@ -118,7 +118,8 @@ type
 
   EScraperHTTP = class(Exception)
     Code: Integer;
-    constructor Create(Code: Integer);
+    StopsQueue: Boolean;
+    constructor Create(Code: Integer; MediaDownload: Boolean = False);
   end;
 
 var
@@ -245,6 +246,10 @@ begin
     Exit('106');
   if SameText(SystemId, 'cpc') then
     Exit('65');
+  if SameText(SystemId, 'c64') then
+    Exit('66');
+  if SameText(SystemId, 'bk') then
+    Exit('93');
   if SameText(SystemId, 'atari800') then
     Exit('43');
   // ScreenScraper catalogs these titles under SG-1000.
@@ -668,10 +673,16 @@ begin
   end;
 end;
 
-constructor EScraperHTTP.Create(Code: Integer);
+constructor EScraperHTTP.Create(Code: Integer; MediaDownload: Boolean);
 begin
   inherited Create('ScreenScraper HTTP ' + Code.ToString);
   Self.Code := Code;
+  case Code of
+    423, 429, 430, 431:
+      StopsQueue := True;
+    401, 403, 426:
+      StopsQueue := not MediaDownload;
+  end;
 end;
 
 constructor TScreenScraperWorker.Create(const Storage: IStorage; const Options: TScraperOptions; const Jobs: TArray<TScraperJob>);
@@ -928,7 +939,7 @@ begin
             Cover := './media/images/' + Relative + '.' + Format;
         end
         else if Download.StatusCode <> 404 then
-          raise EScraperHTTP.Create(Download.StatusCode);
+          raise EScraperHTTP.Create(Download.StatusCode, True);
       end;
     end;
 
@@ -984,11 +995,11 @@ begin
       FillField(Node, 'thumbnail', Cover);
       var Output := TMemoryStream.Create;
       try
+        XML.SaveToStream(Output);
+        CheckCancelled;
+        if Cover <> '' then
+          Result.Thumbnail := WriteCover(FStorage, Job.Folder, Cover, Data);
         try
-          XML.SaveToStream(Output);
-          CheckCancelled;
-          if Cover <> '' then
-            Result.Thumbnail := WriteCover(FStorage, Job.Folder, Cover, Data);
           WriteCatalog(FStorage, Job.Folder, Job.XMLFile, Output);
         except
           on E: EAbort do
@@ -1015,6 +1026,19 @@ begin
 end;
 
 procedure TScreenScraperWorker.Execute;
+
+  procedure RecordFailure(const Error: Exception);
+  begin
+    // Transport errors can include the request URI and credentials.
+    FStatus.Error := 'ScreenScraper or the ROM folder is unavailable.';
+    FStatus.HTTPStatusCode := 0;
+    if Error is EScraperHTTP then
+    begin
+      FStatus.Error := Error.Message;
+      FStatus.HTTPStatusCode := EScraperHTTP(Error).Code;
+    end;
+  end;
+
 begin
   try
     var AppID, AppPassword: string;
@@ -1038,7 +1062,7 @@ begin
     try
       FHTTP.HandleRedirects := False;
       FHTTP.ConnectionTimeout := 8000;
-      FHTTP.ResponseTimeout := 12000;
+      FHTTP.ResponseTimeout := 45000;
       FHTTP.OnReceiveData := ReceiveData;
       if Length(FJobs) = 0 then
       begin
@@ -1071,9 +1095,23 @@ begin
           try
             Update := Scrape(Job);
           except
+            on E: EAbort do
+              raise;
             on E: EScraperCatalogError do
             begin
               BlockedCatalogs.Add(Job.XMLFile);
+              if FStatus.Error = '' then
+                RecordFailure(E);
+              Continue;
+            end;
+            on E: Exception do
+            begin
+              CheckCancelled;
+              if (E is EScraperHTTP) and EScraperHTTP(E).StopsQueue then
+                raise;
+              // Keep the failed job eligible for retry while the rest of the batch runs.
+              RecordFailure(E);
+              FRetryAfter := 5 * 60 * 1000;
               Continue;
             end;
           end;
@@ -1084,11 +1122,8 @@ begin
             TMonitor.Exit(FUpdates);
           end;
         end;
-        if BlockedCatalogs.Count > 0 then
-        begin
-          FStatus.Error := 'ScreenScraper or the ROM folder is unavailable.';
+        if FStatus.Error <> '' then
           PublishStatus;
-        end;
       finally
         BlockedCatalogs.Free;
       end;
@@ -1104,14 +1139,11 @@ begin
     begin
       if Terminated then
         Exit;
-      // Network exceptions may include the request URI and its credentials.
       FRetryAfter := 5 * 60 * 1000;
-      FStatus.Error := 'ScreenScraper or the ROM folder is unavailable.';
+      RecordFailure(E);
       if E is EScraperHTTP then
       begin
         var Code := EScraperHTTP(E).Code;
-        FStatus.Error := E.Message;
-        FStatus.HTTPStatusCode := Code;
         case Code of
           401, 403, 426:
             FRetryAfter := 0;

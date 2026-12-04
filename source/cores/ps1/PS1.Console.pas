@@ -32,6 +32,8 @@ type
     FFrameDone: Boolean;
     FPixels: TArray<TAlphaColor>;
     FFrameWidth, FFrameHeight: Integer;
+    FDisplaySourceWidth: Integer;
+    FDisplayColumns: TArray<Integer>;
     FFrameNumber: UInt64;
     FExe: TPS1Exe;
     FExeLoaded, FExePending: Boolean;
@@ -50,9 +52,9 @@ type
     function CDROMAddress(Address: Cardinal; Index: Integer): Cardinal;
   public
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
-    constructor Create(const BIOS: TBytes; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil);
+    constructor Create(const BIOS: TBytes; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil; RAMSize: Integer = PS1RAMSize; CPUClock: Integer = PS1CPUClock; VRAMHeight: Integer = PS1VRAMHeight; Type1GPU: Boolean = False);
     destructor Destroy; override;
-    procedure Reset;
+    procedure Reset; virtual;
     function ReadIO(Address: Cardinal; Size: Integer; out Value: Cardinal): Boolean; override;
     function WriteIO(Address, Value: Cardinal; Size: Integer): Boolean; override;
     // Runs until the scheduler reaches Target (or a frame ends when Frame is set).
@@ -72,8 +74,10 @@ type
     function FramesPerSecond: Double;
     // Width/height of the current picture on a 4:3 screen.
     function DisplayAspect: Double;
+    procedure CopyDisplayPixels(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
     procedure SerializeState(State: TStateArchive);
     property Scheduler: TPS1Scheduler read FScheduler;
+    property SIO0: TPS1SIO0 read FSIO0;
     property Bus: TPS1Bus read FBus;
     property CPU: TPS1CPU read FCPU;
     property GTE: TPS1GTE read FGTE;
@@ -102,12 +106,12 @@ const
   StateMagic = $53315350; // 'PS1S'
   StateVersion = 1;
 
-constructor TPS1Console.Create(const BIOS: TBytes; PAL, ParallelRaster: Boolean; const InitializeRasterThread: TProc);
+constructor TPS1Console.Create(const BIOS: TBytes; PAL, ParallelRaster: Boolean; const InitializeRasterThread: TProc; RAMSize, CPUClock, VRAMHeight: Integer; Type1GPU: Boolean);
 begin
   inherited Create;
   FPAL := PAL;
   FScheduler := TPS1Scheduler.Create;
-  FBus := TPS1Bus.Create;
+  FBus := TPS1Bus.Create(RAMSize);
   FBus.LoadBIOS(BIOS);
   FBus.IO := Self;
   var Hash := THashSHA2.Create;
@@ -119,7 +123,7 @@ begin
   FTimers := TPS1Timers.Create(FScheduler, RequestIRQ);
   FSIO0 := TPS1SIO0.Create(FScheduler, RequestIRQ);
   FSIO1 := TPS1SIO1.Create;
-  FGPU := TPS1GPU.Create(FScheduler, RequestIRQ, PAL, ParallelRaster, InitializeRasterThread);
+  FGPU := TPS1GPU.Create(FScheduler, RequestIRQ, PAL, ParallelRaster, InitializeRasterThread, CPUClock, VRAMHeight, Type1GPU);
   FCDROM := TPS1CDROM.Create(FScheduler, RequestIRQ);
   if PAL then
     FCDROM.Region := 'E';
@@ -451,6 +455,55 @@ begin
   Result := FGPU.DisplayAspect;
 end;
 
+procedure TPS1Console.CopyDisplayPixels(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
+begin
+  Width := 0;
+  Height := 0;
+  if (FFrameWidth <= 0) or (FFrameHeight <= 0) then
+  begin
+    Pixels := nil;
+    Exit;
+  end;
+
+  // Produce square pixels for a 4:3 screen. Double low-resolution scanlines
+  // when shrinking the width would discard horizontal detail.
+  var Aspect := DisplayAspect;
+  var Lines := 1;
+  if (FFrameHeight < 400) and (FFrameWidth > Round(FFrameHeight * Aspect * 1.05)) then
+    Lines := 2;
+  Height := FFrameHeight * Lines;
+  Width := EnsureRange(Round(Height * Aspect), 16, 1024);
+  // SetLength also makes the buffer unique if an earlier frame still shares it.
+  SetLength(Pixels, Width * Height);
+  var RowBytes := Width * SizeOf(Pixels[0]);
+  if (Width = FFrameWidth) and (Lines = 1) then
+  begin
+    Move(FPixels[0], Pixels[0], RowBytes * Height);
+    Exit;
+  end;
+
+  if (Width <> FFrameWidth) and ((FDisplaySourceWidth <> FFrameWidth) or
+    (Length(FDisplayColumns) <> Width)) then
+  begin
+    FDisplaySourceWidth := FFrameWidth;
+    SetLength(FDisplayColumns, Width);
+    for var X := 0 to Width - 1 do
+      FDisplayColumns[X] := X * FFrameWidth div Width;
+  end;
+  for var Y := 0 to FFrameHeight - 1 do
+  begin
+    var Source := Y * FFrameWidth;
+    var Target := Y * Lines * Width;
+    if Width = FFrameWidth then
+      Move(FPixels[Source], Pixels[Target], RowBytes)
+    else
+      for var X := 0 to Width - 1 do
+        Pixels[Target + X] := FPixels[Source + FDisplayColumns[X]];
+    if Lines = 2 then
+      Move(Pixels[Target], Pixels[Target + Width], RowBytes);
+  end;
+end;
+
 procedure TPS1Console.UpdateHook;
 begin
   FCPU.OnHook := CPUHook;
@@ -558,7 +611,7 @@ end;
 function TPS1Console.ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
 begin
   if Address < PS1RAMSize then
-    Exit(ReadAchievementMemoryBlock(Address, Buffer, Count, @FBus.RAM, SizeOf(FBus.RAM)));
+    Exit(ReadAchievementMemoryBlock(Address, Buffer, Count, @FBus.RAM[0], Length(FBus.RAM)));
   Result := ReadAchievementMemoryBlock(Address - PS1RAMSize, Buffer, Count,
     @FBus.Scratchpad, SizeOf(FBus.Scratchpad));
 end;

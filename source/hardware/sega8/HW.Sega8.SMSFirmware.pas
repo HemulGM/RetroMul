@@ -7,6 +7,8 @@ uses
 
 function LoadBuiltinSMSBIOS(Japanese: Boolean): TBytes;
 
+function LoadBuiltinSF7000IPL: TBytes;
+
 function DefaultSMSBIOSJapanese(const ROM: TBytes): Boolean;
 
 implementation
@@ -15,6 +17,19 @@ uses
   Core.EmbeddedFirmware, System.Classes, System.Hash;
 
 {$R 'HW.Sega8.SMSFirmware.res' 'HW.Sega8.SMSFirmware.rc'}
+
+function LoadBuiltinSF7000IPL: TBytes;
+begin
+  var Stream := OpenEmbeddedFirmware(HInstance, 'RBCD5A13E02841F60');
+  try
+    if Stream.Size <> $2000 then
+      raise EReadError.Create('Invalid built-in SF-7000 IPL size');
+    SetLength(Result, $2000);
+    Stream.ReadBuffer(Result[0], Length(Result));
+  finally
+    Stream.Free;
+  end;
+end;
 
 function LoadBuiltinSMSBIOS(Japanese: Boolean): TBytes;
 const

@@ -108,7 +108,8 @@ type
     FAchievementStatus: string;
     FCheckBoxScraperAnonymous: TCheckBox;
     FEditScraperUserName, FEditScraperPassword: TEdit;
-    FLabelScraperQuota, FLabelScraperFailedQuota, FLabelScraperStatus: TLabel;
+    FLabelScraperQuota, FLabelScraperFailedQuota: TLabel;
+    FScraperStatusRow: TSettingsRowView;
     FButtonScraperQuota: TButton;
     FEditAchievementUserName, FEditAchievementPassword: TEdit;
     FCheckBoxRememberAchievementPassword: TCheckBox;
@@ -1477,7 +1478,7 @@ begin
   FEditScraperPassword := nil;
   FLabelScraperQuota := nil;
   FLabelScraperFailedQuota := nil;
-  FLabelScraperStatus := nil;
+  FScraperStatusRow := nil;
   FButtonScraperQuota := nil;
   FEditAchievementUserName := nil;
   if FEditAchievementPassword <> nil then
@@ -2296,7 +2297,7 @@ begin
     'A separate limit for lookups that find no matching game or ROM.', '—');
   FLabelScraperFailedQuota := TLabel(FLastRow.Editor);
   FContext.AddInformation('RowScraperStatus', 'ScreenScraper status', '', '—');
-  FLabelScraperStatus := TLabel(FLastRow.Editor);
+  FScraperStatusRow := FLastRow;
   FContext.AddAction('RowRefreshScraperQuota', 'Refresh quota',
     'Check the quota for the account mode shown above.', 'Refresh', RefreshScrapingQuotaClick);
   FButtonScraperQuota := TButton(FLastRow.Editor);
@@ -2330,6 +2331,34 @@ procedure TSettingsView.UpdateScrapingControls;
       Result := Format('%d / %d', [Remaining, Limit]);
   end;
 
+  function HTTPErrorDescription(Code: Integer): string;
+  begin
+    case Code of
+      400:
+        Result := Translate('ScreenScraper rejected the request parameters.');
+      401:
+        Result := Translate('ScreenScraper is restricting access for guests or inactive accounts.');
+      403:
+        Result := Translate('ScreenScraper rejected the application developer credentials.');
+      404:
+        Result := Translate('ScreenScraper found no matching game or ROM.');
+      423:
+        Result := Translate('ScreenScraper temporarily closed its API.');
+      426:
+        Result := Translate('ScreenScraper blocked access for this app or version.');
+      429:
+        Result := Translate('The concurrent or per-minute request limit was reached. Try again later.');
+      430:
+        Result := Translate('The daily request quota is exhausted.');
+      431:
+        Result := Translate('The daily quota for requests without a match is exhausted.');
+      500..599:
+        Result := Translate('ScreenScraper or its gateway returned a server error.');
+    else
+      Result := '';
+    end;
+  end;
+
 begin
   if FLabelScraperQuota = nil then
     Exit;
@@ -2343,16 +2372,25 @@ begin
   FButtonScraperQuota.Enabled := not Status.Checking;
   FLabelScraperQuota.Text := QuotaText(Status.Remaining, Status.Limit);
   FLabelScraperFailedQuota.Text := QuotaText(Status.FailedRemaining, Status.FailedLimit);
+  var Value: string := '—';
+  var Detail := '';
   if not ScraperApplicationConfigured then
-    FLabelScraperStatus.Text := Translate('ScreenScraper developer credentials are missing.')
+    Detail := Translate('ScreenScraper developer credentials are missing.')
   else if Status.Checking then
-    FLabelScraperStatus.Text := Translate('Checking quota…')
+    Value := Translate('Checking quota…')
   else if Status.HTTPStatusCode <> 0 then
-    FLabelScraperStatus.Text := Format(Translate('ScreenScraper returned HTTP %d.'), [Status.HTTPStatusCode])
+  begin
+    Value := Format('HTTP %d', [Status.HTTPStatusCode]);
+    Detail := HTTPErrorDescription(Status.HTTPStatusCode);
+  end
   else if Status.Error <> '' then
-    FLabelScraperStatus.Text := Translate(Status.Error)
-  else
-    FLabelScraperStatus.Text := '—';
+    Detail := Translate(Status.Error);
+  TLabel(FScraperStatusRow.Editor).Text := Value;
+  if FScraperStatusRow.Detail.Text <> Detail then
+  begin
+    FScraperStatusRow.Detail.Text := Detail;
+    RowResize(FScraperStatusRow.Panel);
+  end;
 end;
 
 procedure TSettingsView.BuildAchievementSettings;

@@ -332,16 +332,16 @@ class procedure TSG1000Platform.RegisterClient;
 begin
   RegisterSettingsProfile('SG1000', TSG1000Settings,
     'Choose the folder for the correct machine. SC-3000 uses computer-style keyboard input. ' +
-    'SF-7000 disk images need the external IPL firmware selected for the system.');
+    'SF-7000 disks can boot with the built-in IPL.');
   RegisterSettingsProfile('SC3000', TSC3000Settings,
     'Choose the folder for the correct machine. SC-3000 uses computer-style keyboard input. ' +
-    'SF-7000 disk images need the external IPL firmware selected for the system.');
+    'SF-7000 disks can boot with the built-in IPL.');
   RegisterSettingsProfile('SF7000', TSF7000Settings,
     'Choose the folder for the correct machine. SC-3000 uses computer-style keyboard input. ' +
-    'SF-7000 disk images need the external IPL firmware selected for the system.');
+    'SF-7000 disks can boot with the built-in IPL.');
   RegisterSettingsProfile('Multivision', TMultivisionSettings,
     'Choose the folder for the correct machine. SC-3000 uses computer-style keyboard input. ' +
-    'SF-7000 disk images need the external IPL firmware selected for the system.');
+    'SF-7000 disks can boot with the built-in IPL.');
   RegisterPlatformKeyboard('sg1000', TSGKeyboard);
   RegisterPlatformKeyboard('sc3000', TSGKeyboard);
   RegisterPlatformKeyboard('sf7000', TSGKeyboard);

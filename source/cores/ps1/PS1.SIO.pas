@@ -1,4 +1,4 @@
-unit PS1.SIO;
+﻿unit PS1.SIO;
 
 interface
 
@@ -108,6 +108,8 @@ type
     property Writes: UInt64 read FWrites;
   end;
 
+  TPS1SerialExchange = function(Value: Byte; out Response: Byte; out Ack: Boolean): Boolean of object;
+
   // SIO0 (controller and memory card serial port).
   TPS1SIO0 = class
   private
@@ -132,6 +134,7 @@ type
     procedure CheckIRQ;
     function PopRX: Byte;
   public
+    OnExchange: TPS1SerialExchange;
     Pads: array[0..1] of TPS1SIODevice;
     Cards: array[0..1] of TPS1MemoryCard;
     constructor Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest);
@@ -776,8 +779,10 @@ begin
   var Response: Byte := $FF;
   var Ack := False;
   var Delay := 0;
-  // Devices see the byte only while /CS (DTR) selects their port.
-  if (FControl and 2) <> 0 then
+  // External arcade devices have their own chip-select registers.
+  var external := Assigned(OnExchange) and OnExchange(FTXShift, Response, Ack);
+  // Console devices see the byte only while /CS (DTR) selects their port.
+  if not external and ((FControl and 2) <> 0) then
   begin
     if FSelected[Port] < 0 then
     begin
@@ -799,7 +804,7 @@ begin
     end;
     FFinished[Port] := FFinished[Port] or ((FSelected[Port] <> -1) and not Ack);
   end;
-  if ((FControl and 2) <> 0) or ((FControl and 4) <> 0) then
+  if external or ((FControl and 2) <> 0) or ((FControl and 4) <> 0) then
   begin
     if FRXCount < 8 then
     begin

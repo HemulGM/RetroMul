@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, SNES.CPU, Core.Snapshots;
+  System.SysUtils, HW.W65C816, Core.Snapshots;
 
 type
   TSa1ReadROM = function(Address: Cardinal): Byte of object;
@@ -21,7 +21,7 @@ type
     FRead: TSa1ReadROM;
     FDirectROM: TBytes;
     FRomMask: Cardinal;
-    FCPU: TSnesCPU;
+    FCPU: TW65C816;
     FDirty, FNMILevel: Boolean;
     FHostMemory, FLastMemory: Byte;
     FHostFast: Boolean;
@@ -61,7 +61,7 @@ type
     procedure SerializeState(Archive: TStateArchive);
     function Battery: TBytes;
     procedure LoadBattery(const Data: TBytes);
-    property CPU: TSnesCPU read FCPU;
+    property CPU: TW65C816 read FCPU;
     property BatteryDirty: Boolean read FDirty;
   end;
 
@@ -69,11 +69,11 @@ implementation
 
 constructor TSnesSA1.Create(ReadROM: TSa1ReadROM; RamSize: Integer; const ROM: TBytes);
 var
-  ReadCallback: TSnesRead;
-  WriteCallback: TSnesWrite;
-  ClockCallback: TSnesClock;
-  VectorCallback: TSnesVector;
-  ControlCallback: TSnesControlIdle;
+  ReadCallback: T65C816Read;
+  WriteCallback: T65C816Write;
+  ClockCallback: T65C816Clock;
+  VectorCallback: T65C816Vector;
+  ControlCallback: T65C816ControlIdle;
 begin
   inherited Create;
   FRead := ReadROM;
@@ -88,7 +88,7 @@ begin
   ClockCallback := Self.Idle;
   VectorCallback := Self.Vector;
   ControlCallback := Self.ControlIdle;
-  FCPU := TSnesCPU.Create(ReadCallback, WriteCallback, ClockCallback, VectorCallback, ControlCallback);
+  FCPU := TW65C816.Create(ReadCallback, WriteCallback, ClockCallback, VectorCallback, ControlCallback);
   Reset;
 end;
 

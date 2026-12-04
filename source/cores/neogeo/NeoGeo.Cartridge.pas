@@ -246,7 +246,21 @@ begin
       Exit;
     end;
 
-  raise EReadError.Create('Neo Geo CD BIOS missing: place neocd.bin (512 KiB CD/CDZ) beside the image or in the neogeocd ROM folder');
+  if BIOSName <> '' then
+    raise EReadError.Create('Neo Geo CD BIOS not found: ' + BIOSName);
+  if SameText(Model, 'front') then
+    BIOS := ResourceBytes('R72D8A135C49B2385')
+  else if SameText(Model, 'top') then
+    BIOS := ResourceBytes('R6482F03D05B21567')
+  else
+    BIOS := ResourceBytes('R138B9D2CEA0F7741');
+  if Length(BIOS) <> $80000 then
+    raise EReadError.Create('Invalid built-in Neo Geo CD BIOS size');
+  if (BIOS[4] <> 0) or (BIOS[5] <> $C0) then
+    SwapWords(BIOS);
+  if (BIOS[4] <> 0) or (BIOS[5] <> $C0) then
+    raise EReadError.Create('Invalid built-in Neo Geo CD BIOS reset vector');
+  CDZ := (BIOS[$6D] = $C0) and (BIOS[$6E] = $A3) and (BIOS[$6F] = $E8);
 end;
 
 procedure TNeoGeoCartridge.ConfigureHardware(const Storage: IStorage; const Location, Model, Country, BIOSName: string);
@@ -332,6 +346,15 @@ begin
         Bytes := ResourceBytes('REE93BC7A35B1BD00')
       else
         Bytes := ResourceBytes('R827542E22FB5BB3E');
+    if (Length(Bytes) = 0) and (Disc = nil) and not AES and (BIOSName = '') then
+      case Region of
+        0:
+          Bytes := ResourceBytes('RFA5C1024E8BD2736');
+        1:
+          Bytes := ResourceBytes('R835AA6E42FB9CE50');
+        2:
+          Bytes := ResourceBytes('RC228260C11CB86B0');
+      end;
     if Length(Bytes) = 0 then
       raise EReadError.Create('Neo Geo BIOS not found: ' + string.Join(', ', Names));
 

@@ -8,7 +8,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
-  Core.InputConfig, SNES.Cartridge, SNES.CPU, SNES.PPU, SNES.SPC
+  Core.InputConfig, SNES.Cartridge, HW.W65C816, SNES.PPU, SNES.SPC
   {$IFDEF SNES_PARALLEL_WORKERS}, System.SyncObjs{$ENDIF};
 
 {$SCOPEDENUMS ON}
@@ -75,7 +75,7 @@ type
   TSnesConsole = class
   private
     FCartridge: TSnesCartridge;
-    FCPU: TSnesCPU;
+    FCPU: TW65C816;
     FPPU: TSnesPPU;
     FSPC: TSnesSPC;
     FClockedCartridge, FHasSA1, FCacheCoprocessorClock: Boolean;
@@ -155,7 +155,7 @@ type
     property Height: Integer read GetHeight;
     property FrameNumber: UInt64 read GetFrameNumber;
     property BatteryDirty: Boolean read GetBatteryDirty;
-    property CPU: TSnesCPU read FCPU;
+    property CPU: TW65C816 read FCPU;
     property PPU: TSnesPPU read FPPU;
     property SPC: TSnesSPC read FSPC;
     property State: TSnesSystemState read FState;
@@ -313,7 +313,7 @@ begin
     FMasterRate := 21477272;
   FPPU := TSnesPPU.Create;
   FSPC := TSnesSPC.Create;
-  FCPU := TSnesCPU.Create(CPURead, CPUWrite, CPUClock);
+  FCPU := TW65C816.Create(CPURead, CPUWrite, CPUClock);
   Reset;
 end;
 

@@ -13,7 +13,9 @@ type
   private
     FScheduler: TPS1Scheduler;
     FIRQ: TPS1IRQRequest;
-    FVideoClock: Int64;
+    FVideoClock, FCPUClock: Int64;
+    FYMask, FYShift: Cardinal;
+    FType1: Boolean;
     // GP0 command assembly.
     FCommand: array[0..15] of Cardinal;
     FCommandCount, FCommandLength: Integer;
@@ -81,7 +83,7 @@ type
     OnDotClockChange: TPS1Notify;
     // The GPU finished its drawing work and can take DMA again.
     OnReady: TPS1Notify;
-    constructor Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil);
+    constructor Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil; CPUClock: Integer = PS1CPUClock; VRAMHeight: Integer = PS1VRAMHeight; Type1: Boolean = False);
     destructor Destroy; override;
     procedure Reset;
     procedure WriteGP0(Value: Cardinal);
@@ -133,18 +135,25 @@ begin
   end;
 end;
 
-constructor TPS1GPU.Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL, ParallelRaster: Boolean; const InitializeRasterThread: TProc);
+constructor TPS1GPU.Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL, ParallelRaster: Boolean; const InitializeRasterThread: TProc; CPUClock, VRAMHeight: Integer; Type1: Boolean);
 begin
   inherited Create;
   FScheduler := Scheduler;
+  FCPUClock := CPUClock;
+  FYMask := VRAMHeight - 1;
+  FYShift := 10;
+  FType1 := Type1;
+  if FType1 then
+    FYShift := 12;
+  SetLength(VRAM, PS1VRAMWidth * VRAMHeight);
   FIRQ := IRQ;
   if PAL then
     FVideoClock := PS1VideoClockPAL
   else
     FVideoClock := PS1VideoClockNTSC;
-  FRaster := TPS1Rasterizer.Create(@VRAM, @FEnv, ParallelRaster);
+  FRaster := TPS1Rasterizer.Create(VRAM, @FEnv, ParallelRaster, Type1);
   if ParallelRaster then
-    FRasterWorker := TPS1RasterWorker.Create(@VRAM, InitializeRasterThread);
+    FRasterWorker := TPS1RasterWorker.Create(VRAM, InitializeRasterThread, Type1);
   Reset;
 end;
 
@@ -175,7 +184,7 @@ begin
   FlushRaster;
   if FRasterWorker <> nil then
     FRasterWorker.Raster.Reset;
-  FillChar(VRAM, SizeOf(VRAM), 0);
+  FillChar(VRAM[0], Length(VRAM) * SizeOf(Word), 0);
   ResetCommands;
   FRead := 0;
   FEnv := Default(TPS1DrawEnvironment);
@@ -247,7 +256,7 @@ end;
 
 function TPS1GPU.PositionTime(Position: Integer): Int64;
 begin
-  Result := FLineStart + (FLineFraction + Int64(Position) * PS1CPUClock + FVideoClock - 1) div FVideoClock;
+  Result := FLineStart + (FLineFraction + Int64(Position) * FCPUClock + FVideoClock - 1) div FVideoClock;
 end;
 
 function TPS1GPU.PositionAt(Time: Int64): Integer;
@@ -255,7 +264,7 @@ begin
   var Video := ((Time - FLineStart) * FVideoClock - FLineFraction);
   if Video <= 0 then
     Exit(0);
-  Video := Video div PS1CPUClock;
+  Video := Video div FCPUClock;
   if Video > LineLength then
     Video := LineLength;
   Result := Integer(Video);
@@ -307,9 +316,9 @@ begin
   var PerLine := LineLength div Divider;
   var Lines := (Remaining - 1) div PerLine + 1;
   var Within := Remaining - (Lines - 1) * PerLine;
-  var Start := FLineStart + (FLineFraction + Lines * LineLength * PS1CPUClock) div FVideoClock;
-  var Fraction := (FLineFraction + Lines * LineLength * PS1CPUClock) mod FVideoClock;
-  Result := Start + (Fraction + Within * Divider * PS1CPUClock + FVideoClock - 1) div FVideoClock;
+  var Start := FLineStart + (FLineFraction + Lines * LineLength * FCPUClock) div FVideoClock;
+  var Fraction := (FLineFraction + Lines * LineLength * FCPUClock) mod FVideoClock;
+  Result := Start + (Fraction + Within * Divider * FCPUClock + FVideoClock - 1) div FVideoClock;
 end;
 
 procedure TPS1GPU.StartVBlank(Time: Int64);
@@ -325,7 +334,7 @@ end;
 procedure TPS1GPU.StartLine;
 begin
   var Time := PositionTime(LineLength);
-  var Total := FLineFraction + Int64(LineLength) * PS1CPUClock;
+  var Total := FLineFraction + Int64(LineLength) * FCPUClock;
   Inc(FLineStart, Total div FVideoClock);
   FLineFraction := Total mod FVideoClock;
   Inc(FDotBase, (LineLength - FDotPosition) div DotDivider);
@@ -401,6 +410,8 @@ end;
 function TPS1GPU.Status: Cardinal;
 begin
   Result := (FEnv.DrawMode and $7FF) or ((FEnv.DrawMode shr 11) and 1) shl 15;
+  if FType1 then
+    Result := FEnv.DrawMode and $1FFF;
   if FEnv.MaskSet then
     Result := Result or $800;
   if FEnv.MaskCheck then
@@ -620,9 +631,9 @@ begin
       begin
         FlushRaster;
         FTransferX := FCommand[1] and $3FF;
-        FTransferY := (FCommand[1] shr 16) and $1FF;
+        FTransferY := (FCommand[1] shr 16) and FYMask;
         FTransferWidth := ((Sub32(FCommand[2] and $FFFF, 1)) and $3FF) + 1;
-        FTransferHeight := ((Sub32(FCommand[2] shr 16, 1)) and $1FF) + 1;
+        FTransferHeight := ((Sub32(FCommand[2] shr 16, 1)) and FYMask) + 1;
         FTransferColumn := 0;
         FTransferRow := 0;
         FCommandCount := 0;
@@ -663,19 +674,27 @@ begin
   case Word_ shr 24 of
     $E1:
       begin
+        if FType1 then
+        begin
+          FEnv.DrawMode := Word_ and $3FFF;
+          Exit;
+        end;
         // Bit 11 (texture disable) only takes a value while GP1(09h) allows it.
         FEnv.DrawMode := Word_ and $37FF;
-        if FEnv.TextureDisableAllowed then
+        if (FYMask > $1FF) or FEnv.TextureDisableAllowed then
           FEnv.DrawMode := FEnv.DrawMode or (Word_ and $800);
       end;
     $E2:
       FEnv.TextureWindow := Word_ and $FFFFF;
     $E3:
-      FEnv.AreaTopLeft := Word_ and $FFFFF;
+      FEnv.AreaTopLeft := Word_ and ((FYMask shl FYShift) or $3FF);
     $E4:
-      FEnv.AreaBottomRight := Word_ and $FFFFF;
+      FEnv.AreaBottomRight := Word_ and ((FYMask shl FYShift) or $3FF);
     $E5:
-      FEnv.Offset := Word_ and $3FFFFF;
+      if FType1 then
+        FEnv.Offset := Word_ and $7FF7FF
+      else
+        FEnv.Offset := Word_ and $3FFFFF;
     $E6:
       begin
         FEnv.MaskSet := (Word_ and 1) <> 0;
@@ -686,7 +705,7 @@ end;
 
 procedure TPS1GPU.WritePixel(X, Y: Cardinal; Value: Word);
 begin
-  var Index := (Y and $1FF) * PS1VRAMWidth + (X and $3FF);
+  var Index := (Y and FYMask) * PS1VRAMWidth + (X and $3FF);
   if FEnv.MaskCheck and ((VRAM[Index] and $8000) <> 0) then
     Exit;
   if FEnv.MaskSet then
@@ -719,7 +738,7 @@ begin
   begin
     if FTransfer <> 2 then
       Break;
-    var Pixel := VRAM[((FTransferY + FTransferRow) and $1FF) * PS1VRAMWidth + ((FTransferX + FTransferColumn) and $3FF)];
+    var Pixel := VRAM[((FTransferY + FTransferRow) and FYMask) * PS1VRAMWidth + ((FTransferX + FTransferColumn) and $3FF)];
     Result := Result or (Cardinal(Pixel) shl (Half * 16));
     Inc(FTransferColumn);
     if FTransferColumn >= FTransferWidth then
@@ -756,7 +775,7 @@ begin
     5:
       FRead := FEnv.Offset;
     7:
-      FRead := 2;
+      FRead := 2 - Ord(FType1);
     8:
       FRead := 0;
   end;
@@ -807,7 +826,7 @@ begin
     $04:
       FDMADirection := Value and 3;
     $05:
-      FDisplayStart := Value and $7FFFF;
+      FDisplayStart := Value and ((FYMask shl FYShift) or $3FF);
     $06:
       begin
         FHorizontalRange := Value and $FFFFFF;
@@ -886,11 +905,11 @@ begin
   end;
 
   var SourceX := FDisplayStart and $3FF;
-  var SourceY := (FDisplayStart shr 10) and $1FF;
+  var SourceY := (FDisplayStart shr FYShift) and FYMask;
   var Color24 := (FDisplayMode and $10) <> 0;
   for var Row := 0 to Height - 1 do
   begin
-    var Line := ((SourceY + Cardinal(Row)) and $1FF) * PS1VRAMWidth;
+    var Line := ((SourceY + Cardinal(Row)) and FYMask) * PS1VRAMWidth;
     var Target := Row * Width;
     if Color24 then
     begin
@@ -944,7 +963,7 @@ end;
 procedure TPS1GPU.SerializeState(State: TStateArchive);
 begin
   FlushRaster;
-  State.Field(VRAM, SizeOf(VRAM));
+  State.Field(VRAM[0], Length(VRAM) * SizeOf(Word));
   State.Field(FCommand, SizeOf(FCommand));
   State.Field(FCommandCount, SizeOf(FCommandCount));
   State.Field(FCommandLength, SizeOf(FCommandLength));

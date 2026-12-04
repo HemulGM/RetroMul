@@ -1,4 +1,4 @@
-﻿unit SNES.CPU;
+﻿unit HW.W65C816;
 
 interface
 
@@ -6,30 +6,34 @@ uses
   System.SysUtils, Core.Snapshots;
 
 type
-  TSnesRead = function(Address: Cardinal): Byte of object;
+  T65C816Read = function(Address: Cardinal): Byte of object;
 
-  TSnesWrite = procedure(Address: Cardinal; Value: Byte) of object;
+  T65C816Write = procedure(Address: Cardinal; Value: Byte) of object;
 
-  TSnesClock = procedure(Clocks: Integer) of object;
+  T65C816Clock = procedure(Clocks: Integer) of object;
 
-  TSnesVector = function(Vector: Word): Word of object;
+  T65C816Vector = function(Vector: Word): Word of object;
 
-  TSnesControlIdle = procedure(PC: Word; Jump: Boolean) of object;
+  T65C816ControlIdle = procedure(PC: Word; Jump: Boolean) of object;
 
-  TSnesCPUState = packed record
+  T65C816State = packed record
     A, X, Y, SP, D, PC: Word;
     P, K, DB: Byte;
     E, Waiting, Stopped, NMI, IRQ: Boolean;
     Cycles: UInt64;
   end;
 
-  TSnesCPU = class
+  // Shared 65C816 engine with an optional Mitsubishi M37702 mode.
+  TW65C816 = class
   private
-    FRead: TSnesRead;
-    FWrite: TSnesWrite;
-    FClock: TSnesClock;
-    FVector: TSnesVector;
-    FControlIdle: TSnesControlIdle;
+    FRead: T65C816Read;
+    FWrite: T65C816Write;
+    FClock: T65C816Clock;
+    FVector: T65C816Vector;
+    FControlIdle: T65C816ControlIdle;
+    FM37702: Boolean;
+    FAccumulatorB: Word;
+    FInterruptLevel: Byte;
     Operand, AddressMask: Cardinal;
     Immediate: Boolean;
     function ReadBus(Address: Cardinal): Byte;
@@ -56,11 +60,13 @@ type
     procedure Branch(Taken: Boolean);
     procedure Add(V: Integer; Eight, Subtract: Boolean);
     procedure Interrupt(Vector: Word; Hardware: Boolean);
+    procedure M377Stack(Pull: Boolean);
   public
-    State: TSnesCPUState;
-    constructor Create(Read: TSnesRead; Write: TSnesWrite; Clock: TSnesClock; Vector: TSnesVector = nil; ControlIdle: TSnesControlIdle = nil);
+    State: T65C816State;
+    constructor Create(Read: T65C816Read; Write: T65C816Write; Clock: T65C816Clock; Vector: T65C816Vector = nil; ControlIdle: T65C816ControlIdle = nil; M37702: Boolean = False);
     procedure Reset;
     procedure Step;
+    function RequestM377Interrupt(Vector: Word; Level: Byte): Boolean;
     procedure SerializeState(Archive: TStateArchive);
   end;
 
@@ -77,18 +83,18 @@ const
   N = $80;
 
 type
-  TSnesOp = (opADC, opAND, opASL, opASL_Acc, opBCC, opBCS, opBEQ, opBIT, opBMI, opBNE, opBPL, opBRA, opBRK, opBRL, opBVC, opBVS, opCLC, opCLD, opCLI, opCLV, opCMP, opCOP, opCPX, opCPY, opDEC, opDEC_Acc, opDEX, opDEY, opEOR, opINC, opINC_Acc, opINX, opINY, opJML, opJMP, opJMP_AbsIdxXInd, opJSL, opJSR, opJSR_AbsIdxXInd, opLDA, opLDX, opLDY, opLSR, opLSR_Acc, opMVN, opMVP, opNOP, opORA, opPEA, opPEI, opPER, opPHA, opPHB, opPHD, opPHK, opPHP, opPHX, opPHY, opPLA, opPLB, opPLD, opPLP, opPLX, opPLY, opREP, opROL, opROL_Acc, opROR, opROR_Acc, opRTI, opRTL, opRTS, opSBC, opSEC, opSED, opSEI, opSEP, opSTA, opSTP, opSTX, opSTY, opSTZ, opTAX, opTAY, opTCD, opTCS, opTDC, opTRB, opTSB, opTSC, opTSX, opTXA, opTXS, opTXY, opTYA, opTYX, opWAI, opWDM, opXBA, opXCE);
+  T65C816Op = (opADC, opAND, opASL, opASL_Acc, opBCC, opBCS, opBEQ, opBIT, opBMI, opBNE, opBPL, opBRA, opBRK, opBRL, opBVC, opBVS, opCLC, opCLD, opCLI, opCLV, opCMP, opCOP, opCPX, opCPY, opDEC, opDEC_Acc, opDEX, opDEY, opEOR, opINC, opINC_Acc, opINX, opINY, opJML, opJMP, opJMP_AbsIdxXInd, opJSL, opJSR, opJSR_AbsIdxXInd, opLDA, opLDX, opLDY, opLSR, opLSR_Acc, opMVN, opMVP, opNOP, opORA, opPEA, opPEI, opPER, opPHA, opPHB, opPHD, opPHK, opPHP, opPHX, opPHY, opPLA, opPLB, opPLD, opPLP, opPLX, opPLY, opREP, opROL, opROL_Acc, opROR, opROR_Acc, opRTI, opRTL, opRTS, opSBC, opSEC, opSED, opSEI, opSEP, opSTA, opSTP, opSTX, opSTY, opSTZ, opTAX, opTAY, opTCD, opTCS, opTDC, opTRB, opTSB, opTSC, opTSX, opTXA, opTXS, opTXY, opTYA, opTYX, opWAI, opWDM, opXBA, opXCE);
 
-  TSnesMode = (amAbs, amAbsIdxX, amAbsIdxY, amAbsInd, amAbsIndLng, amAbsJmp, amAbsLng, amAbsLngIdxX, amAbsLngJmp, amAcc, amBlkMov, amDir, amDirIdxIndX, amDirIdxX, amDirIdxY, amDirInd, amDirIndIdxY, amDirIndLng, amDirIndLngIdxY, amImm16, amImm8, amImmM, amImmX, amImp, amNone, amRel, amRelLng, amStkRel, amStkRelIndIdxY);
+  T65C816Mode = (amAbs, amAbsIdxX, amAbsIdxY, amAbsInd, amAbsIndLng, amAbsJmp, amAbsLng, amAbsLngIdxX, amAbsLngJmp, amAcc, amBlkMov, amDir, amDirIdxIndX, amDirIdxX, amDirIdxY, amDirInd, amDirIndIdxY, amDirIndLng, amDirIndLngIdxY, amImm16, amImm8, amImmM, amImmX, amImp, amNone, amRel, amRelLng, amStkRel, amStkRelIndIdxY);
 
-  TSnesInstruction = record
-    Op: TSnesOp;
-    Mode: TSnesMode;
+  T65C816Instruction = record
+    Op: T65C816Op;
+    Mode: T65C816Mode;
     Bit: Integer;
   end;
 
 const
-  Opcodes: array[0..255] of TSnesInstruction = (
+  Opcodes: array[0..255] of T65C816Instruction = (
     (Op: opBRK; Mode: amImm8; Bit: 0),
     (Op: opORA; Mode: amDirIdxIndX; Bit: 0),
     (Op: opCOP; Mode: amImm8; Bit: 0),
@@ -347,7 +353,7 @@ const
     (Op: opSBC; Mode: amAbsLngIdxX; Bit: 0)
   );
 
-constructor TSnesCPU.Create(Read: TSnesRead; Write: TSnesWrite; Clock: TSnesClock; Vector: TSnesVector; ControlIdle: TSnesControlIdle);
+constructor TW65C816.Create(Read: T65C816Read; Write: T65C816Write; Clock: T65C816Clock; Vector: T65C816Vector; ControlIdle: T65C816ControlIdle; M37702: Boolean);
 begin
   inherited Create;
   FRead := Read;
@@ -355,21 +361,31 @@ begin
   FClock := Clock;
   FVector := Vector;
   FControlIdle := ControlIdle;
+  FM37702 := M37702;
 end;
 
-procedure TSnesCPU.Reset;
+procedure TW65C816.Reset;
 begin
-  State := Default(TSnesCPUState);
+  State := Default(T65C816State);
   State.SP := $1FF;
   State.P := I or M or XFlag;
   State.E := True;
+  if FM37702 then
+  begin
+    State.E := False;
+    State.P := I;
+    FAccumulatorB := 0;
+    FInterruptLevel := 0;
+    State.PC := ReadWord($FFFE);
+    Exit;
+  end;
   if Assigned(FVector) then
     State.PC := FVector($FFFC)
   else
     State.PC := ReadWord($FFFC);
 end;
 
-procedure TSnesCPU.Idle;
+procedure TW65C816.Idle;
 begin
   if State.Cycles = High(UInt64) then
     State.Cycles := 0
@@ -378,7 +394,7 @@ begin
   FClock(6);
 end;
 
-function TSnesCPU.ReadBus(Address: Cardinal): Byte;
+function TW65C816.ReadBus(Address: Cardinal): Byte;
 begin
   if State.Cycles = High(UInt64) then
     State.Cycles := 0
@@ -387,7 +403,7 @@ begin
   Result := FRead(Address);
 end;
 
-procedure TSnesCPU.WriteBus(Address: Cardinal; Value: Byte);
+procedure TW65C816.WriteBus(Address: Cardinal; Value: Byte);
 begin
   if State.Cycles = High(UInt64) then
     State.Cycles := 0
@@ -396,31 +412,31 @@ begin
   FWrite(Address, Value);
 end;
 
-function TSnesCPU.Fetch: Byte;
+function TW65C816.Fetch: Byte;
 begin
   Result := ReadBus((Cardinal(State.K) shl 16) or State.PC);
   State.PC := (Integer(State.PC) + 1) and $FFFF;
 end;
 
-function TSnesCPU.FetchWord: Word;
+function TW65C816.FetchWord: Word;
 begin
   Result := Fetch;
   Result := Result or (Word(Fetch) shl 8);
 end;
 
-function TSnesCPU.FetchLong: Cardinal;
+function TW65C816.FetchLong: Cardinal;
 begin
   Result := FetchWord;
   Result := Result or (Cardinal(Fetch) shl 16);
 end;
 
-function TSnesCPU.ReadWord(Address, Mask: Cardinal): Word;
+function TW65C816.ReadWord(Address, Mask: Cardinal): Word;
 begin
   Result := ReadBus(Address and Mask);
   Result := Result or (Word(ReadBus((Address + 1) and Mask)) shl 8);
 end;
 
-function TSnesCPU.Direct(Offset: Integer; Wrap: Boolean): Word;
+function TW65C816.Direct(Offset: Integer; Wrap: Boolean): Word;
 begin
   if Wrap and State.E and ((State.D and $FF) = 0) then
     Result := (State.D and $FF00) or (Offset and $FF)
@@ -428,7 +444,7 @@ begin
     Result := Word(State.D + Offset);
 end;
 
-function TSnesCPU.DirectWord(Offset: Integer; BugWrap: Boolean): Word;
+function TW65C816.DirectWord(Offset: Integer; BugWrap: Boolean): Word;
 begin
   Result := ReadBus(Direct(Offset));
   var Hi := Direct(Offset + 1);
@@ -437,57 +453,57 @@ begin
   Result := Result or (Word(ReadBus(Hi)) shl 8);
 end;
 
-function TSnesCPU.DirectLong(Offset: Integer): Cardinal;
+function TW65C816.DirectLong(Offset: Integer): Cardinal;
 begin
   Result := ReadBus(Direct(Offset, False));
   Result := Result or (Cardinal(ReadBus(Direct(Offset + 1, False))) shl 8);
   Result := Result or (Cardinal(ReadBus(Direct(Offset + 2, False))) shl 16);
 end;
 
-procedure TSnesCPU.SetP(Value: Byte);
+procedure TW65C816.SetP(Value: Byte);
 begin
   State.P := Value;
   if State.E then
     State.P := State.P or M or XFlag;
-  if (State.P and XFlag) <> 0 then
+  if not FM37702 and ((State.P and XFlag) <> 0) then
   begin
     State.X := State.X and $FF;
     State.Y := State.Y and $FF;
   end;
 end;
 
-procedure TSnesCPU.SetSP(Value: Word; Wrap: Boolean);
+procedure TW65C816.SetSP(Value: Word; Wrap: Boolean);
 begin
   State.SP := Value;
   if State.E and Wrap then
     State.SP := $100 or (Value and $FF);
 end;
 
-procedure TSnesCPU.Push(Value: Byte; Wrap: Boolean);
+procedure TW65C816.Push(Value: Byte; Wrap: Boolean);
 begin
   WriteBus(State.SP, Value);
   SetSP(Word(State.SP - 1), Wrap);
 end;
 
-procedure TSnesCPU.PushWord(Value: Word; Wrap: Boolean);
+procedure TW65C816.PushWord(Value: Word; Wrap: Boolean);
 begin
   Push(Value shr 8, Wrap);
   Push(Byte(Value), Wrap);
 end;
 
-function TSnesCPU.Pop(Wrap: Boolean): Byte;
+function TW65C816.Pop(Wrap: Boolean): Byte;
 begin
   SetSP(Word(State.SP + 1), Wrap);
   Result := ReadBus(State.SP);
 end;
 
-function TSnesCPU.PopWord(Wrap: Boolean): Word;
+function TW65C816.PopWord(Wrap: Boolean): Word;
 begin
   Result := Pop(Wrap);
   Result := Result or (Word(Pop(Wrap)) shl 8);
 end;
 
-procedure TSnesCPU.Flag(Mask: Byte; Enabled: Boolean);
+procedure TW65C816.Flag(Mask: Byte; Enabled: Boolean);
 begin
   if Enabled then
     State.P := State.P or Mask
@@ -495,7 +511,7 @@ begin
     State.P := State.P and not Mask;
 end;
 
-procedure TSnesCPU.NZ(Value: Integer; Eight: Boolean);
+procedure TW65C816.NZ(Value: Integer; Eight: Boolean);
 begin
   if Eight then
   begin
@@ -509,7 +525,7 @@ begin
   end;
 end;
 
-procedure TSnesCPU.LoadReg(var Reg: Word; Value: Integer; Eight: Boolean);
+procedure TW65C816.LoadReg(var Reg: Word; Value: Integer; Eight: Boolean);
 begin
   NZ(Value, Eight);
   if Eight then
@@ -518,7 +534,7 @@ begin
     Reg := Word(Value);
 end;
 
-function TSnesCPU.Value(Eight: Boolean): Integer;
+function TW65C816.Value(Eight: Boolean): Integer;
 begin
   if Immediate then
     Result := Operand
@@ -528,7 +544,7 @@ begin
     Result := ReadWord(Operand, AddressMask);
 end;
 
-procedure TSnesCPU.Store(V: Integer; Eight, RMW: Boolean);
+procedure TW65C816.Store(V: Integer; Eight, RMW: Boolean);
 begin
   if not Eight and RMW then
     WriteBus((Operand + 1) and AddressMask, Byte(V shr 8));
@@ -537,7 +553,7 @@ begin
     WriteBus((Operand + 1) and AddressMask, Byte(V shr 8));
 end;
 
-procedure TSnesCPU.Branch(Taken: Boolean);
+procedure TW65C816.Branch(Taken: Boolean);
 begin
   if not Taken then
     Exit;
@@ -550,7 +566,7 @@ begin
     FControlIdle(State.PC, False);
 end;
 
-procedure TSnesCPU.Add(V: Integer; Eight, Subtract: Boolean);
+procedure TW65C816.Add(V: Integer; Eight, Subtract: Boolean);
 begin
   var Mask := $FFFF;
   var Sign := $8000;
@@ -610,7 +626,7 @@ begin
   LoadReg(State.A, R, Eight);
 end;
 
-procedure TSnesCPU.Interrupt(Vector: Word; Hardware: Boolean);
+procedure TW65C816.Interrupt(Vector: Word; Hardware: Boolean);
 begin
   if Hardware then
   begin
@@ -623,6 +639,8 @@ begin
   var PS := State.P;
   if State.E and Hardware then
     PS := PS and not XFlag;
+  if FM37702 then
+    Push(FInterruptLevel);
   Push(PS);
   State.P := (State.P or I) and not DFlag;
   State.K := 0;
@@ -633,10 +651,93 @@ begin
   State.Waiting := False;
 end;
 
-procedure TSnesCPU.Step;
+function TW65C816.RequestM377Interrupt(Vector: Word; Level: Byte): Boolean;
+begin
+  Result := FM37702 and (Level > FInterruptLevel) and (State.P and I = 0);
+  if Result then
+  begin
+    Interrupt(Vector, True);
+    FInterruptLevel := Level;
+  end;
+end;
+
+procedure TW65C816.M377Stack(Pull: Boolean);
+begin
+  var Mask := Fetch;
+  if Pull then
+  begin
+    if Mask and $80 <> 0 then
+    begin
+      SetP(Pop);
+      FInterruptLevel := Pop and 7;
+    end;
+    if Mask and $40 <> 0 then
+      Pop;
+    if Mask and $20 <> 0 then
+      State.DB := Pop;
+    if Mask and $10 <> 0 then
+      State.D := PopWord;
+    if Mask and $08 <> 0 then
+      if State.P and XFlag <> 0 then
+        State.Y := (State.Y and $FF00) or Pop
+      else
+        State.Y := PopWord;
+    if Mask and $04 <> 0 then
+      if State.P and XFlag <> 0 then
+        State.X := (State.X and $FF00) or Pop
+      else
+        State.X := PopWord;
+    if Mask and $02 <> 0 then
+      if State.P and M <> 0 then
+        FAccumulatorB := (FAccumulatorB and $FF00) or Pop
+      else
+        FAccumulatorB := PopWord;
+    if Mask and $01 <> 0 then
+      if State.P and M <> 0 then
+        State.A := (State.A and $FF00) or Pop
+      else
+        State.A := PopWord;
+  end
+  else
+  begin
+    if Mask and $01 <> 0 then
+      if State.P and M <> 0 then
+        Push(Byte(State.A))
+      else
+        PushWord(State.A);
+    if Mask and $02 <> 0 then
+      if State.P and M <> 0 then
+        Push(Byte(FAccumulatorB))
+      else
+        PushWord(FAccumulatorB);
+    if Mask and $04 <> 0 then
+      if State.P and XFlag <> 0 then
+        Push(Byte(State.X))
+      else
+        PushWord(State.X);
+    if Mask and $08 <> 0 then
+      if State.P and XFlag <> 0 then
+        Push(Byte(State.Y))
+      else
+        PushWord(State.Y);
+    if Mask and $10 <> 0 then
+      PushWord(State.D);
+    if Mask and $20 <> 0 then
+      Push(State.DB);
+    if Mask and $40 <> 0 then
+      Push(State.K);
+    if Mask and $80 <> 0 then
+    begin
+      Push(FInterruptLevel);
+      Push(State.P);
+    end;
+  end;
+end;
+
+procedure TW65C816.Step;
 var
-  O: TSnesOp;
-  Mode: TSnesMode;
+  O: T65C816Op;
+  Mode: T65C816Mode;
   Addr, Base: Cardinal;
   V, Mask, Sign, R, OldCarry, Offset: Integer;
   Eight, Index8, Acc, Writing: Boolean;
@@ -677,14 +778,82 @@ begin
   end;
 
   var Code := Fetch;
+  var UseB := FM37702 and (Code = $42);
+  var Extended := FM37702 and (Code = $89);
+  if UseB or Extended then
+    Code := Fetch;
   O := Opcodes[Code].Op;
   Mode := Opcodes[Code].Mode;
   Eight := (State.P and M) <> 0;
   Index8 := (State.P and XFlag) <> 0;
+  var IndexX := State.X;
+  var IndexY := State.Y;
+  if FM37702 and Index8 then
+  begin
+    IndexX := IndexX and $FF;
+    IndexY := IndexY and $FF;
+  end;
   Immediate := False;
   AddressMask := $FFFFFF;
   Operand := 0;
   Writing := O in [opSTA, opSTX, opSTY, opSTZ, opASL, opROL, opLSR, opROR, opINC, opDEC];
+  if FM37702 and not Extended then
+    case Code of
+      $1A:
+        O := opDEC_Acc;
+      $3A:
+        O := opINC_Acc;
+      $34:
+        Mode := amDir;
+      $3C:
+        Mode := amAbs;
+      $D8:
+        begin
+          SetP(State.P and not Byte(M));
+          Exit;
+        end;
+      $F8:
+        begin
+          SetP(State.P or M);
+          Exit;
+        end;
+      $EB, $FB:
+        begin
+          M377Stack(Code = $FB);
+          Exit;
+        end;
+    end;
+  if Extended then
+  begin
+    if Code = $28 then
+    begin
+      var Temp := State.A;
+      LoadReg(State.A, FAccumulatorB, Eight);
+      LoadReg(FAccumulatorB, Temp, Eight);
+      NZ(State.A, Eight);
+      Exit;
+    end;
+    if Code = $C2 then
+    begin
+      State.DB := Fetch;
+      Exit;
+    end;
+    if Code = $49 then
+    begin
+      var Count: Integer;
+      if Eight then
+        Count := Fetch
+      else
+        Count := FetchWord;
+      var Bits := 16 - 8 * Ord(Eight);
+      Count := Count mod Bits;
+      V := State.A and ((1 shl Bits) - 1);
+      LoadReg(State.A, (V shl Count) or (V shr (Bits - Count)), Eight);
+      Exit;
+    end;
+    if not (O in [opORA, opAND]) then
+      raise EInvalidOpException.CreateFmt('Unsupported M37702 extended instruction %.2x', [Code]);
+  end;
   case Mode of
     amImp, amAcc:
       Idle;
@@ -727,9 +896,9 @@ begin
       begin
         Base := FetchWord;
         if Mode = amAbsIdxX then
-          Offset := State.X
+          Offset := IndexX
         else
-          Offset := State.Y;
+          Offset := IndexY;
         Operand := ((Cardinal(State.DB) shl 16) + Base + Cardinal(Offset)) and $FFFFFF;
         if Writing or not Index8 or ((Base and $FF00) <> ((Base + Cardinal(Offset)) and $FF00)) then
           Idle;
@@ -737,7 +906,7 @@ begin
     amAbsLng:
       Operand := FetchLong;
     amAbsLngIdxX:
-      Operand := (FetchLong + State.X) and $FFFFFF;
+      Operand := (FetchLong + IndexX) and $FFFFFF;
     amAbsJmp:
       Operand := FetchWord;
     amAbsLngJmp:
@@ -764,7 +933,7 @@ begin
       begin
         Addr := Word(State.SP + Fetch);
         Idle;
-        Operand := ((Cardinal(State.DB) shl 16) + ReadWord(Addr, $FFFF) + State.Y) and $FFFFFF;
+        Operand := ((Cardinal(State.DB) shl 16) + ReadWord(Addr, $FFFF) + IndexY) and $FFFFFF;
         Idle;
       end;
     amDir, amDirIdxX, amDirIdxY, amDirInd, amDirIdxIndX, amDirIndIdxY, amDirIndLng, amDirIndLngIdxY:
@@ -780,13 +949,13 @@ begin
             end;
           amDirIdxX:
             begin
-              Operand := Direct(Offset + State.X);
+              Operand := Direct(Offset + IndexX);
               AddressMask := $FFFF;
               Idle;
             end;
           amDirIdxY:
             begin
-              Operand := Direct(Offset + State.Y);
+              Operand := Direct(Offset + IndexY);
               AddressMask := $FFFF;
               Idle;
             end;
@@ -795,19 +964,19 @@ begin
           amDirIdxIndX:
             begin
               Idle;
-              Operand := (Cardinal(State.DB) shl 16) or DirectWord(Offset + State.X, True);
+              Operand := (Cardinal(State.DB) shl 16) or DirectWord(Offset + IndexX, True);
             end;
           amDirIndIdxY:
             begin
               Base := DirectWord(Offset);
-              Operand := ((Cardinal(State.DB) shl 16) + Base + State.Y) and $FFFFFF;
-              if Writing or not Index8 or ((Base and $FF00) <> ((Base + State.Y) and $FF00)) then
+              Operand := ((Cardinal(State.DB) shl 16) + Base + IndexY) and $FFFFFF;
+              if Writing or not Index8 or ((Base and $FF00) <> ((Base + IndexY) and $FF00)) then
                 Idle;
             end;
           amDirIndLng:
             Operand := DirectLong(Offset);
           amDirIndLngIdxY:
-            Operand := (DirectLong(Offset) + State.Y) and $FFFFFF;
+            Operand := (DirectLong(Offset) + IndexY) and $FFFFFF;
         end;
       end;
   end;
@@ -819,6 +988,69 @@ begin
     Sign := $80;
   end;
   Acc := Mode = amAcc;
+  if FM37702 and not Extended then
+    case Code of
+      $04, $0C, $14, $1C, $24, $2C, $34, $3C, $64, $74, $9C, $9E:
+        begin
+          if Eight then
+            Mask := Fetch
+          else
+            Mask := FetchWord;
+          case Code of
+            $04, $0C:
+              Store(Value(Eight) or Mask, Eight);
+            $14, $1C:
+              Store(Value(Eight) and not Mask, Eight);
+            $24, $2C, $34, $3C:
+              begin
+                V := Value(Eight) and Mask;
+                Operand := Fetch;
+                if Code in [$24, $2C] then
+                  Branch(V = Mask)
+                else
+                  Branch(V = 0);
+              end;
+          else
+            Store(Mask, Eight);
+          end;
+          Exit;
+        end;
+    end;
+  if Extended then
+  begin
+    var Bits := 16 - 8 * Ord(Eight);
+    var Limit := Cardinal(1 shl Bits) - 1;
+    var Right := Cardinal(Value(Eight));
+    var Left := Cardinal(State.A) and Limit;
+    if O = opORA then
+    begin
+      var Product := Left * Right;
+      LoadReg(State.A, Product and Limit, Eight);
+      LoadReg(FAccumulatorB, Product shr Bits, Eight);
+      Flag(C, False);
+      Flag(Z, Product = 0);
+      Flag(N, Product and (Cardinal(1) shl (2 * Bits - 1)) <> 0);
+    end
+    else if Right <> 0 then
+    begin
+      var Dividend := ((Cardinal(FAccumulatorB) and Limit) shl Bits) or Left;
+      var Quotient := Dividend div Right;
+      LoadReg(State.A, Quotient and Limit, Eight);
+      LoadReg(FAccumulatorB, Dividend mod Right, Eight);
+      Flag(C, Quotient > Limit);
+      Flag(VFlag, Quotient > Limit);
+      NZ(State.A, Eight);
+    end
+    else
+      Interrupt($FFFC, False);
+    Exit;
+  end;
+  if UseB then
+  begin
+    V := State.A;
+    State.A := FAccumulatorB;
+    FAccumulatorB := V;
+  end;
   case O of
     opORA, opAND, opEOR:
       begin
@@ -1004,9 +1236,9 @@ begin
     opTAY:
       LoadReg(State.Y, State.A, Index8);
     opTXA:
-      LoadReg(State.A, State.X, Eight);
+      LoadReg(State.A, IndexX, Eight);
     opTYA:
-      LoadReg(State.A, State.Y, Eight);
+      LoadReg(State.A, IndexY, Eight);
     opTXY:
       LoadReg(State.Y, State.X, Index8);
     opTYX:
@@ -1014,7 +1246,7 @@ begin
     opTSX:
       LoadReg(State.X, State.SP, Index8);
     opTXS:
-      SetSP(State.X);
+      SetSP(IndexX);
     opTCS:
       SetSP(State.A);
     opTSC:
@@ -1040,6 +1272,8 @@ begin
     opPHP:
       begin
         Idle;
+        if FM37702 then
+          Push(FInterruptLevel);
         Push(State.P);
       end;
     opPHK:
@@ -1087,6 +1321,8 @@ begin
         Idle;
         Idle;
         SetP(Pop);
+        if FM37702 then
+          FInterruptLevel := Pop and 7;
       end;
     opPLB:
       begin
@@ -1158,7 +1394,7 @@ begin
     opJSR:
       begin
         Idle;
-        PushWord(Word(State.PC - 1));
+        PushWord(Word(State.PC - Ord(not FM37702)));
         State.PC := Word(Operand);
       end;
     opJSL:
@@ -1167,7 +1403,7 @@ begin
         Push(State.K, False);
         Idle;
         Base := Fetch;
-        PushWord(Word(State.PC - 1), False);
+        PushWord(Word(State.PC - Ord(not FM37702)), False);
         SetSP(State.SP);
         State.K := Base;
         State.PC := Word(Addr);
@@ -1178,29 +1414,29 @@ begin
         begin
           Addr := Fetch;
           // JSR pushes the return address before fetching the high operand byte.
-          PushWord(State.PC, False);
+          PushWord(Word(State.PC + Ord(FM37702)), False);
           Addr := Addr or (Cardinal(Fetch) shl 8);
         end
         else
           Addr := FetchWord;
         Idle;
         Base := Cardinal(State.K) shl 16;
-        State.PC := ReadBus(Base or Word(Addr + State.X));
-        State.PC := State.PC or (Word(ReadBus(Base or Word(Addr + State.X + 1))) shl 8);
+        State.PC := ReadBus(Base or Word(Addr + IndexX));
+        State.PC := State.PC or (Word(ReadBus(Base or Word(Addr + IndexX + 1))) shl 8);
         SetSP(State.SP);
       end;
     opRTS:
       begin
         Idle;
         Idle;
-        State.PC := Word(PopWord + 1);
+        State.PC := Word(PopWord + Ord(not FM37702));
         Idle;
       end;
     opRTL:
       begin
         Idle;
         Idle;
-        State.PC := Word(PopWord(False) + 1);
+        State.PC := Word(PopWord(False) + Ord(not FM37702));
         State.K := Pop(False);
         SetSP(State.SP);
       end;
@@ -1209,12 +1445,16 @@ begin
         Idle;
         Idle;
         SetP(Pop);
+        if FM37702 then
+          FInterruptLevel := Pop and 7;
         State.PC := PopWord;
         if not State.E then
           State.K := Pop;
       end;
     opBRK:
-      if State.E then
+      if FM37702 then
+        Interrupt($FFFA, False)
+      else if State.E then
         Interrupt($FFFE, False)
       else
         Interrupt($FFE6, False);
@@ -1263,13 +1503,24 @@ begin
     opNOP, opWDM:
       ;
   end;
+  if UseB then
+  begin
+    V := State.A;
+    State.A := FAccumulatorB;
+    FAccumulatorB := V;
+  end;
   if Assigned(FControlIdle) and (O in [opJMP, opJML, opJSR, opJSL, opJMP_AbsIdxXInd, opJSR_AbsIdxXInd, opRTS, opRTL, opRTI]) then
     FControlIdle(State.PC, True);
 end;
 
-procedure TSnesCPU.SerializeState(Archive: TStateArchive);
+procedure TW65C816.SerializeState(Archive: TStateArchive);
 begin
   Archive.Field(State, SizeOf(State));
+  if FM37702 then
+  begin
+    Archive.Field(FAccumulatorB, SizeOf(FAccumulatorB));
+    Archive.Field(FInterruptLevel, SizeOf(FInterruptLevel));
+  end;
 end;
 
 end.

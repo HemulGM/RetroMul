@@ -1,4 +1,4 @@
-unit PS1.DMA;
+﻿unit PS1.DMA;
 
 interface
 
@@ -14,6 +14,7 @@ type
     function DMARequest(Channel: Integer): Boolean; virtual;
     procedure DMAWrite(Channel: Integer; Data: PCardinal; Count: Integer); virtual;
     procedure DMARead(Channel: Integer; Data: PCardinal; Count: Integer); virtual;
+    function DMAReadWords(Channel: Integer; Data: PCardinal; Count: Integer): Integer; virtual;
   end;
 
   TPS1StallRequest = procedure(Ready: Int64) of object;
@@ -150,9 +151,16 @@ begin
   end;
 end;
 
+function TPS1DMADevice.DMAReadWords(Channel: Integer; Data: PCardinal; Count: Integer): Integer;
+begin
+  DMARead(Channel, Data, Count);
+  Result := Count;
+end;
+
 function TPS1DMA.TransferWords(Index: Integer; Address: Cardinal; Count: Integer): Cardinal;
 begin
   var C := FChannels[Index].Control;
+  var Mask := FBus.RAMMask and not Cardinal(3);
   var Step: Cardinal := 4;
   if (C and 2) <> 0 then
     Step := Cardinal(-4);
@@ -166,7 +174,7 @@ begin
       var Value: Cardinal := Sub32(Address, 4) and $FFFFFF;
       if I = Count - 1 then
         Value := $FFFFFF;
-      PCardinal(@FBus.RAM[Address and $1FFFFC])^ := Value;
+      PCardinal(@FBus.RAM[Address and Mask])^ := Value;
       Address := Sub32(Address, 4) and $FFFFFC;
     end;
     Exit(Address);
@@ -177,7 +185,7 @@ begin
   begin
     for var I := 0 to Count - 1 do
     begin
-      FBuffer[I] := PCardinal(@FBus.RAM[Address and $1FFFFC])^;
+      FBuffer[I] := PCardinal(@FBus.RAM[Address and Mask])^;
       Address := Add32(Address, Step) and $FFFFFC;
     end;
     if Device <> nil then
@@ -185,14 +193,16 @@ begin
   end
   else
   begin
+    var WordsRead := Count;
     if Device <> nil then
-      Device.DMARead(Index, @FBuffer[0], Count)
+      WordsRead := Device.DMAReadWords(Index, @FBuffer[0], Count)
     else
       for var I := 0 to Count - 1 do
         FBuffer[I] := $FFFFFFFF;
     for var I := 0 to Count - 1 do
     begin
-      PCardinal(@FBus.RAM[Address and $1FFFFC])^ := FBuffer[I];
+      if I < WordsRead then
+        PCardinal(@FBus.RAM[Address and Mask])^ := FBuffer[I];
       Address := Add32(Address, Step) and $FFFFFC;
     end;
   end;
@@ -241,7 +251,7 @@ begin
       end;
     2:
       begin
-        var Node := Ch.Address and $1FFFFC;
+        var Node := Ch.Address and FBus.RAMMask and not Cardinal(3);
         var Header := PCardinal(@FBus.RAM[Node])^;
         var Count := Integer(Header shr 24);
         if Count > 0 then

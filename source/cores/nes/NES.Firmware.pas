@@ -7,12 +7,30 @@ uses
 
 function LoadBuiltinFdsBIOS: NES.Types.TByteArray;
 
+function LoadBuiltinFcnsFirmware(Kanji: Boolean): NES.Types.TByteArray;
+
 implementation
 
 uses
   Core.EmbeddedFirmware, System.Classes, System.SysUtils, System.Hash;
 
 {$R 'NES.Firmware.res' 'NES.Firmware.rc'}
+
+function LoadBuiltinFcnsFirmware(Kanji: Boolean): NES.Types.TByteArray;
+const
+  IDs: array[Boolean] of string = ('RC604ED3181F2579B', 'R1D2FA796835B7CEA');
+  Sizes: array[Boolean] of Integer = ($2000, $40000);
+begin
+  var Stream := OpenEmbeddedFirmware(HInstance, IDs[Kanji]);
+  try
+    if Stream.Size <> Sizes[Kanji] then
+      raise EReadError.Create('Invalid built-in FCNS firmware size');
+    SetLength(Result, Sizes[Kanji]);
+    Stream.ReadBuffer(Result[0], Length(Result));
+  finally
+    Stream.Free;
+  end;
+end;
 
 function LoadBuiltinFdsBIOS: NES.Types.TByteArray;
 begin

@@ -17,6 +17,14 @@ type
     ButtonSettings, ButtonFooterClose: TButton;
     LayoutPlayerTabs, LayoutDiagram, LayoutAssignments, LayoutFunctions: TLayout;
     RectangleDivider: TRectangle;
+    LabelControllerTitle: TLabel;
+    ButtonPlayer1, ButtonPlayer2, ButtonPlayer3, ButtonPlayer4: TButton;
+    ButtonPlayer5, ButtonPlayer6, ButtonPlayer7, ButtonPlayer8: TButton;
+    LayoutPlayerTabRow0, LayoutPlayerTabRow1, LayoutPlayerTabRow2, LayoutPlayerTabRow3: TLayout;
+    LayoutPlayerTabRow4, LayoutPlayerTabRow5, LayoutPlayerTabRow6, LayoutPlayerTabRow7: TLayout;
+    LayoutAssignmentColumn0, LayoutAssignmentColumn1: TLayout;
+    LayoutFunction0, LayoutFunction1, LayoutFunction2, LayoutFunction3, LayoutFunction4: TLayout;
+    LayoutFunction5, LayoutFunction6, LayoutFunctionHardRestart, LayoutFunction7, LayoutFunction8, LayoutFunction9: TLayout;
   private
     FInput: TInputManager;
     FContent: TPlatformControlsHelpClass;
@@ -26,7 +34,7 @@ type
     FSystemId: string;
     FPorts: TCoreInputPorts;
     FPlayer, FPlayers: Integer;
-    FPlayerButtons: array[0..7] of TButton;
+    FPlayerButtons: TArray<TButton>;
     FOnClose, FOnSettings: TNotifyEvent;
     FArranging: Boolean;
     function HelpContext: TControlsHelpContext;
@@ -114,10 +122,12 @@ begin
   FHasCoinAcceptor := HasCoinAcceptor;
   FContent := PlatformControlsHelp(SystemId);
 
-  FPlayers := EnsureRange(Players, 1, 8);
+  FPlayerButtons := [ButtonPlayer1, ButtonPlayer2, ButtonPlayer3, ButtonPlayer4,
+      ButtonPlayer5, ButtonPlayer6, ButtonPlayer7, ButtonPlayer8];
+  FPlayers := EnsureRange(Players, 1, Length(FPlayerButtons));
   FormStyles.RelocalizeUI(Self, 'en');
   FInfo := FContent.Info(HelpContext);
-  (FindComponent('LabelControllerTitle') as TLabel).Text := FInfo.ControllerTitle;
+  LabelControllerTitle.Text := FInfo.ControllerTitle;
   LabelSubtitle.Text := Translate('Current bindings · ') + LibrarySystemName(SystemId) + Translate(' · game paused');
   LabelNote.Text := FInfo.Note;
   ButtonSettings.OnClick := SettingsClick;
@@ -126,7 +136,6 @@ begin
   ButtonFooterClose.OnClick := CloseClick;
   for var i := 0 to High(FPlayerButtons) do
   begin
-    FPlayerButtons[i] := FindComponent('ButtonPlayer' + IntToStr(i + 1)) as TButton;
     FPlayerButtons[i].Text := Translate('Player ') + IntToStr(i + 1);
     FPlayerButtons[i].Visible := i < FPlayers;
     FPlayerButtons[i].OnClick := PlayerClick;
@@ -168,12 +177,14 @@ procedure TControlsHelpView.BuildShortcuts;
 const
   Ids: array[0..10] of string = ('help', 'save', 'load', 'screenshot', 'pause', 'fullscreen',
     'reset', 'hard-restart', 'open', 'exit-fullscreen', 'coin');
-  Suffixes: array[0..10] of string = ('0', '1', '2', '3', '4', '5', '6', 'HardRestart', '7', '8', '9');
 begin
+  var Rows: TArray<TLayout> := [LayoutFunction0, LayoutFunction1, LayoutFunction2,
+      LayoutFunction3, LayoutFunction4, LayoutFunction5, LayoutFunction6,
+      LayoutFunctionHardRestart, LayoutFunction7, LayoutFunction8, LayoutFunction9];
   var Y: Single := 0;
   for var I := 0 to High(Ids) do
   begin
-    var Row := FindComponent('LayoutFunction' + Suffixes[I]) as TLayout;
+    var Row := Rows[I];
     Row.TagString := Ids[I];
     Row.Visible := (Ids[I] <> 'coin') or FHasCoinAcceptor;
     Row.Opacity := 1;
@@ -201,8 +212,8 @@ end;
 destructor TControlsHelpView.Destroy;
 begin
   RetireHelpChildren(LayoutDiagram);
-  for var I := 0 to 1 do
-    RetireHelpChildren(FindComponent('LayoutAssignmentColumn' + IntToStr(I)) as TLayout);
+  RetireHelpChildren(LayoutAssignmentColumn0);
+  RetireHelpChildren(LayoutAssignmentColumn1);
   if FOwnsInput then
     FInput.Free;
   inherited;
@@ -212,8 +223,8 @@ procedure TControlsHelpView.BuildPlayer;
 begin
   RetireHelpChildren(LayoutDiagram);
   LayoutDiagram.Visible := True;
-  for var i := 0 to 1 do
-    RetireHelpChildren(TLayout(FindComponent('LayoutAssignmentColumn' + IntToStr(i))));
+  RetireHelpChildren(LayoutAssignmentColumn0);
+  RetireHelpChildren(LayoutAssignmentColumn1);
   LayoutAssignments.Height := 0;
   for var i := 0 to FPlayers - 1 do
     if i = FPlayer then
@@ -321,7 +332,7 @@ begin
   var Row := TLayout.Create(Parent);
   Row.Parent := Parent;
   if Parent = LayoutAssignments then
-    Row.Parent := FindComponent('LayoutAssignmentColumn0') as TLayout;
+    Row.Parent := LayoutAssignmentColumn0;
   Row.Align := TAlignLayout.Top;
   Row.Tag := Round(Y);
   Row.Height := 34;
@@ -404,13 +415,16 @@ begin
     ColumnW := Max(1, ColumnW - 14); // Leave room for the column's scrollbar.
     var TabColumns := Max(1, Trunc(ColumnW / 108));
     var TabRows := Ceil(FPlayers / TabColumns);
+    var PlayerRows: TArray<TLayout> := [LayoutPlayerTabRow0, LayoutPlayerTabRow1,
+        LayoutPlayerTabRow2, LayoutPlayerTabRow3, LayoutPlayerTabRow4,
+        LayoutPlayerTabRow5, LayoutPlayerTabRow6, LayoutPlayerTabRow7];
     LayoutPlayerTabs.BeginUpdate;
     try
-      for var i := 0 to 7 do
-        TLayout(FindComponent('LayoutPlayerTabRow' + IntToStr(i))).Visible := i < TabRows;
+      for var i := 0 to High(PlayerRows) do
+        PlayerRows[i].Visible := i < TabRows;
       for var i := 0 to FPlayers - 1 do
       begin
-        var Row := FindComponent('LayoutPlayerTabRow' + IntToStr(i div TabColumns)) as TLayout;
+        var Row := PlayerRows[i div TabColumns];
         Row.Position.Y := (i div TabColumns) * 38; // Alignment ordering key.
         FPlayerButtons[i].Parent := Row;
         FPlayerButtons[i].Position.X := (i mod TabColumns) * 108;
@@ -422,11 +436,12 @@ begin
     var AssignmentColumns := 1;
     if (FInfo.AssignmentColumns > 1) and (ColumnW >= 380) then
       AssignmentColumns := Min(2, FInfo.AssignmentColumns);
+    var Columns: TArray<TLayout> := [LayoutAssignmentColumn0, LayoutAssignmentColumn1];
     var AllRows := TList<TControl>.Create;
     try
-      for var i := 0 to 1 do
+      for var i := 0 to High(Columns) do
       begin
-        var Column := FindComponent('LayoutAssignmentColumn' + IntToStr(i)) as TLayout;
+        var Column := Columns[i];
         if Column.Children <> nil then
           for var Child in Column.Children do
             AllRows.Add(TControl(Child));
@@ -438,9 +453,9 @@ begin
         end));
       var Rows := Ceil(AllRows.Count / AssignmentColumns);
       var RowHeight := FInfo.AssignmentRowHeight;
-      for var i := 0 to 1 do
+      for var i := 0 to High(Columns) do
       begin
-        var Column := FindComponent('LayoutAssignmentColumn' + IntToStr(i)) as TLayout;
+        var Column := Columns[i];
         Column.Visible := i < AssignmentColumns;
         Column.Width := ColumnW / AssignmentColumns;
         Column.Height := Rows * RowHeight;
@@ -448,7 +463,7 @@ begin
       for var i := 0 to AllRows.Count - 1 do
       begin
         var Row := AllRows[i];
-        Row.Parent := FindComponent('LayoutAssignmentColumn' + IntToStr(i div Max(1, Rows))) as TLayout;
+        Row.Parent := Columns[i div Max(1, Rows)];
         Row.Align := TAlignLayout.Top;
         Row.Height := RowHeight;
         Row.Margins.Right := IfThen(AssignmentColumns = 2, 10, 0);

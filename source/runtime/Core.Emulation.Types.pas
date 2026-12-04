@@ -110,6 +110,12 @@ type
     function TakeAudioError: string;
   end;
 
+  // Pending guest navigation request. Frontends decide how to present or handle it.
+  IEmulationExternalLinks = interface
+    ['{A77FDA3C-9133-4BB2-8424-1D8C285CAC1B}']
+    function TakeExternalLink: string;
+  end;
+
   // Values are screen-space acceleration in g, including gravity. A missing
   // host sensor supplies zero; sensor input is independent of joypad input.
   // Relative host counts: X right, Y down. Buttons: bit 0 left, 1 right, 2 middle.

@@ -27,6 +27,7 @@ const
 const
   SETTINGS_SWITCH_WIDTH = 48;
   SETTINGS_SWITCH_HEIGHT = 24;
+  SETTINGS_SIDE_PREVIEW_MIN_WIDTH = 850;
   AUTOSAVE_DEFAULT_MINUTES = 10;
   AUTOSAVE_MAX_MINUTES = 1440;
   AUDIO_OUTPUT_DEVICE_KEY = 'OutputDevice';
@@ -40,6 +41,8 @@ type
   TSettingsLocationPicker = reference to procedure(Folder: Boolean; const Current: string; const Callback: TStorageSelectionCallback);
 
   TSettingsTemplatePicker = reference to procedure(const SuggestedName: string; const Callback: TStorageSelectionCallback);
+
+  TSettingsHiddenGameLaunch = procedure(Sender: TObject; const Game: THiddenLibraryGame) of object;
 
   TSettingsField = TSettingsBinding;
 
@@ -70,7 +73,7 @@ type
     ButtonRefresh: TButton;
     ListBoxNavigation: TListBox;
     LayoutBody, LayoutContent, LayoutHeader, LayoutFooter: TLayout;
-    LayoutSettingsMainColumn, LayoutSettingsPreviewColumn: TLayout;
+    LayoutSettingsMainColumn, LayoutSettingsPreviewLayer, LayoutSettingsPreviewColumn: TLayout;
     VertScrollBoxScroll: TVertScrollBox;
     LabelTitle, LabelStatus: TLabel;
     PanelGameSettings: TPanel;
@@ -98,6 +101,8 @@ type
     FSidebarInset: Single;
     {$ENDIF}
     FStorage: IStorage;
+    FOnLibraryCatalogChanged: TNotifyEvent;
+    FOnLaunchHiddenGame: TSettingsHiddenGameLaunch;
     FAchievementAccount: IRAAccount;
     FSigningIn: Boolean;
     FAchievementStatus: string;
@@ -150,7 +155,7 @@ type
     FPageBuildError: string;
     FGroup: TPanel;
     FPreview: TControl;
-    FPreviewGroup: TPanel;
+    FPreviewGroup, FPreviewRow: TPanel;
     FPreviewShaderFile: string;
     FPreviewShaderLoaded: Boolean;
     FHeight: Single;
@@ -167,6 +172,10 @@ type
     FPendingButtonSet: Boolean;
     FPendingDeadline: UInt64;
     FOnApply, FOnClose: TNotifyEvent;
+    procedure BuildHiddenGames;
+    procedure EditHiddenGamesClick(Sender: TObject);
+    procedure UnhideGame(Game: THiddenLibraryGame);
+    procedure LaunchHiddenGame(Game: THiddenLibraryGame);
     procedure BuildScrapingSettings;
     procedure RefreshScrapingQuotaClick(Sender: TObject);
     procedure ScraperStatusTick(Sender: TObject);
@@ -223,6 +232,8 @@ type
     function EditText(const Name, Caption, Description, Section, Key, Default: string): TEdit;
     function PathEdit(const Name, Caption, Description, Section, Key, Default: string; Folder: Boolean): TEdit;
     procedure ArrangeGroup(Group: TPanel);
+    procedure UpdatePreviewPosition(ViewportY: Single);
+    procedure ScrollViewportChanged(Sender: TObject; const OldPosition, NewPosition: TPointF; const ContentSizeChanged: Boolean);
     procedure ContentResize(Sender: TObject);
     procedure EditorResize(Sender: TObject);
     procedure ComboResize(Sender: TObject);
@@ -284,6 +295,8 @@ type
     procedure ApplyLanguage(const PreviousLanguage: string);
     property OnAchievementAccountChanged: TNotifyEvent read FOnAchievementAccountChanged write FOnAchievementAccountChanged;
     property OnApply: TNotifyEvent read FOnApply write FOnApply;
+    property OnLibraryCatalogChanged: TNotifyEvent read FOnLibraryCatalogChanged write FOnLibraryCatalogChanged;
+    property OnLaunchHiddenGame: TSettingsHiddenGameLaunch read FOnLaunchHiddenGame write FOnLaunchHiddenGame;
     property LocationPicker: TSettingsLocationPicker read FPicker write FPicker;
     property TemplateLocationPicker: TSettingsTemplatePicker read FTemplatePicker write FTemplatePicker;
     property OnClose: TNotifyEvent read FOnClose write FOnClose;
@@ -608,7 +621,7 @@ begin
   ListBoxItemScraping.Visible := FFixedPlatformPage = '';
   ListBoxItemAchievements.Visible := (FFixedPlatformPage = '') and (FAchievementAccount <> nil);
   ButtonSidebarBack.OnClick := BackClick;
-  ButtonSidebarBack.StylesData['text.Margins.Left'] := 36;
+  ButtonSidebarBack.StylesData['text.Margins.Left'] := 44;
   ButtonSidebarBack.StylesData['text.Margins.Right'] := 10;
   for var i := Low(FCategoryIcons) to High(FCategoryIcons) do
   begin
@@ -638,6 +651,7 @@ begin
   ButtonRefresh.Enabled := FInput <> nil;
   ButtonCancelCapture.OnClick := CancelCaptureClick;
   VertScrollBoxScroll.OnResize := ContentResize;
+  VertScrollBoxScroll.OnViewportPositionChange := ScrollViewportChanged;
   BuildPage;
 end;
 
@@ -653,7 +667,7 @@ begin
     begin
       Row.CustomLayout := True;
       Row.Panel.Padding.Rect := TRectF.Empty;
-      Row.Panel.Height := 350;
+      FPreviewRow := Row.Panel;
       Row.Text.Visible := False;
       var Template := TSettingsPreviewTemplate(Row.Template);
       if FPaletteProvider <> nil then
@@ -788,6 +802,7 @@ begin
   else if Effect = 'color' then
     NextMode := TBitmapShaderMode.ColorCorrection;
   var Status := FShaderStatus;
+  var WasStatusVisible := Status.Visible;
   if Effect = 'custom' then
   begin
     var FileName := Draft.ReadString('Shaders', 'File', '').Trim;
@@ -826,6 +841,8 @@ begin
   else
     Status.Visible := False;
   Preview.Mode := NextMode;
+  if (Status.Visible <> WasStatusVisible) and not FBuilding then
+    Resize;
 end;
 
 procedure TSettingsView.ClearPathClick(Sender: TObject);
@@ -978,13 +995,11 @@ begin
     FAutosaveMinutes := nil;
     FVolumeValue := nil;
     DisconnectPreview;
-    FPreviewGroup := nil;
     FPreviewShaderFile := '';
     FPreviewShaderLoaded := False;
     ReleasePage;
     FContext.PageId := FPage;
     FContext.Draft := FSession.Drafts[FPage];
-    LayoutContent.Margins.Right := Max(16, VertScrollBoxScroll.Width - 1240);
     FGroup := nil;
     FHeight := 0;
     LabelStatus.Text := Translate('Click Apply to save changes.');
@@ -1048,6 +1063,17 @@ begin
     end
     else if FCategory = SETTINGS_CATEGORY_LIBRARY then
     begin
+      Heading('GroupGamelibrary', 'Game library');
+      Combo('RowLibraryview', 'Library view', 'Cover grid or compact list.', 'Library', 'View', ['Covers', 'List'], ['grid', 'list'], 'grid');
+      Combo('RowCardsize', 'Card size', 'The number of covers per row adapts to the window.', 'Library', 'CardWidth', ['Compact', 'Normal', 'Large'], ['140', '170', '220'], '170');
+      Check('RowShowplatformoncards', 'Show platform on cards', 'Console name below each game cover.', 'Library', 'ShowPlatform', True);
+      Check('RowLetternavigation', 'Letter navigation', 'Filter ROMs by their first letter using the column on the left.', 'Library', 'ShowLetters', False);
+      Check('RowShowHiddenGames', 'Show hidden games', 'Include games marked as hidden in gamelist.xml.',
+        'Library', 'ShowHiddenGames', False);
+      Heading('GroupMetadata', 'Metadata');
+      FContext.AddInformation('RowCoversanddescriptions', 'Covers and descriptions',
+        'Each platform folder lists only formats supported by that platform. Optional gamelist.xml adds descriptions and artwork.', '');
+      BuildHiddenGames;
       Heading('GroupPlatformFolders', 'Platform ROM folders');
       FContext.AddAction('RowDetectRomFolders', 'Detect platform folders',
         'Choose a parent folder to fill the platform paths below.',
@@ -1055,14 +1081,6 @@ begin
       for var Item in TPlatformRegistry.All do
         PathEdit('RowRomFolder' + Item.Folder.Substring(0, 1).ToUpper + Item.Folder.Substring(1),
           Item.Name.Replace(' (experimental)', ''), 'ROM folder', 'RomFolders', Item.Id, '', True);
-      Heading('GroupGamelibrary', 'Game library');
-      Combo('RowLibraryview', 'Library view', 'Cover grid or compact list.', 'Library', 'View', ['Covers', 'List'], ['grid', 'list'], 'grid');
-      Combo('RowCardsize', 'Card size', 'The number of covers per row adapts to the window.', 'Library', 'CardWidth', ['Compact', 'Normal', 'Large'], ['140', '170', '220'], '170');
-      Check('RowShowplatformoncards', 'Show platform on cards', 'Console name below each game cover.', 'Library', 'ShowPlatform', True);
-      Check('RowLetternavigation', 'Letter navigation', 'Filter ROMs by their first letter using the column on the left.', 'Library', 'ShowLetters', False);
-      Heading('GroupMetadata', 'Metadata');
-      FContext.AddInformation('RowCoversanddescriptions', 'Covers and descriptions',
-        'Each platform folder lists only formats supported by that platform. Optional gamelist.xml adds descriptions and artwork.', '');
     end
     else if FCategory = SETTINGS_CATEGORY_SCRAPING then
       BuildScrapingSettings
@@ -1082,8 +1100,18 @@ begin
         LoadInputBindings(FInput, FSession.Drafts[FPage], CurrentCoreId);
       if FCategory = SETTINGS_CATEGORY_VIDEO_AUDIO then
       begin
-        SettingsPlatform.Configuration(FContext);
         Heading('GroupVideo', 'Video');
+        FVideoGroup := FGroup;
+        var VideoDefinition := FContext.CurrentGroup;
+        Heading('GroupAudio', 'Audio');
+        var AudioGroup := FGroup;
+        var AudioDefinition := FContext.CurrentGroup;
+
+        FGroup := nil;
+        FContext.CurrentGroup := nil;
+        SettingsPlatform.Configuration(FContext);
+        FGroup := FVideoGroup;
+        FContext.CurrentGroup := VideoDefinition;
         Combo('RowFrameScale', 'Frame scale',
           'Stretch fills the game area without preserving proportions. Fixed scales are reduced if they do not fit.',
           'Video', 'FrameScale',
@@ -1093,8 +1121,6 @@ begin
           ['Nearest neighbor', 'Smoothing'], ['nearest', 'linear'], 'nearest');
         FScaling := Scaling;
         SetChangeHandler(Scaling, PreviewChange);
-        FVideoGroup := FGroup;
-        var VideoDefinition := FContext.CurrentGroup;
         SettingsPlatform.Video(FContext);
         FGroup := FVideoGroup;
         FContext.CurrentGroup := VideoDefinition;
@@ -1128,7 +1154,8 @@ begin
           BuildVideoPreview;
           TSettingsPreview(FPreview).SetColorPattern;
         end;
-        Heading('GroupAudio', 'Audio');
+        FGroup := AudioGroup;
+        FContext.CurrentGroup := AudioDefinition;
         FNextKind := TSettingsRowKind.Volume;
         FContext.AddSlider('RowVolume', 'Volume', 'Audio level for the selected platform.', 'Audio', 'Volume', DEFAULT_AUDIO_VOLUME, 0, 100, 100, False);
         var Volume := TTrackBar(FFields.Last.Control);
@@ -1148,7 +1175,8 @@ begin
           Players[i] := Translate('Player ') + IntToStr(i + 1);
         FContext.AddSelection('RowPlayer', 'Player', 'Bindings are saved separately for each player.',
           Players, FPlayer, PlayerChange);
-        BuildPort(FPlayer, Translate('Bindings · player ') + IntToStr(FPlayer + 1));
+        var ControllerGroup := FGroup;
+        var ControllerDefinition := FContext.CurrentGroup;
         Heading('GroupAnalogControls', 'Analog controls');
         Number('RowAnalogButtonRamp', 'Analog button ramp (ms)',
           'Time for keyboard and on-screen buttons to reach full analog travel. 0 is immediate. Physical device buttons and axes are unaffected.',
@@ -1156,12 +1184,15 @@ begin
         Check('RowSteeringAutoCenter', 'Steering auto-center',
           'Return the wheel to center after releasing keyboard or on-screen steering buttons. Physical device bindings are unaffected.',
           'AnalogControls', 'SteeringAutoCenter', False);
+        FGroup := ControllerGroup;
+        FContext.CurrentGroup := ControllerDefinition;
+        BuildPort(FPlayer, Translate('Bindings · player ') + IntToStr(FPlayer + 1));
       end
       else if PlatformSettingsDevices(CurrentCoreId).HasPortSettings then
       begin
-        SettingsPlatform.Peripherals(FContext);
         for var Port := 0 to SettingsPlatform.PeripheralPortCount(FSession.Drafts[FPage]) - 1 do
           BuildPort(Port, Translate('Port ') + IntToStr(Port + 1));
+        SettingsPlatform.Peripherals(FContext);
         SettingsPlatform.Expansion(FContext);
       end;
 
@@ -1221,6 +1252,40 @@ begin
       FRebuildPending := False;
       BuildPage(True);
     end);
+end;
+
+procedure TSettingsView.BuildHiddenGames;
+begin
+  Heading('GroupHiddenGames', 'Hidden games');
+  var Action := FContext.AddAction('RowEditHiddenGames', 'Manage hidden games', '', 'Edit',
+    EditHiddenGamesClick);
+  TButton(ControlFor(Action)).Name := 'ButtonEditHiddenGames';
+end;
+
+procedure TSettingsView.EditHiddenGamesClick(Sender: TObject);
+begin
+  if FBuilding then
+    Exit;
+  var Games := HiddenLibraryGames(FStorage);
+  var Play: TProc<THiddenLibraryGame> := nil;
+  if Assigned(FOnLaunchHiddenGame) then
+    Play := LaunchHiddenGame;
+  ShowRetroHiddenGames(Self, Games, UnhideGame, Play);
+end;
+
+procedure TSettingsView.UnhideGame(Game: THiddenLibraryGame);
+begin
+  UnhideLibraryGame(FStorage, Game);
+  LabelStatus.Text := Translate('Game is now visible in the library.');
+  if Assigned(FOnLibraryCatalogChanged) then
+    FOnLibraryCatalogChanged(Self);
+end;
+
+procedure TSettingsView.LaunchHiddenGame(Game: THiddenLibraryGame);
+begin
+  if not FStorage.Exists(Game.Location) then
+    raise EInOutError.Create(Translate('ROM file not found.'));
+  FOnLaunchHiddenGame(Self, Game);
 end;
 
 procedure TSettingsView.WireConfigurationChanges;
@@ -1421,6 +1486,8 @@ begin
   FScaling := nil;
   FPalette := nil;
   FVideoGroup := nil;
+  FPreviewGroup := nil;
+  FPreviewRow := nil;
   FShaderStatus := nil;
   FBindingDevices.Clear;
   FBlockControls.Clear;
@@ -1869,82 +1936,63 @@ begin
     // Header/footer heights determine the viewport. Apply them, then settle
     // the content width before measuring responsive rows and column heights.
     TSettingsLayoutAccess(LayoutBody).Realign;
-    LayoutContent.Margins.Right := Max(16, VertScrollBoxScroll.Width - 1240);
+    var SideMargin := Max(16, (VertScrollBoxScroll.ClientWidth - 1224) / 2);
+    LayoutContent.Margins.Rect := RectF(SideMargin, 0, SideMargin, 0);
     VertScrollBoxScroll.RealignContent;
     LayoutContent.BeginUpdate;
     try
-      var Columns := (FCategory = SETTINGS_CATEGORY_VIDEO_AUDIO) and (FPreviewGroup <> nil) and (LayoutContent.Width >= 850);
+      var ShowPreview := (FPreviewRow <> nil) and (FVideoGroup <> nil) and FVideoGroup.Visible;
+      var SidePreview := ShowPreview and (LayoutContent.Width >= SETTINGS_SIDE_PREVIEW_MIN_WIDTH);
+      LayoutSettingsPreviewColumn.Visible := SidePreview;
       if FPreviewGroup <> nil then
-        if Columns then
-          FPreviewGroup.Parent := LayoutSettingsPreviewColumn
-        else
+        FPreviewGroup.Visible := ShowPreview;
+      if SidePreview then
+      begin
+        if FPreviewGroup.Parent <> LayoutSettingsPreviewColumn then
+          FPreviewGroup.Parent := LayoutSettingsPreviewColumn;
+        LayoutSettingsPreviewColumn.Width := LayoutContent.Width * 0.38;
+        FVideoGroup.Margins.Right := LayoutSettingsPreviewColumn.Width + 16;
+      end
+      else if FVideoGroup <> nil then
+      begin
+        FVideoGroup.Margins.Right := 0;
+        if ShowPreview and (FPreviewGroup.Parent <> LayoutSettingsMainColumn) then
         begin
           FPreviewGroup.Parent := LayoutSettingsMainColumn;
-          // Keep the preview next to its image settings in the single column.
-          var VideoGroup := FVideoGroup;
-          FPreviewGroup.Index := VideoGroup.Index + 1;
+          FPreviewGroup.Index := FVideoGroup.Index + 1;
         end;
-      LayoutSettingsPreviewColumn.Visible := Columns and (FPreviewGroup <> nil) and FPreviewGroup.Visible;
-      if Columns then
-      begin
-        LayoutSettingsPreviewColumn.Align := TAlignLayout.Right;
-        LayoutSettingsPreviewColumn.Margins.Rect := TRectF.Create(16, 0, 0, 0);
-        LayoutSettingsPreviewColumn.Width := LayoutContent.Width * 0.38 - 8;
-        LayoutSettingsMainColumn.Align := TAlignLayout.Client;
-        LayoutSettingsMainColumn.Width := Max(0, LayoutContent.Width - LayoutSettingsPreviewColumn.Width - 16);
-      end
-      else
-      begin
-        LayoutSettingsMainColumn.Align := TAlignLayout.MostTop;
-        LayoutSettingsPreviewColumn.Align := TAlignLayout.Top;
-        // The last main card already contributes the shared 16px bottom margin.
-        LayoutSettingsPreviewColumn.Margins.Rect := TRectF.Empty;
-        LayoutSettingsMainColumn.Width := LayoutContent.Width;
-        LayoutSettingsPreviewColumn.Width := LayoutContent.Width;
       end;
       var MainHeight: Single := 0;
-      var PreviewHeight: Single := 0;
-      for var Column in [LayoutSettingsMainColumn, LayoutSettingsPreviewColumn] do
-      begin
-        Column.BeginUpdate;
-        try
-          for var i := 0 to Column.ChildrenCount - 1 do
-            if Column.Children[i] is TPanel then
-            begin
-              var Card := TPanel(Column.Children[i]);
-              if not Card.Visible then
-                Continue;
-              // A resize can arrive while FMX is already aligning this column.
-              // Use the real stack offset, since a nested Realign is skipped.
-              if Column = LayoutSettingsMainColumn then
-                Card.Position.Y := MainHeight
-              else
-                Card.Position.Y := PreviewHeight;
-              Card.Width := Column.Width;
-              ArrangeGroup(Card);
-              if Column = LayoutSettingsMainColumn then
-                MainHeight := MainHeight + Card.Height + Card.Margins.Top + Card.Margins.Bottom
-              else
-                PreviewHeight := PreviewHeight + Card.Height + Card.Margins.Top + Card.Margins.Bottom;
-            end;
-        finally
-          Column.EndUpdate;
-        end;
+      LayoutSettingsMainColumn.BeginUpdate;
+      try
+        for var I := 0 to LayoutSettingsMainColumn.ChildrenCount - 1 do
+          if LayoutSettingsMainColumn.Children[I] is TPanel then
+          begin
+            var Card := TPanel(LayoutSettingsMainColumn.Children[I]);
+            if not Card.Visible then
+              Continue;
+            // Keep the stack ordered when FMX is already inside alignment.
+            Card.Position.Y := MainHeight;
+            Card.Width := Max(0, LayoutContent.Width - Card.Margins.Left - Card.Margins.Right);
+            ArrangeGroup(Card);
+            MainHeight := MainHeight + Card.Height + Card.Margins.Top + Card.Margins.Bottom;
+          end;
+        LayoutSettingsMainColumn.Height := MainHeight;
+      finally
+        LayoutSettingsMainColumn.EndUpdate;
       end;
-      LayoutSettingsMainColumn.Height := MainHeight;
-      LayoutSettingsPreviewColumn.Height := PreviewHeight;
-      if Columns then
-        LayoutContent.Height := Max(MainHeight, PreviewHeight)
-      else if LayoutSettingsPreviewColumn.Visible then
-        LayoutContent.Height := MainHeight + PreviewHeight + LayoutSettingsPreviewColumn.Margins.Top
-      else
-        LayoutContent.Height := MainHeight;
+      if SidePreview then
+      begin
+        FPreviewGroup.Width := LayoutSettingsPreviewColumn.Width;
+        ArrangeGroup(FPreviewGroup);
+      end;
+      LayoutContent.Height := MainHeight;
     finally
       LayoutContent.EndUpdate;
     end;
-    // Publishing the measured height must also refresh the scroll range;
-    // FMX may have cached it earlier in the native window resize sequence.
+    // Publishing the measured height also refreshes the scroll range.
     VertScrollBoxScroll.RealignContent;
+    UpdatePreviewPosition(VertScrollBoxScroll.ViewportPosition.Y);
   finally
     FArranging := False;
   end;
@@ -1957,17 +2005,20 @@ begin
     // Group padding and Top-aligned rows are shared by every platform.
     Group.Padding.Rect := TRectF.Create(16, 14, 16, 12);
     var ContentHeight: Single := 0;
-    for var Child in Group.Children do
-      if (Child is TControl) and ((Child is TLabel) or (RowView(TControl(Child)) <> nil)) then
+    for var I := 0 to Group.ChildrenCount - 1 do
+      if (Group.Children[I] is TControl) and
+        ((Group.Children[I] is TLabel) or (RowView(TControl(Group.Children[I])) <> nil)) then
       begin
-        var C := TControl(Child);
+        var C := TControl(Group.Children[I]);
         C.Align := TAlignLayout.Top;
         C.Position.Y := Group.Padding.Top + ContentHeight;
         C.Margins.Rect := TRectF.Create(0, 0, 0, 6);
         if C is TPanel then
         begin
           C.Width := Max(0, Group.Width - 32);
-          if (RowView(C) <> nil) and RowView(C).CustomLayout then
+          if C = FPreviewRow then
+            C.Height := Min(C.Width, 350)
+          else if (RowView(C) <> nil) and RowView(C).CustomLayout then
             DeviceResize(C)
           else
             RowResize(C);
@@ -1975,10 +2026,34 @@ begin
         if C.Visible then
           ContentHeight := ContentHeight + C.Height + C.Margins.Bottom;
       end;
-    Group.Height := ContentHeight + Group.Padding.Top + Group.Padding.Bottom;
+    var CardHeight := ContentHeight + Group.Padding.Top + Group.Padding.Bottom;
+    if (Group = FPreviewGroup) and LayoutSettingsPreviewColumn.Visible then
+    begin
+      var HeightLimit := Min(FVideoGroup.Height, VertScrollBoxScroll.ClientHeight);
+      var Reduction := EnsureRange(CardHeight - HeightLimit, 0, FPreviewRow.Height);
+      FPreviewRow.Height := FPreviewRow.Height - Reduction;
+      CardHeight := CardHeight - Reduction;
+    end;
+    Group.Height := CardHeight;
   finally
     Group.EndUpdate;
   end;
+end;
+
+procedure TSettingsView.UpdatePreviewPosition(ViewportY: Single);
+begin
+  if FBuilding or (FPreviewGroup = nil) or not LayoutSettingsPreviewColumn.Visible then
+    Exit;
+  var GroupTop := LayoutSettingsMainColumn.Position.Y + FVideoGroup.Position.Y;
+  var LastTop := GroupTop + Max(0, FVideoGroup.Height - FPreviewGroup.Height);
+  LayoutSettingsPreviewColumn.Padding.Top :=
+    EnsureRange(ViewportY - LayoutContent.Position.Y, GroupTop, LastTop);
+end;
+
+procedure TSettingsView.ScrollViewportChanged(Sender: TObject; const OldPosition, NewPosition: TPointF; const ContentSizeChanged: Boolean);
+begin
+  if not FArranging then
+    UpdatePreviewPosition(NewPosition.Y);
 end;
 
 procedure TSettingsView.ContentResize(Sender: TObject);
@@ -2653,9 +2728,14 @@ begin
   if FBuilding or (LayoutContent = nil) then
     Exit;
   var Query := FSearch.Text.Trim.ToLower;
+  var PreviewMatches := (FPreviewRow <> nil) and (Query <> '') and
+    (FPreviewGroup.TagString.ToLower.Contains(Query) or FPreviewRow.TagString.ToLower.Contains(Query));
   for var Group in FGroups do
   begin
-    var ShowGroup := Query = '';
+    if Group.Panel = FPreviewGroup then
+      Continue;
+    var ShowAllRows := (Query = '') or ((Group.Panel = FVideoGroup) and PreviewMatches);
+    var ShowGroup := ShowAllRows;
     var GroupAllowed := not Assigned(Group.Definition.VisibleWhen) or Group.Definition.VisibleWhen();
     for var Row in FRows do
       if Row.Panel.Parent = Group.Panel then
@@ -2664,7 +2744,7 @@ begin
         for var Binding in FFields do
           if (Binding.RowView = Row) and Assigned(Binding.Definition.VisibleWhen) then
             Allowed := Allowed and Binding.Definition.VisibleWhen();
-        Row.Panel.Visible := Allowed and ((Query = '') or
+        Row.Panel.Visible := Allowed and (ShowAllRows or
           Row.Panel.TagString.ToLower.Contains(Query) or Group.Panel.TagString.ToLower.Contains(Query));
         ShowGroup := ShowGroup or Row.Panel.Visible;
       end;
@@ -3382,6 +3462,8 @@ begin
       FOnApply(Self);
     if FCategory = SETTINGS_CATEGORY_ACHIEVEMENTS then
       UpdateAchievementControls;
+    if FCategory = SETTINGS_CATEGORY_LIBRARY then
+      BuildPage(True);
     LabelStatus.Text := Translate('Saved. Runtime settings applied. Hardware and boot options apply when you next open a ROM.');
   except
     on E: Exception do

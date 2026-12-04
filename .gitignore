@@ -46,3 +46,4 @@ __recovery/
 /source/gpu/shaders/PS2GS.Pascal.res
 tests/*
 /credentials/ScreenScraper.Application.inc
+/BIOS-originals/

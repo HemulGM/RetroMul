@@ -12,7 +12,7 @@ function ColecoBIOSForRegion(const BIOS: TBytes; PAL: Boolean): TBytes;
 implementation
 
 uses
-  System.Classes, System.Hash;
+  Core.EmbeddedFirmware, System.Classes, System.Hash;
 
 {$R 'CV.Firmware.res' 'CV.Firmware.rc'}
 
@@ -33,7 +33,7 @@ end;
 
 function LoadBuiltinColecoBIOS: TBytes;
 begin
-  var Stream := TResourceStream.Create(HInstance, 'COLECO_BIOS', PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, 'R1A0C9BC4B1397D10');
   try
     if Stream.Size <> $2000 then
       raise EReadError.Create('Invalid built-in ColecoVision BIOS size');

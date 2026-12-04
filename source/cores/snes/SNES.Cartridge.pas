@@ -156,23 +156,33 @@ implementation
 {$R 'SNES.Firmware.res' 'SNES.Firmware.rc'}
 
 uses
-  Core.Emulation.Types, SNES.RomHashes, System.DateUtils;
+  Core.EmbeddedFirmware, Core.Emulation.Types, SNES.RomHashes, System.DateUtils;
 
 function SnesResourceFirmware(const Name: string): TBytes;
+const
+  Firmware: array[0..8] of record
+  Name: string;
+  Resource: string;
+  Size: Integer;
+end = (
+    (Name: 'dsp1'; Resource: 'R4E655A03D9BE0626'; Size: $2000),
+    (Name: 'dsp1b'; Resource: 'R39B09E4BF15D2565'; Size: $2000),
+    (Name: 'dsp2'; Resource: 'R0941E053D1819D3D'; Size: $2000),
+    (Name: 'dsp3'; Resource: 'R8A2BEA9C39C03B60'; Size: $2000),
+    (Name: 'dsp4'; Resource: 'R28CAC6E27EEAA8F7'; Size: $2000),
+    (Name: 'st010'; Resource: 'R285A6C82E09CD241'; Size: $D000),
+    (Name: 'st011'; Resource: 'RB94881611D8A0443'; Size: $D000),
+    (Name: 'st018'; Resource: 'RD6A4FD0004F45935'; Size: $28000),
+    (Name: 'stbios'; Resource: 'R3AF7441A1F833FB4'; Size: $40000));
 begin
-  var ExpectedSize: Integer;
-  if (Name = 'dsp1') or (Name = 'dsp1b') or (Name = 'dsp2') or (Name = 'dsp3') or (Name = 'dsp4') then
-    ExpectedSize := $2000
-  else if (Name = 'st010') or (Name = 'st011') then
-    ExpectedSize := $D000
-  else if Name = 'st018' then
-    ExpectedSize := $28000
-  else if Name = 'stbios' then
-    ExpectedSize := $40000
-  else
+  var Index := 0;
+  while (Index <= High(Firmware)) and (Firmware[Index].Name <> Name) do
+    Inc(Index);
+  if Index > High(Firmware) then
     raise EArgumentException.Create('Unknown SNES firmware: ' + Name);
 
-  var Resource := TResourceStream.Create(HInstance, 'SNES_' + UpperCase(Name), PChar(10));
+  var ExpectedSize := Firmware[Index].Size;
+  var Resource := OpenEmbeddedFirmware(HInstance, Firmware[Index].Resource);
   try
     if Resource.Size <> ExpectedSize then
       raise EReadError.Create('Invalid SNES firmware resource size: ' + Name);

@@ -10,13 +10,13 @@ function LoadLynxBIOS: TBytes;
 implementation
 
 uses
-  System.Classes;
+  System.Classes, Core.EmbeddedFirmware;
 
 {$R 'Lynx.Firmware.res' 'Lynx.Firmware.rc'}
 
 function LoadLynxBIOS: TBytes;
 begin
-  var Stream := TResourceStream.Create(HInstance, 'LYNX_BOOT', PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, 'R7C9F9253A042A800');
   try
     if Stream.Size <> 512 then
       raise EReadError.Create('Invalid built-in Lynx BIOS size');

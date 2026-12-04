@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, SWF.Sound;
+  System.SysUtils, System.Classes, System.Generics.Collections, SWF.Sound,
+  SWF.State;
 
 type
   TFlashSoundTransform = record
@@ -41,6 +42,7 @@ type
     procedure StopSound(Sound: TSWFSound);
     procedure StopOwner(Owner: TObject);
     procedure Clear;
+    procedure TransferState(S: TFlashState);
     procedure VisitClients(const Visit: TProc<TObject>);
     function Mix(Frames: Integer; ReadTransform: TFlashSoundTransformReader = nil; Progress: TFlashSoundProgress = nil): TArray<SmallInt>;
   end;
@@ -232,6 +234,9 @@ begin
 end;
 
 function TFlashAudio.Mix(Frames: Integer; ReadTransform: TFlashSoundTransformReader; Progress: TFlashSoundProgress): TArray<SmallInt>;
+const
+  Knee = 30000.0;
+  Headroom = 32766.0 - Knee;
 var
   Voice: TFlashSoundVoice;
   Accum: TArray<Double>;
@@ -319,9 +324,54 @@ begin
     end;
   end;
   SetLength(Buffer, Frames * 2);
-  for I := 0 to High(Buffer) do
-    Buffer[I] := SmallInt(Trunc(EnsureRange(Accum[I], -32768.0, 32767.0)));
+  for I := 0 to Frames - 1 do
+  begin
+    var Left := Accum[I * 2];
+    var Right := Accum[I * 2 + 1];
+    var Peak := Max(Abs(Left), Abs(Right));
+    if Peak > Knee then
+    begin
+      // A soft knee preserves quiet samples and applies the same gain to both channels.
+      var Excess := Peak - Knee;
+      var Gain := (Knee + Excess / (1.0 + Excess / Headroom)) / Peak;
+      Left := Left * Gain;
+      Right := Right * Gain;
+    end;
+    Buffer[I * 2] := SmallInt(Trunc(Left));
+    Buffer[I * 2 + 1] := SmallInt(Trunc(Right));
+  end;
   Result := Buffer;
+end;
+
+procedure StateFlashSoundVoice(S: TFlashState; var V: TFlashSoundVoice);
+begin
+  S.Link(V.Sound, TSWFSound);
+  S.Link(V.Owner, TObject);
+  S.Link(V.Client, TObject);
+  S.Data(V.IsStream, SizeOf(V.IsStream));
+  S.Data(V.StartFrame, SizeOf(V.StartFrame));
+  S.Data(V.EndFrame, SizeOf(V.EndFrame));
+  S.Data(V.Loops, SizeOf(V.Loops));
+  S.Data(V.Phase, SizeOf(V.Phase));
+  S.ArrayOf<TSWFSoundEnvelope>(V.Envelope, TFlashState.Scalar<TSWFSoundEnvelope>);
+  S.Data(V.EnvelopeIndex, SizeOf(V.EnvelopeIndex));
+  S.Data(V.Played, SizeOf(V.Played));
+  if S.Loading and ((V.Sound = nil) or (V.StartFrame < 0) or
+    (V.EndFrame <= V.StartFrame) or (V.EndFrame > V.Sound.FrameCount) or
+    (V.Loops <= 0) or (V.Phase < Int64(V.StartFrame) * SWFSoundRate) or
+    (V.Phase >= Int64(V.EndFrame) * SWFSoundRate) or (V.Played < 0) or
+    (V.EnvelopeIndex < 0) or ((V.EnvelopeIndex <> 0) and (V.EnvelopeIndex >= Length(V.Envelope)))) then
+    raise EReadError.Create('Invalid Flash state audio voice');
+end;
+
+procedure TFlashAudio.TransferState(S: TFlashState);
+begin
+  S.ListOf<TFlashSoundVoice>(FVoices, StateFlashSoundVoice, 64);
+  if FVoices = nil then
+  begin
+    FVoices := TList<TFlashSoundVoice>.Create;
+    raise EReadError.Create('Missing Flash state audio voices');
+  end;
 end;
 
 end.

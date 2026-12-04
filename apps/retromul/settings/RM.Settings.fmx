@@ -35,6 +35,7 @@ object SettingsView: TSettingsView
         Size.PlatformDefault = False
         StyleLookup = 'buttonstyle_subtle'
         Text = 'Back to library'
+        TextSettings.HorzAlign = Leading
         TextSettings.Trimming = Character
         object PathSidebarBackIcon: TPath
           Align = Left
@@ -765,23 +766,31 @@ object SettingsView: TSettingsView
         Viewport.Height = 608.000000000000000000
         object LayoutContent: TLayout
           Align = Top
+          Margins.Left = 16.000000000000000000
           Margins.Right = 16.000000000000000000
-          Size.Width = 884.000000000000000000
+          Position.X = 16.000000000000000000
+          Size.Width = 868.000000000000000000
           Size.Height = 1041.000000000000000000
           Size.PlatformDefault = False
           TabOrder = 0
           object LayoutSettingsMainColumn: TLayout
             Align = Top
-            Size.Width = 884.000000000000000000
+            Size.Width = 868.000000000000000000
             Size.Height = 1041.000000000000000000
             Size.PlatformDefault = False
           end
-          object LayoutSettingsPreviewColumn: TLayout
-            Align = Bottom
-            Size.Width = 900.000000000000000000
-            Size.Height = 416.000000000000000000
+          object LayoutSettingsPreviewLayer: TLayout
+            Align = Contents
+            Size.Width = 868.000000000000000000
+            Size.Height = 1041.000000000000000000
             Size.PlatformDefault = False
-            Visible = False
+            object LayoutSettingsPreviewColumn: TLayout
+              Align = Right
+              Size.Width = 330.000000000000000000
+              Size.Height = 1041.000000000000000000
+              Size.PlatformDefault = False
+              Visible = False
+            end
           end
         end
       end

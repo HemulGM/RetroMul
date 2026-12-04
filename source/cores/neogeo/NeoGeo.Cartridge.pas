@@ -62,8 +62,8 @@ function ReadNeoGeoData(Stream: TStream): TBytes;
 implementation
 
 uses
-  Core.MediaArchive, System.IOUtils, System.Hash, NeoGeo.RomSets,
-  NeoGeo.Protection, NeoGeo.Bootleg, NeoGeo.PCB;
+  Core.EmbeddedFirmware, Core.MediaArchive, System.IOUtils, System.Hash,
+  NeoGeo.RomSets, NeoGeo.Protection, NeoGeo.Bootleg, NeoGeo.PCB;
 
 {$R NeoGeo.Firmware.res}
 
@@ -97,7 +97,7 @@ end;
 
 function ResourceBytes(const Name: string): TBytes;
 begin
-  var Stream := TResourceStream.Create(HInstance, Name, PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, Name);
   try
     SetLength(Result, Stream.Size);
     Stream.ReadBuffer(Result[0], Length(Result));
@@ -125,11 +125,11 @@ begin
   Region := 2;
   CabinetDIPs := $FF;
   CardSize := 2048;
-  BIOS := ResourceBytes('NG_MVS_BIOS');
+  BIOS := ResourceBytes('RC228260C11CB86B0');
   SwapWords(BIOS);
-  FixedBIOS := ResourceBytes('NG_FIX_BIOS');
-  AudioBIOS := ResourceBytes('NG_AUDIO_BIOS');
-  ZoomROM := ResourceBytes('NG_ZOOM');
+  FixedBIOS := ResourceBytes('RE8B414873053AF46');
+  AudioBIOS := ResourceBytes('R791175B6F099B34C');
+  ZoomROM := ResourceBytes('RA98C7F8D985EBFDA');
   if (Length(Data) >= Length(NEOGEO_ROM_SIGNATURE)) and
     CompareMem(@Data[0], PAnsiChar(NEOGEO_ROM_SIGNATURE), NEOGEO_ROM_MAGIC_SIZE) then
     LoadNeo(Data)
@@ -151,11 +151,11 @@ begin
   Region := 2;
   CabinetDIPs := $FF;
   CardSize := 2048;
-  BIOS := ResourceBytes('NG_MVS_BIOS');
+  BIOS := ResourceBytes('RC228260C11CB86B0');
   SwapWords(BIOS);
-  FixedBIOS := ResourceBytes('NG_FIX_BIOS');
-  AudioBIOS := ResourceBytes('NG_AUDIO_BIOS');
-  ZoomROM := ResourceBytes('NG_ZOOM');
+  FixedBIOS := ResourceBytes('RE8B414873053AF46');
+  AudioBIOS := ResourceBytes('R791175B6F099B34C');
+  ZoomROM := ResourceBytes('RA98C7F8D985EBFDA');
   var Saved := Stream.Position;
   var Prefix: array[0..3] of AnsiChar;
   var N := Stream.Read(Prefix, SizeOf(Prefix));
@@ -178,7 +178,7 @@ begin
     raise EReadError.Create('Neo Geo CD requires its data track first');
 
   Disc.RequireISO9660;
-  ZoomROM := ResourceBytes('NG_ZOOM');
+  ZoomROM := ResourceBytes('RA98C7F8D985EBFDA');
 
   // The CD has writable graphics, sound and program memory, no cartridge ROM.
   SetLength(ProgramROM, $200000);
@@ -329,9 +329,9 @@ begin
     end;
     if (Length(Bytes) = 0) and AES and (BIOSName = '') then
       if Region = 0 then
-        Bytes := ResourceBytes('NG_AES_BIOS_JP')
+        Bytes := ResourceBytes('REE93BC7A35B1BD00')
       else
-        Bytes := ResourceBytes('NG_AES_BIOS_EU');
+        Bytes := ResourceBytes('R827542E22FB5BB3E');
     if Length(Bytes) = 0 then
       raise EReadError.Create('Neo Geo BIOS not found: ' + string.Join(', ', Names));
 

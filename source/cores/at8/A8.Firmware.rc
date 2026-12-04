@@ -1,3 +1,3 @@
-A8_OS800 RCDATA "firmware/altirraos_800.rom"
-A8_OSXL RCDATA "firmware/altirraos_xl.rom"
-A8_BASIC RCDATA "firmware/altirra_basic.rom"
+R1E2EBB00D88F465A RCDATA "firmware/r1e2ebb00d88f465a.dat"
+R0BFFA2ECA8F05301 RCDATA "firmware/r0bffa2eca8f05301.dat"
+R412E611771230A1E RCDATA "firmware/r412e611771230a1e.dat"

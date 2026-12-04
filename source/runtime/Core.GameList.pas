@@ -61,11 +61,15 @@ type
     FManual: string;
     FFavorite: Boolean;
     FHasFavorite: Boolean;
+    FHidden: Boolean;
+    FHasHidden: Boolean;
+    FHasMetadata: Boolean;
     FTips: string;
     FMaps: TObjectList<TGameMap>;
     function GetRomName: string;
     function GetRomNameWoExt: string;
     procedure SetFavorite(const Value: Boolean);
+    procedure SetHidden(const Value: Boolean);
   public
     constructor Create;
     destructor Destroy; override;
@@ -99,6 +103,8 @@ type
     property Maps: TObjectList<TGameMap> read FMaps;
     property Favorite: Boolean read FFavorite write SetFavorite;
     property HasFavorite: Boolean read FHasFavorite;
+    property Hidden: Boolean read FHidden write SetHidden;
+    property HasMetadata: Boolean read FHasMetadata;
     //
     property RomName: string read GetRomName;
     property RomNameWoExt: string read GetRomNameWoExt;
@@ -125,10 +131,27 @@ type
     property Games: TObjectList<TGame> read FGames;
   end;
 
+function GameListNodeHasMetadata(const Node: IXMLNode): Boolean;
+
 implementation
 
 uses
   System.IOUtils;
+
+function GameListNodeHasMetadata(const Node: IXMLNode): Boolean;
+begin
+  if Node = nil then
+    Exit(False);
+  if Node.AttributeNodes.Count > 0 then
+    Exit(True);
+  for var I := 0 to Node.ChildNodes.Count - 1 do
+  begin
+    var Field := Node.ChildNodes[I];
+    if (Field.NodeType = ntElement) and (Field.NodeName <> 'path') and (Field.NodeName <> 'hidden') then
+      Exit(True);
+  end;
+  Result := False;
+end;
 
 function XMLChild(const AParent: IXMLNode; const AName: string): IXMLNode;
 begin
@@ -256,6 +279,12 @@ begin
   FHasFavorite := True;
 end;
 
+procedure TGame.SetHidden(const Value: Boolean);
+begin
+  FHidden := Value;
+  FHasHidden := True;
+end;
+
 function TGame.GetRomName: string;
 begin
   Result := TPath.GetFileName(FPath);
@@ -291,6 +320,9 @@ begin
   FManual := '';
   FFavorite := False;
   FHasFavorite := False;
+  FHidden := False;
+  FHasHidden := False;
+  FHasMetadata := False;
   FTips := '';
 end;
 
@@ -304,6 +336,7 @@ begin
   // Attributes
   FID := XMLReadAttribute(ANode, 'id');
   FSource := XMLReadAttribute(ANode, 'source');
+  FHasMetadata := GameListNodeHasMetadata(ANode);
 
   // Fields
   FPath := XMLReadString(ANode, 'path');
@@ -325,6 +358,8 @@ begin
   FManual := XMLReadString(ANode, 'manual');
   FFavorite := XMLReadBool(ANode, 'favorite');
   FHasFavorite := Assigned(XMLChild(ANode, 'favorite'));
+  FHidden := XMLReadBool(ANode, 'hidden');
+  FHasHidden := Assigned(XMLChild(ANode, 'hidden'));
   FTips := XMLReadString(ANode, 'tips');
 
   var MapsNode := XMLChild(ANode, 'maps');
@@ -429,6 +464,8 @@ begin
 
   if FHasFavorite then
     XMLAddElement(Result, 'favorite', XMLBoolToString(FFavorite));
+  if FHasHidden then
+    XMLAddElement(Result, 'hidden', XMLBoolToString(FHidden));
 end;
 
 { TGameList }

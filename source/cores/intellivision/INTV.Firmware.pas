@@ -10,7 +10,7 @@ function LoadBuiltinIntvFirmware(const Name: string): TBytes;
 implementation
 
 uses
-  System.Classes, System.Hash;
+  Core.EmbeddedFirmware, System.Classes, System.Hash;
 
 {$R 'INTV.Firmware.res' 'INTV.Firmware.rc'}
 
@@ -30,18 +30,18 @@ const
     'kbd-font.bin',
     'kbd-basic.bin');
   Resources: array[0..11] of string = (
-    'INTV_EXEC',
-    'INTV_GROM',
-    'INTV_EXEC2',
-    'INTV_SEARSEXC',
-    'INTV_ECS',
-    'INTV_IVOICE',
-    'INTV_WBEXEC',
-    'INTV_WBGROM',
-    'INTV_KBD_MASTER',
-    'INTV_KBD_6502',
-    'INTV_KBD_FONT',
-    'INTV_KBD_BASIC');
+    'RA435266FD8E10837',
+    'R38ABA4E95D4B359B',
+    'R762628914F56722F',
+    'R3885E2E7BE00710B',
+    'R016DA37CB5F536B1',
+    'R0EED75173BB0DA42',
+    'RDE1C086B335B840D',
+    'RA60B520D73566542',
+    'R277EC301461B43C3',
+    'R2BF3636519637433',
+    'R386FB6C89EE88E93',
+    'R4C27A6E5AB42578D');
   Sizes: array[0..11] of Integer = (
     8192,
     2048,
@@ -80,7 +80,7 @@ begin
   for var Index := Low(Names) to High(Names) do
     if SameText(Key, Names[Index]) then
     begin
-      var Stream := TResourceStream.Create(HInstance, Resources[Index], PChar(10));
+      var Stream := OpenEmbeddedFirmware(HInstance, Resources[Index]);
       try
         if Stream.Size <> Sizes[Index] then
           raise EReadError.Create('Invalid built-in Intellivision firmware size: ' + Name);

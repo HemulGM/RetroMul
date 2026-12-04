@@ -35,6 +35,11 @@ type
     procedure ReleasePixels(Count: Integer);
   end;
 
+  IImagePixelBufferOwner = interface
+    ['{35808C5F-BC37-4BE2-BE56-AB3B3548247C}']
+    function PixelPool: IImagePixelPool;
+  end;
+
 function CreateImagePixelPool(PixelLimit: Integer): IImagePixelPool;
 
 function PremultiplyBitmapColor(Color: Cardinal; Transparent: Boolean): Cardinal;
@@ -55,7 +60,7 @@ type
     procedure ReleasePixels(Count: Integer);
   end;
 
-  TImagePixelBuffer = class(TInterfacedObject, IImagePixelBuffer)
+  TImagePixelBuffer = class(TInterfacedObject, IImagePixelBuffer, IImagePixelBufferOwner)
   private
     FOwner: IImagePixelPool;
     FWidth, FHeight: Integer;
@@ -70,6 +75,7 @@ type
     function GetTransparent: Boolean;
     function GetDisposed: Boolean;
     function GetContentVersion: UInt64;
+    function PixelPool: IImagePixelPool;
     function Pixel(X, Y: Integer): Cardinal;
     function PixelPremultiplied(X, Y: Integer): Cardinal;
     procedure SetPixelPremultiplied(X, Y: Integer; Color: Cardinal);
@@ -211,6 +217,11 @@ end;
 function TImagePixelBuffer.GetContentVersion: UInt64;
 begin
   Result := FContentVersion;
+end;
+
+function TImagePixelBuffer.PixelPool: IImagePixelPool;
+begin
+  Result := FOwner;
 end;
 
 function TImagePixelBuffer.Pixel(X, Y: Integer): Cardinal;

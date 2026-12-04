@@ -10,13 +10,13 @@ function LoadBuiltinAtari5200BIOS: TBytes;
 implementation
 
 uses
-  System.Classes, System.Hash;
+  Core.EmbeddedFirmware, System.Classes, System.Hash;
 
 {$R 'A5200.Firmware.res' 'A5200.Firmware.rc'}
 
 function LoadBuiltinAtari5200BIOS: TBytes;
 begin
-  var Stream := TResourceStream.Create(HInstance, 'ATARI5200_BIOS', PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, 'R458C415138BC4C79');
   try
     if Stream.Size <> 2048 then
       raise EReadError.Create('Invalid Atari 5200 BIOS size');

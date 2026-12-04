@@ -24,7 +24,7 @@ type
     function TonePeriod(Channel: Integer): Integer;
   public
     constructor Create(Sega: Boolean = False);
-    procedure Reset;
+    procedure Reset(StartMuted: Boolean = False);
     procedure Write(Value: Byte);
     procedure Advance(Cycles: Integer);
     function ClocksUntilTick: Integer;
@@ -46,12 +46,13 @@ begin
   Reset;
 end;
 
-procedure TSGSound.Reset;
+procedure TSGSound.Reset(StartMuted: Boolean);
 begin
   FillChar(FPeriod, SizeOf(FPeriod), 0);
   FillChar(FCounter, SizeOf(FCounter), 0);
   FillChar(FOutput, SizeOf(FOutput), 0);
-  FillChar(FVolume, SizeOf(FVolume), 0);
+  for var Channel := 0 to 3 do
+    FVolume[Channel] := 15 * Ord(StartMuted);
   FLatch := 0;
   FNoise := 0;
   FLFSR := $10000;

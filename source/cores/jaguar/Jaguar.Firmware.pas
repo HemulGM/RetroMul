@@ -16,13 +16,13 @@ function LoadJaguarWaveROM: TBytes;
 implementation
 
 uses
-  System.Classes;
+  System.Classes, Core.EmbeddedFirmware;
 
 {$R 'Jaguar.Firmware.res' 'Jaguar.Firmware.rc'}
 
 function LoadFirmware(const Name: string; Expected: Integer): TBytes;
 begin
-  var Stream := TResourceStream.Create(HInstance, Name, PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, Name);
   try
     if Stream.Size <> Expected then
       raise EReadError.Create('Invalid Jaguar BIOS resource');
@@ -35,22 +35,22 @@ end;
 
 function LoadJaguarBIOS: TBytes;
 begin
-  Result := LoadFirmware('JAGUAR_BIOS', $20000);
+  Result := LoadFirmware('R7869A36CE25AEF64', $20000);
 end;
 
 function LoadJaguarCDBIOS: TBytes;
 begin
-  Result := LoadFirmware('JAGUAR_CD_BIOS', $40000);
+  Result := LoadFirmware('RF02A286006EB8C84', $40000);
 end;
 
 function LoadJaguarNVMBIOS: TBytes;
 begin
-  Result := LoadFirmware('JAGUAR_NVM_BIOS', $700);
+  Result := LoadFirmware('R6CAFABB71645C69C', $700);
 end;
 
 function LoadJaguarWaveROM: TBytes;
 begin
-  Result := LoadFirmware('JAGUAR_WAVE_ROM', $1000);
+  Result := LoadFirmware('R9A1FB20A3850D478', $1000);
 end;
 
 end.

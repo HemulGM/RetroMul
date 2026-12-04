@@ -14,13 +14,13 @@ function LoadSaturnCDFirmware: TBytes;
 implementation
 
 uses
-  System.Classes;
+  System.Classes, Core.EmbeddedFirmware;
 
 {$R 'Saturn.Firmware.res' 'Saturn.Firmware.rc'}
 
 function LoadSaturnCDFirmware: TBytes;
 begin
-  var Stream := TResourceStream.Create(HInstance, 'SATURN_CDB_106', PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, 'RE17F465B559B2D6C');
   try
     if Stream.Size <> 65536 then
       raise EReadError.Create('Invalid SH-1 CD firmware size');
@@ -43,12 +43,12 @@ end;
 function LoadBuiltinSaturnBIOS(const Name: string): TBytes;
 const
   Names: array[0..2] of string = ('mpr-17933.bin', 'sega_100.bin', 'sega_101.bin');
-  IDs: array[0..2] of string = ('SATURN_BIOS_US_EU', 'SATURN_BIOS_JP_100', 'SATURN_BIOS_JP_101');
+  IDs: array[0..2] of string = ('R5D0216F063F21EB3', 'R08638CAD3ECB1FC6', 'R191CC5CB6FCE5229');
 begin
   for var i := Low(Names) to High(Names) do
     if SameText(Name, Names[i]) then
     begin
-      var Stream := TResourceStream.Create(HInstance, IDs[i], PChar(10));
+      var Stream := OpenEmbeddedFirmware(HInstance, IDs[i]);
       try
         if Stream.Size <> $80000 then
           raise EReadError.Create('Invalid built-in Saturn BIOS size');

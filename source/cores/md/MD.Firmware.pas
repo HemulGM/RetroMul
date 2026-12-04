@@ -10,14 +10,14 @@ function LoadMDFirmware(const Name: string): TBytes;
 implementation
 
 uses
-  System.Classes, System.Hash;
+  Core.EmbeddedFirmware, System.Classes, System.Hash;
 
 {$R 'MD.Firmware.res' 'MD.Firmware.rc'}
 
 function LoadMDFirmware(const Name: string): TBytes;
 const
   Names: array[0..6] of string = ('32x_g', '32x_m', '32x_s', 'cd_e', 'cd_j', 'cd_u', 'cd_u2');
-  IDs: array[0..6] of string = ('MD_32X_G', 'MD_32X_M', 'MD_32X_S', 'MD_CD_E', 'MD_CD_J', 'MD_CD_U', 'MD_CD_U2');
+  IDs: array[0..6] of string = ('R0999A77078EF594A', 'R9C4EECCBD5FF0FE2', 'RFB17EF0FE5D61B4A', 'RDE15808DBE165A07', 'R44459C888452DA22', 'R28794A5B427B9745', 'R6E50A02FFAFEB737');
   Sizes: array[0..6] of Integer = (256, 2048, 1024, 131072, 131072, 131072, 131072);
   Hashes: array[0..6] of string = (
     'dbebd76a448447cb6e524ac3cb0fd19fc065d944', '1e5b0b2441a4979b6966d942b20cc76c413b8c5e',
@@ -28,7 +28,7 @@ begin
   for var I := 0 to High(Names) do
     if SameText(Name, Names[I]) then
     begin
-      var Stream := TResourceStream.Create(HInstance, IDs[I], PChar(10));
+      var Stream := OpenEmbeddedFirmware(HInstance, IDs[I]);
       try
         if Stream.Size <> Sizes[I] then
           raise EReadError.Create('Invalid Sega BIOS size');

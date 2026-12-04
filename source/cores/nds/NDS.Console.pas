@@ -4,7 +4,10 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Math, HW.ARM, NDS.Cartridge, NDS.Video,
-  NDS.Sound, NDS.RTC, Core.Emulation.Types, Core.Snapshots;
+  NDS.Sound, NDS.RTC, Core.Emulation.Types, Core.Microphone, Core.Snapshots;
+
+const
+  NDS_FRAME_CLOCKS = 2130 * 263;
 
 type
   TNDSTrace = procedure(const Text: string) of object;
@@ -33,6 +36,10 @@ type
 
   TNDSConsole = class
   private
+    const
+      MIC_CLOCKS_PER_FRAME = Int64(NDS_FRAME_CLOCKS) * MICROPHONE_SAMPLE_RATE;
+      MIC_FRAME_CAPACITY = ( MIC_CLOCKS_PER_FRAME + NDS_BUS_CLOCK - 1) div NDS_BUS_CLOCK;
+  private
     FCPU: array[0..1] of TARMProcessor;
     FCallbackDepth: Integer;
     FMain: array[0..$3FFFFF] of Byte;
@@ -54,6 +61,10 @@ type
     FIME, FIE, FIF, FWaitMask: array[0..1] of Cardinal;
     FHalted, FCodeAccess, FDMABusy: array[0..1] of Boolean;
     FCPUTime: array[0..1] of Int64;
+    FNextCPU: Byte;
+    {$IFDEF CPUX86}
+    FNarrowClocks: Boolean;
+    {$ENDIF}
     FBusTime: Int64;
     FBusPending, FBusBudget: Integer;
     FCPControl, FDTCMControl, FITCMControl: Cardinal;
@@ -61,12 +72,16 @@ type
     FWRAM: Byte;
     FLine, FLineClock: Integer;
     FFrameNumber: UInt64;
+    FFrameComplete, FMathReady: Boolean;
     FKeys: Word;
     FExtKeys: Byte;
     FTouchX, FTouchY: Integer;
     FPen: Boolean;
     FSPIPosition, FSPIAddress, FSPICommand, FTSCValue: Integer;
     FPowerRegisters: array[0..7] of Byte;
+    FMicrophoneSamples: array[0..MIC_FRAME_CAPACITY - 1] of SmallInt;
+    FMicrophoneCount: Integer;
+    FMicrophoneStart, FMicrophonePhase: Int64;
     FFirmware: TBytes;
     FFirmwareStatus: Byte;
     FFirmwareWriting: Boolean;
@@ -99,9 +114,9 @@ type
     function DirectMemory(CPU: Integer; Address: Cardinal; Writing: Boolean): PByte; inline;
     function ReadIO(CPU, Offset: Integer): Byte;
     procedure WriteIO(CPU, Offset: Integer; Value: Byte);
-    function IO16(CPU, Offset: Integer): Word;
-    function IO32(CPU, Offset: Integer): Cardinal;
-    procedure PutIO32(CPU, Offset: Integer; Value: Cardinal);
+    function IO16(CPU, Offset: Integer): Word; inline;
+    function IO32(CPU, Offset: Integer): Cardinal; inline;
+    procedure PutIO32(CPU, Offset: Integer; Value: Cardinal); inline;
     procedure RequestIRQ(CPU, Bit: Integer);
     procedure UpdateFIFOIRQ;
     procedure SendFIFO(CPU: Integer; Value: Cardinal);
@@ -109,6 +124,7 @@ type
     procedure StartCard(CPU: Integer);
     function ReadCard: Cardinal;
     procedure TransferSPI(Value: Byte);
+    function ReadMicrophoneADC: Integer;
     procedure DisplayFIFO(Sender: TObject);
     procedure TriggerDMA(CPU, Timing: Integer);
     procedure RefreshEventMasks(CPU: Integer);
@@ -116,13 +132,23 @@ type
     procedure TimerDeadline(CPU: Integer);
     procedure RunDMA(CPU, Channel: Integer);
     function CopyDMABlock(CPU: Integer; D: PNDSDMA; Remaining: Cardinal; Size, SourceMode, DestinationMode: Integer): Cardinal;
-    procedure MathUnit;
+    procedure UpdateDivision;
+    procedure UpdateSquareRoot;
     procedure Tick(Cycles: Integer);
     procedure ScheduleBus;
     procedure FlushBus;
     procedure AdvanceBus(Cycles: Integer); inline;
     procedure BIOSStub(CPU: Integer);
+    procedure UndefinedInstruction(CPU: Integer);
+    function WaitingForInterrupt(CPU: Integer; Pending: Boolean): Boolean;
     procedure StepCPU(CPU: Integer); inline;
+    procedure CatchUpBus(Now: Int64);
+    procedure SyncBus; inline;
+    {$IFDEF CPUX86}
+    function AdvancePendingBus: Integer;
+    procedure UpdateClockWidth;
+    procedure SyncWideBus;
+    {$ENDIF}
     function SharedClock: Int64; inline;
   public
     Trace: TNDSTrace;
@@ -139,6 +165,8 @@ type
     procedure RunFrame;
     procedure SetInput(const Buttons: TEmulatorButtons);
     procedure SetTouch(X, Y: Integer; Pressed: Boolean);
+    function MicrophonePowered: Boolean;
+    procedure CaptureMicrophoneFrame(const Source: IMicrophoneSource);
     function DiagnosticState: string;
     function ReadBus(CPU: Integer; Address: Cardinal; Size: Integer): Cardinal;
     procedure WriteBus(CPU: Integer; Address, Value: Cardinal; Size: Integer);
@@ -295,18 +323,17 @@ end;
 
 function TNDSConsole.IO16(CPU, Offset: Integer): Word;
 begin
-  Result := FIO[CPU, Offset] or (Word(FIO[CPU, Offset + 1]) shl 8);
+  Result := PWord(@FIO[CPU, Offset])^;
 end;
 
 function TNDSConsole.IO32(CPU, Offset: Integer): Cardinal;
 begin
-  Result := IO16(CPU, Offset) or (Cardinal(IO16(CPU, Offset + 2)) shl 16);
+  Result := PCardinal(@FIO[CPU, Offset])^;
 end;
 
 procedure TNDSConsole.PutIO32(CPU, Offset: Integer; Value: Cardinal);
 begin
-  for var i := 0 to 3 do
-    FIO[CPU, Offset + i] := Byte(Value shr (i * 8));
+  PCardinal(@FIO[CPU, Offset])^ := Value;
 end;
 
 constructor TNDSConsole.Create(const Data: TBytes; SaveSize: Integer);
@@ -475,6 +502,10 @@ begin
   FillChar(FWaitMask, SizeOf(FWaitMask), 0);
   FillChar(FHalted, SizeOf(FHalted), 0);
   FillChar(FCPUTime, SizeOf(FCPUTime), 0);
+  FNextCPU := 0;
+  {$IFDEF CPUX86}
+  FNarrowClocks := True;
+  {$ENDIF}
   FillChar(FCodeAccess, SizeOf(FCodeAccess), 0);
   FillChar(FDMABusy, SizeOf(FDMABusy), 0);
   FillChar(FCPRegs, SizeOf(FCPRegs), 0);
@@ -488,6 +519,7 @@ begin
   FBusTime := 0;
   FBusPending := 0;
   FBusBudget := 0;
+  FMathReady := False;
   FLine := 0;
   FLineClock := 0;
   FFrameNumber := 0;
@@ -498,6 +530,7 @@ begin
   FSPIPosition := 0;
   FSPIAddress := 0;
   FSPICommand := 0;
+  FMicrophoneCount := 0;
   FTSCValue := 0;
   FFirmwareStatus := 0;
   FFirmwareWriting := False;
@@ -770,8 +803,10 @@ begin
     raise EArgumentException.Create('Invalid NDS bus read');
   if Address shr 24 = 4 then
   begin
-    FlushBus;
-    FBusBudget := 0;
+    if FBusPending <> 0 then
+      FlushBus
+    else
+      FBusBudget := 0;
   end;
   var Aligned := Address and not Cardinal(Size - 1);
   if Aligned = $04100000 then
@@ -814,8 +849,10 @@ begin
     raise EArgumentException.Create('Invalid NDS bus write');
   if Address shr 24 = 4 then
   begin
-    FlushBus;
-    FBusBudget := 0;
+    if FBusPending <> 0 then
+      FlushBus
+    else
+      FBusBudget := 0;
   end;
   Address := Address and not Cardinal(Size - 1);
   if (Size = 1) and (((Address shr 24) in [5, 7]) or ((CPU = 0) and (Address shr 24 = 6))) then
@@ -858,7 +895,13 @@ begin
   for var i := 0 to Size - 1 do
     WriteByte(CPU, Address + Cardinal(i), Byte(Value shr (i * 8)));
   if (Address >= $04000280) and (Address < $040002C0) and (CPU = 0) then
-    MathUnit;
+  begin
+    if (Address < $040002B0) or not FMathReady then
+      UpdateDivision;
+    if (Address >= $040002B0) or not FMathReady then
+      UpdateSquareRoot;
+    FMathReady := True;
+  end;
 end;
 
 procedure TNDSConsole.RequestIRQ(CPU, Bit: Integer);
@@ -1255,6 +1298,39 @@ begin
   end;
 end;
 
+function TNDSConsole.MicrophonePowered: Boolean;
+begin
+  Result := (FPowerRegisters[2] and 1) <> 0;
+end;
+
+procedure TNDSConsole.CaptureMicrophoneFrame(const Source: IMicrophoneSource);
+begin
+  FMicrophoneCount := 0;
+  if (Source = nil) or not MicrophonePowered then
+    Exit;
+  // Host PCM is an external input. Consume the fractional 44.1 kHz budget
+  // of this frame and let ARM7 sample it at the emulated conversion time.
+  FMicrophoneStart := FCPUTime[1] shr 1;
+  FMicrophonePhase := (Int64(FFrameNumber mod NDS_BUS_CLOCK) * MIC_CLOCKS_PER_FRAME) mod NDS_BUS_CLOCK;
+  var Count := Integer((FMicrophonePhase + MIC_CLOCKS_PER_FRAME) div NDS_BUS_CLOCK);
+  FMicrophoneCount := Source.ReadSamples(Slice(FMicrophoneSamples, Count));
+end;
+
+function TNDSConsole.ReadMicrophoneADC: Integer;
+begin
+  Result := $800;
+  if (FMicrophoneCount = 0) or not MicrophonePowered then
+    Exit;
+  var Elapsed := (FCPUTime[1] shr 1) - FMicrophoneStart;
+  var Index := (Elapsed * MICROPHONE_SAMPLE_RATE + FMicrophonePhase) div NDS_BUS_CLOCK;
+  if (Index >= 0) and (Index < FMicrophoneCount) then
+  begin
+    // Host full scale corresponds to the ADC range at the lowest amp gain.
+    var Gain := 1 shl (FPowerRegisters[3] and 3);
+    Result := EnsureRange(($8000 + Integer(FMicrophoneSamples[Index]) * Gain) div 16, 0, $FFF);
+  end;
+end;
+
 procedure TNDSConsole.TransferSPI(Value: Byte);
 begin
   var Control := IO16(1, $1C0);
@@ -1336,7 +1412,11 @@ begin
               if FPen then
                 Sample := 512 + FTouchX * 3072 div 255;
             6:
-              Sample := 2048; // disconnected microphone at its midpoint
+              begin
+                Sample := ReadMicrophoneADC;
+                if Value and $08 <> 0 then
+                  Sample := Sample and $FF0;
+              end;
           end;
           FTSCValue := Sample shl 3;
         end;
@@ -1566,7 +1646,7 @@ begin
   end;
 end;
 
-procedure TNDSConsole.MathUnit;
+procedure TNDSConsole.UpdateDivision;
 
   function Signed32(V: Cardinal): Int64;
   begin
@@ -1607,16 +1687,35 @@ begin
     Quotient := Numer;
     Remainder := 0;
   end
+  else if (Mode = 0) and ((Numer <> Low(Integer)) or (Denom <> -1)) then
+  begin
+    var A := Integer(Numer);
+    var B := Integer(Denom);
+    var Q := A div B;
+    Quotient := Q;
+    Remainder := A - Q * B;
+  end
   else
   begin
     Quotient := Numer div Denom;
-    Remainder := Numer mod Denom;
+    Remainder := Numer - Quotient * Denom;
   end;
   Store64($2A0, Quotient);
   Store64($2A8, Remainder);
+end;
+
+procedure TNDSConsole.UpdateSquareRoot;
+begin
   var Parameter := UInt64(IO32(0, $2B8));
   if FIO[0, $2B0] and 1 <> 0 then
     Parameter := Parameter or (UInt64(IO32(0, $2BC)) shl 32);
+  // Every 32-bit input is exact in Double. Below 65536, the gap
+  // between a noninteger square root and the next integer exceeds one ulp.
+  if Parameter <= High(Cardinal) then
+  begin
+    PutIO32(0, $2B4, Cardinal(Trunc(Sqrt(Cardinal(Parameter)))));
+    Exit;
+  end;
   var Root: UInt64 := 0;
   var Bit: UInt64 := UInt64(1) shl 62;
   while Bit > Parameter do
@@ -1744,11 +1843,12 @@ procedure TNDSConsole.Tick(Cycles: Integer);
 begin
   if RTC.Tick(Cycles) then
     RequestIRQ(1, 7);
-  if FCardRemaining <> 0 then
+  if (FCardRemaining <> 0) and (FDMATimingMask[FCardOwner] and $20 <> 0) then
     TriggerDMA(FCardOwner, 5);
   if Video.Geometry.IRQMode <> 0 then
     RequestIRQ(0, 21);
-  TriggerDMA(0, 7);
+  if FDMATimingMask[0] and $80 <> 0 then
+    TriggerDMA(0, 7);
   for var C := 0 to 1 do
   begin
     if FTimerMask[C] = 0 then
@@ -1781,6 +1881,7 @@ begin
     begin
       FLine := 0;
       Inc(FFrameNumber);
+      FFrameComplete := True;
     end;
     if FLine = 192 then
     begin
@@ -1804,77 +1905,211 @@ begin
   end;
 end;
 
+procedure TNDSConsole.UndefinedInstruction(CPU: Integer);
+begin
+  raise ENotSupportedException.CreateFmt('Undefined NDS ARM%d instruction at %.8x', [9 - CPU * 2, ARMSub(FCPU[CPU].R[14], 4)]);
+end;
+
+function TNDSConsole.WaitingForInterrupt(CPU: Integer; Pending: Boolean): Boolean;
+begin
+  var Address: Cardinal := $0380FFF8;
+  if CPU = 0 then
+    Address := (FDTCMControl and $FFFFF000) + $3FF8;
+  var Flags := ReadBus(CPU, Address, 4);
+  if Flags and FWaitMask[CPU] <> 0 then
+  begin
+    WriteBus(CPU, Address, Flags and not FWaitMask[CPU], 4);
+    FWaitMask[CPU] := 0;
+  end;
+
+  // Let interrupts execute while IntrWait is sleeping.
+  Result := (FWaitMask[CPU] <> 0) and (FCPU[CPU].PSR and 31 <> $12) and not (Pending and (FIME[CPU] <> 0));
+end;
+
 procedure TNDSConsole.StepCPU(CPU: Integer);
 begin
-  if (FCPU[CPU].PSR and 31 = $1B) and (FCPU[CPU].R[15] = FCPU[CPU].VectorBase + 4) then
-    raise ENotSupportedException.CreateFmt('Undefined NDS ARM%d instruction at %.8x', [9 - CPU * 2, ARMSub(FCPU[CPU].R[14], 4)]);
+  var Processor := FCPU[CPU];
+  if (Processor.PSR and 31 = $1B) and (Processor.R[15] = Processor.VectorBase + 4) then
+    UndefinedInstruction(CPU);
 
   FCodeAccess[CPU] := False;
   var Pending := FIE[CPU] and FIF[CPU] <> 0;
   if Pending then
     FHalted[CPU] := False;
-  if FWaitMask[CPU] <> 0 then
-  begin
-    var Address: Cardinal := $0380FFF8;
-    if CPU = 0 then
-      Address := (FDTCMControl and $FFFFF000) + $3FF8;
-    var Flags := ReadBus(CPU, Address, 4);
-    if Flags and FWaitMask[CPU] <> 0 then
-    begin
-      WriteBus(CPU, Address, Flags and not FWaitMask[CPU], 4);
-      FWaitMask[CPU] := 0;
-    end;
-
-    // Let interrupts execute while IntrWait is sleeping.
-    if (FWaitMask[CPU] <> 0) and (FCPU[CPU].PSR and 31 <> $12) and not (Pending and (FIME[CPU] <> 0)) then
-    begin
-      Inc(FCPUTime[CPU], 32);
-      Exit;
-    end;
-  end;
-
-  if FHalted[CPU] then
+  if ((FWaitMask[CPU] <> 0) and WaitingForInterrupt(CPU, Pending)) or FHalted[CPU] then
   begin
     Inc(FCPUTime[CPU], 32);
     Exit;
   end;
 
-  var Cycles := Max(1, FCPU[CPU].Step(Pending and (FIME[CPU] <> 0)));
+  var Cycles := Processor.Step(Pending and (FIME[CPU] <> 0));
+  if Cycles < 1 then
+    Cycles := 1;
+  {$IFDEF CPUX86}
+  if Cycles > 1024 then
+    FNarrowClocks := False;
+  {$ENDIF}
   Inc(FCPUTime[CPU], Cycles * (CPU + 1));
 end;
 
-procedure TNDSConsole.Step;
+procedure TNDSConsole.CatchUpBus(Now: Int64);
 begin
-  if FCPUTime[0] <= FCPUTime[1] then
-    StepCPU(0)
-  else
-    StepCPU(1);
-  var Now := SharedClock;
   while Now > FBusTime do
   begin
-    var Slice := Min(Int64(16), Now - FBusTime);
+    var Slice := 16;
+    var Remaining := Now - FBusTime;
+    if Remaining < 16 then
+      Slice := Integer(Remaining);
     AdvanceBus(Slice);
     Inc(FBusTime, Slice);
   end;
 end;
 
+{$IFDEF CPUX86}
+procedure TNDSConsole.UpdateClockWidth;
+begin
+  // With close clocks, signed differences of the low words are exact
+  // even when an absolute timestamp crosses the 32-bit boundary.
+  var Difference := FCPUTime[0] - FCPUTime[1];
+  var BusLag := SharedClock - FBusTime;
+  FNarrowClocks := (Difference > -$10000000) and (Difference < $10000000) and
+    (BusLag >= 0) and (BusLag < $10000000);
+end;
+
+function TNDSConsole.AdvancePendingBus: Integer;
+asm
+  // Keep the 64-bit clock calculation in registers on Win32.
+        MOV     ECX, EAX
+        CMP     BYTE PTR[ECX].TNDSConsole.FNarrowClocks, 0
+        JE      @@Wide
+        MOV     EAX, DWORD PTR[ECX].TNDSConsole.FCPUTime
+        MOV     EDX, DWORD PTR[ECX].TNDSConsole.FCPUTime + 8
+        SUB     EDX, EAX
+        JS      @@NarrowSecond
+        MOV     BYTE PTR[ECX].TNDSConsole.FNextCPU, 0
+        JMP     @@NarrowBus
+
+@@NarrowSecond:
+        ADD     EAX, EDX
+        MOV     BYTE PTR[ECX].TNDSConsole.FNextCPU, 1
+
+@@NarrowBus:
+        MOV     EDX, DWORD PTR[ECX].TNDSConsole.FBusTime
+        ADD     EDX, EDX
+        SUB     EAX, EDX
+        JS      @@NoWork
+        SHR     EAX, 1
+        CMP     EAX, 16
+        JA      @@CatchUp
+        TEST    EAX, EAX
+        JZ      @@Done
+  // Leave the slice to Delphi when it reaches an event boundary.
+        CMP     DWORD PTR[ECX].TNDSConsole.FBusBudget, EAX
+        JLE     @@Done
+        ADD     DWORD PTR[ECX].TNDSConsole.FBusPending, EAX
+        SUB     DWORD PTR[ECX].TNDSConsole.FBusBudget, EAX
+        ADD     DWORD PTR[ECX].TNDSConsole.FBusTime, EAX
+        ADC     DWORD PTR[ECX].TNDSConsole.FBusTime + 4, 0
+        JMP     @@NoWork
+
+@@CatchUp:
+        MOV     EAX, 17
+        JMP     @@Done
+
+@@Wide:
+        MOV     EAX,  - 1
+        JMP     @@Done
+
+@@NoWork:
+        XOR     EAX, EAX
+
+@@Done:
+end;
+
+procedure TNDSConsole.SyncWideBus;
+begin
+  if FCPUTime[0] <= FCPUTime[1] then
+  begin
+    FNextCPU := 0;
+    CatchUpBus(FCPUTime[0] shr 1);
+  end
+  else
+  begin
+    FNextCPU := 1;
+    CatchUpBus(FCPUTime[1] shr 1);
+  end;
+  UpdateClockWidth;
+end;
+{$ENDIF}
+
+procedure TNDSConsole.SyncBus;
+begin
+  {$IFDEF CPUX86}
+  var Slice := AdvancePendingBus;
+  if Slice <= 0 then
+  begin
+    if Slice < 0 then
+      SyncWideBus;
+    Exit;
+  end;
+  if Slice > 16 then
+  begin
+    CatchUpBus(SharedClock);
+    Exit;
+  end;
+  {$ELSE}
+  var Now: Int64;
+  if FCPUTime[0] <= FCPUTime[1] then
+  begin
+    FNextCPU := 0;
+    Now := FCPUTime[0] shr 1;
+  end
+  else
+  begin
+    FNextCPU := 1;
+    Now := FCPUTime[1] shr 1;
+  end;
+  var Elapsed := Now - FBusTime;
+  if Elapsed <= 0 then
+    Exit;
+  if Elapsed > 16 then
+  begin
+    CatchUpBus(Now);
+    Exit;
+  end;
+  var Slice := Integer(Elapsed);
+  {$ENDIF}
+  AdvanceBus(Slice);
+  Inc(FBusTime, Slice);
+end;
+
+procedure TNDSConsole.Step;
+begin
+  // Bus synchronization already selected the next processor by timestamp.
+  if FNextCPU = 0 then
+    StepCPU(0)
+  else
+    StepCPU(1);
+  SyncBus;
+end;
+
 function TNDSConsole.SharedClock: Int64;
 begin
-  Result := FCPUTime[0];
-  if Result > FCPUTime[1] then
-    Result := FCPUTime[1];
-
-  // Processor timestamps are nonnegative. Avoid signed Int64 division in
-  // the Win32 instruction loop while retaining exactly the same bus clock.
-  Result := Result shr 1;
+  // Shift only the earlier timestamp. On Win32, using Result as a local
+  // before the shift makes the compiler repeatedly spill it to the stack.
+  if FCPUTime[0] <= FCPUTime[1] then
+    Result := FCPUTime[0] shr 1
+  else
+    Result := FCPUTime[1] shr 1;
 end;
 
 procedure TNDSConsole.RunFrame;
 begin
   Sound.BeginFrame;
-  var Target := FFrameNumber + 1;
-  while FFrameNumber < Target do
+  FFrameComplete := False;
+  repeat
     Step;
+  until FFrameComplete;
   Sound.Flush;
 end;
 
@@ -1956,13 +2191,7 @@ begin
       begin
         while FCPUTime[1 - CPU] < FCPUTime[CPU] do
           StepCPU(1 - CPU);
-        var Now := SharedClock;
-        while Now > FBusTime do
-        begin
-          var Slice := Min(Int64(16), Now - FBusTime);
-          AdvanceBus(Slice);
-          Inc(FBusTime, Slice);
-        end;
+        SyncBus;
       end;
     end;
     raise EReadError.CreateFmt('NDS BIOS callback did not return (%.8x)', [Address]);
@@ -2035,6 +2264,9 @@ begin
         var Cycles := 4;
         if (CPU = 0) and (FCPControl and $1000 = 0) then
           Cycles := 16;
+        {$IFDEF CPUX86}
+        FNarrowClocks := False;
+        {$ENDIF}
         Inc(FCPUTime[CPU], Count * Cycles * (CPU + 1));
         if Integer(C.R[0]) > 0 then
           C.R[0] := 0
@@ -2151,6 +2383,7 @@ procedure TNDSConsole.SerializeState(State: TStateArchive);
 begin
   if State.Loading then
   begin
+    FMathReady := False;
     FBusPending := 0;
     FBusBudget := 0;
   end
@@ -2248,8 +2481,13 @@ begin
   begin
     RefreshEventMasks(0);
     RefreshEventMasks(1);
+    FNextCPU := Ord(FCPUTime[0] > FCPUTime[1]);
+    {$IFDEF CPUX86}
+    UpdateClockWidth;
+    {$ENDIF}
     TimerDeadline(0);
     TimerDeadline(1);
+    FMicrophoneCount := 0;
     if (FWRAM > 3) or (FFrameNumber = High(UInt64)) or (FLine < 0) or (FLine >= 263) or (FLineClock < 0) or (FLineClock >= 2130) or
       (FCardOwner < 0) or (FCardOwner > 1) or (FCardRemaining > $4000) or (FCardRemaining and 3 <> 0) or
       (FCardCommand < 0) or (FCardCommand > 255) or (FSPIPosition < 0) or (FSPIPosition > $1000000) or

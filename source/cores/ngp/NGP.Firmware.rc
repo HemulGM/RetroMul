@@ -1,2 +1,2 @@
-NGP_BIOS RCDATA "firmware/ngp_bios.bin"
-NGPC_BIOS RCDATA "firmware/ngpc_bios.bin"
+R2FAC9EFDE5DC14D7 RCDATA "firmware/r2fac9efde5dc14d7.dat"
+RDD46435405DA9C22 RCDATA "firmware/rdd46435405da9c22.dat"

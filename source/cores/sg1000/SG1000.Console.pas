@@ -11,6 +11,8 @@ uses
 type
   TSGHostKeys = array[0..255] of Boolean;
 
+  TSGSystemRAM = array[0..$7FF] of Byte;
+
   TSGModel = (SG1000, SG1000II, SC3000, SC3000H, Multivision, SF7000, MasterSystem, MarkIII, GameGear);
 
   // Host preferences are deliberately separate from the emulated snapshot.
@@ -45,7 +47,7 @@ type
     FGGJapaneseHeader: Boolean;
     FVDP: TSGVDP;
     FSound: TSGSound;
-    FRAM: array[0..$7FF] of Byte;
+    FRAM: TSGSystemRAM;
     FKeys: TSGHostKeys;
     FInput: TEmulatorInput;
     FSC3000, FPAL, FHold: Boolean;
@@ -239,7 +241,8 @@ begin
   FillChar(FRAM, SizeOf(FRAM), 0);
   FCartridge.Reset;
   FVDP.Reset;
-  FSound.Reset;
+  // Legacy software may leave the PSG untouched throughout execution.
+  FSound.Reset(FSMSCartridge = nil);
   FillChar(FPPI, SizeOf(FPPI), 0);
   FPPIControl := $9B;
   FLine := 0;
@@ -751,11 +754,8 @@ begin
       var Sample: SmallInt := 0;
       if FModel <> TSGModel.GameGear then
       begin
-        Sample := FSound.Sample;
-        // Keep the PSG DAC level internally, including PCM volume modulation.
-        // Model AC coupling at its output, before mixing with FM.
-        if FSMSCartridge <> nil then
-          Sample := EnsureRange(Round(FPSGDC[0].Process(Sample)), -32768, 32767);
+        // Model AC coupling at the PSG output, before mixing with FM.
+        Sample := EnsureRange(Round(FPSGDC[0].Process(FSound.Sample)), -32768, 32767);
       end;
       if FFM <> nil then
       begin
@@ -843,7 +843,35 @@ begin
     raise EReadError.Create('Snapshot machine model differs');
 
   State.Field(FCPU, SizeOf(FCPU));
-  State.Field(FRAM, SizeOf(FRAM));
+  if FSMSCartridge <> nil then
+    State.Field(FRAM, SizeOf(FRAM))
+  else
+  begin
+    // Extend the legacy RAM field so following fields keep their positions in
+    // the archive sequence, including the optional achievements payload.
+    var BaseState: packed record
+        RAM: TSGSystemRAM;
+        PSGFilter: TPCMDCBlocker;
+        System8K: Boolean;
+      end;
+    var System8K := FCartridge.Mapper = TSGMapper.System8K;
+    if not State.Loading then
+    begin
+      BaseState.RAM := FRAM;
+      BaseState.PSGFilter := FPSGDC[0];
+      BaseState.System8K := System8K;
+    end;
+    State.CompatibleField(BaseState, SizeOf(BaseState), SizeOf(FRAM));
+    if State.Loading then
+    begin
+      if BaseState.System8K <> System8K then
+        raise EReadError.Create('Snapshot RAM layout differs. Restart the cartridge and create a new snapshot.');
+
+      FRAM := BaseState.RAM;
+      FPSGDC[0] := BaseState.PSGFilter;
+      FPSGDC[0].Configure(44100, 20);
+    end;
+  end;
   State.Field(FPPI, SizeOf(FPPI));
   State.Field(FPPIControl, SizeOf(FPPIControl));
   State.Field(FHold, SizeOf(FHold));

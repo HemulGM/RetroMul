@@ -5,10 +5,10 @@ interface
 uses
   System.SysUtils, System.Classes, System.Types, System.UITypes, FMX.Types,
   FMX.Controls, FMX.Forms, FMX.Layouts, FMX.Objects, FMX.StdCtrls,
-  FMX.Controls.Presentation, FMX.ListBox, FMXInput;
+  FMX.Controls.Presentation, FMX.Edit, FMX.ListBox, FMXInput, RM.ScreenScraper;
 
 type
-  TRetroDialogKind = (Information, Warning, Error, Confirmation, Loading, PlatformChoice, OpticalDriveChoice);
+  TRetroDialogKind = (Information, Warning, Error, Confirmation, Loading, PlatformChoice, OpticalDriveChoice, HiddenGames);
 
   TRetroDialogChoice = (Accept, Alternative, Cancel);
 
@@ -20,6 +20,10 @@ type
     LabelBadge, LabelTitle, LabelMessage: TLabel;
     VertScrollBoxMessage: TVertScrollBox;
     LayoutPlatform: TLayout;
+    LayoutHiddenGames, LayoutHiddenGameResults: TLayout;
+    EditHiddenGameSearch: TEdit;
+    ListBoxHiddenGames: TListBox;
+    LabelHiddenGamesEmpty, LabelHiddenGameError: TLabel;
     LabelPlatform: TLabel;
     ComboBoxPlatform: TComboBox;
     ButtonClose, ButtonCancel, ButtonAccept, ButtonAlternative: TButton;
@@ -28,8 +32,15 @@ type
   private
     FReady, FConfirmation, FLoading, FCustomActions, FArranging: Boolean;
     FBusyIndicator: TAniIndicator;
+    FHiddenGames: TArray<THiddenLibraryGame>;
+    FOnUnhideGame, FOnPlayHiddenGame: TProc<THiddenLibraryGame>;
     FOnResult: TProc<Boolean>;
     FOnAlternative: TProc;
+    procedure HiddenGameSearchChange(Sender: TObject);
+    procedure HiddenGameSelectionChange(Sender: TObject);
+    procedure ClearHiddenGames;
+    procedure MoveHiddenGameSelection(Delta: Integer);
+    procedure RunHiddenGameAction(Play: Boolean);
     procedure PlatformChanged(Sender: TObject);
     procedure AcceptClick(Sender: TObject);
     procedure CancelClick(Sender: TObject);
@@ -42,6 +53,7 @@ type
     constructor Create(AOwner: TComponent); override;
     procedure Configure(const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; const AlternativeText: string = ''; const OnAlternative: TProc = nil);
     procedure ConfigurePlatforms(const Names: TArray<string>);
+    procedure ConfigureHiddenGames(const Games: TArray<THiddenLibraryGame>; const OnUnhide, OnPlay: TProc<THiddenLibraryGame>);
     procedure FocusDefault;
     procedure HandleKey(var Key: Word; var KeyChar: WideChar);
     procedure HandleGamepad(Command: Integer);
@@ -64,6 +76,8 @@ procedure ShowRetroPlatformChoice(Owner: TComponent; const Text: string; const P
 
 procedure ShowRetroOpticalDriveChoice(Owner: TComponent; const Drives: TArray<string>; const OnResult: TProc<Integer>);
 
+procedure ShowRetroHiddenGames(Owner: TComponent; const Games: TArray<THiddenLibraryGame>; const OnUnhide: TProc<THiddenLibraryGame>; const OnPlay: TProc<THiddenLibraryGame> = nil);
+
 procedure ShowRetroLoading(Owner: TComponent; const Text: string; const OnCancel: TProc);
 
 procedure CloseRetroLoading(Owner: TComponent);
@@ -79,9 +93,9 @@ function PollRetroDialogInput(Owner: TCustomForm; Input: TInputManager; Active: 
 implementation
 
 uses
-  System.Math, System.Generics.Collections, FMX.TextLayout, FMX.Graphics,
-  FMX.Platform, RM.Icons, RM.Styles, System.RegularExpressions,
-  RM.LibraryNavigation;
+  System.Math, System.StrUtils, System.Generics.Collections, FMX.TextLayout,
+  FMX.Graphics, FMX.Platform, RM.Icons, RM.Styles, System.RegularExpressions,
+  RM.LibraryNavigation, RM.Controls.Lifetime;
 
 {$R *.fmx}
 
@@ -92,6 +106,8 @@ type
     AcceptText, CancelText, AlternativeText: string;
     OnAlternative: TProc;
     Platforms: TArray<string>;
+    HiddenGames: TArray<THiddenLibraryGame>;
+    OnUnhideGame, OnPlayHiddenGame: TProc<THiddenLibraryGame>;
     OnPlatform: TProc<Integer>;
     Kind: TRetroDialogKind;
     OnResult: TProc<Boolean>;
@@ -350,6 +366,27 @@ begin
       nil, 'Continue', 'Cancel', '', nil, Drives, OnResult);
 end;
 
+procedure ShowRetroHiddenGames(Owner: TComponent; const Games: TArray<THiddenLibraryGame>; const OnUnhide, OnPlay: TProc<THiddenLibraryGame>);
+begin
+  var Host := FindHost(OwnerForm(Owner), True);
+  if Host = nil then
+    Exit;
+  var Request := TDialogRequest.Create;
+  Request.Requester := Owner;
+  Request.Kind := TRetroDialogKind.HiddenGames;
+  Request.AcceptText := 'Unhide';
+  Request.CancelText := 'Close';
+  if Assigned(OnPlay) then
+    Request.AlternativeText := 'Play';
+  Request.HiddenGames := Copy(Games);
+  Request.OnUnhideGame := OnUnhide;
+  Request.OnPlayHiddenGame := OnPlay;
+  if Owner <> nil then
+    Owner.FreeNotification(Host);
+  Host.FQueue.Add(Request);
+  Host.ShowNext;
+end;
+
 procedure ShowRetroLoading(Owner: TComponent; const Text: string; const OnCancel: TProc);
 begin
   var Host := FindHost(OwnerForm(Owner), True);
@@ -408,6 +445,7 @@ begin
   ButtonAlternative.OnClick := AlternativeClick;
   ButtonClose.OnClick := CancelClick;
   ButtonCopyError.OnClick := CopyErrorClick;
+  LabelMessage.PrefixStyle := TPrefixStyle.NoPrefix;
   AddButtonIcon(ButtonClose, IconClose, 16);
 
   FBusyIndicator := TAniIndicator.Create(Self);
@@ -424,13 +462,18 @@ end;
 procedure TRetroDialog.Configure(const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText, CancelText, AlternativeText: string; const OnAlternative: TProc);
 const
   Titles: array[TRetroDialogKind] of string = ('Information', 'Warning', 'Error', 'Confirmation', 'Loading...',
-    'Choose target platform', 'Open optical disc');
-  Symbols: array[TRetroDialogKind] of string = ('i', '!', '!', '?', '', '?', '?');
+    'Choose target platform', 'Open optical disc', 'Hidden games');
+  Symbols: array[TRetroDialogKind] of string = ('i', '!', '!', '?', '', '?', '?', '');
 begin
   FOnResult := OnResult;
   FOnAlternative := OnAlternative;
   LayoutPlatform.Visible := Kind in [TRetroDialogKind.PlatformChoice, TRetroDialogKind.OpticalDriveChoice];
-  FConfirmation := (Kind = TRetroDialogKind.Confirmation) or LayoutPlatform.Visible;
+  if LayoutHiddenGames.Visible then
+    ClearHiddenGames;
+  LayoutHiddenGames.Visible := Kind = TRetroDialogKind.HiddenGames;
+  VertScrollBoxMessage.Visible := not LayoutHiddenGames.Visible;
+  CircleBadge.Visible := not LayoutHiddenGames.Visible;
+  FConfirmation := (Kind = TRetroDialogKind.Confirmation) or LayoutPlatform.Visible or LayoutHiddenGames.Visible;
   ComboBoxPlatform.Items.Clear;
   ComboBoxPlatform.ItemIndex := -1;
   ComboBoxPlatform.OnChange := PlatformChanged;
@@ -462,6 +505,7 @@ begin
   if CancelText <> '' then
     ButtonCancel.Text := Translate(CancelText);
   ButtonAlternative.Visible := AlternativeText <> '';
+  ButtonAlternative.Enabled := True;
   ButtonAlternative.Text := Translate(AlternativeText);
   ButtonAlternative.TextSettings.WordWrap := True;
   ButtonAccept.TextSettings.WordWrap := FCustomActions;
@@ -480,6 +524,137 @@ begin
   Arrange;
 end;
 
+procedure TRetroDialog.ConfigureHiddenGames(const Games: TArray<THiddenLibraryGame>; const OnUnhide, OnPlay: TProc<THiddenLibraryGame>);
+begin
+  FHiddenGames := Games;
+  FOnUnhideGame := OnUnhide;
+  FOnPlayHiddenGame := OnPlay;
+  EditHiddenGameSearch.Text := '';
+  EditHiddenGameSearch.TextPrompt := Translate('Search games');
+  ListBoxHiddenGames.BeginUpdate;
+  try
+    for var I := 0 to High(Games) do
+      if Games[I].Location <> '' then
+      begin
+        var Item := TListBoxItem.Create(ListBoxHiddenGames);
+        Item.Text := Games[I].Title + ' · ' + Games[I].PlatformName;
+        Item.Hint := Item.Text;
+        Item.ShowHint := True;
+        Item.Tag := I;
+        Item.Parent := ListBoxHiddenGames;
+      end;
+  finally
+    ListBoxHiddenGames.EndUpdate;
+  end;
+  ListBoxHiddenGames.OnChange := HiddenGameSelectionChange;
+  EditHiddenGameSearch.OnChangeTracking := HiddenGameSearchChange;
+  HiddenGameSearchChange(EditHiddenGameSearch);
+end;
+
+procedure TRetroDialog.ClearHiddenGames;
+begin
+  EditHiddenGameSearch.OnChangeTracking := nil;
+  ListBoxHiddenGames.OnChange := nil;
+  ListBoxHiddenGames.ItemDown := nil;
+  ListBoxHiddenGames.FilterPredicate := nil;
+  ListBoxHiddenGames.BeginUpdate;
+  try
+    while ListBoxHiddenGames.Count > 0 do
+      RetireControl(ListBoxHiddenGames.ListItems[ListBoxHiddenGames.Count - 1]);
+  finally
+    ListBoxHiddenGames.EndUpdate;
+  end;
+  FOnUnhideGame := nil;
+  FOnPlayHiddenGame := nil;
+  FHiddenGames := nil;
+end;
+
+procedure TRetroDialog.HiddenGameSearchChange(Sender: TObject);
+begin
+  LabelHiddenGameError.Visible := False;
+  var Query := EditHiddenGameSearch.Text.Trim;
+  if Query = '' then
+    ListBoxHiddenGames.FilterPredicate := nil
+  else
+    ListBoxHiddenGames.FilterPredicate :=
+      function(Text: string): Boolean
+      begin
+        Result := ContainsText(Text, Query);
+      end;
+  ListBoxHiddenGames.ItemIndex := -1;
+  ListBoxHiddenGames.ViewportPosition := TPointF.Zero;
+  HiddenGameSelectionChange(ListBoxHiddenGames);
+end;
+
+procedure TRetroDialog.HiddenGameSelectionChange(Sender: TObject);
+begin
+  var HasSelection := ListBoxHiddenGames.Selected <> nil;
+  ButtonAccept.Enabled := HasSelection and Assigned(FOnUnhideGame);
+  ButtonAlternative.Enabled := HasSelection and Assigned(FOnPlayHiddenGame);
+  LabelHiddenGamesEmpty.Visible := ListBoxHiddenGames.Count = 0;
+  if LabelHiddenGamesEmpty.Visible then
+    if EditHiddenGameSearch.Text.Trim = '' then
+      LabelHiddenGamesEmpty.Text := Translate('No hidden games')
+    else
+      LabelHiddenGamesEmpty.Text := Translate('No matching hidden games');
+end;
+
+procedure TRetroDialog.MoveHiddenGameSelection(Delta: Integer);
+begin
+  if ListBoxHiddenGames.Count = 0 then
+    Exit;
+  ListBoxHiddenGames.ItemIndex := EnsureRange(ListBoxHiddenGames.ItemIndex + Delta, 0,
+    ListBoxHiddenGames.Count - 1);
+  ListBoxHiddenGames.ScrollToItem(ListBoxHiddenGames.Selected);
+end;
+
+procedure TRetroDialog.RunHiddenGameAction(Play: Boolean);
+begin
+  var Item := ListBoxHiddenGames.Selected;
+  if Item = nil then
+    Exit;
+  var Index := Item.Tag;
+  var Game := FHiddenGames[Index];
+  LabelHiddenGameError.Visible := False;
+  try
+    if Play then
+    begin
+      if not Assigned(FOnPlayHiddenGame) then
+        Exit;
+      FOnPlayHiddenGame(Game);
+      CancelClick(Self);
+    end
+    else
+    begin
+      if not Assigned(FOnUnhideGame) then
+        Exit;
+      FOnUnhideGame(Game);
+      // The request shares this snapshot and can be resumed after a priority dialog.
+      FHiddenGames[Index] := Default(THiddenLibraryGame);
+      ListBoxHiddenGames.ItemIndex := -1;
+      if ListBoxHiddenGames.ItemDown = Item then
+        ListBoxHiddenGames.ItemDown := nil;
+      RetireControl(Item);
+      HiddenGameSelectionChange(ListBoxHiddenGames);
+      if ListBoxHiddenGames.Count > 0 then
+        ListBoxHiddenGames.SetFocus
+      else
+        EditHiddenGameSearch.SetFocus;
+    end;
+  except
+    on E: Exception do
+    begin
+      if Play then
+        LabelHiddenGameError.Text := Translate('Unable to open game: ') + TranslateCoreMessage(E.Message)
+      else
+        LabelHiddenGameError.Text := Translate('Unable to unhide the game: ') + TranslateCoreMessage(E.Message);
+      LabelHiddenGameError.Hint := LabelHiddenGameError.Text;
+      LabelHiddenGameError.ShowHint := True;
+      LabelHiddenGameError.Visible := True;
+    end;
+  end;
+end;
+
 procedure TRetroDialog.PlatformChanged(Sender: TObject);
 begin
   ButtonAccept.Enabled := not LayoutPlatform.Visible or (ComboBoxPlatform.ItemIndex >= 0);
@@ -494,6 +669,14 @@ end;
 
 procedure TRetroDialog.FocusDefault;
 begin
+  if LayoutHiddenGames.Visible then
+  begin
+    if ListBoxHiddenGames.Count > 0 then
+      ListBoxHiddenGames.SetFocus
+    else
+      ButtonCancel.SetFocus;
+    Exit;
+  end;
   if LayoutPlatform.Visible then
   begin
     ComboBoxPlatform.SetFocus;
@@ -509,6 +692,11 @@ procedure TRetroDialog.AcceptClick(Sender: TObject);
 begin
   if not ButtonAccept.Enabled then
     Exit;
+  if LayoutHiddenGames.Visible then
+  begin
+    RunHiddenGameAction(False);
+    Exit;
+  end;
   var Callback := FOnResult;
   if Assigned(Callback) then
     Callback(True);
@@ -523,6 +711,11 @@ end;
 
 procedure TRetroDialog.AlternativeClick(Sender: TObject);
 begin
+  if LayoutHiddenGames.Visible then
+  begin
+    RunHiddenGameAction(True);
+    Exit;
+  end;
   var Callback := FOnAlternative;
   if Assigned(Callback) then
     Callback();
@@ -532,6 +725,25 @@ procedure TRetroDialog.HandleKey(var Key: Word; var KeyChar: WideChar);
 begin
   if (Key = vkEscape) {$IFDEF ANDROID} or (Key = vkHardwareBack){$ENDIF} then
     CancelClick(Self)
+  else if LayoutHiddenGames.Visible then
+  begin
+    if Key = vkReturn then
+    begin
+      if ButtonAccept.IsFocused then
+        AcceptClick(Self)
+      else if ButtonAlternative.IsFocused then
+        AlternativeClick(Self)
+      else if ButtonCancel.IsFocused or ButtonClose.IsFocused then
+        CancelClick(Self)
+      else if EditHiddenGameSearch.IsFocused and (ListBoxHiddenGames.Count > 0) then
+      begin
+        ListBoxHiddenGames.SetFocus;
+        MoveHiddenGameSelection(1);
+      end;
+    end
+    else if EditHiddenGameSearch.IsFocused or ListBoxHiddenGames.IsFocused then
+      Exit;
+  end
   else if LayoutPlatform.Visible and ComboBoxPlatform.IsFocused and
     (Key in [vkUp, vkDown, vkHome, vkEnd]) then
   begin
@@ -596,7 +808,17 @@ begin
   end;
   if Command in [6, 7] then
   begin
-    ScrollMessage(IfThen(Command = 6, -1, 1));
+    var Direction := IfThen(Command = 6, -1, 1);
+    if LayoutHiddenGames.Visible then
+    begin
+      if ListBoxHiddenGames.Count > 0 then
+      begin
+        ListBoxHiddenGames.SetFocus;
+        MoveHiddenGameSelection(Direction * Max(1, Trunc(ListBoxHiddenGames.Height / ListBoxHiddenGames.ItemHeight) - 1));
+      end;
+    end
+    else
+      ScrollMessage(Direction);
     Exit;
   end;
   if not (Command in [0, 1, 10, 11]) then
@@ -608,6 +830,15 @@ begin
     Exit;
   end;
   var Controls: TArray<TControl> := nil;
+  if LayoutHiddenGames.Visible and (ListBoxHiddenGames.Count > 0) then
+  begin
+    if ListBoxHiddenGames.IsFocused and (Command in [10, 11]) then
+    begin
+      MoveHiddenGameSelection(Delta);
+      Exit;
+    end;
+    Controls := [ListBoxHiddenGames];
+  end;
   if LayoutPlatform.Visible and ComboBoxPlatform.Enabled then
     Controls := Controls + [ComboBoxPlatform];
   for var Button in [ButtonAccept, ButtonAlternative, ButtonCancel, ButtonCopyError] do
@@ -666,7 +897,7 @@ begin
     var ActionHeight: Single := 42;
     if FCustomActions then
       ActionHeight := 56;
-    var Stacked := ButtonAlternative.Visible and (W < 480);
+    var Stacked := ButtonAlternative.Visible and (W < 480) and not LayoutHiddenGames.Visible;
     if Stacked then
       ActionHeight := 160;
     var HeaderHeight: Single := 44;
@@ -681,7 +912,9 @@ begin
     TControl(LabelTitle.Parent).Height := HeaderHeight;
     var FixedHeight := Padding * 2 + HeaderHeight + 16 + 16 + ActionHeight;
     var ContentHeight := TextHeight;
-    if LayoutPlatform.Visible then
+    if LayoutHiddenGames.Visible then
+      ContentHeight := 360
+    else if LayoutPlatform.Visible then
       ContentHeight := ContentHeight + LayoutPlatform.Height;
     var BodyHeight := Min(ContentHeight, Max(0, Height - 32 - FixedHeight));
     var H := FixedHeight + BodyHeight;
@@ -843,6 +1076,11 @@ begin
   FModal := False;
   FDialog.Visible := False;
   FDialog.FBusyIndicator.Enabled := False;
+  if FDialog.LayoutHiddenGames.Visible then
+  begin
+    FDialog.ClearHiddenGames;
+    FDialog.LayoutHiddenGames.Visible := False;
+  end;
   for var Control in FBlocked do
     Control.Enabled := True;
   FBlocked.Clear;
@@ -878,7 +1116,9 @@ begin
       Complete(False, True, True);
     end);
   if FActive.Kind in [TRetroDialogKind.PlatformChoice, TRetroDialogKind.OpticalDriveChoice] then
-    FDialog.ConfigurePlatforms(FActive.Platforms);
+    FDialog.ConfigurePlatforms(FActive.Platforms)
+  else if FActive.Kind = TRetroDialogKind.HiddenGames then
+    FDialog.ConfigureHiddenGames(FActive.HiddenGames, FActive.OnUnhideGame, FActive.OnPlayHiddenGame);
   FDialog.Visible := True;
   FDialog.BringToFront;
   FDialog.FocusDefault;

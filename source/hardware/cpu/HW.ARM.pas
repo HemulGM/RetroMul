@@ -90,18 +90,20 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     FBankGeneration: UInt64;
     FBanked: array[0..5, 0..6] of Cardinal;
     FSaved: array[0..5] of Cardinal;
+    procedure SetReadCode(const Value: TARMFetch);
     procedure SetCodePageRead(const Value: TARMCodePage);
     procedure SetDataPageRead(const Value: TARMDataPage);
     function DataPage(Address: Cardinal; Writing: Boolean): PByte; inline;
     function DataRead(Address: Cardinal; Size: Integer; RotateValue: Boolean = True): Cardinal; inline;
     procedure DataWrite(Address, Value: Cardinal; Size: Integer); inline;
+    function FetchCodeMiss(Address: Cardinal; Size: Integer; Sequential: Boolean): Cardinal;
     function Fetch(Address: Cardinal; Size: Integer; Sequential: Boolean): Cardinal; inline;
     procedure Refill;
     function Reg(Index: Integer): Cardinal; inline;
-    function StepARM(Op: Cardinal): Integer;
-    function StepThumb(Op: Word): Integer; {$IFDEF RETROMUL_ARM_THUMB_NATIVE}inline;{$ENDIF}
+    procedure StepARM(Op: Cardinal);
+    procedure StepThumb(Op: Word); {$IFDEF RETROMUL_ARM_THUMB_NATIVE}inline;{$ENDIF}
     {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-    function StepThumbInterpreted(Op: Word): Integer;
+    procedure StepThumbInterpreted(Op: Word);
     {$ENDIF}
     function StepARMv5(Op: Cardinal): Boolean;
     function StepTwoStage(IRQ: Boolean): Integer;
@@ -144,7 +146,7 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     property MemoryRead: TARMRead read FRead write FRead;
     // Optional combined code-bus callback, including non/sequential timing.
     // Other buses retain separate BusState/MemoryRead calls and ordering.
-    property MemoryReadCode: TARMFetch read FReadCode write FReadCode;
+    property MemoryReadCode: TARMFetch read FReadCode write SetReadCode;
     // Optional borrowed 16 KiB instruction page. The bus invalidates this
     // derived pointer when its mapping changes; fetched pipeline words survive.
     property InstructionPageRead: TARMCodePage read FCodePageRead write SetCodePageRead;
@@ -720,11 +722,46 @@ begin
   R[15] := Next;
 end;
 
-function TARMProcessor.StepARM(Op: Cardinal): Integer;
+function MultiplyLowWord(A, B: Cardinal): Cardinal; inline;
 begin
-  Result := 1;
+  {$IFOPT Q+}
+  Result := Cardinal((UInt64(A) * B) and $FFFFFFFF);
+  {$ELSE}
+  Result := A * B;
+  {$ENDIF}
+end;
+
+function CountTransferRegisters(List: Cardinal): Integer; inline;
+begin
+  var Bits := List - ((List shr 1) and $5555);
+  Bits := (Bits and $3333) + ((Bits shr 2) and $3333);
+  Bits := (Bits + (Bits shr 4)) and $0F0F;
+  Result := Integer((Bits + (Bits shr 8)) and $1F);
+end;
+
+function FirstTransferRegister(List: Cardinal): Integer; inline;
+const
+  FirstBit: array[0..15] of Byte = (0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0);
+begin
+  Result := 0;
+  if List and $FF = 0 then
+  begin
+    List := List shr 8;
+    Result := 8;
+  end;
+  if List and $F = 0 then
+  begin
+    List := List shr 4;
+    Inc(Result, 4);
+  end;
+  Inc(Result, FirstBit[List and $F]);
+end;
+
+procedure TARMProcessor.StepARM(Op: Cardinal);
+begin
   var PC := R[15];
-  if FARMv5 and (Op shr 28 = 15) then
+  var ConditionCode := Op shr 28;
+  if (ConditionCode = 15) and FARMv5 then
   begin
     // BLX immediate and PLD occupy the unconditional ARMv5 encoding space.
     if Op and $FE000000 = $FA000000 then
@@ -739,10 +776,143 @@ begin
       R[15] := ARMAdd(PC, 4)
     else
       ExceptionEntry($1B, 4);
-    Exit(3);
+    Exit;
   end;
-  if (Op shr 28 <> 14) and not Condition(Op shr 28) then
+  if (ConditionCode <> 14) and not Condition(ConditionCode) then
   begin
+    R[15] := ARMAdd(PC, 4);
+    Exit;
+  end;
+
+  // The common pre-indexed word transfer needs neither PC operands
+  // nor writeback. Skip general bus dispatch on an aligned page hit.
+  if (Op and $0F600000 = $05000000) and (Op and $000F0000 <> $000F0000) and
+    (Op and $0000F000 <> $0000F000) and (FLDMGlitch = 0) and not Assigned(FBusState) and
+    Assigned(FDataPageRead) then
+  begin
+    var RN := (Op shr 16) and 15;
+    var Offset := Op and $FFF;
+    var Address: Cardinal;
+    if Op and $00800000 <> 0 then
+      Address := ARMAdd(R[RN], Offset)
+    else
+      Address := ARMSub(R[RN], Offset);
+    if (Address and 3 = 0) and (Address < FDataPageLimit) then
+    begin
+      var Writing := Op and $00100000 = 0;
+      var Index := (Address shr 12) and 7;
+      var Page := Address and $FFFFF000;
+      if FDataPageTags[Ord(Writing), Index] = Page then
+      begin
+        var Memory := FDataPages[Ord(Writing), Index];
+        if Memory <> nil then
+        begin
+          Inc(Memory, Address and $FFF);
+          var RD := (Op shr 12) and 15;
+          if FCodeAccessFlag <> nil then
+            FCodeAccessFlag^ := False;
+          FFetchSequential := False;
+          if Writing then
+            PCardinal(Memory)^ := R[RD]
+          else
+          begin
+            R[RD] := PCardinal(Memory)^;
+            Inc(FInternalCycles);
+          end;
+          Inc(FBusCount);
+          R[15] := ARMAdd(PC, 4);
+          Exit;
+        end;
+      end;
+    end;
+  end;
+
+  if Op and $0C000000 = $04000000 then
+  begin
+    var Next := ARMAdd(PC, 4);
+    var RD := Integer((Op shr 12) and 15);
+    var RN := Integer((Op shr 16) and 15);
+    var Load := Op and $00100000 <> 0;
+    var Offset := Op and $FFF;
+    if Op and $02000000 <> 0 then
+    begin
+      var Carry := (PSR shr 29) and 1;
+      Offset := ARMShift(Reg(Op and 15), (Op shr 5) and 3, (Op shr 7) and 31, True, Carry);
+    end;
+    var Base := Reg(RN);
+    var Adjusted: Cardinal;
+    if Op and $00800000 <> 0 then
+      Adjusted := ARMAdd(Base, Offset)
+    else
+      Adjusted := ARMSub(Base, Offset);
+    var Address := Adjusted;
+    if Op and $01000000 = 0 then
+      Address := Base;
+    var Size := 4;
+    if Op and $00400000 <> 0 then
+      Size := 1;
+    if Load then
+    begin
+      Inc(FInternalCycles);
+      var Value := DataRead(Address, Size);
+      if RD = 15 then
+      begin
+        Next := Value and $FFFFFFFC;
+        if FARMv5 then
+        begin
+          PSR := (PSR and not Cardinal($20)) or ((Value and 1) shl 5);
+          if Value and 1 <> 0 then
+            Next := Value and $FFFFFFFE;
+        end;
+        FReloadRequested := True;
+      end
+      else
+        R[RD] := Value;
+    end
+    else
+    begin
+      var Value := Reg(RD);
+      if RD = 15 then
+        Value := ARMAdd(Value, 4);
+      DataWrite(Address, Value, Size);
+    end;
+    if ((Op and $00200000 <> 0) or (Op and $01000000 = 0)) and (not Load or (RD <> RN)) then
+      R[RN] := Adjusted;
+    R[15] := Next;
+    Exit;
+  end;
+
+  if Op and $0E000000 = $0A000000 then
+  begin
+    FReloadRequested := True;
+    if Op and $01000000 <> 0 then
+      R[14] := ARMAdd(PC, 4);
+    var Offset := (Op and $FFFFFF) shl 2;
+    if Offset and $02000000 <> 0 then
+      Offset := Offset or $FC000000;
+    R[15] := ARMAdd(ARMAdd(PC, 8), Offset);
+    Exit;
+  end;
+
+  // Standard CMP immediate and unshifted register use the host's
+  // 32-bit comparison for carry and need no shifter state.
+  if (Op and $0DF0F000 = $01500000) and
+    ((Op and $02000000 <> 0) or (Op and $FF0 = 0)) then
+  begin
+    var A := Reg((Op shr 16) and 15);
+    var B: Cardinal;
+    if Op and $02000000 <> 0 then
+      B := ARMRotateRight(Op and 255, Integer((Op shr 8) and 15) * 2)
+    else
+      B := Reg(Op and 15);
+    var Difference := ARMSub(A, B);
+    var Flags := Difference and $80000000;
+    if Difference = 0 then
+      Flags := Flags or $40000000;
+    if A >= B then
+      Flags := Flags or $20000000;
+    Flags := Flags or (((A xor B) and (A xor Difference) and $80000000) shr 3);
+    PSR := (PSR and $0FFFFFFF) or Flags;
     R[15] := ARMAdd(PC, 4);
     Exit;
   end;
@@ -800,7 +970,7 @@ begin
   var Load := Op and $00100000 <> 0;
   var Carry: Cardinal := (PSR shr 29) and 1;
   if FARMv5 and ((Op and $0F900000 = $01000000) or (Op and $0E1000D0 = $000000D0)) and StepARMv5(Op) then
-    Exit(3);
+    Exit;
 
   if Op and $0F000000 = $0F000000 then
   begin
@@ -812,7 +982,7 @@ begin
       ExceptionEntry($13, 8);
       R[14] := Next;
     end;
-    Exit(3);
+    Exit;
   end;
 
   // ARM7 decodes BX using only the dispatch bits, including undocumented masks.
@@ -853,34 +1023,19 @@ begin
     if RD = 15 then
     begin
       BranchExchange((Value and not Cardinal(1)) or ((PSR shr 5) and 1));
-      Exit(3);
+      Exit;
     end;
 
     R[RD] := Value;
     R[15] := Next;
-    Exit(1);
+    Exit;
   end;
 
-  if Op and $0E000000 = $0A000000 then
-  begin
-    FReloadRequested := True;
-    if Op and $01000000 <> 0 then
-      R[14] := Next;
-    var Offset := Int64(Op and $FFFFFF) * 4;
-    if Op and $800000 <> 0 then
-      Dec(Offset, $4000000);
-    Next := Cardinal((Int64(PC) + 8 + Offset + $100000000) and $FFFFFFFF);
-    Result := 3;
-  end
-  else if Op and $0E000000 = $08000000 then
+  if Op and $0E000000 = $08000000 then
   begin
     var List := Op and $FFFF;
-    var Count := 0;
-    for var i := 0 to 15 do
-      if List and (1 shl i) <> 0 then
-        Inc(Count);
-    var EmptyList := Count = 0;
-    if EmptyList then
+    var Count := CountTransferRegisters(List);
+    if Count = 0 then
     begin
       List := $8000;
       Count := 16;
@@ -913,39 +1068,41 @@ begin
       R[RN] := Writeback;
     if UserBank then
       SetPSR((PSR and not Cardinal(31)) or $10);
-    for var i := 0 to 15 do
-      if List and (1 shl i) <> 0 then
+    var Remaining: Cardinal := List;
+    while Remaining <> 0 do
+    begin
+      var i := FirstTransferRegister(Remaining);
+      if not Load then
       begin
-        if not Load then
-        begin
-          var V := Reg(i);
-          if i = 15 then
-            V := ARMAdd(V, 4);
-          DataWrite(Address, V, 4);
-        end;
-        if First and (Op and $00200000 <> 0) then
-          R[RN] := Writeback;
-        if Load then
-        begin
-          var V := DataRead(Address, 4, False);
-          if i = 15 then
-          begin
-            Next := V and $FFFFFFFC;
-            if FARMv5 and (Op and $00400000 = 0) then
-            begin
-              PSR := (PSR and not Cardinal($20)) or ((V and 1) shl 5);
-              if V and 1 <> 0 then
-                Next := V and $FFFFFFFE;
-            end;
-            FReloadRequested := True;
-          end
-          else
-            R[i] := V;
-        end;
-        FDataSequential := True;
-        First := False;
-        Address := ARMAdd(Address, 4);
+        var V := Reg(i);
+        if i = 15 then
+          V := ARMAdd(V, 4);
+        DataWrite(Address, V, 4);
       end;
+      if First and (Op and $00200000 <> 0) then
+        R[RN] := Writeback;
+      if Load then
+      begin
+        var V := DataRead(Address, 4, False);
+        if i = 15 then
+        begin
+          Next := V and $FFFFFFFC;
+          if FARMv5 and (Op and $00400000 = 0) then
+          begin
+            PSR := (PSR and not Cardinal($20)) or ((V and 1) shl 5);
+            if V and 1 <> 0 then
+              Next := V and $FFFFFFFE;
+          end;
+          FReloadRequested := True;
+        end
+        else
+          R[i] := V;
+      end;
+      FDataSequential := True;
+      First := False;
+      Address := ARMAdd(Address, 4);
+      Remaining := Remaining and (Remaining - 1);
+    end;
     if UserBank then
       SetPSR(OldStatus);
     if Load and (Op and $00400000 <> 0) then
@@ -956,53 +1113,6 @@ begin
     end;
     if Load then
       Inc(FInternalCycles);
-    Result := 1 + Count + Ord(Load);
-  end
-  else if Op and $0C000000 = $04000000 then
-  begin
-    var Offset := Op and $FFF;
-    if Op and $02000000 <> 0 then
-      Offset := ARMShift(Reg(Op and 15), (Op shr 5) and 3, (Op shr 7) and 31, True, Carry);
-    var Base := Reg(RN);
-    var Adjusted: Cardinal;
-    if Op and $00800000 <> 0 then
-      Adjusted := ARMAdd(Base, Offset)
-    else
-      Adjusted := ARMSub(Base, Offset);
-    var Address := Adjusted;
-    if Op and $01000000 = 0 then
-      Address := Base;
-    var Size := 4;
-    if Op and $00400000 <> 0 then
-      Size := 1;
-    if Load then
-    begin
-      Inc(FInternalCycles);
-      var Value := DataRead(Address, Size);
-      if RD = 15 then
-      begin
-        Next := Value and $FFFFFFFC;
-        if FARMv5 then
-        begin
-          PSR := (PSR and not Cardinal($20)) or ((Value and 1) shl 5);
-          if Value and 1 <> 0 then
-            Next := Value and $FFFFFFFE;
-        end;
-        FReloadRequested := True;
-      end
-      else
-        R[RD] := Value;
-    end
-    else
-    begin
-      var Value := Reg(RD);
-      if RD = 15 then
-        Value := ARMAdd(Value, 4);
-      DataWrite(Address, Value, Size);
-    end;
-    if ((Op and $00200000 <> 0) or (Op and $01000000 = 0)) and (not Load or (RD <> RN)) then
-      R[RN] := Adjusted;
-    Result := 2 + Ord(Load);
   end
   else if Op and $0FBF0FFF = $010F0000 then
   begin
@@ -1056,10 +1166,10 @@ begin
     end
     else
       ARM7MultiplyCarry(MultiplyM, MultiplyS, Acc, False, True, MultiplyCarry, MultiplyClocks);
-    var V := UInt64(MultiplyM) * MultiplyS;
+    var V := MultiplyLowWord(MultiplyM, MultiplyS);
     if Op and $00200000 <> 0 then
-      V := V + Reg(RD);
-    R[Dest] := Cardinal(V and $FFFFFFFF);
+      V := ARMAdd(V, Reg(RD));
+    R[Dest] := V;
     if Load then
     begin
       NZ(R[Dest]);
@@ -1067,7 +1177,6 @@ begin
         PSR := (PSR and $DFFFFFFF) or (MultiplyCarry shl 29);
     end;
     Inc(FInternalCycles, MultiplyClocks + Ord(Op and $00200000 <> 0));
-    Result := 1 + FInternalCycles;
   end
   else if Op and $0F8000F0 = $00800090 then
   begin
@@ -1123,7 +1232,6 @@ begin
         PSR := PSR or $40000000;
     end;
     Inc(FInternalCycles, 1 + MultiplyClocks + Ord(Op and $00200000 <> 0));
-    Result := 1 + FInternalCycles;
   end
   else if Op and $0FB00FF0 = $01000090 then
   begin
@@ -1143,7 +1251,6 @@ begin
     end;
     R[RD] := Old;
     Inc(FInternalCycles);
-    Result := 4;
   end
   else if (Op and $0E000090 = $00000090) and (Op and $60 <> 0) then
   begin
@@ -1202,7 +1309,6 @@ begin
     end;
     if ((Op and $00200000 <> 0) or (Op and $01000000 = 0)) and (not Load or (RD <> RN)) then
       R[RN] := Adjusted;
-    Result := 2 + Ord(Load);
   end
   else if Op and $0F000010 = $0E000010 then
   begin
@@ -1217,7 +1323,7 @@ begin
           else
             R[RD] := Value;
         R[15] := Next;
-        Exit(2);
+        Exit;
       end;
     end;
 
@@ -1225,7 +1331,7 @@ begin
     begin
       ExceptionEntry($1B, 4);
       R[14] := Next;
-      Exit(3);
+      Exit;
     end;
 
     if Load then
@@ -1247,28 +1353,40 @@ begin
     if (RN = 15) and (Op and $02000010 = $10) then
       V1 := ARMAdd(V1, 4);
     var V2 := Operand(Op, Carry);
-    if Op and $02000010 = $10 then
-      Result := 2;
     var V: Cardinal := 0;
-    var Arithmetic := (((Kind >= 2) and (Kind <= 7)) or (Kind = 10) or (Kind = 11));
-    var Sum: UInt64 := 0;
+    var A := V1;
+    var B := V2;
+    var CarryIn: Cardinal := 0;
+    var Arithmetic := (Kind in [2..7, 10, 11]);
     case Kind of
       0, 8:
         V := V1 and V2;
       1, 9:
         V := V1 xor V2;
       2, 10:
-        Sum := UInt64(V1) + (V2 xor $FFFFFFFF) + 1;
+        begin
+          B := not V2;
+          CarryIn := 1;
+        end;
       3:
-        Sum := UInt64(V2) + (V1 xor $FFFFFFFF) + 1;
-      4, 11:
-        Sum := UInt64(V1) + V2;
+        begin
+          A := V2;
+          B := not V1;
+          CarryIn := 1;
+        end;
       5:
-        Sum := UInt64(V1) + V2 + ((PSR shr 29) and 1);
+        CarryIn := (PSR shr 29) and 1;
       6:
-        Sum := UInt64(V1) + (V2 xor $FFFFFFFF) + ((PSR shr 29) and 1);
+        begin
+          B := not V2;
+          CarryIn := (PSR shr 29) and 1;
+        end;
       7:
-        Sum := UInt64(V2) + (V1 xor $FFFFFFFF) + ((PSR shr 29) and 1);
+        begin
+          A := V2;
+          B := not V1;
+          CarryIn := (PSR shr 29) and 1;
+        end;
       12:
         V := V1 or V2;
       13:
@@ -1278,30 +1396,18 @@ begin
       15:
         V := not V2;
     end;
+    var SetFlags := Load or (Kind in [8..11]);
     if Arithmetic then
-      V := Cardinal(Sum and $FFFFFFFF);
-    var SetFlags := Load or (((Kind >= 8) and (Kind <= 11)));
-    if SetFlags then
+    begin
+      if SetFlags then
+        V := AddFlags(A, B, CarryIn)
+      else
+        V := ARMAdd(ARMAdd(A, B), CarryIn);
+    end
+    else if SetFlags then
     begin
       NZ(V);
-      if Arithmetic then
-      begin
-        var B := V2;
-        var AA := V1;
-        if ((Kind = 3) or (Kind = 7)) then
-        begin
-          AA := V2;
-          B := V1;
-        end;
-        var Overflow: Boolean;
-        if ((Kind = 2) or (Kind = 3) or (Kind = 6) or (Kind = 7) or (Kind = 10)) then
-          Overflow := (AA xor B) and (AA xor V) and $80000000 <> 0
-        else
-          Overflow := (not (AA xor B)) and (AA xor V) and $80000000 <> 0;
-        PSR := (PSR and $CFFFFFFF) or (Cardinal(Ord(Sum > $FFFFFFFF)) shl 29) or (Cardinal(Ord(Overflow)) shl 28);
-      end
-      else
-        PSR := (PSR and $DFFFFFFF) or (Carry shl 29);
+      PSR := (PSR and $DFFFFFFF) or (Carry shl 29);
     end;
     if not (((Kind >= 8) and (Kind <= 11))) then
       if RD = 15 then
@@ -1312,7 +1418,6 @@ begin
           SetPSR(SavedStatus);
         if PSR and $20 <> 0 then
           Next := V and $FFFFFFFE;
-        Result := 3;
       end
       else
         R[RD] := V;
@@ -1326,7 +1431,7 @@ begin
   begin
     ExceptionEntry($1B, 4);
     R[14] := Next;
-    Exit(3);
+    Exit;
   end;
 
   R[15] := Next;
@@ -1349,12 +1454,13 @@ end;
 
 function TARMProcessor.AddFlags(A, B, Carry: Cardinal): Cardinal;
 begin
-  var Sum := UInt64(A) + B + Carry;
-  Result := Cardinal(Sum and $FFFFFFFF);
-  NZ(Result);
-  var Overflow := (not (A xor B)) and (A xor Result) and $80000000 <> 0;
-  PSR := (PSR and $CFFFFFFF) or (Cardinal(Ord(Sum > $FFFFFFFF)) shl 29) or
-    (Cardinal(Ord(Overflow)) shl 28);
+  Result := ARMAdd(ARMAdd(A, B), Carry);
+  var Overflow := (not (A xor B)) and (A xor Result) and $80000000;
+  var CarryOut := ((A and B) or ((A or B) and not Result)) and $80000000;
+  var Flags := (Result and $80000000) or (CarryOut shr 2) or (Overflow shr 3);
+  if Result = 0 then
+    Flags := Flags or $40000000;
+  PSR := (PSR and $0FFFFFFF) or Flags;
 end;
 
 procedure TARMProcessor.InvalidateInstructionPage;
@@ -1397,40 +1503,49 @@ begin
   Result := FDataPages[Ord(Writing), Index];
 end;
 
+procedure TARMProcessor.SetReadCode(const Value: TARMFetch);
+begin
+  FReadCode := Value;
+  InvalidateInstructionPage;
+end;
+
+function TARMProcessor.FetchCodeMiss(Address: Cardinal; Size: Integer; Sequential: Boolean): Cardinal;
+begin
+  if Assigned(FCodePageRead) then
+  begin
+    if FCodeAccessFlag <> nil then
+      FCodeAccessFlag^ := True;
+    var Page := Address and $FFFFC000;
+    FCodePage := FCodePageRead(Page);
+    if FCodePage <> nil then
+    begin
+      FCodePageTag := Page;
+      var Memory := FCodePage + (Address and $3FFF);
+      if Size = 4 then
+        Exit(PCardinal(Memory)^);
+      Exit(PWord(Memory)^);
+    end;
+    FCodePageTag := $FFFFFFFF;
+  end;
+  Result := FReadCode(Address, Size, Sequential);
+end;
+
 function TARMProcessor.Fetch(Address: Cardinal; Size: Integer; Sequential: Boolean): Cardinal;
 begin
   if FLDMGlitch > 0 then
     Dec(FLDMGlitch);
-  if Assigned(FReadCode) then
+  if FCodePageTag = Address and $FFFFC000 then
   begin
-    if not Assigned(FCodePageRead) then
-      Result := FReadCode(Address, Size, Sequential)
+    if FCodeAccessFlag <> nil then
+      FCodeAccessFlag^ := True;
+    var Memory := FCodePage + (Address and $3FFF);
+    if Size = 4 then
+      Result := PCardinal(Memory)^
     else
-    begin
-      if FCodeAccessFlag <> nil then
-        FCodeAccessFlag^ := True;
-      var Page := Address and $FFFFC000;
-      if FCodePageTag <> Page then
-      begin
-        FCodePage := FCodePageRead(Page);
-        if FCodePage <> nil then
-          FCodePageTag := Page
-        else
-          FCodePageTag := $FFFFFFFF;
-      end;
-      var Memory := FCodePage;
-      if Memory <> nil then
-      begin
-        Inc(Memory, Address and $3FFF);
-        if Size = 4 then
-          Result := PCardinal(Memory)^
-        else
-          Result := PWord(Memory)^;
-      end
-      else
-        Result := FReadCode(Address, Size, Sequential);
-    end;
+      Result := PWord(Memory)^;
   end
+  else if Assigned(FReadCode) then
+    Result := FetchCodeMiss(Address, Size, Sequential)
   else
   begin
     if Assigned(FBusState) then
@@ -1525,11 +1640,11 @@ begin
 end;
 
 {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-function TARMProcessor.StepThumb(Op: Word): Integer;
+procedure TARMProcessor.StepThumb(Op: Word);
 begin
   if (FNativeThumb <> nil) and TNativeThumbCache(FNativeThumb).TryRun(Self, Op) then
-    Exit(1);
-  Result := StepThumbInterpreted(Op);
+    Exit;
+  StepThumbInterpreted(Op);
 end;
 {$ENDIF}
 
@@ -1540,18 +1655,24 @@ begin
   FReloadRequested := False;
   FGlitchOnComplete := False;
   FDataSequential := False;
-  if not FPipelineValid or (FPipelinePC <> R[15]) or (FPipelineThumb <> PSR and $20) then
-    Refill;
-  var Op := FPipeline[0];
   var PC := R[15];
   var Thumb := PSR and $20;
+  var ColdCycles := 0;
+  if not FPipelineValid or (FPipelinePC <> PC) or (FPipelineThumb <> Thumb) then
+  begin
+    Refill;
+    ColdCycles := FBusCount;
+    FBusCount := 0;
+    PC := R[15];
+    Thumb := PSR and $20;
+  end;
+  var Op := FPipeline[0];
   var Size := 4;
   if Thumb <> 0 then
     Size := 2;
-  var ColdCycles := FBusCount;
-  FBusCount := 0;
+  var NextPC := ARMAdd(PC, Size);
   FPipeline[0] := FPipeline[1];
-  FPipeline[1] := Fetch(ARMAdd(PC, Size * 2), Size, FFetchSequential);
+  FPipeline[1] := Fetch(ARMAdd(NextPC, Size), Size, FFetchSequential);
   FFetchSequential := True;
   if IRQ and (PSR and $80 = 0) then
     ExceptionEntry($12, $18)
@@ -1562,13 +1683,14 @@ begin
   if FInternalCycles > 0 then
   begin
     FFetchSequential := False;
-    FLDMGlitch := Max(0, FLDMGlitch - FInternalCycles);
+    if FLDMGlitch <> 0 then
+      FLDMGlitch := Max(0, FLDMGlitch - FInternalCycles);
     if Assigned(FIdle) then
       FIdle(FInternalCycles);
   end;
   if FGlitchOnComplete then
     FLDMGlitch := 2;
-  if FReloadRequested or (R[15] <> ARMAdd(PC, Size)) or (PSR and $20 <> Thumb) then
+  if FReloadRequested or (R[15] <> NextPC) or (PSR and $20 <> Thumb) then
     Refill
   else
     FPipelinePC := R[15];
@@ -1667,410 +1789,402 @@ begin
 end;
 
 {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-function TARMProcessor.StepThumbInterpreted(Op: Word): Integer;
+procedure TARMProcessor.StepThumbInterpreted(Op: Word);
 {$ELSE}
-function TARMProcessor.StepThumb(Op: Word): Integer;
+procedure TARMProcessor.StepThumb(Op: Word);
 {$ENDIF}
 begin
-  Result := 1;
   var PC := R[15];
   var Next := ARMAdd(PC, 2);
   var RD := Integer(Op and 7);
   var RS := Integer((Op shr 3) and 7);
   var Carry := (PSR shr 29) and 1;
-  if Op and $F800 = $1800 then
-  begin
-    var V := R[(Op shr 6) and 7];
-    if Op and $400 <> 0 then
-      V := (Op shr 6) and 7;
-    if Op and $200 <> 0 then
-      R[RD] := AddFlags(R[RS], not V, 1)
-    else
-      R[RD] := AddFlags(R[RS], V, 0);
-  end
-  else if Op and $E000 = 0 then
-  begin
-    R[RD] := ARMShift(R[RS], (Op shr 11) and 3, (Op shr 6) and 31, True, Carry);
-    NZ(R[RD]);
-    PSR := (PSR and $DFFFFFFF) or (Carry shl 29);
-  end
-  else if Op and $E000 = $2000 then
-  begin
-    RD := (Op shr 8) and 7;
-    case (Op shr 11) and 3 of
-      0:
-        begin
-          R[RD] := Op and 255;
-          NZ(R[RD]);
-        end;
-      1:
-        AddFlags(R[RD], not Cardinal(Op and 255), 1);
-      2:
-        R[RD] := AddFlags(R[RD], Op and 255, 0);
-      3:
-        R[RD] := AddFlags(R[RD], not Cardinal(Op and 255), 1);
-    end;
-  end
-  else if Op and $FC00 = $4000 then
-  begin
-    var V := R[RD];
-    var B := R[RS];
-    var Kind := (Op shr 6) and 15;
-    case Kind of
-      0:
-        V := V and B;
-      1:
-        V := V xor B;
-      2, 3, 4:
-        V := ARMShift(V, Kind - 2, B and 255, False, Carry);
-      5:
-        V := AddFlags(V, B, Carry);
-      6:
-        V := AddFlags(V, not B, Carry);
-      7:
-        V := ARMShift(V, 3, B and 255, False, Carry);
-      8:
-        V := V and B;
-      9:
-        V := AddFlags(0, not B, 1);
-      10:
-        V := AddFlags(V, not B, 1);
-      11:
-        V := AddFlags(V, B, 0);
-      12:
-        V := V or B;
-      13:
-        begin
-          // Thumb encodes Rd as the multiplier (ARM Rs), including early-out
-          // timing and the otherwise undocumented carry result.
-          var MultiplyClocks: Integer;
-          if FARMv5 then
-            MultiplyClocks := ARMMultiplyCycles(V, True)
-          else
-            ARM7MultiplyCarry(B, V, 0, False, True, Carry, MultiplyClocks);
-          V := Cardinal((UInt64(V) * B) and $FFFFFFFF);
-          Inc(FInternalCycles, MultiplyClocks);
-          Result := 1 + FInternalCycles;
-        end;
-      14:
-        V := V and not B;
-      15:
-        V := not B;
-    end;
-    if not (Kind in [5, 6, 9, 10, 11]) then
-      NZ(V);
-    if Kind in [2, 3, 4, 7] then
-      Inc(FInternalCycles);
-    if (Kind in [2, 3, 4, 7]) or ((Kind = 13) and not FARMv5) then
-      PSR := (PSR and $DFFFFFFF) or (Carry shl 29);
-    if not (Kind in [8, 10, 11]) then
-      R[RD] := V;
-  end
-  else if Op and $FC00 = $4400 then
-  begin
-    RD := (Op and 7) or ((Op shr 4) and 8);
-    RS := (Op shr 3) and 15;
-    case (Op shr 8) and 3 of
-      0:
-        begin
-          var V := ARMAdd(Reg(RD), Reg(RS));
-          if RD = 15 then
-          begin
-            Next := V and $FFFFFFFE;
-            FReloadRequested := True;
-          end
-          else
-            R[RD] := V;
-        end;
-      1:
-        AddFlags(Reg(RD), not Reg(RS), 1);
-      2:
-        if RD = 15 then
-        begin
-          Next := Reg(RS) and $FFFFFFFE;
-          FReloadRequested := True;
-        end
-        else
-          R[RD] := Reg(RS);
-      3:
-        begin
-          var Target := Reg(RS);
-          if FARMv5 and (Op and $80 <> 0) then
-            R[14] := ARMAdd(PC, 2) or 1;
-          BranchExchange(Target);
-          Exit(3);
-        end;
-    end;
-  end
-  else if Op and $F800 = $4800 then
-  begin
-    Inc(FInternalCycles);
-    R[(Op shr 8) and 7] := DataRead(ARMAdd(ARMAdd(PC, 4) and $FFFFFFFC, (Op and 255) * 4), 4);
-    Result := 3;
-  end
-  else if Op and $F000 = $5000 then
-  begin
-    var Address := ARMAdd(R[RS], R[(Op shr 6) and 7]);
-    var Kind := (Op shr 9) and 7;
-    if Kind >= 3 then
-      Inc(FInternalCycles);
-    case Kind of
-      0:
-        DataWrite(Address, R[RD], 4);
-      1:
-        DataWrite(Address, R[RD], 2);
-      2:
-        DataWrite(Address, R[RD], 1);
-      3:
-        begin
-          var V := DataRead(Address, 1);
-          if V and $80 <> 0 then
-            V := V or $FFFFFF00;
-          R[RD] := V;
-        end;
-      4:
-        R[RD] := DataRead(Address, 4);
-      5:
-        R[RD] := DataRead(Address, 2);
-      6:
-        R[RD] := DataRead(Address, 1);
-      7:
-        begin
-          var V: Cardinal;
-          if Address and 1 <> 0 then
-          begin
-            V := DataRead(Address, 1);
-            if V and $80 <> 0 then
-              V := V or $FFFFFF00;
-          end
-          else
-          begin
-            V := DataRead(Address, 2);
-            if V and $8000 <> 0 then
-              V := V or $FFFF0000;
-          end;
-          R[RD] := V;
-        end;
-    end;
-    Result := 3;
-  end
-  else if Op and $E000 = $6000 then
-  begin
-    var Size := 4;
-    if Op and $1000 <> 0 then
-      Size := 1;
-    var Address := ARMAdd(R[RS], ((Op shr 6) and 31) * Cardinal(Size));
-    if Op and $800 <> 0 then
-      Inc(FInternalCycles);
-    if Op and $800 <> 0 then
-      R[RD] := DataRead(Address, Size)
-    else
-      DataWrite(Address, R[RD], Size);
-    Result := 3;
-  end
-  else if Op and $F000 = $8000 then
-  begin
-    var Address := ARMAdd(R[RS], ((Op shr 6) and 31) * 2);
-    if Op and $800 <> 0 then
-      Inc(FInternalCycles);
-    if Op and $800 <> 0 then
-      R[RD] := DataRead(Address, 2)
-    else
-      DataWrite(Address, R[RD], 2);
-    Result := 3;
-  end
-  else if Op and $F000 = $9000 then
-  begin
-    RD := (Op shr 8) and 7;
-    var Address := ARMAdd(R[13], (Op and 255) * 4);
-    if Op and $800 <> 0 then
-      Inc(FInternalCycles);
-    if Op and $800 <> 0 then
-      R[RD] := DataRead(Address, 4)
-    else
-      DataWrite(Address, R[RD], 4);
-    Result := 3;
-  end
-  else if Op and $F000 = $A000 then
-  begin
-    var Base := ARMAdd(PC, 4) and $FFFFFFFC;
-    if Op and $800 <> 0 then
-      Base := R[13];
-    R[(Op shr 8) and 7] := ARMAdd(Base, (Op and 255) * 4);
-  end
-  else if Op and $FF00 = $B000 then
-  begin
-    if Op and $80 = 0 then
-      R[13] := ARMAdd(R[13], (Op and 127) * 4)
-    else
-      R[13] := ARMSub(R[13], (Op and 127) * 4);
-  end
-  else if Op and $F600 = $B400 then
-  begin
-    var List := Cardinal(Op and 255);
-    if Op and $100 <> 0 then
-      if Op and $800 <> 0 then
-        List := List or $8000
-      else
-        List := List or $4000;
-    var Count := 0;
-    for var i := 0 to 15 do
-      if List and (1 shl i) <> 0 then
-        Inc(Count);
-    var Address := R[13];
-    var EmptyPop := (List = 0) and (Op and $800 <> 0);
-    if EmptyPop then
-      List := $8000;
-    if Op and $800 = 0 then
-    begin
-      Address := ARMSub(Address, Count * 4);
-      R[13] := Address;
-    end;
-    for var i := 0 to 15 do
-      if List and (1 shl i) <> 0 then
+  // Thumb instruction families are selected by the high byte.
+  case Op shr 8 of
+    $18..$1F:
       begin
-        if Op and $800 <> 0 then
-        begin
-          var V := DataRead(Address, 4, False);
-          if i = 15 then
-          begin
-            Next := V and $FFFFFFFE;
-            if FARMv5 then
-            begin
-              PSR := (PSR and not Cardinal($20)) or ((V and 1) shl 5);
-              if V and 1 = 0 then
-                Next := V and $FFFFFFFC;
-            end;
-          end
-          else
-            R[i] := V;
-        end
+        var V := R[(Op shr 6) and 7];
+        if Op and $400 <> 0 then
+          V := (Op shr 6) and 7;
+        if Op and $200 <> 0 then
+          R[RD] := AddFlags(R[RS], not V, 1)
         else
-          DataWrite(Address, R[i], 4);
-        FDataSequential := True;
-        Address := ARMAdd(Address, 4);
+          R[RD] := AddFlags(R[RS], V, 0);
       end;
-    if Op and $800 <> 0 then
-      Inc(FInternalCycles);
-    if List and $8000 <> 0 then
-      FReloadRequested := True;
-    if Op and $800 <> 0 then
-      if EmptyPop then
-        R[13] := ARMAdd(Address, 60)
-      else
-        R[13] := Address;
-    Result := Count + 2;
-  end
-  else if Op and $F000 = $C000 then
-  begin
-    RS := (Op shr 8) and 7;
-    var Address := R[RS];
-    var List := Op and 255;
-    if Op and $800 <> 0 then
-      Inc(FInternalCycles);
-    if List = 0 then
-    begin
-      if Op and $800 <> 0 then
-        FReloadRequested := True;
-      if Op and $800 <> 0 then
-        Next := DataRead(Address, 4, False) and $FFFFFFFE
-      else
-        DataWrite(Address, ARMAdd(PC, 6), 4);
-      R[RS] := ARMAdd(Address, 64);
-    end
-    else
-    begin
-      var Count := 0;
-      for var i := 0 to 7 do
-        if List and (1 shl i) <> 0 then
-          Inc(Count);
-      var FinalAddress := ARMAdd(Address, Count * 4);
-      var First := True;
-      for var i := 0 to 7 do
-        if List and (1 shl i) <> 0 then
-        begin
+    $00..$17:
+      begin
+        R[RD] := ARMShift(R[RS], (Op shr 11) and 3, (Op shr 6) and 31, True, Carry);
+        NZ(R[RD]);
+        PSR := (PSR and $DFFFFFFF) or (Carry shl 29);
+      end;
+    $20..$3F:
+      begin
+        RD := (Op shr 8) and 7;
+        case (Op shr 11) and 3 of
+          0:
+            begin
+              R[RD] := Op and 255;
+              NZ(R[RD]);
+            end;
+          1:
+            AddFlags(R[RD], not Cardinal(Op and 255), 1);
+          2:
+            R[RD] := AddFlags(R[RD], Op and 255, 0);
+          3:
+            R[RD] := AddFlags(R[RD], not Cardinal(Op and 255), 1);
+        end;
+      end;
+    $40..$43:
+      begin
+        var V := R[RD];
+        var B := R[RS];
+        var Kind := (Op shr 6) and 15;
+        case Kind of
+          0:
+            V := V and B;
+          1:
+            V := V xor B;
+          2, 3, 4:
+            V := ARMShift(V, Kind - 2, B and 255, False, Carry);
+          5:
+            V := AddFlags(V, B, Carry);
+          6:
+            V := AddFlags(V, not B, Carry);
+          7:
+            V := ARMShift(V, 3, B and 255, False, Carry);
+          8:
+            V := V and B;
+          9:
+            V := AddFlags(0, not B, 1);
+          10:
+            V := AddFlags(V, not B, 1);
+          11:
+            V := AddFlags(V, B, 0);
+          12:
+            V := V or B;
+          13:
+            begin
+              // Thumb encodes Rd as the multiplier (ARM Rs), including early-out
+              // timing and the otherwise undocumented carry result.
+              var MultiplyClocks: Integer;
+              if FARMv5 then
+                MultiplyClocks := ARMMultiplyCycles(V, True)
+              else
+                ARM7MultiplyCarry(B, V, 0, False, True, Carry, MultiplyClocks);
+              V := MultiplyLowWord(V, B);
+              Inc(FInternalCycles, MultiplyClocks);
+            end;
+          14:
+            V := V and not B;
+          15:
+            V := not B;
+        end;
+        if not (Kind in [5, 6, 9, 10, 11]) then
+          NZ(V);
+        if Kind in [2, 3, 4, 7] then
+          Inc(FInternalCycles);
+        if (Kind in [2, 3, 4, 7]) or ((Kind = 13) and not FARMv5) then
+          PSR := (PSR and $DFFFFFFF) or (Carry shl 29);
+        if not (Kind in [8, 10, 11]) then
+          R[RD] := V;
+      end;
+    $44..$47:
+      begin
+        RD := (Op and 7) or ((Op shr 4) and 8);
+        RS := (Op shr 3) and 15;
+        case (Op shr 8) and 3 of
+          0:
+            begin
+              var V := ARMAdd(Reg(RD), Reg(RS));
+              if RD = 15 then
+              begin
+                Next := V and $FFFFFFFE;
+                FReloadRequested := True;
+              end
+              else
+                R[RD] := V;
+            end;
+          1:
+            AddFlags(Reg(RD), not Reg(RS), 1);
+          2:
+            if RD = 15 then
+            begin
+              Next := Reg(RS) and $FFFFFFFE;
+              FReloadRequested := True;
+            end
+            else
+              R[RD] := Reg(RS);
+          3:
+            begin
+              var Target := Reg(RS);
+              if FARMv5 and (Op and $80 <> 0) then
+                R[14] := ARMAdd(PC, 2) or 1;
+              BranchExchange(Target);
+              Exit;
+            end;
+        end;
+      end;
+    $48..$4F:
+      begin
+        Inc(FInternalCycles);
+        R[(Op shr 8) and 7] := DataRead(ARMAdd(ARMAdd(PC, 4) and $FFFFFFFC, (Op and 255) * 4), 4);
+      end;
+    $50..$5F:
+      begin
+        var Address := ARMAdd(R[RS], R[(Op shr 6) and 7]);
+        var Kind := (Op shr 9) and 7;
+        if Kind >= 3 then
+          Inc(FInternalCycles);
+        case Kind of
+          0:
+            DataWrite(Address, R[RD], 4);
+          1:
+            DataWrite(Address, R[RD], 2);
+          2:
+            DataWrite(Address, R[RD], 1);
+          3:
+            begin
+              var V := DataRead(Address, 1);
+              if V and $80 <> 0 then
+                V := V or $FFFFFF00;
+              R[RD] := V;
+            end;
+          4:
+            R[RD] := DataRead(Address, 4);
+          5:
+            R[RD] := DataRead(Address, 2);
+          6:
+            R[RD] := DataRead(Address, 1);
+          7:
+            begin
+              var V: Cardinal;
+              if Address and 1 <> 0 then
+              begin
+                V := DataRead(Address, 1);
+                if V and $80 <> 0 then
+                  V := V or $FFFFFF00;
+              end
+              else
+              begin
+                V := DataRead(Address, 2);
+                if V and $8000 <> 0 then
+                  V := V or $FFFF0000;
+              end;
+              R[RD] := V;
+            end;
+        end;
+      end;
+    $60..$7F:
+      begin
+        var Size := 4;
+        if Op and $1000 <> 0 then
+          Size := 1;
+        var Address := ARMAdd(R[RS], ((Op shr 6) and 31) * Cardinal(Size));
+        if Op and $800 <> 0 then
+          Inc(FInternalCycles);
+        if Op and $800 <> 0 then
+          R[RD] := DataRead(Address, Size)
+        else
+          DataWrite(Address, R[RD], Size);
+      end;
+    $80..$8F:
+      begin
+        var Address := ARMAdd(R[RS], ((Op shr 6) and 31) * 2);
+        if Op and $800 <> 0 then
+          Inc(FInternalCycles);
+        if Op and $800 <> 0 then
+          R[RD] := DataRead(Address, 2)
+        else
+          DataWrite(Address, R[RD], 2);
+      end;
+    $90..$9F:
+      begin
+        RD := (Op shr 8) and 7;
+        var Address := ARMAdd(R[13], (Op and 255) * 4);
+        if Op and $800 <> 0 then
+          Inc(FInternalCycles);
+        if Op and $800 <> 0 then
+          R[RD] := DataRead(Address, 4)
+        else
+          DataWrite(Address, R[RD], 4);
+      end;
+    $A0..$AF:
+      begin
+        var Base := ARMAdd(PC, 4) and $FFFFFFFC;
+        if Op and $800 <> 0 then
+          Base := R[13];
+        R[(Op shr 8) and 7] := ARMAdd(Base, (Op and 255) * 4);
+      end;
+    $B0:
+      begin
+        if Op and $80 = 0 then
+          R[13] := ARMAdd(R[13], (Op and 127) * 4)
+        else
+          R[13] := ARMSub(R[13], (Op and 127) * 4);
+      end;
+    $B4, $B5, $BC, $BD:
+      begin
+        var List := Cardinal(Op and 255);
+        if Op and $100 <> 0 then
           if Op and $800 <> 0 then
-            R[i] := DataRead(Address, 4, False)
-          else if (i = RS) and not First then
-            DataWrite(Address, FinalAddress, 4)
+            List := List or $8000
+          else
+            List := List or $4000;
+        var Count := CountTransferRegisters(List);
+        var Address := R[13];
+        var EmptyPop := (List = 0) and (Op and $800 <> 0);
+        if EmptyPop then
+          List := $8000;
+        if Op and $800 = 0 then
+        begin
+          Address := ARMSub(Address, Count * 4);
+          R[13] := Address;
+        end;
+        var Remaining: Cardinal := List;
+        while Remaining <> 0 do
+        begin
+          var i := FirstTransferRegister(Remaining);
+          if Op and $800 <> 0 then
+          begin
+            var V := DataRead(Address, 4, False);
+            if i = 15 then
+            begin
+              Next := V and $FFFFFFFE;
+              if FARMv5 then
+              begin
+                PSR := (PSR and not Cardinal($20)) or ((V and 1) shl 5);
+                if V and 1 = 0 then
+                  Next := V and $FFFFFFFC;
+              end;
+            end
+            else
+              R[i] := V;
+          end
           else
             DataWrite(Address, R[i], 4);
           FDataSequential := True;
-          First := False;
           Address := ARMAdd(Address, 4);
+          Remaining := Remaining and (Remaining - 1);
         end;
-      if not ((Op and $800 <> 0) and (List and (1 shl RS) <> 0)) then
-        R[RS] := Address;
-      Result := Count + 2;
-    end;
-  end
-  else if Op and $F000 = $D000 then
-  begin
-    var Cond := (Op shr 8) and 15;
-    if Cond = 15 then
-    begin
-      R[15] := Next;
-      if Assigned(FSWI) then
-        FSWI(Byte(Op and 255))
-      else
-      begin
-        ExceptionEntry($13, 8);
-        R[14] := Next;
+        if Op and $800 <> 0 then
+          Inc(FInternalCycles);
+        if List and $8000 <> 0 then
+          FReloadRequested := True;
+        if Op and $800 <> 0 then
+          if EmptyPop then
+            R[13] := ARMAdd(Address, 60)
+          else
+            R[13] := Address;
       end;
-      Exit(3);
-    end
-    else if Cond = 14 then
-    begin
-      ExceptionEntry($1B, 4);
-      R[14] := Next;
-      Exit(3);
-    end
-    else if Condition(Cond) then
-    begin
-      FReloadRequested := True;
-      var Offset := Integer(Op and 255);
-      if Offset >= 128 then
-        Dec(Offset, 256);
-      Next := Cardinal((Int64(PC) + 4 + Offset * 2 + $100000000) and $FFFFFFFF);
-      Result := 3;
-    end;
-  end
-  else if Op and $F800 = $E000 then
-  begin
-    FReloadRequested := True;
-    var Offset := Integer(Op and $7FF);
-    if Offset >= $400 then
-      Dec(Offset, $800);
-    Next := Cardinal((Int64(PC) + 4 + Offset * 2 + $100000000) and $FFFFFFFF);
-    Result := 3;
-  end
-  else if Op and $F800 = $F000 then
-  begin
-    var Offset := Integer(Op and $7FF);
-    if Offset >= $400 then
-      Dec(Offset, $800);
-    R[14] := Cardinal((Int64(PC) + 4 + Int64(Offset) * 4096 + $100000000) and $FFFFFFFF);
-  end
-  else if FARMv5 and (Op and $F800 = $E800) then
-  begin
-    Next := ARMAdd(R[14], (Op and $7FF) * 2) and $FFFFFFFC;
-    R[14] := ARMAdd(PC, 2) or 1;
-    PSR := PSR and not Cardinal($20);
-    FReloadRequested := True;
-    Result := 3;
-  end
-  else if Op and $F800 = $F800 then
-  begin
-    FReloadRequested := True;
-    Next := ARMAdd(R[14], (Op and $7FF) * 2) and $FFFFFFFE;
-    R[14] := ARMAdd(PC, 2) or 1;
-    Result := 3;
-  end
+    $C0..$CF:
+      begin
+        RS := (Op shr 8) and 7;
+        var Address := R[RS];
+        var List := Op and 255;
+        if Op and $800 <> 0 then
+          Inc(FInternalCycles);
+        if List = 0 then
+        begin
+          if Op and $800 <> 0 then
+            FReloadRequested := True;
+          if Op and $800 <> 0 then
+            Next := DataRead(Address, 4, False) and $FFFFFFFE
+          else
+            DataWrite(Address, ARMAdd(PC, 6), 4);
+          R[RS] := ARMAdd(Address, 64);
+        end
+        else
+        begin
+          var Count := CountTransferRegisters(List);
+          var FinalAddress := ARMAdd(Address, Count * 4);
+          var First := True;
+          var Remaining: Cardinal := List;
+          while Remaining <> 0 do
+          begin
+            var i := FirstTransferRegister(Remaining);
+            if Op and $800 <> 0 then
+              R[i] := DataRead(Address, 4, False)
+            else if (i = RS) and not First then
+              DataWrite(Address, FinalAddress, 4)
+            else
+              DataWrite(Address, R[i], 4);
+            FDataSequential := True;
+            First := False;
+            Address := ARMAdd(Address, 4);
+            Remaining := Remaining and (Remaining - 1);
+          end;
+          if not ((Op and $800 <> 0) and (List and (1 shl RS) <> 0)) then
+            R[RS] := Address;
+        end;
+      end;
+    $D0..$DF:
+      begin
+        var Cond := (Op shr 8) and 15;
+        if Cond = 15 then
+        begin
+          R[15] := Next;
+          if Assigned(FSWI) then
+            FSWI(Byte(Op and 255))
+          else
+          begin
+            ExceptionEntry($13, 8);
+            R[14] := Next;
+          end;
+          Exit;
+        end
+        else if Cond = 14 then
+        begin
+          ExceptionEntry($1B, 4);
+          R[14] := Next;
+          Exit;
+        end
+        else if Condition(Cond) then
+        begin
+          FReloadRequested := True;
+          var Offset := Integer(Op and 255);
+          if Offset >= 128 then
+            Dec(Offset, 256);
+          Next := Cardinal((Int64(PC) + 4 + Offset * 2 + $100000000) and $FFFFFFFF);
+        end;
+      end;
+    $E0..$E7:
+      begin
+        FReloadRequested := True;
+        var Offset := Integer(Op and $7FF);
+        if Offset >= $400 then
+          Dec(Offset, $800);
+        Next := Cardinal((Int64(PC) + 4 + Offset * 2 + $100000000) and $FFFFFFFF);
+      end;
+    $F0..$F7:
+      begin
+        var Offset := Integer(Op and $7FF);
+        if Offset >= $400 then
+          Dec(Offset, $800);
+        R[14] := Cardinal((Int64(PC) + 4 + Int64(Offset) * 4096 + $100000000) and $FFFFFFFF);
+      end;
+    $E8..$EF:
+      begin
+        if not FARMv5 then
+        begin
+          ExceptionEntry($1B, 4);
+          R[14] := Next;
+          Exit;
+        end;
+        Next := ARMAdd(R[14], (Op and $7FF) * 2) and $FFFFFFFC;
+        R[14] := ARMAdd(PC, 2) or 1;
+        PSR := PSR and not Cardinal($20);
+        FReloadRequested := True;
+      end;
+    $F8..$FF:
+      begin
+        FReloadRequested := True;
+        Next := ARMAdd(R[14], (Op and $7FF) * 2) and $FFFFFFFE;
+        R[14] := ARMAdd(PC, 2) or 1;
+      end;
   else
-  begin
     ExceptionEntry($1B, 4);
     R[14] := Next;
-    Exit(3);
+    Exit;
   end;
 
   R[15] := Next;

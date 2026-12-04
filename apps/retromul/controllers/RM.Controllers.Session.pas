@@ -1729,6 +1729,15 @@ begin
     raise Exception.Create(ErrorText);
   end;
 
+  var ExternalLinks: IEmulationExternalLinks;
+  if not FState.Session.EmulationFaulted and
+    Supports(FState.Session.Emulation, IEmulationExternalLinks, ExternalLinks) and not RetroDialogVisible(FView) then
+  begin
+    var URL := ExternalLinks.TakeExternalLink;
+    if URL <> '' then
+      ShowRetroMessage(FView, URL, TRetroDialogKind.Information);
+  end;
+
   if not FState.Session.EmulationFaulted and NewFrame then
     ShowFrameRate(Frame);
   PollAchievements;

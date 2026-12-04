@@ -99,10 +99,15 @@ implementation
 
 uses
   System.UITypes, System.Diagnostics, System.Hash, System.IOUtils, System.Math,
-  BK.Floppy, Core.CD.Disc, Core.SavePaths, Core.PerformanceHints,
-  Core.EmulatorRegistry, PCM.Audio;
+  BK.Floppy, Core.CD.Disc, Core.EmbeddedFirmware, Core.SavePaths,
+  Core.PerformanceHints, Core.EmulatorRegistry, PCM.Audio;
 
 const
+  FirmwareResources: array[Low(BKFirmwareNames)..High(BKFirmwareNames)] of string = (
+    'R5237856DC95136B5', 'R5DA9188CFF820157', 'R801725BF2E7F261F',
+    'R8597DBFEAE30450C', 'R918554930845907D', 'R421D1AEBEB8FF8F8',
+    'R12FC06B2FC387D0E', 'R17177B74702F2CFA', 'R54AFC4A909356D86',
+    'R7F2347F754D2A9C1', 'R5B2379205BC15293', 'RD279615EFD3A393E');
   ModelKeys: array[TBKModel] of string = ('BK-0010', 'BK-0010-01', 'BK-0011M');
 
 function ParseModel(const Name: string): TBKModel;
@@ -247,8 +252,7 @@ var
     var Input: TStream;
     if Location = '' then
     begin
-      var ResourceName := 'BK_' + ChangeFileExt(Name, '').ToUpperInvariant;
-      Input := TResourceStream.Create(HInstance, ResourceName, PChar(10));
+      Input := OpenEmbeddedFirmware(HInstance, FirmwareResources[Index]);
     end
     else
       Input := FStorage.OpenRead(Location);
@@ -886,3 +890,4 @@ begin
 end;
 
 end.
+

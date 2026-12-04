@@ -36,7 +36,7 @@ type
 implementation
 
 uses
-  System.Classes;
+  System.Classes, Core.EmbeddedFirmware;
 
 function ReadPCM(Context: Pointer; Address: Cardinal; MemoryMode: Boolean): Byte;
 begin
@@ -51,7 +51,7 @@ end;
 constructor TZXMoonSound.Create;
 begin
   inherited;
-  var S := TResourceStream.Create(HInstance, 'ZX_MOON_WAVE', PChar(10));
+  var S := OpenEmbeddedFirmware(HInstance, 'RA1F437E73C44A821');
   var D: TBytes;
   try
     if S.Size <> $200000 then

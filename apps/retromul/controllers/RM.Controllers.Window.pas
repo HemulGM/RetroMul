@@ -188,8 +188,8 @@ begin
     var HasCoin := (FState.Browser.CoinTool <> nil) and FState.Browser.CoinTool.Visible;
     var Narrow := FView.LayoutHead.Width < IfThen(HasCoin, 1420, 1220);
     var Compact := FView.LayoutHead.Width < IfThen(HasCoin, 820, 740);
-    var ActionLayout := FView.FindComponent('LayoutGameActions') as TLayout;
-    var Identity := FView.FindComponent('LayoutGameIdentity') as TLayout;
+    var ActionLayout := FView.LayoutGameActions;
+    var Identity := FView.LayoutGameIdentity;
     ActionLayout.BeginUpdate;
     var Actions: TArray<TButton> := [
         FState.Browser.Tools[0], FView.ButtonReset, FState.Browser.Tools[1],
@@ -235,7 +235,7 @@ begin
     Identity.Align := TAlignLayout.Client;
     FState.Browser.BackTool.Align := TAlignLayout.Left;
     FState.Browser.BackTool.Width := 156;
-    FState.Browser.BackTool.Margins.Rect := TRectF.Create(0, 0, 20, 8);
+    FState.Browser.BackTool.Margins.Rect := TRectF.Create(0, 4, 20, 4);
     FView.LabelStatus.Align := TAlignLayout.Top;
     FView.LabelStatus.Height := 26;
     FState.Browser.GamePlatform.Align := TAlignLayout.Client;

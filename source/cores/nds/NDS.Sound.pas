@@ -220,9 +220,21 @@ begin
       var Pan := Integer((C.Control shr 16) and 127);
       if Pan = 127 then
         Pan := 128;
-      var Sample := Int64(C.Sample) * Volume div (128 * Divisors[(C.Control shr 8) and 3]);
-      Inc(L, Sample * (128 - Pan) div 128);
-      Inc(R, Sample * Pan div 128);
+      var Divisor := 128 * Divisors[(C.Control shr 8) and 3];
+      // PCM, ADPCM and PSG samples fit in 16 bits. Keep the wide path for
+      // externally assigned channel values and older snapshots.
+      if (C.Sample >= Low(SmallInt)) and (C.Sample <= High(SmallInt)) then
+      begin
+        var Sample := C.Sample * Volume div Divisor;
+        Inc(L, (Sample * (128 - Pan)) div 128);
+        Inc(R, (Sample * Pan) div 128);
+      end
+      else
+      begin
+        var Sample := Int64(C.Sample) * Volume div Divisor;
+        Inc(L, Sample * (128 - Pan) div 128);
+        Inc(R, Sample * Pan div 128);
+      end;
     end;
     var Master := Control and 127;
     if Master = 127 then
@@ -265,7 +277,6 @@ begin
   var Cycles := FDeferredCycles;
   FDeferredCycles := 0;
   Clock(Cycles);
-  ScheduleClock;
 end;
 
 procedure TNDSSound.Flush;
@@ -274,24 +285,18 @@ begin
   FPendingCycles := 0;
   FDeferredCycles := 0;
   if Cycles <> 0 then
-  begin
     Clock(Cycles);
-    ScheduleClock;
-  end;
 end;
 
 procedure TNDSSound.Clock(Cycles: Integer);
 begin
   while Cycles > 0 do
   begin
-    // These are bounded phases, not absolute timestamps: sample phase is
-    // below NDS_BUS_CLOCK and channel phase never exceeds $20000.
-    var Delta := Min(Cycles, (NDS_BUS_CLOCK - Integer(FSampleClock) + NDS_SAMPLE_RATE - 1) div NDS_SAMPLE_RATE);
-    for var i := 0 to 15 do
-      if Channels[i].Started then
-        Delta := Min(Delta, 2 * (65536 - Integer(Channels[i].Timer)) - Integer(Channels[i].Clock));
-    Delta := Max(1, Delta);
+    // The next sample/channel edge was already computed at the last edge
+    // or register write. Only rescan the timers when an edge is reached.
+    var Delta := Min(Cycles, FClockDeadline);
     Dec(Cycles, Delta);
+    Dec(FClockDeadline, Delta);
     for var i := 0 to 15 do
       if Channels[i].Started then
       begin
@@ -309,6 +314,8 @@ begin
       Dec(FSampleClock, NDS_BUS_CLOCK);
       MixSample;
     end;
+    if FClockDeadline = 0 then
+      ScheduleClock;
   end;
 end;
 
@@ -390,7 +397,6 @@ begin
     var Cycles := FDeferredCycles;
     FDeferredCycles := 0;
     Clock(Cycles);
-    ScheduleClock;
   end;
   State.Field(FSampleClock, SizeOf(FSampleClock));
   State.Field(FPendingCycles, SizeOf(FPendingCycles));

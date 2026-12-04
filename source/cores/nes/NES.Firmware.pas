@@ -10,13 +10,13 @@ function LoadBuiltinFdsBIOS: NES.Types.TByteArray;
 implementation
 
 uses
-  System.Classes, System.SysUtils, System.Hash;
+  Core.EmbeddedFirmware, System.Classes, System.SysUtils, System.Hash;
 
 {$R 'NES.Firmware.res' 'NES.Firmware.rc'}
 
 function LoadBuiltinFdsBIOS: NES.Types.TByteArray;
 begin
-  var Stream := TResourceStream.Create(HInstance, 'FDS_BIOS', PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, 'RB7B8F3A3E70780CC');
   try
     if Stream.Size <> $2000 then
       raise EReadError.Create('Invalid built-in FDS BIOS size');

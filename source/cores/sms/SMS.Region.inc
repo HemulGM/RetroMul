@@ -1,9 +1,4 @@
-﻿// Generated from MAME hash/sms.xml (CC0-1.0).
-// https://raw.githubusercontent.com/mamedev/mame/master/hash/sms.xml
-// Source SHA256: f4f67425d9c85b8e118aa3825f866bfc51f09b2c57d7c503f366596efa6d275a
-// Europe/Australia prefer PAL; USA/Japan/World prefer NTSC.
-// Brazil-only uses NTSC timing (PAL-M), except the documented PAL-only California Games II.
-const
+﻿const
   SMSRegionEntries: array[0..561] of TSMSRegionEntry = (
     (CRC: $0047B615; Size: 262144; PAL: True), // Predator 2 (Europe)
     (CRC: $00529114; Size: 131072; PAL: True), // Secret Command (Europe)

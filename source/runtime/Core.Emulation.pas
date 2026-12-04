@@ -31,6 +31,8 @@ type
 
   IEmulationAudioDiagnostics = Core.Emulation.Types.IEmulationAudioDiagnostics;
 
+  IEmulationExternalLinks = Core.Emulation.Types.IEmulationExternalLinks;
+
   IEmulationMouseInput = Core.Emulation.Types.IEmulationMouseInput;
 
   IEmulationPointerInput = Core.Emulation.Types.IEmulationPointerInput;

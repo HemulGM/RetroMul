@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, AVM1.Runtime;
+  System.SysUtils, System.Classes, System.Generics.Collections, AVM1.Runtime,
+  SWF.State;
 
 type
   TFlashTextSpan = class
@@ -28,6 +29,7 @@ type
     Version: Byte;
     constructor Create(Data: TAVMTextFormatData);
     destructor Destroy; override;
+    procedure TransferState(S: TFlashState);
     procedure AssignText(const Value: string);
     procedure AssignHTML(const Value: string);
     function HTMLText: string;
@@ -522,6 +524,41 @@ begin
       Exit(Span.Format);
   end;
   Result := FDefault;
+end;
+
+procedure TFlashTextDocument.TransferState(S: TFlashState);
+var
+  N: Integer;
+  Span: TFlashTextSpan;
+begin
+  S.Text(FText);
+  S.Text(FMarkup);
+  S.Data(FForceUpdate, SizeOf(FForceUpdate));
+  S.Data(FMarkupDirty, SizeOf(FMarkupDirty));
+  S.Data(FRevision, SizeOf(FRevision));
+  S.Data(HTML, SizeOf(HTML));
+  S.Data(Multiline, SizeOf(Multiline));
+  S.Data(Version, SizeOf(Version));
+  TransferAVM1TextFormat(S, FDefault);
+  N := FSpans.Count;
+  S.Count(N);
+  if S.Loading then
+    FSpans.Clear;
+  for var I := 0 to N - 1 do
+  begin
+    if S.Loading then
+    begin
+      if FDefault = nil then
+        raise EReadError.Create('Missing Flash state text format');
+      Span := TFlashTextSpan.Create(0, 0, FDefault);
+      FSpans.Add(Span);
+    end
+    else
+      Span := FSpans[I];
+    S.Data(Span.First, SizeOf(Span.First));
+    S.Data(Span.Last, SizeOf(Span.Last));
+    TransferAVM1TextFormat(S, Span.Format);
+  end;
 end;
 
 end.

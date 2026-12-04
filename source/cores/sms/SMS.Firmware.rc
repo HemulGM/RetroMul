@@ -1,2 +1,2 @@
-SMS_BIOS_EXPORT RCDATA "firmware/sms-us-eu-1.3.bin"
-SMS_BIOS_JAPAN RCDATA "firmware/sms-japan-2.1.bin"
+RA5EE8879B084BF4C RCDATA "firmware/ra5ee8879b084bf4c.dat"
+R0CB5BAF5C298F6DE RCDATA "firmware/r0cb5baf5c298f6de.dat"

@@ -55,7 +55,7 @@ type
 implementation
 
 uses
-  System.Math;
+  Core.EmbeddedFirmware, System.Math;
 
 constructor TZXDivStorage.Create;
 begin
@@ -89,10 +89,10 @@ begin
     var Data := Firmware;
     if Length(Data) = 0 then
     begin
-      var Name := 'ZX_ESXIDE';
+      var Name := 'R56EFEE73963227CA';
       if Kind = zdMMC then
-        Name := 'ZX_ESXMMC';
-      var S := TResourceStream.Create(HInstance, Name, PChar(10));
+        Name := 'R6D2637F33AE5ACE1';
+      var S := OpenEmbeddedFirmware(HInstance, Name);
       try
         SetLength(Data, S.Size);
         if S.Size > 0 then

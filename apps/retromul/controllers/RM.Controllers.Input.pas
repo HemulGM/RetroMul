@@ -17,6 +17,7 @@ type
     FMenuShortcut: TGamepadMenuShortcut;
     F11Down: Boolean;
     function RuntimeContext: TInputRuntimeContext;
+    function StartActions: TArray<Integer>;
     procedure PeripheralChanged(Sender: TObject);
   public
     procedure InitializePeripherals;
@@ -459,6 +460,14 @@ begin
     FState.Session.Emulation.ClearInput;
 end;
 
+function TInputController.StartActions: TArray<Integer>;
+begin
+  Result := nil;
+  for var Port := 0 to High(FState.Input.Ports.Devices) do
+    if (FState.Input.Ports.Devices[Port] = 'auto') or FState.Input.Ports.Devices[Port].StartsWith('pad') then
+      Result := Result + [PadAction(Port, TEmulatorButton.Start)];
+end;
+
 procedure TInputController.PollHostInput;
 begin
   if FState.Session.SnapshotBusy then
@@ -501,19 +510,33 @@ begin
     Exit;
   end;
 
-  FState.Input.Manager.Poll;
+  var MenuActive := not DialogActive and not FState.Browser.ViewingLibrary and
+    (FState.Settings.View = nil) and (FState.Help.View = nil) and
+    not FState.Session.Reporting and not FState.Session.OpeningRom and (FState.Session.Emulation <> nil) and
+    not ((FView.Focused <> nil) and (FView.Focused.GetObject is TCustomEdit));
+  var GameplayPoll := MenuActive and not FView.LayoutMobileMenuOverlay.Visible;
+  var Gamepads: TGamepadInputManager := nil;
+  if FState.Input.Manager is TGamepadInputManager then
+    Gamepads := TGamepadInputManager(FState.Input.Manager);
+  if GameplayPoll and (Gamepads <> nil) then
+  begin
+    var Actions: TArray<Integer> := nil;
+    if FState.Input.SuppressInputUntilRelease then
+      Actions := StartActions;
+    Gamepads.PollGameplay(FState.Input.SuppressInputUntilRelease, Actions);
+    FState.Input.SuppressInputUntilRelease := False;
+  end
+  else
+    FState.Input.Manager.Poll;
   {$IFDEF ISMOBILE}
   if FView.LayoutMobileMenuOverlay.Visible and not DialogActive then
   begin
+    FState.Input.SuppressInputUntilRelease := True;
     FView.PollMobileGameMenu;
     Exit;
   end;
   {$ENDIF}
   var Keys := ReadHostKeys(FState.Input.Manager);
-  var MenuActive := not DialogActive and not FState.Browser.ViewingLibrary and
-    (FState.Settings.View = nil) and (FState.Help.View = nil) and
-    not FState.Session.Reporting and not FState.Session.OpeningRom and (FState.Session.Emulation <> nil) and
-    not ((FView.Focused <> nil) and (FView.Focused.GetObject is TCustomEdit));
   if FMenuShortcut.Poll(FState.Input.Manager.Devices, FState.Input.Manager.Values,
     TThread.GetTickCount64, MenuActive) then
   begin
@@ -570,18 +593,6 @@ begin
   var StartJustPressed := StartPressed and not FState.Input.HostStartDown;
   FState.Input.HostStartDown := StartPressed;
 
-  if FState.Input.SuppressInputUntilRelease then
-  begin
-    // Also wait for Start when it is assigned to an axis or a hat.
-    if StartPressed then
-      Exit;
-    for var V in FState.Input.Manager.Values do
-      if (V.Kind in [TInputElementKind.Key, TInputElementKind.Button]) and (V.Value > 0.5) then
-        Exit;
-
-    FState.Input.SuppressInputUntilRelease := False;
-  end;
-
   var Shift: TShiftState := [];
   if Keys[vkShift] then
     Include(Shift, ssShift);
@@ -615,7 +626,8 @@ begin
   begin
     FView.SwitchPause;
     // Consume the resume press: the game must not immediately pause itself.
-    FState.Input.SuppressInputUntilRelease := True;
+    if Gamepads <> nil then
+      Gamepads.SuppressCurrentInputs(StartActions);
     FState.Input.GamepadInput := Default(TEmulatorInput);
     FState.Session.Emulation.ClearInput;
     Exit;

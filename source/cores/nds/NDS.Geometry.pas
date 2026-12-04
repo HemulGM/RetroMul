@@ -23,11 +23,19 @@ type
 
   PNDSPolygon = ^TNDSPolygon;
 
+  TNDSPreparedTriangle = record
+    Polygon: TNDSPolygon;
+    Area: Double;
+    X0, X1, Y0, Y1: Integer;
+  end;
+
+  PNDSPreparedTriangle = ^TNDSPreparedTriangle;
+
   TNDSCoverage = record
     Mask, BackgroundAlpha: Byte;
     // A full pixel retains its plane; edge sample depths are expanded lazily.
     // The pointer is borrowed from the immutable prepared list for one render.
-    Source: PNDSPolygon;
+    Source: PNDSPreparedTriangle;
     Colors: array[0..3] of Word;
     Depths: array[0..3] of Double;
   end;
@@ -82,7 +90,7 @@ type
     FVertexCount: Integer;
     FBuilding, FPending: TArray<TNDSPolygon>;
     FRendering: TArray<TNDSPolygon>;
-    FPrepared: TArray<TNDSPolygon>;
+    FPrepared: TArray<TNDSPreparedTriangle>;
     FPreparedCount: Integer;
     FRenderReady: Boolean;
     FRenderFlags, FRenderViewport: Cardinal;
@@ -97,8 +105,9 @@ type
     procedure AddTriangle(const A, B, C: TNDSVertex);
     procedure PreparePolygon(const Polygon: TNDSPolygon);
     procedure PrepareTriangle(const Polygon: TNDSPolygon);
-    procedure RasterizeTriangle(const Polygon: TNDSPolygon);
-    procedure RasterizePrepared(const Polygons: TArray<TNDSPolygon>; Count: Integer);
+    procedure RasterizeTriangle(const Triangle: TNDSPreparedTriangle);
+    procedure ClearStrip;
+    procedure RasterizePrepared(const Polygons: TArray<TNDSPreparedTriangle>; Count: Integer);
     function Read16(Address: Cardinal): Word;
     function Read8(Address: Cardinal): Byte; inline;
     function Texel(Texture, Palette: Cardinal; U, V: Double; out Alpha: Integer): Integer;
@@ -127,14 +136,14 @@ type
 implementation
 
 uses
-  System.SyncObjs, Core.PerformanceHints;
+  System.SyncObjs, Core.PerformanceHints{$IFDEF CPUX86}, Winapi.Windows{$ENDIF};
 
 type
   TNDSRasterThread = class(TThread)
   private
     FTarget: TNDSGeometry;
     FReady, FDone: TEvent;
-    FPolygons: TArray<TNDSPolygon>;
+    FPolygons: TArray<TNDSPreparedTriangle>;
     FCount: Integer;
     FError: string;
     FSlot: Integer;
@@ -144,7 +153,7 @@ type
   public
     constructor Create(Target: TNDSGeometry; Slot: Integer);
     destructor Destroy; override;
-    procedure Submit(const Polygons: TArray<TNDSPolygon>; Count: Integer);
+    procedure Submit(const Polygons: TArray<TNDSPreparedTriangle>; Count: Integer);
     procedure Finish;
     procedure CheckResult;
   end;
@@ -214,7 +223,7 @@ begin
   end;
 end;
 
-procedure TNDSRasterThread.Submit(const Polygons: TArray<TNDSPolygon>; Count: Integer);
+procedure TNDSRasterThread.Submit(const Polygons: TArray<TNDSPreparedTriangle>; Count: Integer);
 begin
   if Finished then
     raise EInvalidOperation.Create('NDS raster worker has stopped');
@@ -235,8 +244,44 @@ begin
     raise EInvalidOperation.Create('NDS raster: ' + FError);
 end;
 
+{$IFDEF CPUX86}
+const
+  PixelFloorMin: Double = -2147483648.0;
+  PixelFloorLimit: Double = 2147483648.0;
+
+var
+  HasSSE2: Boolean;
+
+function TryPixelFloorSSE2(Value: Double): Integer;
+asm
+        MOVSD   XMM0, Value
+        UCOMISD XMM0, PixelFloorMin
+        JB      @@Fallback
+        UCOMISD XMM0, PixelFloorLimit
+        JAE     @@Fallback
+        CVTTSD2SI EAX, XMM0
+        CVTSI2SD XMM1, EAX
+        UCOMISD XMM0, XMM1
+        SBB     EAX, 0
+        JMP     @@Done
+
+@@Fallback:
+        MOV     EAX, $80000000
+
+@@Done:
+end;
+{$ENDIF}
+
 function PixelFloor(Value: Double): Integer; inline;
 begin
+  {$IFDEF CPUX86}
+  if HasSSE2 then
+  begin
+    Result := TryPixelFloorSSE2(Value);
+    if Result <> Low(Integer) then
+      Exit;
+  end;
+  {$ENDIF}
   // Floor without the RTL Frac call; compare against the unwrapped Int64
   // so negative values and the existing Integer conversion stay identical.
   var Whole := Trunc(Value);
@@ -725,21 +770,36 @@ begin
     FU := V.X * FMatrices[3, 0] + V.Y * FMatrices[3, 4] + V.Z * FMatrices[3, 8] + FRawU;
     FV := V.X * FMatrices[3, 1] + V.Y * FMatrices[3, 5] + V.Z * FMatrices[3, 9] + FRawV;
   end;
-  V := Transform(V, FMatrices[2]);
+  var X: Double := FMatrices[2, 0] * V.X + FMatrices[2, 4] * V.Y + FMatrices[2, 8] * V.Z + FMatrices[2, 12] * V.W;
+  var Y: Double := FMatrices[2, 1] * V.X + FMatrices[2, 5] * V.Y + FMatrices[2, 9] * V.Z + FMatrices[2, 13] * V.W;
+  var Z: Double := FMatrices[2, 2] * V.X + FMatrices[2, 6] * V.Y + FMatrices[2, 10] * V.Z + FMatrices[2, 14] * V.W;
+  var DiffuseFactors, SpecularFactors: array[0..3] of Extended;
+  var EnabledLights := FAttributes and 15;
+  for var L := 0 to 3 do
+    if EnabledLights and (1 shl L) <> 0 then
+    begin
+      var XY: Extended := X * FLightVectors[L, 0] + Y * FLightVectors[L, 1];
+      var Diffuse: Extended := -(XY + Z * FLightVectors[L, 2]);
+      if Diffuse < 0 then
+        Diffuse := 0;
+      var Specular: Extended := -(XY + Z * (FLightVectors[L, 2] - 1)) * 0.5;
+      if Specular < 0 then
+        Specular := 0;
+      Specular := Specular * Specular;
+      if FSpecularEmission and $8000 <> 0 then
+        Specular := FShininess[EnsureRange(Trunc(Specular * 128), 0, 127)] / 256;
+      DiffuseFactors[L] := Diffuse;
+      SpecularFactors[L] := Specular;
+    end;
   var RGB: array[0..2] of Integer;
   for var C := 0 to 2 do
   begin
     var Value := Double((FSpecularEmission shr (16 + C * 5)) and 31);
     for var L := 0 to 3 do
-      if FAttributes and (1 shl L) <> 0 then
+      if EnabledLights and (1 shl L) <> 0 then
       begin
-        var Diffuse := Max(0.0, -(V.X * FLightVectors[L, 0] + V.Y * FLightVectors[L, 1] + V.Z * FLightVectors[L, 2]));
-        var Specular := Max(0.0, -(V.X * FLightVectors[L, 0] + V.Y * FLightVectors[L, 1] + V.Z * (FLightVectors[L, 2] - 1)) * 0.5);
-        Specular := Specular * Specular;
-        if FSpecularEmission and $8000 <> 0 then
-          Specular := FShininess[EnsureRange(Trunc(Specular * 128), 0, 127)] / 256;
-        var Material := ((FDiffuseAmbient shr (C * 5)) and 31) * Diffuse +
-          ((FDiffuseAmbient shr (16 + C * 5)) and 31) + ((FSpecularEmission shr (C * 5)) and 31) * Specular;
+        var Material := ((FDiffuseAmbient shr (C * 5)) and 31) * DiffuseFactors[L] +
+          ((FDiffuseAmbient shr (16 + C * 5)) and 31) + ((FSpecularEmission shr (C * 5)) and 31) * SpecularFactors[L];
         Value := Value + Material * ((FLightColors[L] shr (C * 5)) and 31) / 31;
       end;
     RGB[C] := EnsureRange(Round(Value), 0, 31);
@@ -825,6 +885,9 @@ end;
 
 function TNDSGeometry.Read16(Address: Cardinal): Word;
 begin
+  // An aligned halfword fits in one immutable, directly mapped VRAM page.
+  if (Address and 1 = 0) and (Address and $FFFFC000 = FReadTag) and (FReadPage <> nil) then
+    Exit(PWord(FReadPage + (Address and $3FFF))^);
   Result := Read8(Address) or (Word(Read8(Address + 1)) shl 8);
 end;
 
@@ -960,8 +1023,19 @@ begin
 end;
 
 procedure TNDSGeometry.PreparePolygon(const Polygon: TNDSPolygon);
+type
+  TClipVertices = array[0..15] of TNDSVertex;
+
+  PClipVertices = ^TClipVertices;
+
+  PClipVertex = ^TNDSVertex;
 var
-  A, B: array[0..15] of TNDSVertex;
+  A, B: TClipVertices;
+
+  function InsideClipVolume(const V: TNDSVertex): Boolean; inline;
+  begin
+    Result := (Abs(V.X) <= V.W) and (Abs(V.Y) <= V.W) and (Abs(V.Z) <= V.W);
+  end;
 
   function Distance(const V: TNDSVertex; Plane: Integer): Double;
   begin
@@ -995,98 +1069,139 @@ var
   end;
 
 begin
+  if InsideClipVolume(Polygon.V[0]) and InsideClipVolume(Polygon.V[1]) and InsideClipVolume(Polygon.V[2]) then
+  begin
+    PrepareTriangle(Polygon);
+    Exit;
+  end;
+
+  var Input: PClipVertices := @A;
+  var Output: PClipVertices := @B;
   var Count := 3;
   for var i := 0 to 2 do
-    A[i] := Polygon.V[i];
+    Input^[i] := Polygon.V[i];
   for var Plane := 0 to 5 do
   begin
     if Count < 3 then
       Exit;
     var OutCount := 0;
-    var Previous := A[Count - 1];
-    var PD := Distance(Previous, Plane);
+    var Previous: PClipVertex := @Input^[Count - 1];
+    var PD := Distance(Previous^, Plane);
     for var i := 0 to Count - 1 do
     begin
-      var Current := A[i];
-      var CD := Distance(Current, Plane);
+      var Current: PClipVertex := @Input^[i];
+      var CD := Distance(Current^, Plane);
       if (PD >= 0) <> (CD >= 0) then
       begin
-        B[OutCount] := Interpolate(Previous, Current, PD / (PD - CD));
+        Output^[OutCount] := Interpolate(Previous^, Current^, PD / (PD - CD));
         Inc(OutCount);
       end;
       if CD >= 0 then
       begin
-        B[OutCount] := Current;
+        Output^[OutCount] := Current^;
         Inc(OutCount);
       end;
       Previous := Current;
       PD := CD;
     end;
     Count := OutCount;
-    for var i := 0 to Count - 1 do
-      A[i] := B[i];
+    var Scratch := Input;
+    Input := Output;
+    Output := Scratch;
   end;
   var Triangle := Polygon;
   for var i := 1 to Count - 2 do
   begin
-    Triangle.V[0] := A[0];
-    Triangle.V[1] := A[i];
-    Triangle.V[2] := A[i + 1];
+    Triangle.V[0] := Input^[0];
+    Triangle.V[1] := Input^[i];
+    Triangle.V[2] := Input^[i + 1];
     PrepareTriangle(Triangle);
   end;
+end;
+
+function Edge(const A, B: TNDSVertex; X, Y: Double): Double; inline;
+begin
+  Result := (X - A.X) * (B.Y - A.Y) - (Y - A.Y) * (B.X - A.X);
 end;
 
 procedure TNDSGeometry.PrepareTriangle(const Polygon: TNDSPolygon);
 begin
   var V := Polygon.V;
+  var ViewW := Integer((FViewport shr 16) and 255) - Integer(FViewport and 255) + 1;
+  var ViewH := Integer((FViewport shr 24) and 255) - Integer((FViewport shr 8) and 255) + 1;
   for var i := 0 to 2 do
   begin
     if V[i].W <= 0.00001 then
       Exit;
-    var ViewW := Integer((FViewport shr 16) and 255) - Integer(FViewport and 255) + 1;
-    var ViewH := Integer((FViewport shr 24) and 255) - Integer((FViewport shr 8) and 255) + 1;
     V[i].X := ((V[i].X / V[i].W + 1) * 0.5) * ViewW + (FViewport and 255);
     V[i].Y := 191 - (((V[i].Y / V[i].W + 1) * 0.5) * ViewH + ((FViewport shr 8) and 255));
     V[i].Z := V[i].Z / V[i].W;
   end;
-  if FPreparedCount = Length(FPrepared) then
-    SetLength(FPrepared, FPreparedCount + 256);
-  FPrepared[FPreparedCount] := Polygon;
-  FPrepared[FPreparedCount].V := V;
-  Inc(FPreparedCount);
-end;
-
-procedure TNDSGeometry.RasterizeTriangle(const Polygon: TNDSPolygon);
-const
-  SampleCount: array[0..15] of Integer = (0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-
-  function Edge(const A, B: TNDSVertex; X, Y: Double): Double; {$IFDEF CPUX64} inline;{$ENDIF}
-  begin
-    Result := (X - A.X) * (B.Y - A.Y) - (Y - A.Y) * (B.X - A.X);
-  end;
-
-  function SampleDepth(Source: PNDSPolygon; X, Y, BackgroundDepth: Double): Double;
-  begin
-    if Source = nil then
-      Exit(BackgroundDepth);
-    var P := Source^.V;
-    var Area := Edge(P[0], P[1], P[2].X, P[2].Y);
-    var A := Edge(P[1], P[2], X, Y) / Area;
-    var B := Edge(P[2], P[0], X, Y) / Area;
-    var C := 1 - A - B;
-    if FPendingFlags and 2 <> 0 then
-      Result := 2 / ((A / P[0].W + B / P[1].W + C / P[2].W) * 4095.875) - 1
-    else
-      Result := A * P[0].Z + B * P[1].Z + C * P[2].Z;
-  end;
-
-begin
-  var V := Polygon.V;
   var Area := Edge(V[0], V[1], V[2].X, V[2].Y);
   if Abs(Area) < 0.00001 then
     Exit;
   if ((Area > 0) and (Polygon.Attributes and $80 = 0)) or ((Area < 0) and (Polygon.Attributes and $40 = 0)) then
     Exit;
+
+  var X0 := Max(0, Floor(Min(V[0].X, Min(V[1].X, V[2].X))));
+  var X1 := Min(255, Ceil(Max(V[0].X, Max(V[1].X, V[2].X))));
+  var Y0 := Max(0, Floor(Min(V[0].Y, Min(V[1].Y, V[2].Y))));
+  var Y1 := Min(191, Ceil(Max(V[0].Y, Max(V[1].Y, V[2].Y))));
+  if (X0 > X1) or (Y0 > Y1) then
+    Exit;
+  if FPreparedCount = Length(FPrepared) then
+    SetLength(FPrepared, FPreparedCount + 256);
+  var Prepared: PNDSPreparedTriangle := @FPrepared[FPreparedCount];
+  Prepared^.Polygon := Polygon;
+  Prepared^.Polygon.V := V;
+  Prepared^.Area := Area;
+  Prepared^.X0 := X0;
+  Prepared^.X1 := X1;
+  Prepared^.Y0 := Y0;
+  Prepared^.Y1 := Y1;
+  Inc(FPreparedCount);
+end;
+
+procedure TNDSGeometry.RasterizeTriangle(const Triangle: TNDSPreparedTriangle);
+const
+  SampleCount: array[0..15] of Integer = (0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+
+  function SampleDepth(Source: PNDSPreparedTriangle; X, Y, BackgroundDepth: Double): Double;
+  begin
+    if Source = nil then
+      Exit(BackgroundDepth);
+    var Area := Source^.Area;
+    var A := Edge(Source^.Polygon.V[1], Source^.Polygon.V[2], X, Y) / Area;
+    var B := Edge(Source^.Polygon.V[2], Source^.Polygon.V[0], X, Y) / Area;
+    var C := 1 - A - B;
+    if FPendingFlags and 2 <> 0 then
+      Result := 2 / ((A / Source^.Polygon.V[0].W + B / Source^.Polygon.V[1].W + C / Source^.Polygon.V[2].W) * 4095.875) - 1
+    else
+      Result := A * Source^.Polygon.V[0].Z + B * Source^.Polygon.V[1].Z + C * Source^.Polygon.V[2].Z;
+  end;
+
+  function DepthFromWeights(const Polygon: TNDSPolygon; WBuffer: Boolean; A, B: Extended): Double; inline;
+  begin
+    var C := 1 - A - B;
+    if WBuffer then
+      Result := 2 / ((A / Polygon.V[0].W + B / Polygon.V[1].W +
+        C / Polygon.V[2].W) * 4095.875) - 1
+    else
+      Result := A * Polygon.V[0].Z + B * Polygon.V[1].Z + C * Polygon.V[2].Z;
+  end;
+
+  function Modulate(Color, Vertex: Integer): Integer; inline;
+  begin
+    Result := ((Color + 1) * (Vertex + 1) - 1) shr 5;
+  end;
+
+begin
+  var Y0 := Max(FClipY0, Triangle.Y0);
+  var Y1 := Min(FClipY1, Triangle.Y1);
+  if Y0 > Y1 then
+    Exit;
+  var V := Triangle.Polygon.V;
+  var Area := Triangle.Area;
 
   // A pixel's four AA samples are within 1/4 pixel of its center. Only the
   // edge band needs individual coverage tests; strictly interior pixels are
@@ -1095,23 +1210,38 @@ begin
   var RadiusB := 0.25 * (Abs(V[0].Y - V[2].Y) + Abs(V[0].X - V[2].X)) / Abs(Area) + 1E-10;
   var RadiusC := 0.25 * (Abs(V[1].Y - V[0].Y) + Abs(V[1].X - V[0].X)) / Abs(Area) + 1E-10;
   var UnitW := (V[0].W = 1) and (V[1].W = 1) and (V[2].W = 1);
+  var Textured := (FControl and 1 <> 0) and (Triangle.Polygon.Texture and $1C000000 <> 0);
+  var Antialias := FControl and $10 <> 0;
+  var MinimumA: Extended := 0;
+  var MinimumB: Extended := 0;
+  var MinimumC: Extended := 0;
+  if Antialias then
+  begin
+    MinimumA := -RadiusA;
+    MinimumB := -RadiusB;
+    MinimumC := -RadiusC;
+  end;
+  var TrackCoverage := FControl and $30 = $10;
   {$IFDEF CPUX64}
   var EdgeADY := V[2].Y - V[1].Y;
   var EdgeADX := V[2].X - V[1].X;
   var EdgeBDY := V[0].Y - V[2].Y;
   var EdgeBDX := V[0].X - V[2].X;
   {$ENDIF}
-  var X0 := Max(0, Floor(Min(V[0].X, Min(V[1].X, V[2].X))));
-  var X1 := Min(255, Ceil(Max(V[0].X, Max(V[1].X, V[2].X))));
-  var BoundsY0 := Max(0, Floor(Min(V[0].Y, Min(V[1].Y, V[2].Y))));
-  var BoundsY1 := Min(191, Ceil(Max(V[0].Y, Max(V[1].Y, V[2].Y))));
-  var Y0 := Max(FClipY0, BoundsY0);
-  var Y1 := Min(FClipY1, BoundsY1);
-  if (X0 > X1) or (Y0 > Y1) then
-    Exit;
-  var PolygonAlpha := Integer((Polygon.Attributes shr 16) and 31);
-  if PolygonAlpha = 0 then
+  var X0 := Triangle.X0;
+  var X1 := Triangle.X1;
+  var PolygonAlpha := Integer((Triangle.Polygon.Attributes shr 16) and 31);
+  var Wireframe := PolygonAlpha = 0;
+  var Thickness: Extended := 0;
+  if Wireframe then
+  begin
     PolygonAlpha := 31;
+    Thickness := Max(1.0 / (X1 - X0 + 1), 1.0 / (Triangle.Y1 - Triangle.Y0 + 1));
+  end;
+  var PolygonID: Byte := (Triangle.Polygon.Attributes shr 24) and 63;
+  var Mode: Integer := (Triangle.Polygon.Attributes shr 4) and 3;
+  var DepthEqual := Triangle.Polygon.Attributes and $4000 <> 0;
+  var WBuffer := FPendingFlags and 2 <> 0;
   FillChar(FPaletteValid, SizeOf(FPaletteValid), 0);
   var FlatColor := (V[0].R = V[1].R) and (V[0].R = V[2].R) and
     (V[0].G = V[1].G) and (V[0].G = V[2].G) and
@@ -1120,6 +1250,7 @@ begin
   ConstantColor[0] := EnsureRange(Round(V[0].R), 0, 31);
   ConstantColor[1] := EnsureRange(Round(V[0].G), 0, 31);
   ConstantColor[2] := EnsureRange(Round(V[0].B), 0, 31);
+  var SampleA, SampleB: array[0..3] of Extended;
   for var Y := Y0 to Y1 do
   begin
     {$IFDEF CPUX64}
@@ -1131,17 +1262,25 @@ begin
       {$IFDEF CPUX64}
       var PX := X + 0.5;
       var A := ((PX - V[1].X) * EdgeADY - AY * EdgeADX) / Area;
-      var B := ((PX - V[2].X) * EdgeBDY - BY * EdgeBDX) / Area;
       {$ELSE}
       var A := Edge(V[1], V[2], X + 0.5, Y + 0.5) / Area;
+      {$ENDIF}
+      if A < MinimumA then
+        Continue;
+      {$IFDEF CPUX64}
+      var B := ((PX - V[2].X) * EdgeBDY - BY * EdgeBDX) / Area;
+      {$ELSE}
       var B := Edge(V[2], V[0], X + 0.5, Y + 0.5) / Area;
       {$ENDIF}
+      if B < MinimumB then
+        Continue;
       var C := 1 - A - B;
+      if C < MinimumC then
+        Continue;
       var Coverage := 4;
       var SampleMask: Byte := 15;
-      if (FControl and $10 <> 0) and ((A < -RadiusA) or (B < -RadiusB) or (C < -RadiusC)) then
-        Continue;
-      if (FControl and $10 <> 0) and not ((A > RadiusA) and (B > RadiusB) and (C > RadiusC)) then
+      var TestedSamples := Antialias and not ((A > RadiusA) and (B > RadiusB) and (C > RadiusC));
+      if TestedSamples then
       begin
         Coverage := 0;
         SampleMask := 0;
@@ -1155,25 +1294,35 @@ begin
             if (SA >= 0) and (SB >= 0) and (SA + SB <= 1) then
             begin
               Inc(Coverage);
-              SampleMask := SampleMask or (1 shl (SampleY * 2 + SampleX));
+              var Sample := SampleY * 2 + SampleX;
+              SampleMask := SampleMask or (1 shl Sample);
+              if TrackCoverage then
+              begin
+                SampleA[Sample] := SA;
+                SampleB[Sample] := SB;
+              end;
             end;
           end;
         if Coverage = 0 then
           Continue;
-      end
-      else if (FControl and $10 = 0) and ((A < 0) or (B < 0) or (C < 0)) then
-        Continue;
+      end;
       var Z := A * V[0].Z + B * V[1].Z + C * V[2].Z;
       if (Z < -1) or (Z > 1) then
         Continue;
       var Offset := Y * 256 + X;
-      var PolygonID: Byte := (Polygon.Attributes shr 24) and 63;
-      var Mode: Integer := (Polygon.Attributes shr 4) and 3;
-      if (Polygon.Attributes shr 16) and 31 = 0 then
+      if Wireframe and (Min(A, Min(B, C)) > Thickness) then
+        Continue;
+      // In Z-buffer mode, reject hidden pixels before computing 1/W.
+      var CoverageState: PNDSCoverage := @FCoverage[Offset];
+      var CombineSamples := (Mode <> 3) and TrackCoverage and
+        ((CoverageState.Mask <> 0) or (Coverage < 4));
+      var Pass := False;
+      if not WBuffer then
       begin
-        // Alpha zero selects a wireframe, retaining only the triangle border.
-        var Thickness := Max(1.0 / (X1 - X0 + 1), 1.0 / (BoundsY1 - BoundsY0 + 1));
-        if Min(A, Min(B, C)) > Thickness then
+        Pass := Z < Depth[Offset];
+        if DepthEqual then
+          Pass := Abs(Z - Depth[Offset]) <= 512.0 / 16777215.0;
+        if (Mode <> 3) and not Pass and not CombineSamples then
           Continue;
       end;
       var InvW: Double;
@@ -1183,11 +1332,13 @@ begin
         InvW := A / V[0].W + B / V[1].W + C / V[2].W;
       if Abs(InvW) < 0.000001 then
         Continue;
-      if FPendingFlags and 2 <> 0 then
+      if WBuffer then
+      begin
         Z := 2 / (InvW * 4095.875) - 1;
-      var Pass := Z < Depth[Offset];
-      if Polygon.Attributes and $4000 <> 0 then
-        Pass := Abs(Z - Depth[Offset]) <= 512.0 / 16777215.0;
+        Pass := Z < Depth[Offset];
+        if DepthEqual then
+          Pass := Abs(Z - Depth[Offset]) <= 512.0 / 16777215.0;
+      end;
       if Mode = 3 then
       begin
         if PolygonID = 0 then
@@ -1200,29 +1351,26 @@ begin
           Continue;
       end;
 
-      // Adjacent faces have different center depths even at a shared edge.
-      // Resolve their covered samples rather than rejecting the farther center.
-      var CoverageState: PNDSCoverage := @FCoverage[Offset];
-      var CombineSamples := (Mode <> 3) and (FControl and $30 = $10) and
-        ((CoverageState.Mask <> 0) or (Coverage < 4));
       if not Pass and not CombineSamples then
         Continue;
 
-      var U, T: Double;
-      if UnitW then
-      begin
-        U := (A * V[0].U + B * V[1].U + C * V[2].U) / InvW;
-        T := (A * V[0].V + B * V[1].V + C * V[2].V) / InvW;
-      end
-      else
-      begin
-        U := (A * V[0].U / V[0].W + B * V[1].U / V[1].W + C * V[2].U / V[2].W) / InvW;
-        T := (A * V[0].V / V[0].W + B * V[1].V / V[1].W + C * V[2].V / V[2].W) / InvW;
-      end;
       var TextureAlpha: Integer := 31;
       var Color: Integer := $7FFF;
-      if FControl and 1 <> 0 then
-        Color := Texel(Polygon.Texture, Polygon.Palette, U, T, TextureAlpha);
+      if Textured then
+      begin
+        var U, T: Double;
+        if UnitW then
+        begin
+          U := (A * V[0].U + B * V[1].U + C * V[2].U) / InvW;
+          T := (A * V[0].V + B * V[1].V + C * V[2].V) / InvW;
+        end
+        else
+        begin
+          U := (A * V[0].U / V[0].W + B * V[1].U / V[1].W + C * V[2].U / V[2].W) / InvW;
+          T := (A * V[0].V / V[0].W + B * V[1].V / V[1].W + C * V[2].V / V[2].W) / InvW;
+        end;
+        Color := Texel(Triangle.Polygon.Texture, Triangle.Polygon.Palette, U, T, TextureAlpha);
+      end;
       var Opacity := ((PolygonAlpha + 1) * (TextureAlpha + 1) - 1) shr 5;
       if Mode = 1 then
         Opacity := PolygonAlpha;
@@ -1255,30 +1403,42 @@ begin
         VertexColor[1] := EnsureRange(Round(A * V[0].G + B * V[1].G + C * V[2].G), 0, 31);
         VertexColor[2] := EnsureRange(Round(A * V[0].B + B * V[1].B + C * V[2].B), 0, 31);
       end;
-      var Toon := FToon[VertexColor[0]];
       var Output: Word := 0;
       var Blend := (Opacity < 31) and (FControl and 8 <> 0) and (Alpha[Offset] <> 0) and not CombineSamples;
-      for var Channel := 0 to 2 do
+      if (Mode = 0) and not Blend then
       begin
-        var VC := VertexColor[Channel];
-        var TC := (Color shr (Channel * 5)) and 31;
-        if Mode = 2 then
-          VC := (Toon shr (Channel * 5)) and 31;
-        var ResultColor := ((TC + 1) * (VC + 1) - 1) shr 5;
-        if Mode = 1 then
+        if Textured then
+          Output := Modulate(Color and 31, VertexColor[0]) or
+            (Modulate((Color shr 5) and 31, VertexColor[1]) shl 5) or
+            (Modulate((Color shr 10) and 31, VertexColor[2]) shl 10)
+        else
+          Output := VertexColor[0] or (VertexColor[1] shl 5) or (VertexColor[2] shl 10);
+      end
+      else
+      begin
+        var Toon := FToon[VertexColor[0]];
+        for var Channel := 0 to 2 do
         begin
-          if (FControl and 1 = 0) or (Polygon.Texture and $1C000000 = 0) or (TextureAlpha = 0) then
-            ResultColor := VC
-          else if TextureAlpha = 31 then
-            ResultColor := TC
-          else
-            ResultColor := (TC * (TextureAlpha + 1) + VC * (31 - TextureAlpha)) shr 5;
-        end
-        else if (Mode = 2) and (FControl and 2 <> 0) then
-          ResultColor := Min(31, ResultColor + VC);
-        if Blend then
-          ResultColor := (ResultColor * (Opacity + 1) + ((Pixels[Offset] shr (Channel * 5)) and 31) * (31 - Opacity)) shr 5;
-        Output := Output or (ResultColor shl (Channel * 5));
+          var VC := VertexColor[Channel];
+          var TC := (Color shr (Channel * 5)) and 31;
+          if Mode = 2 then
+            VC := (Toon shr (Channel * 5)) and 31;
+          var ResultColor := ((TC + 1) * (VC + 1) - 1) shr 5;
+          if Mode = 1 then
+          begin
+            if (FControl and 1 = 0) or (Triangle.Polygon.Texture and $1C000000 = 0) or (TextureAlpha = 0) then
+              ResultColor := VC
+            else if TextureAlpha = 31 then
+              ResultColor := TC
+            else
+              ResultColor := (TC * (TextureAlpha + 1) + VC * (31 - TextureAlpha)) shr 5;
+          end
+          else if (Mode = 2) and (FControl and 2 <> 0) then
+            ResultColor := Min(31, ResultColor + VC);
+          if Blend then
+            ResultColor := (ResultColor * (Opacity + 1) + ((Pixels[Offset] shr (Channel * 5)) and 31) * (31 - Opacity)) shr 5;
+          Output := Output or (ResultColor shl (Channel * 5));
+        end;
       end;
       if CombineSamples then
       begin
@@ -1296,10 +1456,14 @@ begin
         for var Sample := 0 to 3 do
           if SampleMask and (1 shl Sample) <> 0 then
           begin
-            var SampleZ := SampleDepth(@Polygon, X + 0.25 + (Sample and 1) * 0.5,
-              Y + 0.25 + (Sample shr 1) * 0.5, Z);
+            var SampleZ: Double;
+            if TestedSamples then
+              SampleZ := DepthFromWeights(Triangle.Polygon, WBuffer, SampleA[Sample], SampleB[Sample])
+            else
+              SampleZ := SampleDepth(@Triangle, X + 0.25 + (Sample and 1) * 0.5,
+                Y + 0.25 + (Sample shr 1) * 0.5, Z);
             var SamplePass := SampleZ < CoverageState.Depths[Sample];
-            if Polygon.Attributes and $4000 <> 0 then
+            if DepthEqual then
               SamplePass := Abs(SampleZ - CoverageState.Depths[Sample]) <= 512.0 / 16777215.0;
             if SamplePass then
             begin
@@ -1330,16 +1494,19 @@ begin
         if PassedMask = 15 then
         begin
           CoverageState.Mask := 0;
-          CoverageState.Source := @Polygon;
+          CoverageState.Source := @Triangle;
         end;
       end
       else
       begin
-        CoverageState.Mask := 0;
-        if Opaque then
-          CoverageState.Source := @Polygon
-        else
-          CoverageState.Source := nil;
+        if TrackCoverage then
+        begin
+          CoverageState.Mask := 0;
+          if Opaque then
+            CoverageState.Source := @Triangle
+          else
+            CoverageState.Source := nil;
+        end;
         Pixels[Offset] := Output;
         if Blend then
           Alpha[Offset] := Max(Opacity, Alpha[Offset])
@@ -1351,15 +1518,15 @@ begin
         if Pass then
         begin
           FPolygonID[Offset] := PolygonID;
-          FFogFlags[Offset] := Polygon.Attributes and $8000 <> 0;
+          FFogFlags[Offset] := Triangle.Polygon.Attributes and $8000 <> 0;
         end;
       end
       else
       begin
         FTranslucentID[Offset] := PolygonID;
-        FFogFlags[Offset] := FFogFlags[Offset] and (Polygon.Attributes and $8000 <> 0);
+        FFogFlags[Offset] := FFogFlags[Offset] and (Triangle.Polygon.Attributes and $8000 <> 0);
       end;
-      if (Opaque and Pass) or (not Opaque and (Polygon.Attributes and $800 <> 0)) then
+      if (Opaque and Pass) or (not Opaque and (Triangle.Polygon.Attributes and $800 <> 0)) then
         Depth[Offset] := Z;
     end;
   end;
@@ -1389,8 +1556,45 @@ begin
   FRenderReady := True;
 end;
 
-procedure TNDSGeometry.RasterizePrepared(const Polygons: TArray<TNDSPolygon>; Count: Integer);
+procedure TNDSGeometry.ClearStrip;
 begin
+  var First := FClipY0 * 256;
+  var Count := (FClipY1 - FClipY0 + 1) * 256;
+  var Last := First + Count - 1;
+  FillChar(Alpha[First], Count, Byte((ClearColor shr 16) and 31));
+  FillChar(FPolygonID[First], Count, Byte((ClearColor shr 24) and 63));
+  FillChar(FTranslucentID[First], Count, 255);
+  FillChar(FFogFlags[First], Count, Ord(ClearColor and $8000 <> 0));
+  FillChar(FShadow[First], Count, 0);
+  if FControl and $30 = $10 then
+    FillChar(FCoverage[First], Count * SizeOf(TNDSCoverage), 0);
+  if FControl and $4000 = 0 then
+  begin
+    var Color := Word(ClearColor and $7FFF);
+    var ClearZ := ClearDepth / 16383.5 - 1;
+    for var i := First to Last do
+    begin
+      Pixels[i] := Color;
+      Depth[i] := ClearZ;
+    end;
+  end
+  else
+    for var i := First to Last do
+    begin
+      var X := (i mod 256 + (FRearOffset and 255)) and 255;
+      var Y := (i div 256 + (FRearOffset shr 8)) and 255;
+      var Color := Read16(TextureBase + $40000 + Cardinal(Y * 256 + X) * 2);
+      var Z := Read16(TextureBase + $60000 + Cardinal(Y * 256 + X) * 2);
+      Pixels[i] := Color and $7FFF;
+      Alpha[i] := Ord(Color and $8000 <> 0) * 31;
+      Depth[i] := (Z and $7FFF) / 16383.5 - 1;
+      FFogFlags[i] := Z and $8000 <> 0;
+    end;
+end;
+
+procedure TNDSGeometry.RasterizePrepared(const Polygons: TArray<TNDSPreparedTriangle>; Count: Integer);
+begin
+  ClearStrip;
   for var i := 0 to Count - 1 do
     RasterizeTriangle(Polygons[i]);
 end;
@@ -1414,7 +1618,6 @@ procedure TNDSGeometry.Render;
     Move(Source.FTranslucentID[First], Target.FTranslucentID[First], Count);
     Move(Source.FFogFlags[First], Target.FFogFlags[First], Count);
     Move(Source.FShadow[First], Target.FShadow[First], Count);
-    Move(Source.FCoverage[First], Target.FCoverage[First], Count * SizeOf(TNDSCoverage));
   end;
 
 begin
@@ -1443,39 +1646,47 @@ begin
     for var Index := 0 to FRenderingCount - 1 do
       if Translucent(FRendering[Index]) then
         PreparePolygon(FRendering[Index]);
-    var ClearZ := ClearDepth / 16383.5 - 1;
-    for var i := 0 to High(Pixels) do
-    begin
-      Pixels[i] := ClearColor and $7FFF;
-      Alpha[i] := (ClearColor shr 16) and 31;
-      Depth[i] := ClearZ;
-      FPolygonID[i] := (ClearColor shr 24) and 63;
-      FTranslucentID[i] := 255;
-      FCoverage[i].Mask := 0;
-      FCoverage[i].Source := nil;
-      FFogFlags[i] := ClearColor and $8000 <> 0;
-      FShadow[i] := False;
-      if FControl and $4000 <> 0 then
-      begin
-        var X := (i mod 256 + (FRearOffset and 255)) and 255;
-        var Y := (i div 256 + (FRearOffset shr 8)) and 255;
-        var Color := Read16(TextureBase + $40000 + Cardinal(Y * 256 + X) * 2);
-        var Z := Read16(TextureBase + $60000 + Cardinal(Y * 256 + X) * 2);
-        Pixels[i] := Color and $7FFF;
-        Alpha[i] := Ord(Color and $8000 <> 0) * 31;
-        Depth[i] := (Z and $7FFF) / 16383.5 - 1;
-        FFogFlags[i] := Z and $8000 <> 0;
-      end;
-    end;
     if (FRenderingCount >= 32) and (TThread.ProcessorCount >= 4) then
     begin
       var StripCount := 4;
       if TThread.ProcessorCount >= 8 then
         StripCount := 8;
-      var StripHeight := 192 div StripCount;
+      // Balance the candidate pixels of each strip using the prepared bounds.
+      // All strips still consume triangles in the same submission order.
+      var RowDelta: array[0..192] of Integer;
+      FillChar(RowDelta, SizeOf(RowDelta), 0);
+      var TotalWork: Int64 := 256 * 192;
+      for var i := 0 to FPreparedCount - 1 do
+      begin
+        var Triangle: PNDSPreparedTriangle := @FPrepared[i];
+        var Width := Triangle^.X1 - Triangle^.X0 + 1;
+        Inc(RowDelta[Triangle^.Y0], Width);
+        Dec(RowDelta[Triangle^.Y1 + 1], Width);
+        Inc(TotalWork, Width * (Triangle^.Y1 - Triangle^.Y0 + 1));
+      end;
+      var Cuts: array[0..8] of Integer;
+      Cuts[0] := 0;
+      Cuts[StripCount] := 192;
+      var WorkPerStrip := TotalWork div StripCount;
+      var TargetWork := WorkPerStrip;
+      var Accumulated: Int64 := 0;
+      var RowWork := 256;
+      var Y := 0;
+      for var i := 1 to StripCount - 1 do
+      begin
+        var Earliest := Cuts[i - 1] + 4;
+        var Latest := 192 - (StripCount - i) * 4;
+        repeat
+          Inc(RowWork, RowDelta[Y]);
+          Inc(Accumulated, RowWork);
+          Inc(Y);
+        until (Y >= Latest) or ((Y >= Earliest) and (Accumulated >= TargetWork));
+        Cuts[i] := Y;
+        Inc(TargetWork, WorkPerStrip);
+      end;
 
-      // Each strip owns its raster scratch and output; polygon order within
-      // it is unchanged. VRAM and rendering registers are read-only here.
+      // Workers clear their own strips and return the finished pixels and depth.
+      // Coverage scratch stays local to the strip throughout the render.
       for var i := 0 to StripCount - 2 do
       begin
         if FRasterWorkers[i] = nil then
@@ -1488,14 +1699,16 @@ begin
         Worker.FToon := FToon;
         Worker.FViewport := FViewport;
         Worker.FPendingFlags := FPendingFlags;
+        Worker.ClearColor := ClearColor;
+        Worker.ClearDepth := ClearDepth;
+        Worker.FRearOffset := FRearOffset;
         Worker.FReadTag := $FFFFFFFF;
         Worker.FReadPage := nil;
-        Worker.FClipY0 := (i + 1) * StripHeight;
-        Worker.FClipY1 := Worker.FClipY0 + StripHeight - 1;
-        CopyStrip(Self, Worker, Worker.FClipY0 * 256, StripHeight * 256);
+        Worker.FClipY0 := Cuts[i + 1];
+        Worker.FClipY1 := Cuts[i + 2] - 1;
       end;
       FClipY0 := 0;
-      FClipY1 := StripHeight - 1;
+      FClipY1 := Cuts[1] - 1;
       var Submitted := 0;
       try
         for var i := 0 to StripCount - 2 do
@@ -1511,7 +1724,7 @@ begin
       for var i := 0 to StripCount - 2 do
         TNDSRasterThread(FRasterThreads[i]).CheckResult;
       for var i := 0 to StripCount - 2 do
-        CopyStrip(FRasterWorkers[i], Self, (i + 1) * StripHeight * 256, StripHeight * 256);
+        CopyStrip(FRasterWorkers[i], Self, Cuts[i + 1] * 256, (Cuts[i + 2] - Cuts[i + 1]) * 256);
       FClipY1 := 191;
     end
     else
@@ -1855,6 +2068,11 @@ begin
         raise EReadError.Create('Invalid NDS snapshot fog density');
   end;
 end;
+
+{$IFDEF CPUX86}
+initialization
+  HasSSE2 := IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE);
+{$ENDIF}
 
 end.
 

@@ -15,6 +15,8 @@ type
     QueuedAt: Int64;
   end;
 
+  TFlashKeys = array[0..255] of Boolean;
+
   TFlashAudioFactory = reference to function(const Format: TPCMAudioFormat): IPCMAudioBackend;
 
   TFlashFrameMetrics = record
@@ -32,12 +34,18 @@ type
 
   TFlashFrameObserver = reference to procedure(const Metrics: TFlashFrameMetrics);
 
-  TFlashCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationMouseInput, IEmulationPointerInput, IEmulationTouchInput, IEmulationAudioDiagnostics)
+  TFlashCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationMouseInput, IEmulationPointerInput, IEmulationTouchInput, IEmulationAudioDiagnostics, IEmulationExternalLinks, IEmulationSnapshotLocation, IEmulationSnapshotOperation)
   private
     FData: TBytes;
     FStorage: IStorage;
     FOrigin, FResourceRoot: string;
     FPlayer: TFlashPlayer;
+    FMovieWidth, FMovieHeight: Integer;
+    FSnapshotDirectory: string;
+    FSnapshotDone: TEvent;
+    FSnapshotName, FSnapshotError: string;
+    FSnapshotPending, FSnapshotBusy, FSnapshotWaiting, FSnapshotLoading, FSnapshotCancelled: Boolean;
+    FSnapshotProgress, FSnapshotTotal: UInt64;
     FLock: TCriticalSection;
     FThread: TThread;
     FEvents: TQueue<TFlashInputEvent>;
@@ -46,6 +54,7 @@ type
     FPaused, FReady, FStopping: Boolean;
     FError: string;
     FAudioError: string;
+    FPendingExternalLink: string;
     FAudioFactory: TFlashAudioFactory;
     FFrameObserver: TFlashFrameObserver;
     FAudioReset, FAudioBroken: Boolean;
@@ -61,10 +70,16 @@ type
     FButtons: Byte;
     FTouchTracker: TEmulationTouchTracker;
     FTouchOverflow, FSuppressMouse: Boolean;
+    function CreatePlayer(Restore: Boolean = False): TFlashPlayer;
+    procedure QueueExternalLink(const URL: string);
     function ReadResource(const BaseURI, URL: string; out Data: TBytes; out ResolvedURI: string): Boolean;
     function SharedSavePath(const Origin, Key: string): string;
     function ReadSharedObject(const Origin, Key: string; out Data: TBytes): Boolean;
     function WriteSharedObject(const Origin, Key: string; const Data: TBytes): Boolean;
+    procedure StartSnapshotCommand(const Name: string; Loading, Waiting: Boolean);
+    procedure RunSnapshotCommand(const Name: string; Loading: Boolean);
+    function UpdateSnapshotProgress(Done, Total: UInt64): Boolean;
+    function ProcessSnapshot(var Keyboard, Pad: TFlashKeys): Boolean;
     procedure Execute;
     procedure ExecuteAudio;
     procedure InvalidateAudioLocked;
@@ -92,9 +107,14 @@ type
     function GetInputState: TEmulatorInput;
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
+    function GetSnapshotDirectory: string;
+    procedure BeginSnapshot(const Name: string; Loading: Boolean);
+    function SnapshotStatus(out Done, Total: UInt64; out Error: string): Boolean;
+    procedure CancelSnapshot;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
     function TakeError: string;
     function TakeAudioError: string;
+    function TakeExternalLink: string;
     function GetConfig: IEmulatorConfig;
     function IsPaused: Boolean;
     procedure SendMouseDelta(DX, DY: Integer; Buttons: Byte);
@@ -109,7 +129,8 @@ implementation
 uses
   System.Hash, System.Diagnostics, System.IOUtils, System.NetEncoding,
   System.Math, System.UITypes, Core.Emulation.Config, SWF.Reader, SWF.Sound,
-  PCM.Audio, AVM2.Runtime;
+  PCM.Audio, AVM2.Runtime, Core.Snapshots, Core.SavePaths, Flash.Replay,
+  SWF.State;
 
 constructor TFlashCoreAdapter.Create(Input: TStream; const Storage: IStorage; const RomName: string; const AudioFactory: TFlashAudioFactory; const FrameObserver: TFlashFrameObserver);
 var
@@ -119,6 +140,7 @@ begin
   FAudioFactory := AudioFactory;
   FFrameObserver := FrameObserver;
   FLock := TCriticalSection.Create;
+  FSnapshotDone := TEvent.Create(nil, True, False, '');
   FAudioWake := TEvent.Create(nil, False, False, '');
   FAudioReady := TQueue<TArray<SmallInt>>.Create;
   FEvents := TQueue<TFlashInputEvent>.Create;
@@ -143,9 +165,10 @@ begin
   end;
   FConfig := TEmulatorConfigBase.Create(S.ConfigFile('flash'), S);
   FConfig.Load;
-  FPlayer := TFlashPlayer.Create(FData, FOrigin, ReadResource);
-  FPlayer.ReadSharedObject := ReadSharedObject;
-  FPlayer.WriteSharedObject := WriteSharedObject;
+  FSnapshotDirectory := FStorage.GameSnapshots(GetSystemId, RomName, SnapshotIdentity(FData));
+  FPlayer := CreatePlayer;
+  FMovieWidth := FPlayer.Movie.Width;
+  FMovieHeight := FPlayer.Movie.Height;
 end;
 
 function TFlashCoreAdapter.SharedSavePath(const Origin, Key: string): string;
@@ -270,6 +293,7 @@ begin
   FPlayer.Free;
   FAudioReady.Free;
   FAudioWake.Free;
+  FSnapshotDone.Free;
   FEvents.Free;
   FLock.Free;
   inherited;
@@ -287,7 +311,7 @@ end;
 
 function TFlashCoreAdapter.GetSupportsSnapshots: Boolean;
 begin
-  Result := False;
+  Result := True;
 end;
 
 function TFlashCoreAdapter.GetHasCoinAcceptor: Boolean;
@@ -362,6 +386,12 @@ begin
     FAudioThread.WaitFor;
     FreeAndNil(FAudioThread);
   end;
+  FLock.Acquire;
+  try
+    FPendingExternalLink := '';
+  finally
+    FLock.Release;
+  end;
 end;
 
 procedure TFlashCoreAdapter.Pause;
@@ -409,9 +439,7 @@ procedure TFlashCoreAdapter.Reset;
 begin
   Stop;
   FreeAndNil(FPlayer);
-  FPlayer := TFlashPlayer.Create(FData, FOrigin, ReadResource);
-  FPlayer.ReadSharedObject := ReadSharedObject;
-  FPlayer.WriteSharedObject := WriteSharedObject;
+  FPlayer := CreatePlayer;
   FLock.Acquire;
   try
     FEvents.Clear;
@@ -530,14 +558,256 @@ begin
   end;
 end;
 
+function TFlashCoreAdapter.GetSnapshotDirectory: string;
+begin
+  Result := FSnapshotDirectory;
+end;
+
+procedure TFlashCoreAdapter.StartSnapshotCommand(const Name: string; Loading, Waiting: Boolean);
+begin
+  ValidateSnapshotName(Name);
+  FLock.Acquire;
+  try
+    if FStopping or (FThread = nil) or FThread.Finished then
+      raise EInvalidOpException.Create('Flash worker is not running');
+    if FSnapshotBusy or FSnapshotWaiting then
+      raise EInvalidOpException.Create('A snapshot operation is already running');
+    FSnapshotDone.ResetEvent;
+    FSnapshotName := Name;
+    FSnapshotLoading := Loading;
+    FSnapshotWaiting := Waiting;
+    FSnapshotCancelled := False;
+    FSnapshotProgress := 0;
+    FSnapshotTotal := 0;
+    FSnapshotError := '';
+    FSnapshotPending := True;
+    FSnapshotBusy := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TFlashCoreAdapter.BeginSnapshot(const Name: string; Loading: Boolean);
+begin
+  StartSnapshotCommand(Name, Loading, False);
+end;
+
+function TFlashCoreAdapter.SnapshotStatus(out Done, Total: UInt64; out Error: string): Boolean;
+begin
+  FLock.Acquire;
+  try
+    Done := FSnapshotProgress;
+    Total := FSnapshotTotal;
+    Error := FSnapshotError;
+    Result := FSnapshotBusy;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TFlashCoreAdapter.CancelSnapshot;
+begin
+  FLock.Acquire;
+  try
+    FSnapshotCancelled := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TFlashCoreAdapter.RunSnapshotCommand(const Name: string; Loading: Boolean);
+begin
+  StartSnapshotCommand(Name, Loading, True);
+  try
+    FSnapshotDone.WaitFor(INFINITE);
+    var Done, Total: UInt64;
+    var Error: string;
+    SnapshotStatus(Done, Total, Error);
+    if Error <> '' then
+      raise EReadError.Create(Error);
+  finally
+    FLock.Acquire;
+    try
+      FSnapshotWaiting := False;
+    finally
+      FLock.Release;
+    end;
+  end;
+end;
+
 procedure TFlashCoreAdapter.SaveSnapshot(const Name: string);
 begin
-  raise ESWFError.Create('Flash snapshots are not implemented');
+  RunSnapshotCommand(Name, False);
 end;
 
 procedure TFlashCoreAdapter.LoadSnapshot(const Name: string);
 begin
-  raise ESWFError.Create('Flash snapshots are not implemented');
+  RunSnapshotCommand(Name, True);
+end;
+
+function TFlashCoreAdapter.UpdateSnapshotProgress(Done, Total: UInt64): Boolean;
+begin
+  FLock.Acquire;
+  try
+    FSnapshotProgress := Done;
+    FSnapshotTotal := Total;
+    Result := not FStopping and not FSnapshotCancelled;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TFlashCoreAdapter.CreatePlayer(Restore: Boolean): TFlashPlayer;
+begin
+  Result := TFlashPlayer.Create(FData, FOrigin, ReadResource, QueueExternalLink, Restore);
+  Result.ReadSharedObject := ReadSharedObject;
+  Result.WriteSharedObject := WriteSharedObject;
+end;
+
+function TFlashCoreAdapter.ProcessSnapshot(var Keyboard, Pad: TFlashKeys): Boolean;
+begin
+  var Name: string;
+  var Loading: Boolean;
+  FLock.Acquire;
+  try
+    Result := FSnapshotPending;
+    if not Result then
+      Exit;
+    FSnapshotPending := False;
+    Name := FSnapshotName;
+    Loading := FSnapshotLoading;
+  finally
+    FLock.Release;
+  end;
+
+  var Error := '';
+  try
+    if not UpdateSnapshotProgress(0, 0) then
+      raise EAbort.Create('Flash snapshot cancelled');
+    var Path := ResolveSnapshotPath(FSnapshotDirectory, Name);
+    var State: TBytes;
+    var Legacy := False;
+    var Recorded: packed record
+        FrameNumber: UInt64;
+        Keyboard, Pad: TFlashKeys;
+      end;
+    var Transfer: TStateTransfer :=
+      procedure(Archive: TStateArchive)
+      begin
+        Archive.Field(Recorded.FrameNumber, SizeOf(Recorded.FrameNumber));
+        Archive.Field(Recorded.Keyboard, SizeOf(Recorded.Keyboard));
+        Archive.Field(Recorded.Pad, SizeOf(Recorded.Pad));
+        if Archive.Loading then
+          Legacy := Archive.Version = 1;
+        if Legacy then
+          Archive.OptionalBytes(State, FlashJournalLimit)
+        else
+          Archive.OptionalBytes(State, FlashStateLimit);
+      end;
+
+    if Loading then
+    begin
+      Recorded.FrameNumber := 0;
+      Recorded.Keyboard := Default(TFlashKeys);
+      Recorded.Pad := Default(TFlashKeys);
+      LoadCoreSnapshot(Path, 'FLASH', FData, Transfer, FStorage);
+      if Length(State) = 0 then
+        raise EReadError.Create('Flash snapshot has no player state');
+
+      var PriorState: TBytes;
+      var Collection := FPlayer.OnAVM2Collection;
+      var Reclaim := FPlayer.OnAVM2Reclaim;
+      var Candidate: TFlashPlayer := nil;
+      if not UpdateSnapshotProgress(0, Length(State)) then
+        raise EAbort.Create('Flash snapshot load cancelled');
+      {$IFDEF CPU32BITS}
+      // Keep one live Flash VM in the 32-bit address space.
+      PriorState := FPlayer.SaveState(UpdateSnapshotProgress);
+      FreeAndNil(FPlayer);
+      {$ENDIF}
+      try
+        if Legacy then
+        begin
+          Candidate := TFlashReplayPlayer.Create(FData, FOrigin, ReadResource, ReadSharedObject,
+            WriteSharedObject, QueueExternalLink, State, UpdateSnapshotProgress);
+          TFlashReplayPlayer(Candidate).ReleaseJournal;
+        end
+        else
+        begin
+          Candidate := CreatePlayer(True);
+          Candidate.LoadState(State, UpdateSnapshotProgress);
+        end;
+        if Candidate.FrameNumber <> Recorded.FrameNumber then
+          raise EReadError.Create('Flash snapshot frame differs from the player state');
+        if not UpdateSnapshotProgress(Length(State), Length(State)) then
+          raise EAbort.Create('Flash snapshot load cancelled');
+        var Frame := Default(TEmulatorFrame);
+        Frame.Width := Candidate.Movie.Width;
+        Frame.Height := Candidate.Movie.Height;
+        Frame.FramesPerSecond := Candidate.Movie.FPS;
+        Frame.FrameNumber := Candidate.FrameNumber;
+        Frame.Pixels := TArray<TAlphaColor>(Candidate.Render);
+        Candidate.OnAVM2Collection := Collection;
+        Candidate.OnAVM2Reclaim := Reclaim;
+
+        FLock.Acquire;
+        try
+          if FStopping or FSnapshotCancelled then
+            raise EAbort.Create('Flash snapshot load cancelled');
+          var OldPlayer := FPlayer;
+          FPlayer := Candidate;
+          Candidate := OldPlayer;
+          Keyboard := Recorded.Keyboard;
+          Pad := Recorded.Pad;
+          FEvents.Clear;
+          FPointerDirty := True;
+          FPendingExternalLink := '';
+          FAudioReset := True;
+          InvalidateAudioLocked;
+          FFrame := Frame;
+          FReady := True;
+        finally
+          FLock.Release;
+        end;
+      except
+        FreeAndNil(Candidate);
+        if Length(PriorState) <> 0 then
+        begin
+          FPlayer := CreatePlayer(True);
+          FPlayer.LoadState(PriorState);
+          FPlayer.OnAVM2Collection := Collection;
+          FPlayer.OnAVM2Reclaim := Reclaim;
+        end;
+        raise;
+      end;
+      Candidate.Free;
+    end
+    else
+    begin
+      var Pixels := FPlayer.Render;
+      Recorded.FrameNumber := FPlayer.FrameNumber;
+      Recorded.Keyboard := Keyboard;
+      Recorded.Pad := Pad;
+      State := FPlayer.SaveState(UpdateSnapshotProgress);
+      if not UpdateSnapshotProgress(0, 0) then
+        raise EAbort.Create('Flash snapshot save cancelled');
+      SaveCoreSnapshot(Path, 'FLASH', FData, Transfer, FStorage);
+      if Length(Pixels) <> 0 then
+        SaveSnapshotPreview(Path, FPlayer.Movie.Width, FPlayer.Movie.Height, FPlayer.Movie.Width,
+          @Pixels[0], FStorage);
+    end;
+  except
+    on E: Exception do
+      Error := E.Message;
+  end;
+  FLock.Acquire;
+  try
+    FSnapshotError := Error;
+    FSnapshotBusy := False;
+    FSnapshotDone.SetEvent;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TFlashCoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
@@ -550,6 +820,31 @@ begin
       Frame := FFrame;
       FReady := False;
     end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TFlashCoreAdapter.QueueExternalLink(const URL: string);
+begin
+  FLock.Acquire;
+  try
+    // Keep one request pending while the frontend is busy with a dialog.
+    if FPendingExternalLink = '' then
+      FPendingExternalLink := URL;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TFlashCoreAdapter.TakeExternalLink: string;
+begin
+  FLock.Acquire;
+  try
+    if FStopping then
+      Exit('');
+    Result := FPendingExternalLink;
+    FPendingExternalLink := '';
   finally
     FLock.Release;
   end;
@@ -666,7 +961,7 @@ begin
     end;
     // Flash publishes the unrotated stage directly in frame pixels.
     Valid := not FPaused and not FStopping and (Event.X >= 0) and (Event.Y >= 0) and
-      (Event.X < FPlayer.Movie.Width) and (Event.Y < FPlayer.Movie.Height);
+      (Event.X < FMovieWidth) and (Event.Y < FMovieHeight);
     if not FTouchTracker.Update(Event.Phase, Event.X, Event.Y, Valid, Mapped) then
       Exit;
     FSuppressMouse := True;
@@ -869,7 +1164,7 @@ var
   Events: TArray<TFlashInputEvent>;
   Paused, Stopping, WasPaused, ResetAudio, AudioStarted, AudioEnabled: Boolean;
   AudioGeneration: Cardinal;
-  Keyboard, Pad: array[0..255] of Boolean;
+  Keyboard, Pad: TFlashKeys;
   Observe: Boolean;
   Metrics: TFlashFrameMetrics;
   OldestInput, InputStarted, FrameStarted, PhaseStarted, PhaseEnded: Int64;
@@ -950,6 +1245,8 @@ begin
       AudioDeadline := 0;
       while True do
       begin
+        if ProcessSnapshot(Keyboard, Pad) then
+          Deadline := Watch.Elapsed.TotalMilliseconds;
         FLock.Acquire;
         try
           Stopping := FStopping;
@@ -964,6 +1261,8 @@ begin
         end;
         if Stopping then
           Exit;
+        if FPlayer = nil then
+          raise ESWFError.Create('Flash could not recover the active session after loading a snapshot');
         if ResetAudio then
         begin
           AudioStarted := False;
@@ -1097,13 +1396,38 @@ begin
       end;
     end;
   finally
-    if Observe then
+    FLock.Acquire;
+    try
+      FStopping := True;
+      if FSnapshotBusy then
+      begin
+        FSnapshotPending := False;
+        FSnapshotBusy := False;
+        FSnapshotError := 'Flash worker stopped during the snapshot';
+        FSnapshotDone.SetEvent;
+      end;
+    finally
+      FLock.Release;
+    end;
+    if Observe and (FPlayer <> nil) then
     begin
       FPlayer.OnAVM2Reclaim := nil;
       FPlayer.OnAVM2Collection := nil;
     end;
   end;
 end;
+
+procedure RegisterFlashSnapshotPolicy;
+var
+  Policy: TSnapshotPolicy;
+begin
+  Policy := TSnapshotPolicy.Create(2, FlashStateLimit + 4096);
+  Policy.AcceptedVersions := [1];
+  RegisterSnapshotPolicy('FLASH', Policy);
+end;
+
+initialization
+  RegisterFlashSnapshotPolicy;
 
 end.
 

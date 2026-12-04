@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, Media.Image.PixelBuffer,
-  SWF.Spark, SWF.VP6, SWF.ScreenVideo2, Video.AVC.Types;
+  SWF.Spark, SWF.VP6, SWF.ScreenVideo2, Video.AVC.Types, SWF.State;
 
 const
   SWFSorensonSparkCodec = 2;
@@ -68,6 +68,8 @@ type
     property Smooth: Boolean read FSmooth;
     property PacketCount: Integer read GetPacketCount;
   end;
+
+procedure TransferSWFVideoState(S: TFlashState; var V: TSWFVideoState);
 
 implementation
 
@@ -461,5 +463,50 @@ begin
   end;
 end;
 
-end.
+procedure TransferSWFVideoState(S: TFlashState; var V: TSWFVideoState);
 
+  procedure Picture(var P: TVP6Picture);
+  begin
+    S.Data(P.Width, SizeOf(P.Width));
+    S.Data(P.Height, SizeOf(P.Height));
+    S.Bytes(P.Y);
+    S.Bytes(P.Cb);
+    S.Bytes(P.Cr);
+    S.Bytes(P.Alpha);
+  end;
+
+  procedure Plane(var P: TVP6PlaneState);
+  begin
+    S.Data(P.Header, SizeOf(P.Header));
+    S.Data(P.CoeffModels, SizeOf(P.CoeffModels));
+    S.Data(P.Motion, SizeOf(P.Motion));
+    Picture(P.Previous);
+    Picture(P.Golden);
+  end;
+
+var
+  Present: Boolean;
+begin
+  Present := (V.Bitmap <> nil) or (V.Position <> 0) or (V.AVC.Decoder <> nil);
+  S.Data(Present, SizeOf(Present));
+  if not Present then
+    Exit;
+  S.Bitmap(V.Bitmap);
+  S.Data(V.Position, SizeOf(V.Position));
+  S.Data(V.SparkReference.Width, SizeOf(V.SparkReference.Width));
+  S.Data(V.SparkReference.Height, SizeOf(V.SparkReference.Height));
+  S.Bytes(V.SparkReference.Y);
+  S.Bytes(V.SparkReference.Cb);
+  S.Bytes(V.SparkReference.Cr);
+  Plane(V.VP6.Color);
+  Plane(V.VP6.Alpha);
+  S.Bitmap(V.Screen2.KeyBitmap);
+  S.Bytes(V.Screen2.KeyData);
+  S.Data(V.Screen2.BlockWidth, SizeOf(V.Screen2.BlockWidth));
+  S.Data(V.Screen2.BlockHeight, SizeOf(V.Screen2.BlockHeight));
+  S.ArrayOf<Integer>(V.Screen2.KeyOffsets, TFlashState.Scalar<Integer>);
+  // The retained frame is immediately available. On the next AVC picture
+  // request the video decoder can start from that picture's keyframe.
+end;
+
+end.

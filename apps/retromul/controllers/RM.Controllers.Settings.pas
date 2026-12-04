@@ -5,12 +5,16 @@
 interface
 
 uses
-  RM.Platforms.Presentation, RM.Controllers.Base, RM.Settings.Runtime;
+  System.SysUtils, RM.Platforms.Presentation, RM.Controllers.Base,
+  RM.Settings.Runtime, RM.ScreenScraper;
 
 type
   TSettingsController = class(TMainController)
   private
     function RuntimeContext: TSettingsRuntimeContext;
+    procedure LibraryCatalogChanged(Sender: TObject);
+    procedure LaunchHiddenGame(Sender: TObject; const Game: THiddenLibraryGame);
+    procedure CloseSettings(const AfterClose: TProc = nil);
   public
     procedure Load;
     procedure Save;
@@ -26,10 +30,10 @@ type
 implementation
 
 uses
-  System.SysUtils, System.Classes, System.Math, System.UITypes, FMX.Types,
-  RM.Gamepad, RM.Settings, RM.ControlsHelp, RM.Styles, RM.Dialogs,
-  RM.Gamepad.Base, RM.Main.State, Core.Emulation, Core.Storage,
-  PCM.Audio.Backend, RA.Account, RA.Protocol;
+  System.Classes, System.Math, System.UITypes, FMX.Types, RM.Gamepad,
+  RM.Settings, RM.ControlsHelp, RM.Styles, RM.Dialogs, RM.Gamepad.Base,
+  RM.Main.State, Core.Emulation, Core.Storage, PCM.Audio.Backend, RA.Account,
+  RA.Protocol;
 
 function TSettingsController.RuntimeContext: TSettingsRuntimeContext;
 begin
@@ -165,8 +169,9 @@ begin
   end;
   FState.Settings.View := TSettingsView.CreateSettings(FView, FState.Session.Storage, FState.Input.Manager,
     GameName, GameLocation, GameSettingsId, '', FState.AchievementAccount);
+  FState.Settings.View.OnLaunchHiddenGame := LaunchHiddenGame;
   if (FState.Browser.View <> nil) and
-    (Sender = FState.Browser.View.FindComponent('ButtonConfigureLibrary')) then
+    (Sender = FState.Browser.View.ButtonConfigureLibrary) then
     FState.Settings.View.SelectCategory(SETTINGS_CATEGORY_LIBRARY)
   else if FState.Session.Emulation <> nil then
     FState.Settings.View.SelectCore(PlatformPresentation(FState.Input.SystemId).SettingsPageId, True);
@@ -174,6 +179,7 @@ begin
   FView.ScreenTabs.ActiveTab := FView.SettingsScreen;
   FState.Settings.View.Align := TAlignLayout.Client;
   FState.Settings.View.OnApply := FView.SettingsApplied;
+  FState.Settings.View.OnLibraryCatalogChanged := LibraryCatalogChanged;
   FState.Settings.View.OnAchievementAccountChanged := FView.RefreshAchievements;
   FState.Settings.View.OnClose := FView.SettingsClose;
   FView.LayoutClient.Visible := False;
@@ -183,6 +189,16 @@ begin
   {$IFDEF ISMOBILE}
   DetachSettingsPeripherals(RuntimeContext);
   {$ENDIF}
+end;
+
+procedure TSettingsController.LibraryCatalogChanged(Sender: TObject);
+begin
+  if FState.Browser.View = nil then
+    Exit;
+  if FState.Browser.ViewingLibrary then
+    FState.Browser.View.Reload
+  else
+    FState.Browser.ReloadPending := True;
 end;
 
 procedure TSettingsController.SettingsApplied(Sender: TObject);
@@ -231,6 +247,31 @@ end;
 
 procedure TSettingsController.SettingsClose(Sender: TObject);
 begin
+  CloseSettings;
+end;
+
+procedure TSettingsController.LaunchHiddenGame(Sender: TObject; const Game: THiddenLibraryGame);
+begin
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom then
+    Exit;
+  var Location := Game.Location;
+  var Title := Game.Title;
+  var SystemId := Game.SystemId;
+  CloseSettings(
+    procedure
+    begin
+      FState.Session.ReportLaunchSource := 'library';
+      try
+        FView.LoadRom(Location, Title, False, '', SystemId);
+      except
+        on E: Exception do
+          ShowRetroMessage(FView, Translate('Unable to open game: ') + TranslateCoreMessage(E.Message));
+      end;
+    end);
+end;
+
+procedure TSettingsController.CloseSettings(const AfterClose: TProc);
+begin
   if (FState.Settings.View = nil) or FState.Settings.Closing then
     Exit;
 
@@ -238,6 +279,7 @@ begin
   FState.Settings.View.Visible := False;
   // Release through the UI queue so the clicked button finishes its event first.
   var Alive: TFunc<Boolean> := FState.Session.CallbackAlive;
+  var Completion := AfterClose;
   TThread.ForceQueue(nil,
     procedure
     begin
@@ -286,6 +328,8 @@ begin
 
       if FView.LayoutClient.Visible then
         FView.LayoutClient.SetFocus;
+      if Assigned(Completion) then
+        Completion();
     end);
 end;
 

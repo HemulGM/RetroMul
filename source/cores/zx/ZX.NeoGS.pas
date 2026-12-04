@@ -81,7 +81,7 @@ constructor TZXNeoGS.Create(RAMKB: Integer);
 begin
   if (RAMKB <> 512) and (RAMKB <> 2048) and (RAMKB <> 4096) then
     raise EArgumentException.Create('Unsupported NeoGS RAM size');
-  inherited CreateBoard(RAMKB, 'ZX_NEOGS111', 524288);
+  inherited CreateBoard(RAMKB, 'RFBB854A271D9ACC9', 524288);
   FSD := TZXSDCard.Create;
   FFlash := TZXAM29F040.Create(FROM);
   FVS := TZXVS1011.Create;

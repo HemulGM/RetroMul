@@ -6,7 +6,7 @@ uses
   System.SysUtils, System.Classes, System.Generics.Collections, System.Math,
   SWF.Reader, SWF.Movie, SWF.Geometry, SWF.Sound, AVM1.Runtime, Flash.Text,
   Flash.Audio, Media.Image.PixelBuffer, SWF.Video, Flash.Net, AVM2.ABC,
-  AVM2.Runtime;
+  AVM2.Runtime, SWF.State;
 
 type
   TFlashQuality = (fqLow, fqMedium, fqHigh, fqBest, fq8x8, fq8x8Linear, fq16x16, fq16x16Linear);
@@ -21,6 +21,7 @@ type
     Root: TFlashClip;
     URI: string;
     SourceBytes: Integer;
+    SourceData: TBytes;
     AVM2: TAVM2Runtime;
     ExportNames: TDictionary<string, Integer>;
     Symbols: TDictionary<Integer, string>;
@@ -256,6 +257,7 @@ type
     FLoads: TList<TFlashLoadRequest>;
     FUnloads: TList<TFlashUnloadRequest>;
     FReadResource: TFlashResourceReader;
+    FOnExternalLink: TAVM2ExternalLinkRequest;
     FReadSharedObject: TAVM2SharedReader;
     FWriteSharedObject: TAVM2SharedWriter;
     FOnAVM2Collection: TAVM2CollectionObserver;
@@ -306,6 +308,9 @@ type
     FDragLocked, FDragConstrained, FUpdatingDrag: Boolean;
     FDragBounds: TSWFRect;
     procedure SetQuality(Value: TFlashQuality);
+    procedure InitializeAVM2(C: TFlashClip; LibraryItem: TFlashLibrary);
+    procedure TransferState(S: TFlashState);
+    procedure TransferAVM1Native(S: TFlashState; O: TAVMObject);
     procedure SetAVM2CollectionObserver(const Observer: TAVM2CollectionObserver);
     procedure SetAVM2ReclaimObserver(const Observer: TAVM2ReclaimObserver);
     procedure ConfigureSamples;
@@ -330,6 +335,7 @@ type
     procedure ConstructClip(C: TFlashClip);
     procedure ReportUncaught(const Value: TAVMValue);
     function ResolveLoaderTarget(const Value: TAVMValue; CreateLevels: Boolean = False): TFlashClip;
+    procedure RequestExternalLink(const URL: string);
     procedure QueueLoad(C: TFlashClip; Loader: TAVMObject; const URL: string);
     procedure ProcessLoads;
     procedure ClearMovie(C: TFlashClip);
@@ -425,7 +431,9 @@ type
   public
     Movie: TSWFMovie;
     VM: TAVM1;
-    constructor Create(const Data: TBytes; const Origin: string = ''; const Resources: TFlashResourceReader = nil);
+    constructor Create(const Data: TBytes; const Origin: string = ''; const Resources: TFlashResourceReader = nil; const OnExternalLink: TAVM2ExternalLinkRequest = nil; RestoreState: Boolean = False);
+    function SaveState(const Progress: TFlashStateProgress = nil): TBytes;
+    procedure LoadState(const State: TBytes; const Progress: TFlashStateProgress = nil);
     destructor Destroy; override;
     function GetMember(O: TAVMObject; const RequestedName: string; out Value: TAVMValue): Boolean; override;
     function GetStoredMember(O: TAVMObject; const Name: string; out Value: TAVMValue): Boolean; override;
@@ -460,6 +468,7 @@ type
     procedure CallFrame(Target: TAVMObject; const Value: TAVMValue; Stack: TList<TAVMValue>; const Pool: TArray<string>); override;
     procedure VisitRoots(const Visit: TProc<TAVMObject>); override;
     procedure VisitObjectReferences(O: TAVMObject; const Visit: TProc<TAVMObject>); override;
+    function PendingEventCurrent(Target: TAVMObject; Generation: UInt64): Boolean; override;
     procedure SweepUnreachable; override;
     procedure Tick;
     procedure Key(Code: Integer; Pressed: Boolean);
@@ -479,10 +488,10 @@ type
 implementation
 
 uses
-  System.StrUtils, System.Generics.Defaults, Media.Font.Bitmap, Flash.Filters,
-  AVM1.Names, AVM1.Coercion, AVM1.Filters, AVM1.Transforms, AVM1.Trigonometry,
-  AVM1.Numeric, AVM1.Broadcaster, AVM1.TextFormat, AVM1.BitmapData,
-  Audio.MP3.Metadata;
+  System.ZLib, System.StrUtils, System.Generics.Defaults, Media.Font.Bitmap,
+  Flash.Filters, AVM1.Names, AVM1.Coercion, AVM1.Filters, AVM1.Transforms,
+  AVM1.Trigonometry, AVM1.Numeric, AVM1.Broadcaster, AVM1.TextFormat,
+  AVM1.BitmapData, Audio.MP3.Metadata;
 
 const
   FlashLibraryMemoryLimit = 256 * 1024 * 1024;
@@ -544,6 +553,7 @@ type
     function TimelineFrame(Display: TObject; Total: Boolean): Integer; override;
     function TimelineLabels(Display: TObject): TArray<TAVM2FrameLabel>; override;
     procedure SetProperty(Display: TObject; const Name: string; Value: Double); override;
+    procedure SetStageQuality(const Value: string); override;
     procedure Draw(Display: TObject; Command: TAVM2DisplayMethod; const Args: TArray<Double>); override;
     procedure TransformPoint(Display: TObject; ToGlobal: Boolean; var X, Y: Double); override;
     function GetScrollRect(Display: TObject; out Rect: TAVM2Rectangle): Boolean; override;
@@ -1665,6 +1675,7 @@ begin
   Symbols := TDictionary<Integer, string>.Create;
   URI := Origin;
   SourceBytes := Length(Data);
+  SourceData := Data;
   Movie := TSWFMovie.Create(Data);
 end;
 
@@ -2013,6 +2024,16 @@ begin
   end;
   if (Result <> nil) and Result.Dead then
     Result := nil;
+end;
+
+procedure TFlashPlayer.RequestExternalLink(const URL: string);
+begin
+  if URL = '' then
+    Exit;
+  if Assigned(FOnExternalLink) then
+    FOnExternalLink(URL)
+  else
+    Movie.Warn('External URL navigation is disabled');
 end;
 
 procedure TFlashPlayer.QueueLoad(C: TFlashClip; Loader: TAVMObject; const URL: string);
@@ -2674,7 +2695,7 @@ begin
   SnapshotMatrix;
 end;
 
-constructor TFlashPlayer.Create(const Data: TBytes; const Origin: string; const Resources: TFlashResourceReader);
+constructor TFlashPlayer.Create(const Data: TBytes; const Origin: string; const Resources: TFlashResourceReader; const OnExternalLink: TAVM2ExternalLinkRequest; RestoreState: Boolean);
 var
   Name: string;
   Code: TBytes;
@@ -2693,6 +2714,7 @@ begin
   FLoads := TList<TFlashLoadRequest>.Create;
   FUnloads := TList<TFlashUnloadRequest>.Create;
   FReadResource := Resources;
+  FOnExternalLink := OnExternalLink;
   FActions := TList<TFlashQueuedAction>.Create;
   FConstructClips := TList<TFlashQueuedConstruct>.Create;
   FNativeMethods := TDictionary<string, TAVMValue>.Create;
@@ -2705,6 +2727,8 @@ begin
   VM.SWFVersion := Movie.Version;
   FVideoPool := CreateImagePixelPool(SWFVideoPoolPixels);
   FNet := TFlashNetRuntime.Create(VM, FAudio, Resources, FVideoPool);
+  if RestoreState then
+    Exit;
   InstallSoundClass;
   StageObject := VM.Get(VM.Global, 'Stage').Obj;
   VM.AddProperty(StageObject, 'width', VM.NativeFunction('Stage.width').Obj, nil);
@@ -2789,6 +2813,27 @@ begin
   for Code in Movie.InitActions do
     RunCode(FRoot, Code);
   ClearInput;
+end;
+
+procedure TFlashPlayer.InitializeAVM2(C: TFlashClip; LibraryItem: TFlashLibrary);
+begin
+  LibraryItem.AVM2 := TAVM2Runtime.Create(
+    procedure(Text: string)
+    begin
+      if VM.Trace.Count < VM.TraceLimit then
+        VM.Trace.Add(Text);
+    end, TFlashAVM2Display.Create(Self, C), LibraryItem.Movie.Version);
+  LibraryItem.AVM2.OnCollection := FOnAVM2Collection;
+  LibraryItem.AVM2.OnReclaim := FOnAVM2Reclaim;
+  LibraryItem.AVM2.SetStageSize(LibraryItem.Movie.Width, LibraryItem.Movie.Height);
+  LibraryItem.AVM2.OnExternalLink := RequestExternalLink;
+  LibraryItem.AVM2.ReadClock := UtcNowMilliseconds;
+  LibraryItem.AVM2.ReadResource := TAVM2ResourceReader(FReadResource);
+  LibraryItem.AVM2.ReadSharedObject := FReadSharedObject;
+  LibraryItem.AVM2.WriteSharedObject := FWriteSharedObject;
+  LibraryItem.AVM2.SetMovieInfo(LibraryItem.URI, LibraryItem.SourceBytes,
+    LibraryItem.Movie.Width, LibraryItem.Movie.Height, LibraryItem.Movie.FPS);
+  LibraryItem.AVM2.BeginFrame(VM.Milliseconds);
 end;
 
 destructor TFlashPlayer.Destroy;
@@ -4102,6 +4147,16 @@ begin
       LibraryItem.AVM2.OnReclaim := Observer;
 end;
 
+procedure TFlashAVM2Display.SetStageQuality(const Value: string);
+begin
+  for var Setting := Low(TFlashQuality) to High(TFlashQuality) do
+    if SameText(Value, FlashQualityNames[Setting]) then
+    begin
+      FPlayer.SetQuality(Setting);
+      Exit;
+    end;
+end;
+
 procedure TFlashPlayer.SetQuality(Value: TFlashQuality);
 begin
   FQuality := Value;
@@ -5078,7 +5133,7 @@ begin
       end;
       Exit;
     end;
-    Movie.Warn('External URL navigation is disabled');
+    RequestExternalLink(EventName);
     Exit;
   end;
   C := Clip(ThisObj);
@@ -5893,21 +5948,7 @@ begin
           begin
             if C.MovieLibrary.AVM2 = nil then
             begin
-              C.MovieLibrary.AVM2 := TAVM2Runtime.Create(
-                procedure(Text: string)
-                begin
-                  if VM.Trace.Count < VM.TraceLimit then
-                    VM.Trace.Add(Text);
-                end, TFlashAVM2Display.Create(Self, C), C.MovieLibrary.Movie.Version);
-              C.MovieLibrary.AVM2.OnCollection := FOnAVM2Collection;
-              C.MovieLibrary.AVM2.OnReclaim := FOnAVM2Reclaim;
-              C.MovieLibrary.AVM2.SetStageSize(C.MovieLibrary.Movie.Width, C.MovieLibrary.Movie.Height);
-              C.MovieLibrary.AVM2.ReadResource := TAVM2ResourceReader(FReadResource);
-              C.MovieLibrary.AVM2.ReadSharedObject := FReadSharedObject;
-              C.MovieLibrary.AVM2.WriteSharedObject := FWriteSharedObject;
-              C.MovieLibrary.AVM2.SetMovieInfo(C.MovieLibrary.URI, C.MovieLibrary.SourceBytes,
-                C.MovieLibrary.Movie.Width, C.MovieLibrary.Movie.Height, C.MovieLibrary.Movie.FPS);
-              C.MovieLibrary.AVM2.BeginFrame(VM.Milliseconds);
+              InitializeAVM2(C, C.MovieLibrary);
             end;
             Flags := 0;
             if Tag.Code = 82 then
@@ -6833,10 +6874,11 @@ begin
     Transform := TAVM2Object(Owner).Props[#0 + 'soundTransform'].Obj;
     if Transform <> nil then
     begin
+      // ActionScript 3 uses normalized values; the shared mixer uses percentages.
       if Transform.Props.TryGetValue(#0 + 'volume', Value) and not IsNan(Value.Number) then
-        Result.Volume := Round(EnsureRange(Value.Number, 0.0, 1.0) * 10000);
+        Result.Volume := Round(EnsureRange(Value.Number, 0.0, 1.0) * 100);
       if Transform.Props.TryGetValue(#0 + 'pan', Value) and not IsNan(Value.Number) then
-        Result.SetPan(Round(EnsureRange(Value.Number, -1.0, 1.0) * 10000));
+        Result.SetPan(Round(EnsureRange(Value.Number, -1.0, 1.0) * 100));
     end;
     Exit(Result.ThenBy(FGlobalSoundTransform));
   end;
@@ -8164,6 +8206,7 @@ end;
 {$ENDIF}
 
 // Each 16-bit lane contains a channel product no greater than 255 * 255.
+
 function DivideColorLanesBy255(Value: Cardinal): Cardinal; inline;
 begin
   Inc(Value, $00800080);
@@ -11343,6 +11386,482 @@ begin
       Inc(I);
     end;
   Result := 0;
+end;
+
+procedure StateFlashClip(S: TFlashState; var V: TFlashClip);
+begin
+  S.Link(V, TFlashClip);
+end;
+
+procedure StateSWFGradient(S: TFlashState; var V: TSWFGradient);
+begin
+  S.Data(V.Kind, SizeOf(V.Kind));
+  S.Data(V.Spread, SizeOf(V.Spread));
+  S.Data(V.LinearRGB, SizeOf(V.LinearRGB));
+  S.Data(V.Matrix, SizeOf(V.Matrix));
+  S.Data(V.Focal, SizeOf(V.Focal));
+  S.ArrayOf<TSWFGradientStop>(V.Stops, TFlashState.Scalar<TSWFGradientStop>);
+end;
+
+procedure StateSWFStrokePath(S: TFlashState; var V: TSWFStrokePath);
+begin
+  S.Data(V.Fill, SizeOf(V.Fill));
+  S.ArrayOf<TSWFPoint>(V.Points, TFlashState.Scalar<TSWFPoint>);
+end;
+
+procedure StateSWFFill(S: TFlashState; var V: TSWFFill);
+begin
+  S.Data(V.Color, SizeOf(V.Color));
+  S.Data(V.BitmapId, SizeOf(V.BitmapId));
+  S.Bitmap(V.BitmapData);
+  S.Data(V.BitmapMatrix, SizeOf(V.BitmapMatrix));
+  S.Data(V.BitmapRepeat, SizeOf(V.BitmapRepeat));
+  S.Data(V.BitmapSmooth, SizeOf(V.BitmapSmooth));
+  S.Data(V.Stroke, SizeOf(V.Stroke));
+  StateSWFGradient(S, V.Gradient);
+  S.Data(V.Line, SizeOf(V.Line));
+end;
+
+procedure StateSWFClipAction(S: TFlashState; var V: TSWFClipAction);
+begin
+  S.Data(V.Events, SizeOf(V.Events));
+  S.Data(V.KeyCode, SizeOf(V.KeyCode));
+  S.Bytes(V.Code);
+end;
+
+procedure StateFlashLoadRequest(S: TFlashState; var V: TFlashLoadRequest);
+begin
+  S.Link(V.Target, TFlashClip);
+  S.Link(V.Loader, TAVMObject);
+  S.Link(V.CallerRoot, TAVMObject);
+  S.Data(V.CallerVersion, SizeOf(V.CallerVersion));
+  S.Link(V.CallerLibrary, TFlashLibrary);
+  S.Text(V.Origin);
+  S.Text(V.URL);
+  S.Data(V.Generation, SizeOf(V.Generation));
+  S.Data(V.ReadyFrame, SizeOf(V.ReadyFrame));
+end;
+
+procedure StateFlashUnloadRequest(S: TFlashState; var V: TFlashUnloadRequest);
+begin
+  S.Link(V.Clip, TFlashClip);
+  S.Data(V.Generation, SizeOf(V.Generation));
+  S.Data(V.ReadyFrame, SizeOf(V.ReadyFrame));
+  S.Data(V.Remove, SizeOf(V.Remove));
+  S.Data(V.Delivered, SizeOf(V.Delivered));
+end;
+
+procedure StateFlashQueuedConstruct(S: TFlashState; var V: TFlashQueuedConstruct);
+begin
+  S.Link(V.Clip, TFlashClip);
+  S.Data(V.Generation, SizeOf(V.Generation));
+end;
+
+procedure StateFlashQueuedAction(S: TFlashState; var V: TFlashQueuedAction);
+begin
+  S.Link(V.Clip, TFlashClip);
+  S.Data(V.Generation, SizeOf(V.Generation));
+  S.Bytes(V.Code);
+  S.Text(V.EventName);
+  S.Data(V.EventFlags, SizeOf(V.EventFlags));
+end;
+
+procedure TransferFlashClip(S: TFlashState; C: TFlashClip);
+var
+  HasText: Boolean;
+  Format: TAVMTextFormatData;
+begin
+  S.Data(C.FStoredMatrix, SizeOf(C.FStoredMatrix));
+  for var I := Low(C.FMatrixSnapshot) to High(C.FMatrixSnapshot) do
+    S.Data(C.FMatrixSnapshot[I], SizeOf(C.FMatrixSnapshot[I]));
+  S.Data(C.FMatrixValid, SizeOf(C.FMatrixValid));
+  S.Data(C.FSerial, SizeOf(C.FSerial));
+  S.ListOf<TSWFPoint>(C.FStrokePoints, TFlashState.Scalar<TSWFPoint>);
+  S.Data(C.FDrawingEdgeCount, SizeOf(C.FDrawingEdgeCount));
+  S.Data(C.ColorTransform, SizeOf(C.ColorTransform));
+  S.Data(C.SoundTransform, SizeOf(C.SoundTransform));
+  S.Data(C.TransformedByScript, SizeOf(C.TransformedByScript));
+  S.Link(C.Script, TAVMObject);
+  S.Link(C.RegisteredConstructor, TAVMObject);
+  S.Data(C.CreatedFrame, SizeOf(C.CreatedFrame));
+  S.Data(C.SynchronousSeekTick, SizeOf(C.SynchronousSeekTick));
+  S.Link(C.MovieLibrary, TFlashLibrary);
+  S.Data(C.MovieRoot, SizeOf(C.MovieRoot));
+  S.Data(C.Unloaded, SizeOf(C.Unloaded));
+  S.Data(C.IsLevel, SizeOf(C.IsLevel));
+  S.Data(C.Removing, SizeOf(C.Removing));
+  S.Data(C.UnloadDispatching, SizeOf(C.UnloadDispatching));
+  S.Data(C.FrameScriptPending, SizeOf(C.FrameScriptPending));
+  S.Data(C.AVM2ConstructionPending, SizeOf(C.AVM2ConstructionPending));
+  S.Data(C.HasAVM2Handle, SizeOf(C.HasAVM2Handle));
+  S.Data(C.PendingAVM2Playing, SizeOf(C.PendingAVM2Playing));
+  S.Data(C.ApplyingAVM2Goto, SizeOf(C.ApplyingAVM2Goto));
+  S.Data(C.ExecutingFrameScript, SizeOf(C.ExecutingFrameScript));
+  S.Data(C.LevelIndex, SizeOf(C.LevelIndex));
+  S.Data(C.LoadGeneration, SizeOf(C.LoadGeneration));
+  S.Data(C.ContentGeneration, SizeOf(C.ContentGeneration));
+  S.Data(C.UnloadGeneration, SizeOf(C.UnloadGeneration));
+  S.Link(C.DropTarget, TFlashClip);
+  S.Link(C.Parent, TFlashClip);
+  S.Link(C.Masker, TFlashClip);
+  S.Link(C.Maskee, TFlashClip);
+  S.Data(C.ClipDepth, SizeOf(C.ClipDepth));
+  S.Data(C.MorphRatio, SizeOf(C.MorphRatio));
+  S.Link(C.NetStream, TAVMObject);
+  S.Data(C.BlendMode, SizeOf(C.BlendMode));
+  S.ArrayOf<TSWFFilter>(C.Filters, StateSWFFilter);
+  S.Data(C.RenderingMask, SizeOf(C.RenderingMask));
+  S.Data(C.TestingMask, SizeOf(C.TestingMask));
+  S.Data(C.HasScrollRect, SizeOf(C.HasScrollRect));
+  S.Data(C.HasAppliedScrollRect, SizeOf(C.HasAppliedScrollRect));
+  S.Data(C.NextScrollRect, SizeOf(C.NextScrollRect));
+  S.Data(C.AppliedScrollRect, SizeOf(C.AppliedScrollRect));
+  S.ListOf<TFlashClip>(C.Children, StateFlashClip);
+  S.Link(C.Character, TSWFCharacter);
+  S.Data(C.DrawingTouched, SizeOf(C.DrawingTouched));
+  S.Bitmap(C.AttachedBitmap);
+  S.Data(C.AttachedBitmapBounds, SizeOf(C.AttachedBitmapBounds));
+  S.Data(C.AttachedBitmapSmooth, SizeOf(C.AttachedBitmapSmooth));
+  S.Data(C.Depth, SizeOf(C.Depth));
+  S.Data(C.Frame, SizeOf(C.Frame));
+  S.Data(C.PendingFrame, SizeOf(C.PendingFrame));
+  S.Data(C.Fill, SizeOf(C.Fill));
+  S.Data(C.StrokeFill, SizeOf(C.StrokeFill));
+  S.Data(C.ButtonStates, SizeOf(C.ButtonStates));
+  S.Data(C.ButtonState, SizeOf(C.ButtonState));
+  S.Data(C.FontId, SizeOf(C.FontId));
+  S.Data(C.TimelineOrigin, SizeOf(C.TimelineOrigin));
+  S.Data(C.SeekGeneration, SizeOf(C.SeekGeneration));
+  S.Data(C.Playing, SizeOf(C.Playing));
+  S.Data(C.Visible, SizeOf(C.Visible));
+  S.Data(C.Dead, SizeOf(C.Dead));
+  S.Data(C.Started, SizeOf(C.Started));
+  S.Data(C.IsText, SizeOf(C.IsText));
+  S.Data(C.IsEditable, SizeOf(C.IsEditable));
+  S.Data(C.X, SizeOf(C.X));
+  S.Data(C.Y, SizeOf(C.Y));
+  S.Data(C.ScaleX, SizeOf(C.ScaleX));
+  S.Data(C.ScaleY, SizeOf(C.ScaleY));
+  S.Data(C.Rotation, SizeOf(C.Rotation));
+  S.Data(C.Skew, SizeOf(C.Skew));
+  S.Data(C.PenX, SizeOf(C.PenX));
+  S.Data(C.PenY, SizeOf(C.PenY));
+  S.Data(C.StartX, SizeOf(C.StartX));
+  S.Data(C.StartY, SizeOf(C.StartY));
+  S.Data(C.TextWidth, SizeOf(C.TextWidth));
+  S.Data(C.TextHeight, SizeOf(C.TextHeight));
+  S.Text(C.Name);
+  S.Text(C.VariableName);
+  S.Data(C.TextMultiline, SizeOf(C.TextMultiline));
+  S.Data(C.TextLeftMargin, SizeOf(C.TextLeftMargin));
+  S.Data(C.TextIndent, SizeOf(C.TextIndent));
+  S.Data(C.TextColor, SizeOf(C.TextColor));
+  S.Data(C.TextSize, SizeOf(C.TextSize));
+  S.Data(C.TextLeft, SizeOf(C.TextLeft));
+  S.Data(C.TextTop, SizeOf(C.TextTop));
+  S.Data(C.TextRight, SizeOf(C.TextRight));
+  S.Data(C.TextLeading, SizeOf(C.TextLeading));
+  S.Data(C.TextAlign, SizeOf(C.TextAlign));
+  S.ListOf<TSWFClipAction>(C.ClipActions, StateSWFClipAction);
+  S.Data(C.Drawing.Bounds, SizeOf(C.Drawing.Bounds));
+  S.Data(C.Drawing.ShapeBounds, SizeOf(C.Drawing.ShapeBounds));
+  S.Data(C.Drawing.PathBounds, SizeOf(C.Drawing.PathBounds));
+  S.Data(C.Drawing.EvenOddFills, SizeOf(C.Drawing.EvenOddFills));
+  S.ArrayOf<TSWFFill>(C.Drawing.Fills, StateSWFFill);
+  S.ArrayOf<TSWFEdge>(C.Drawing.Edges, TFlashState.Scalar<TSWFEdge>);
+  S.ArrayOf<TSWFStrokePath>(C.Drawing.StrokePaths, StateSWFStrokePath);
+  HasText := C.FTextDocument <> nil;
+  S.Data(HasText, SizeOf(HasText));
+  if HasText then
+  begin
+    if S.Loading then
+    begin
+      Format := TAVMTextFormatData.Create;
+      try
+        C.FTextDocument := TFlashTextDocument.Create(Format);
+      finally
+        Format.Free;
+      end;
+    end;
+    C.FTextDocument.TransferState(S);
+  end;
+  TransferSWFVideoState(S, C.VideoState);
+end;
+
+function TFlashPlayer.PendingEventCurrent(Target: TAVMObject; Generation: UInt64): Boolean;
+begin
+  Result := FNet.PendingEventCurrent(Target, Generation);
+end;
+
+procedure TFlashPlayer.TransferAVM1Native(S: TFlashState; O: TAVMObject);
+var
+  HasSound, HasExternal: Boolean;
+  State: TFlashSoundState;
+  SampleCount: Integer;
+begin
+  HasSound := O.OwnedNativeData is TFlashSoundState;
+  S.Data(HasSound, SizeOf(HasSound));
+  if not HasSound then
+  begin
+    FNet.TransferNativeState(S, O);
+    Exit;
+  end;
+  if S.Loading then
+  begin
+    State := TFlashSoundState.Create;
+    State.Player := Self;
+    O.OwnedNativeData := State;
+  end
+  else
+    State := TFlashSoundState(O.OwnedNativeData);
+  HasExternal := State.ExternalSound <> nil;
+  S.Data(HasExternal, SizeOf(HasExternal));
+  if HasExternal then
+  begin
+    if S.Loading then
+      State.ExternalSound := TSWFSound.Create;
+    S.RegisterObject(State.ExternalSound);
+    S.Data(State.ExternalSound.SampleRate, SizeOf(State.ExternalSound.SampleRate));
+    S.Data(State.ExternalSound.Channels, SizeOf(State.ExternalSound.Channels));
+    SampleCount := Length(State.ExternalSound.Samples);
+    S.Count(SampleCount, FlashLibraryMemoryLimit div SizeOf(SmallInt));
+    if S.Loading then
+    begin
+      if SampleCount > S.Remaining div SizeOf(SmallInt) then
+        raise EReadError.Create('Truncated Flash state PCM samples');
+      SetLength(State.ExternalSound.Samples, SampleCount);
+    end;
+    if SampleCount <> 0 then
+      S.Data(State.ExternalSound.Samples[0], SampleCount * SizeOf(SmallInt));
+    if (State.ExternalSound.SampleRate <= 0) or
+      (State.ExternalSound.Channels < 1) or (State.ExternalSound.Channels > 2) then
+      raise EReadError.Create('Invalid Flash state external PCM format');
+  end;
+  S.Data(State.HasTarget, SizeOf(State.HasTarget));
+  S.Text(State.TargetPath);
+  S.Link(State.Sound, TSWFSound);
+  S.Data(State.external, SizeOf(State.external));
+  S.Data(State.Streaming, SizeOf(State.Streaming));
+  S.Data(State.Loading, SizeOf(State.Loading));
+  S.Data(State.AutoPlay, SizeOf(State.AutoPlay));
+  S.Data(State.BytesLoaded, SizeOf(State.BytesLoaded));
+  S.Data(State.ExternalTransform, SizeOf(State.ExternalTransform));
+  S.Data(State.Generation, SizeOf(State.Generation));
+  S.Data(State.Position, SizeOf(State.Position));
+  S.Data(State.Duration, SizeOf(State.Duration));
+end;
+
+procedure TFlashPlayer.TransferState(S: TFlashState);
+var
+  N: Integer;
+  LibraryItem: TFlashLibrary;
+  URI: string;
+  Source: TBytes;
+  HasAVM2: Boolean;
+  Assets: TDictionary<TObject, Byte>;
+
+  procedure RegisterAsset(Asset: TObject);
+  begin
+    if (Asset <> nil) and not Assets.ContainsKey(Asset) then
+    begin
+      Assets.Add(Asset, 0);
+      S.RegisterObject(Asset);
+    end;
+  end;
+
+  procedure RegisterFrames(const Frames: TArray<TSWFFrame>);
+  begin
+    for var Frame in Frames do
+      RegisterAsset(Frame.StreamSound);
+  end;
+
+  procedure RegisterAssets(MovieItem: TSWFMovie);
+  var
+    Keys: TArray<Integer>;
+  begin
+    Keys := MovieItem.Characters.Keys.ToArray;
+    TArray.Sort<Integer>(Keys);
+    for var Key in Keys do
+    begin
+      RegisterAsset(MovieItem.Characters[Key]);
+      RegisterFrames(MovieItem.Characters[Key].Frames);
+    end;
+    RegisterFrames(MovieItem.Frames);
+    Keys := MovieItem.Sounds.Keys.ToArray;
+    TArray.Sort<Integer>(Keys);
+    for var Key in Keys do
+      RegisterAsset(MovieItem.Sounds[Key]);
+  end;
+
+begin
+  if (FAVM2FrameDepth <> 0) or (FAVM2FrameScriptDepth <> 0) or (FDeferFrameActions <> 0) or
+    (FClipRenderDepth <> 0) or FCollectingAVM2Timeline then
+    raise EStreamError.Create('Flash state requires an idle player');
+  N := FClips.Count;
+  S.Count(N, 65536);
+  if S.Loading then
+    for var I := 1 to N do
+      FClips.Add(TFlashClip.Create);
+  for var C in FClips do
+    S.RegisterObject(C);
+  N := FLibraries.Count;
+  S.Count(N, 64);
+  if N = 0 then
+    raise EReadError.Create('Flash state has no root library');
+  S.RegisterBitmapPool(FVideoPool);
+  Assets := TDictionary<TObject, Byte>.Create;
+  try
+    for var I := 0 to N - 1 do
+    begin
+      if I = 0 then
+        LibraryItem := FLibraries[0]
+      else
+      begin
+        URI := '';
+        Source := nil;
+        if not S.Loading then
+        begin
+          URI := FLibraries[I].URI;
+          Source := FLibraries[I].SourceData;
+        end;
+        S.Text(URI);
+        S.Bytes(Source);
+        if S.Loading then
+          FLibraries.Add(TFlashLibrary.Create(Source, URI));
+        LibraryItem := FLibraries[I];
+      end;
+      S.RegisterObject(LibraryItem);
+      RegisterAssets(LibraryItem.Movie);
+      S.Link(LibraryItem.Root, TFlashClip);
+      HasAVM2 := LibraryItem.AVM2 <> nil;
+      S.Data(HasAVM2, SizeOf(HasAVM2));
+      if HasAVM2 then
+      begin
+        if S.Loading then
+          InitializeAVM2(LibraryItem.Root, LibraryItem);
+        LibraryItem.AVM2.RegisterState(S);
+      end;
+    end;
+  finally
+    Assets.Free;
+  end;
+  // Allocate graph nodes and resolve immutable SWF assets before reading
+  // any mutable object bodies. This supports forward references and cycles.
+  VM.RegisterState(S);
+  VM.TransferState(S, TransferAVM1Native);
+  FNet.TransferState(S);
+  for LibraryItem in FLibraries do
+  begin
+    S.MapOf<string, Integer>(LibraryItem.ExportNames, TFlashState.StringValue, TFlashState.Scalar<Integer>);
+    S.MapOf<Integer, string>(LibraryItem.Symbols, TFlashState.Scalar<Integer>, TFlashState.StringValue);
+    if LibraryItem.AVM2 <> nil then
+      LibraryItem.AVM2.TransferState(S);
+  end;
+  for var C in FClips do
+    TransferFlashClip(S, C);
+  FAudio.TransferState(S);
+  S.Data(FClipSerial, SizeOf(FClipSerial));
+  S.Data(FGlobalSoundTransform, SizeOf(FGlobalSoundTransform));
+  S.Data(FExternalSoundSamples, SizeOf(FExternalSoundSamples));
+  S.MapOf<Integer, TFlashClip>(FLevels, TFlashState.Scalar<Integer>, StateFlashClip);
+  S.ListOf<TFlashLoadRequest>(FLoads, StateFlashLoadRequest);
+  S.ListOf<TFlashUnloadRequest>(FUnloads, StateFlashUnloadRequest);
+  S.Data(FLoadedBytes, SizeOf(FLoadedBytes));
+  S.ListOf<TFlashQueuedAction>(FActions, StateFlashQueuedAction);
+  S.ListOf<TFlashQueuedConstruct>(FConstructClips, StateFlashQueuedConstruct);
+  S.Data(FAVM2FrameScriptsChanged, SizeOf(FAVM2FrameScriptsChanged));
+  S.Link(FRoot, TFlashClip);
+  S.Link(FPressed, TFlashClip);
+  S.Link(FHovered, TFlashClip);
+  S.Link(FTextFocus, TFlashClip);
+  S.Link(FAVM2Stage, TFlashClip);
+  for var I := Low(FKeys) to High(FKeys) do
+    S.Data(FKeys[I], SizeOf(FKeys[I]));
+  S.Data(FMouseX, SizeOf(FMouseX));
+  S.Data(FMouseY, SizeOf(FMouseY));
+  S.Data(FLastKey, SizeOf(FLastKey));
+  S.Data(FMouseValid, SizeOf(FMouseValid));
+  S.Data(FMouseButtons, SizeOf(FMouseButtons));
+  S.Link(FAVM2PointerPressed, TAVM2Object);
+  S.Data(FAVM2PointerDown, SizeOf(FAVM2PointerDown));
+  S.Data(FFrameNumber, SizeOf(FFrameNumber));
+  S.Data(FQuality, SizeOf(FQuality));
+  S.Data(FPreferBest, SizeOf(FPreferBest));
+  S.Data(FSeekGeneration, SizeOf(FSeekGeneration));
+  S.Data(FUseNewInvalidBounds, SizeOf(FUseNewInvalidBounds));
+  S.MapOf<string, TAVMValue>(FNativeMethods, TFlashState.StringValue, StateAVMValue);
+  S.Link(FDragClip, TFlashClip);
+  S.Data(FDragLastX, SizeOf(FDragLastX));
+  S.Data(FDragLastY, SizeOf(FDragLastY));
+  S.Data(FDragLocked, SizeOf(FDragLocked));
+  S.Data(FDragConstrained, SizeOf(FDragConstrained));
+  S.Data(FUpdatingDrag, SizeOf(FUpdatingDrag));
+  S.Data(FDragBounds, SizeOf(FDragBounds));
+  if FRoot = nil then
+    raise EReadError.Create('Flash state has no root clip');
+end;
+
+function TFlashPlayer.SaveState(const Progress: TFlashStateProgress): TBytes;
+var
+  Stream: TBytesStream;
+  Z: TZCompressionStream;
+  S: TFlashState;
+  Size: Integer;
+begin
+  Stream := TBytesStream.Create;
+  try
+    Size := 0;
+    Stream.WriteBuffer(Size, SizeOf(Size));
+    Z := TZCompressionStream.Create(Stream, zcFastest, 15);
+    try
+      S := TFlashState.Create(Z, False, FlashStateDataLimit, Progress);
+      try
+        TransferState(S);
+        Size := FlashStateDataLimit - S.Remaining;
+      finally
+        S.Free;
+      end;
+    finally
+      Z.Free;
+    end;
+    Stream.Position := 0;
+    Stream.WriteBuffer(Size, SizeOf(Size));
+    if Stream.Size > FlashStateLimit then
+      raise EWriteError.Create('Flash state exceeds the snapshot size limit');
+    SetLength(Result, Stream.Size);
+    Move(Stream.Bytes[0], Result[0], Stream.Size);
+  finally
+    Stream.Free;
+  end;
+end;
+
+procedure TFlashPlayer.LoadState(const State: TBytes; const Progress: TFlashStateProgress);
+var
+  Stream: TBytesStream;
+  Z: TZDecompressionStream;
+  S: TFlashState;
+  Size: Integer;
+begin
+  if FClips.Count <> 0 then
+    raise EStreamError.Create('Flash state requires a fresh player for restore');
+  Stream := TBytesStream.Create(State);
+  try
+    Stream.ReadBuffer(Size, SizeOf(Size));
+    Z := TZDecompressionStream.Create(Stream);
+    try
+      S := TFlashState.Create(Z, True, Size, Progress);
+      try
+        TransferState(S);
+        S.Finish;
+      finally
+        S.Free;
+      end;
+    finally
+      Z.Free;
+    end;
+  finally
+    Stream.Free;
+  end;
 end;
 
 end.

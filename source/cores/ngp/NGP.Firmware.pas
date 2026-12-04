@@ -10,7 +10,7 @@ function LoadNGPBIOS(Color: Boolean): TBytes;
 implementation
 
 uses
-  System.Classes;
+  System.Classes, Core.EmbeddedFirmware;
 
 {$R 'NGP.Firmware.res' 'NGP.Firmware.rc'}
 
@@ -18,11 +18,11 @@ function LoadNGPBIOS(Color: Boolean): TBytes;
 begin
   var ResourceName: string;
   if Color then
-    ResourceName := 'NGPC_BIOS'
+    ResourceName := 'RDD46435405DA9C22'
   else
-    ResourceName := 'NGP_BIOS';
+    ResourceName := 'R2FAC9EFDE5DC14D7';
 
-  var Stream := TResourceStream.Create(HInstance, ResourceName, PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, ResourceName);
   try
     if Stream.Size <> $10000 then
       raise EReadError.Create('Invalid built-in Pocket BIOS size');

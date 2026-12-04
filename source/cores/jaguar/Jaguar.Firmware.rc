@@ -1,4 +1,4 @@
-JAGUAR_BIOS RCDATA "firmware/jaguar.rom"
-JAGUAR_CD_BIOS RCDATA "firmware/jaguarcd.rom"
-JAGUAR_NVM_BIOS RCDATA "firmware/nvmrom.bin"
-JAGUAR_WAVE_ROM RCDATA "firmware/jerry-wave.rom"
+R7869A36CE25AEF64 RCDATA "firmware/r7869a36ce25aef64.dat"
+RF02A286006EB8C84 RCDATA "firmware/rf02a286006eb8c84.dat"
+R6CAFABB71645C69C RCDATA "firmware/r6cafabb71645c69c.dat"
+R9A1FB20A3850D478 RCDATA "firmware/r9a1fb20a3850d478.dat"

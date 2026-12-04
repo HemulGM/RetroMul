@@ -18,7 +18,16 @@ type
     FNative: TInputBackend;
     FOwnsNative: Boolean;
     FSlots: array[0..11] of string;
+    FGameplayPoll, FCaptureHeld: Boolean;
+    FLastRawValues, FLastValues: TArray<TInputValue>;
+    FStartBindings: TArray<TInputBinding>;
+    FBlockedDigital: TDictionary<string, Boolean>;
+    FBlockedStart: TList<TInputBinding>;
     procedure SyncDevices;
+    procedure CaptureDigital(const Values: TArray<TInputValue>);
+    procedure CaptureStart(const Values: TArray<TInputValue>; const Bindings: TArray<TInputBinding>);
+    function FilterDigital(const Values: TArray<TInputValue>): TArray<TInputValue>;
+    function FilterStart(const Values: TArray<TInputValue>): TArray<TInputValue>;
   public
     constructor Create(Native: TInputBackend; OwnsNative: Boolean = True);
     destructor Destroy; override;
@@ -41,6 +50,7 @@ type
     FGamepads: TGamepadBackend;
     FRamps: TDictionary<Integer, TAnalogButtonRamp>;
     FRampDuration: Integer;
+    function AnalogStartBindings(const Actions: TArray<Integer>): TArray<TInputBinding>;
   protected
     function AnalogTick: UInt64; virtual;
   public
@@ -48,6 +58,8 @@ type
     SteeringAutoCenter: Boolean;
     constructor Create(Native: TInputBackend);
     destructor Destroy; override;
+    procedure PollGameplay(CaptureHeld: Boolean; const StartActions: TArray<Integer>);
+    procedure SuppressCurrentInputs(const StartActions: TArray<Integer>);
     procedure ResetAnalogRamps;
     procedure LoadAnalogSettings(Ini: TCustomIniFile);
     function DigitalAnalogAmount(Action: Integer; Down: Boolean): Single;
@@ -518,12 +530,16 @@ begin
     raise EArgumentNilException.Create('Native');
   FNative := Native;
   FOwnsNative := OwnsNative;
+  FBlockedDigital := TDictionary<string, Boolean>.Create;
+  FBlockedStart := TList<TInputBinding>.Create;
   DeviceListMode := Native.DeviceListMode;
   SyncDevices;
 end;
 
 destructor TGamepadBackend.Destroy;
 begin
+  FBlockedStart.Free;
+  FBlockedDigital.Free;
   if FOwnsNative then
     FNative.Free;
   inherited;
@@ -575,11 +591,135 @@ begin
   FNative.Reset;
 end;
 
+function DigitalDown(const Value: TInputValue): Boolean;
+begin
+  Result := (Value.Kind in [TInputElementKind.Key, TInputElementKind.Button]) and
+    (Value.Value > 0.5);
+end;
+
+function SameInput(const Binding: TInputBinding; const Value: TInputValue): Boolean;
+begin
+  Result := (Binding.Kind = Value.Kind) and (Binding.Code = Value.Code) and
+    (Binding.DeviceId = Value.DeviceId);
+end;
+
+function AnalogStartDown(const Binding: TInputBinding; Value, Threshold: Single): Boolean;
+begin
+  if Binding.Kind = TInputElementKind.Axis then
+  begin
+    var Travel := 1.0 - Binding.AxisOrigin * Binding.Direction;
+    Result := (Travel > 0) and ((Value - Binding.AxisOrigin) * Binding.Direction >= Threshold * Travel);
+  end
+  else
+  begin
+    var Direction := Round(Value);
+    // Match FMXInput's hat binding, including a cardinal direction held diagonally.
+    Result := (Direction >= 0) and ((Direction = Binding.Direction) or
+      (((Binding.Direction and 1) = 0) and
+      (((Direction + 1) mod 8 = Binding.Direction) or ((Direction + 7) mod 8 = Binding.Direction))));
+  end;
+end;
+
+procedure TGamepadBackend.CaptureDigital(const Values: TArray<TInputValue>);
+begin
+  FBlockedDigital.Clear;
+  for var Value in Values do
+    if DigitalDown(Value) then
+      FBlockedDigital.AddOrSetValue(InputValueKey(Value.DeviceId, Value.Kind, Value.Code), True);
+end;
+
+procedure TGamepadBackend.CaptureStart(const Values: TArray<TInputValue>; const Bindings: TArray<TInputBinding>);
+begin
+  FBlockedStart.Clear;
+  for var Binding in Bindings do
+    for var Value in Values do
+      if SameInput(Binding, Value) and AnalogStartDown(Binding, Value.Value, Binding.PressThreshold) then
+      begin
+        FBlockedStart.Add(Binding);
+        Break;
+      end;
+end;
+
+function TGamepadBackend.FilterDigital(const Values: TArray<TInputValue>): TArray<TInputValue>;
+begin
+  if FBlockedDigital.Count = 0 then
+    Exit(Values);
+  var PreviouslyHeld := FBlockedDigital.Keys.ToArray;
+  for var Key in PreviouslyHeld do
+    FBlockedDigital[Key] := False;
+  SetLength(Result, Length(Values));
+  var Count := 0;
+  for var Value in Values do
+  begin
+    if DigitalDown(Value) then
+    begin
+      var Key := InputValueKey(Value.DeviceId, Value.Kind, Value.Code);
+      if FBlockedDigital.ContainsKey(Key) then
+      begin
+        FBlockedDigital[Key] := True;
+        Continue;
+      end;
+    end;
+    Result[Count] := Value;
+    Inc(Count);
+  end;
+  SetLength(Result, Count);
+  // An absent value (sparse keyboard, unplugged device) also means released.
+  for var Key in PreviouslyHeld do
+    if not FBlockedDigital[Key] then
+      FBlockedDigital.Remove(Key);
+end;
+
+function TGamepadBackend.FilterStart(const Values: TArray<TInputValue>): TArray<TInputValue>;
+begin
+  if FBlockedStart.Count = 0 then
+    Exit(Values);
+  for var I := FBlockedStart.Count - 1 downto 0 do
+  begin
+    var Binding := FBlockedStart[I];
+    var StillHeld := False;
+    for var Value in Values do
+      if SameInput(Binding, Value) and AnalogStartDown(Binding, Value.Value, Binding.ReleaseThreshold) then
+      begin
+        StillHeld := True;
+        Break;
+      end;
+    if not StillHeld then
+      FBlockedStart.Delete(I);
+  end;
+  SetLength(Result, Length(Values));
+  var Count := 0;
+  for var Value in Values do
+  begin
+    var Blocked := False;
+    for var Binding in FBlockedStart do
+      if SameInput(Binding, Value) then
+      begin
+        Blocked := True;
+        Break;
+      end;
+    if not Blocked then
+    begin
+      Result[Count] := Value;
+      Inc(Count);
+    end;
+  end;
+  SetLength(Result, Count);
+end;
+
 function TGamepadBackend.Poll: TArray<TInputValue>;
 begin
   // Keep raw values first so manual capture always records the native source.
   // Alias streams are values only: device pickers still list each real pad once.
   Result := FNative.Poll;
+  if FGameplayPoll then
+  begin
+    FLastRawValues := Result;
+    if FCaptureHeld then
+      CaptureDigital(Result);
+    // Suppress the native button before it can create slot and source aliases.
+    Result := FilterDigital(Result);
+  end;
   SyncDevices;
   var Extra := TList<TInputValue>.Create;
   try
@@ -604,6 +744,13 @@ begin
     Result := Result + Extra.ToArray;
   finally
     Extra.Free;
+  end;
+  if FGameplayPoll then
+  begin
+    FLastValues := Result;
+    if FCaptureHeld then
+      CaptureStart(Result, FStartBindings);
+    Result := FilterStart(Result);
   end;
 end;
 
@@ -642,6 +789,42 @@ destructor TGamepadInputManager.Destroy;
 begin
   FRamps.Free;
   inherited;
+end;
+
+function TGamepadInputManager.AnalogStartBindings(const Actions: TArray<Integer>): TArray<TInputBinding>;
+begin
+  Result := nil;
+  for var Binding in Bindings do
+    if Binding.Kind in [TInputElementKind.Axis, TInputElementKind.Hat] then
+      for var Action in Actions do
+        if Binding.Action = Action then
+        begin
+          Result := Result + [Binding];
+          Break;
+        end;
+end;
+
+procedure TGamepadInputManager.PollGameplay(CaptureHeld: Boolean; const StartActions: TArray<Integer>);
+begin
+  if CaptureHeld then
+    FGamepads.FStartBindings := AnalogStartBindings(StartActions);
+  FGamepads.FGameplayPoll := True;
+  FGamepads.FCaptureHeld := CaptureHeld;
+  try
+    Poll;
+  finally
+    FGamepads.FGameplayPoll := False;
+    FGamepads.FCaptureHeld := False;
+    FGamepads.FStartBindings := nil;
+  end;
+end;
+
+procedure TGamepadInputManager.SuppressCurrentInputs(const StartActions: TArray<Integer>);
+begin
+  // A Start press that resumed the game belongs to this poll. The next one may
+  // already contain a new key press that should reach the game.
+  FGamepads.CaptureDigital(FGamepads.FLastRawValues);
+  FGamepads.CaptureStart(FGamepads.FLastValues, AnalogStartBindings(StartActions));
 end;
 
 function TGamepadInputManager.AnalogTick: UInt64;

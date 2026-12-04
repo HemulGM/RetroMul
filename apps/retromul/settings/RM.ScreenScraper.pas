@@ -29,6 +29,10 @@ type
     Title, Description, Developer, Genre, Players, Image, Thumbnail, Box: string;
   end;
 
+  THiddenLibraryGame = record
+    Folder, Path, Title, SystemId, PlatformName, Location: string;
+  end;
+
   TScraperStatus = record
     Error: string;
     Checking: Boolean;
@@ -78,13 +82,21 @@ function ScraperNativePath(const Folder, Value: string): string;
 
 function ScraperRelativePathKey(const Path: string): string;
 
+function FindLibraryGameList(const Storage: IStorage; const Folder: string): string;
+
+function HiddenLibraryGames(const Storage: IStorage): TArray<THiddenLibraryGame>;
+
+procedure HideLibraryGame(const Storage: IStorage; const SystemId: string; const Rom: TStorageFile);
+
+procedure UnhideLibraryGame(const Storage: IStorage; const Game: THiddenLibraryGame);
+
 implementation
 
 uses
   System.SysUtils, System.IOUtils, System.StrUtils, System.Math, System.Hash,
-  System.NetEncoding, System.Net.URLClient, System.RegularExpressions,
-  Xml.XMLIntf, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom, Core.MediaArchive,
-  Core.Archive.Container
+  System.Generics.Defaults, System.NetEncoding, System.Net.URLClient,
+  System.RegularExpressions, Xml.XMLIntf, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom,
+  Core.MediaArchive, Core.Archive.Container, Core.GameList, Core.Platforms
   {$IFDEF MSWINDOWS}, RA.Account{$ENDIF}
   {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
@@ -111,6 +123,7 @@ type
 
 var
   StatusLock: TObject;
+  CatalogWriteLock: TObject;
   LastStatus: TScraperStatus;
   StatusOptions: TScraperOptions;
   HasStatus: Boolean;
@@ -363,6 +376,27 @@ begin
   Result := Job.XMLFile;
 end;
 
+function FindLibraryGameList(const Storage: IStorage; const Folder: string): string;
+begin
+  if Folder = '' then
+    Exit('');
+  {$IFDEF ANDROID}
+  if Folder.StartsWith('content://', True) then
+    Exit(TAndroidStorage.FindWritableFile(Folder, 'gamelist.xml').Location);
+  {$ENDIF}
+  Result := TPath.Combine(Folder, 'gamelist.xml');
+  if Storage.Exists(Result) then
+    Exit;
+  // Match exports such as GameList.XML on case-sensitive filesystems.
+  for var Location in Storage.Files(Folder) do
+  begin
+    TStorage.CheckReadCancelled;
+    if SameText(ExtractFileName(Location), 'gamelist.xml') then
+      Exit(Location);
+  end;
+  Result := '';
+end;
+
 function ExistingCover(const Storage: IStorage; const Folder, Relative: string): Boolean;
 begin
   {$IFDEF ANDROID}
@@ -402,25 +436,35 @@ begin
   Storage.WriteAtomic(Result, Data);
 end;
 
-procedure WriteCatalog(const Storage: IStorage; const Job: TScraperJob; Data: TStream);
+procedure WriteCatalog(const Storage: IStorage; const Folder, FileName: string; Data: TStream);
 begin
   {$IFDEF ANDROID}
-  if Job.Folder.StartsWith('content://', True) then
+  if Folder.StartsWith('content://', True) then
   begin
-    TAndroidStorage.WriteFile(Job.Folder, 'gamelist.xml', 'text/xml', Data);
+    TAndroidStorage.WriteFile(Folder, 'gamelist.xml', 'text/xml', Data);
     Exit;
   end;
   {$ENDIF}
-  Storage.WriteAtomic(Job.XMLFile, Data);
+  Storage.WriteAtomic(FileName, Data);
 end;
 
-function LoadGameList(const Storage: IStorage; const Job: TScraperJob): IXMLDocument;
+procedure SaveCatalog(const Storage: IStorage; const Folder, FileName: string; const XML: IXMLDocument);
+begin
+  var Data := TMemoryStream.Create;
+  try
+    XML.SaveToStream(Data);
+    WriteCatalog(Storage, Folder, FileName, Data);
+  finally
+    Data.Free;
+  end;
+end;
+
+function LoadCatalog(const Storage: IStorage; const FileName: string): IXMLDocument;
 begin
   try
     var Document := TXMLDocument.Create(nil);
     Result := Document;
     Document.DOMVendor := GetDOMVendor(sOmniXmlVendor);
-    var FileName := CatalogLocation(Job);
     if (FileName <> '') and Storage.Exists(FileName) then
     begin
       var Input := Storage.OpenRead(FileName);
@@ -446,10 +490,119 @@ begin
   end;
 end;
 
+function LoadGameList(const Storage: IStorage; const Job: TScraperJob): IXMLDocument;
+begin
+  Result := LoadCatalog(Storage, CatalogLocation(Job));
+end;
+
+function HiddenLibraryGames(const Storage: IStorage): TArray<THiddenLibraryGame>;
+
+  function RomKey(const Folder, Path: string): string;
+  begin
+    if Folder.StartsWith('content://', True) then
+      Exit(ScraperRelativePathKey(Path));
+    Result := ExpandFileName(ScraperNativePath(Folder, Path));
+    {$IFDEF MSWINDOWS}
+    Result := Result.ToLower;
+    {$ENDIF}
+  end;
+
+begin
+  var Games := TDictionary<string, THiddenLibraryGame>.Create;
+  var HiddenEntries := TDictionary<string, TGame>.Create;
+  var Catalog := TGameList.Create;
+  try
+    for var platform in TPlatformRegistry.All do
+    begin
+      var Folder := Storage.RomFolder(platform.Id);
+      var Location := FindLibraryGameList(Storage, Folder);
+      if Location = '' then
+        Continue;
+      try
+        var XML := LoadCatalog(Storage, Location);
+        Catalog.LoadFromXML(XML.DocumentElement);
+      except
+        on E: EScraperCatalogError do
+          Continue;
+      end;
+      HiddenEntries.Clear;
+      for var Entry in Catalog.Games do
+        if Entry.Path <> '' then
+        begin
+          var Key := RomKey(Folder, Entry.Path);
+          if Entry.Hidden then
+            HiddenEntries.AddOrSetValue(Key, Entry)
+          else
+            HiddenEntries.Remove(Key);
+        end;
+      if HiddenEntries.Count = 0 then
+        Continue;
+      for var FileInfo in Storage.Roms(platform.Id) do
+      begin
+        var Entry: TGame;
+        if not HiddenEntries.TryGetValue(RomKey(Folder, FileInfo.RelativePath), Entry) then
+          Continue;
+        var Key := FileInfo.Location;
+        {$IFDEF MSWINDOWS}
+        Key := Key.ToLower;
+        {$ENDIF}
+        var Game: THiddenLibraryGame;
+        if Games.TryGetValue(Key, Game) and (Game.SystemId <> platform.SharedRomFolder) then
+          Continue;
+        Game.Folder := Folder;
+        Game.Path := Entry.Path;
+        Game.Location := FileInfo.Location;
+        Game.Title := Entry.Name;
+        if Game.Title = '' then
+          Game.Title := ChangeFileExt(FileInfo.Name, '');
+        Game.SystemId := platform.Id;
+        Game.PlatformName := platform.Name;
+        Games.AddOrSetValue(Key, Game);
+      end;
+    end;
+    Result := Games.Values.ToArray;
+    TArray.Sort<THiddenLibraryGame>(Result, TComparer<THiddenLibraryGame>.Construct(
+      function(const Left, Right: THiddenLibraryGame): Integer
+      begin
+        Result := CompareText(Left.Title, Right.Title);
+        if Result = 0 then
+          Result := CompareText(Left.PlatformName, Right.PlatformName);
+      end));
+  finally
+    Catalog.Free;
+    HiddenEntries.Free;
+    Games.Free;
+  end;
+end;
+
+procedure UnhideLibraryGame(const Storage: IStorage; const Game: THiddenLibraryGame);
+begin
+  TMonitor.Enter(CatalogWriteLock);
+  try
+    var Location := FindLibraryGameList(Storage, Game.Folder);
+    if Location = '' then
+      Exit;
+    var XML := LoadCatalog(Storage, Location);
+    var Nodes := XML.DocumentElement.ChildNodes;
+    var Changed := False;
+    for var I := 0 to Nodes.Count - 1 do
+    begin
+      var Node := Nodes[I];
+      if (Node.NodeName = 'game') and (NodeText(Node, 'path') = Game.Path) then
+        Changed := (Node.ChildNodes.Delete('hidden') >= 0) or Changed;
+    end;
+    if not Changed then
+      Exit;
+    SaveCatalog(Storage, Game.Folder, Location, XML);
+  finally
+    TMonitor.Exit(CatalogWriteLock);
+  end;
+end;
+
 function FindGameNode(const Root: IXMLNode; const Job: TScraperJob): IXMLNode;
 begin
   Result := nil;
-  for var I := 0 to Root.ChildNodes.Count - 1 do
+  for var I := Root.ChildNodes.Count - 1 downto 0 do
   begin
     var Candidate := Root.ChildNodes[I];
     if Candidate.NodeName <> 'game' then
@@ -464,14 +617,52 @@ begin
     end;
     {$ENDIF}
     var Location := ScraperNativePath(Job.Folder, Path);
-    if (Location <> '') and
-      {$IFDEF MSWINDOWS} SameText(ExpandFileName(Location), ExpandFileName(Job.Location))
+    if (Location <> '') then
+    begin
+      {$IFDEF MSWINDOWS}
+      if SameText(ExpandFileName(Location), ExpandFileName(Job.Location)) then
+        Exit(Candidate);
+      {$ELSE}
+      if (ExpandFileName(Location) = ExpandFileName(Job.Location)) then
+        Exit(Candidate);
+      {$ENDIF}
+    end;
+  end;
+end;
 
+procedure HideLibraryGame(const Storage: IStorage; const SystemId: string; const Rom: TStorageFile);
+begin
+  var Job: TScraperJob;
+  Job.Folder := Storage.RomFolder(SystemId);
+  Job.Location := Rom.Location;
+  Job.RelativePath := SafeRelativePath(Rom.RelativePath);
+  if (Job.Folder = '') or (Job.RelativePath = '') or not Storage.Exists(Job.Location) then
+    raise EInOutError.Create('ROM file not found.');
 
-
-
-      {$ELSE} (ExpandFileName(Location) = ExpandFileName(Job.Location)) {$ENDIF} then
-      Exit(Candidate);
+  TMonitor.Enter(CatalogWriteLock);
+  try
+    var Location := FindLibraryGameList(Storage, Job.Folder);
+    var XML := LoadCatalog(Storage, Location);
+    if Location = '' then
+    begin
+      {$IFDEF ANDROID}
+      if not Job.Folder.StartsWith('content://', True) then
+      {$ENDIF}
+        Location := TPath.Combine(Job.Folder, 'gamelist.xml');
+    end;
+    var Node := FindGameNode(XML.DocumentElement, Job);
+    if Node = nil then
+    begin
+      Node := XML.DocumentElement.AddChild('game');
+      FillField(Node, 'path', './' + Job.RelativePath);
+    end;
+    var Field := Node.ChildNodes.FindNode('hidden');
+    if Field = nil then
+      Field := Node.AddChild('hidden');
+    Field.Text := 'true';
+    SaveCatalog(Storage, Job.Folder, Location, XML);
+  finally
+    TMonitor.Exit(CatalogWriteLock);
   end;
 end;
 
@@ -689,7 +880,7 @@ begin
 
   // The list can change between the library scan and a queued lookup.
   var XML := LoadGameList(FStorage, Job);
-  if FindGameNode(XML.DocumentElement, Job) <> nil then
+  if GameListNodeHasMetadata(FindGameNode(XML.DocumentElement, Job)) then
     Exit;
   var Data: TMemoryStream := nil;
   var Response := Lookup(Job);
@@ -710,7 +901,7 @@ begin
       if SameText(URI.Host, 'screenscraper.fr') or URI.Host.EndsWith('.screenscraper.fr', True) then
       begin
         XML := LoadGameList(FStorage, Job);
-        if FindGameNode(XML.DocumentElement, Job) <> nil then
+        if GameListNodeHasMetadata(FindGameNode(XML.DocumentElement, Job)) then
           Exit;
         Data := TMemoryStream.Create;
         // The API may embed credentials in media URLs. Replace them with the active account.
@@ -739,75 +930,82 @@ begin
       end;
     end;
 
-    // Preserve any entry added by another writer during the network requests.
-    CheckCancelled;
-    XML := LoadGameList(FStorage, Job);
-    if FindGameNode(XML.DocumentElement, Job) <> nil then
-      Exit;
-    var Node := XML.DocumentElement.AddChild('game');
-    FillField(Node, 'path', './' + Relative);
-    Node.Attributes['source'] := 'ScreenScraper';
-    var ID := JSONText(Game, 'id');
-    if ID <> '' then
-      Node.Attributes['id'] := ID;
-    var Title := JSONText(PickEntry(Game, 'noms', 'region', Regions), 'text');
-    if Title = '' then
-      Title := ChangeFileExt(Job.Name, '');
-    FillField(Node, 'name', Title);
-    FillField(Node, 'desc', JSONText(PickEntry(Game, 'synopsis', 'langue', Languages), 'text'));
-    FillField(Node, 'developer', JSONText(Game, 'developpeur.text'));
-    FillField(Node, 'publisher', JSONText(Game, 'editeur.text'));
-    FillField(Node, 'players', JSONText(Game, 'joueurs.text'));
-    var Date := JSONText(PickEntry(Game, 'dates', 'region', Regions), 'text').Replace('-', '');
-    if Length(Date) = 4 then
-      Date := Date + '0101'
-    else if Length(Date) = 6 then
-      Date := Date + '01';
-    if Length(Date) = 8 then
-      FillField(Node, 'releasedate', Date + 'T000000');
-    var Score := JSONText(Game, 'note.text');
-    if Score <> '' then
-      FillField(Node, 'rating', FloatToStr(EnsureRange(StrToFloatDef(Score, 0, TFormatSettings.Invariant) / 20, 0.0, 1.0), TFormatSettings.Invariant));
-    var Genres := JSONValue(Game, 'genres');
-    if Genres is TJSONArray then
-    begin
-      var Genre := '';
-      for var Entry in TJSONArray(Genres) do
-      begin
-        var Name := JSONText(PickEntry(Entry, 'noms', 'langue', Languages), 'text');
-        if Name <> '' then
-        begin
-          if Genre <> '' then
-            Genre := Genre + ', ';
-          Genre := Genre + Name;
-        end;
-      end;
-      FillField(Node, 'genre', Genre);
-    end;
-    FillField(Node, 'thumbnail', Cover);
-    var Output := TMemoryStream.Create;
+    TMonitor.Enter(CatalogWriteLock);
     try
-      try
-        XML.SaveToStream(Output);
-        CheckCancelled;
-        if Cover <> '' then
-          Result.Thumbnail := WriteCover(FStorage, Job.Folder, Cover, Data);
-        WriteCatalog(FStorage, Job, Output);
-      except
-        on E: EAbort do
-          raise;
-        on E: Exception do
-          raise EScraperCatalogError.Create(E.Message);
+      // Preserve any entry added by another writer during the network requests.
+      CheckCancelled;
+      XML := LoadGameList(FStorage, Job);
+      var Node := FindGameNode(XML.DocumentElement, Job);
+      if GameListNodeHasMetadata(Node) then
+        Exit;
+      if Node = nil then
+        Node := XML.DocumentElement.AddChild('game');
+      FillField(Node, 'path', './' + Relative);
+      Node.Attributes['source'] := 'ScreenScraper';
+      var ID := JSONText(Game, 'id');
+      if ID <> '' then
+        Node.Attributes['id'] := ID;
+      var Title := JSONText(PickEntry(Game, 'noms', 'region', Regions), 'text');
+      if Title = '' then
+        Title := ChangeFileExt(Job.Name, '');
+      FillField(Node, 'name', Title);
+      FillField(Node, 'desc', JSONText(PickEntry(Game, 'synopsis', 'langue', Languages), 'text'));
+      FillField(Node, 'developer', JSONText(Game, 'developpeur.text'));
+      FillField(Node, 'publisher', JSONText(Game, 'editeur.text'));
+      FillField(Node, 'players', JSONText(Game, 'joueurs.text'));
+      var Date := JSONText(PickEntry(Game, 'dates', 'region', Regions), 'text').Replace('-', '');
+      if Length(Date) = 4 then
+        Date := Date + '0101'
+      else if Length(Date) = 6 then
+        Date := Date + '01';
+      if Length(Date) = 8 then
+        FillField(Node, 'releasedate', Date + 'T000000');
+      var Score := JSONText(Game, 'note.text');
+      if Score <> '' then
+        FillField(Node, 'rating', FloatToStr(EnsureRange(StrToFloatDef(Score, 0, TFormatSettings.Invariant) / 20, 0.0, 1.0), TFormatSettings.Invariant));
+      var Genres := JSONValue(Game, 'genres');
+      if Genres is TJSONArray then
+      begin
+        var Genre := '';
+        for var Entry in TJSONArray(Genres) do
+        begin
+          var Name := JSONText(PickEntry(Entry, 'noms', 'langue', Languages), 'text');
+          if Name <> '' then
+          begin
+            if Genre <> '' then
+              Genre := Genre + ', ';
+            Genre := Genre + Name;
+          end;
+        end;
+        FillField(Node, 'genre', Genre);
       end;
+      FillField(Node, 'thumbnail', Cover);
+      var Output := TMemoryStream.Create;
+      try
+        try
+          XML.SaveToStream(Output);
+          CheckCancelled;
+          if Cover <> '' then
+            Result.Thumbnail := WriteCover(FStorage, Job.Folder, Cover, Data);
+          WriteCatalog(FStorage, Job.Folder, Job.XMLFile, Output);
+        except
+          on E: EAbort do
+            raise;
+          on E: Exception do
+            raise EScraperCatalogError.Create(E.Message);
+        end;
+      finally
+        Output.Free;
+      end;
+      Result.Found := True;
+      Result.Title := NodeText(Node, 'name');
+      Result.Description := NodeText(Node, 'desc');
+      Result.Developer := NodeText(Node, 'developer');
+      Result.Genre := NodeText(Node, 'genre');
+      Result.Players := NodeText(Node, 'players');
     finally
-      Output.Free;
+      TMonitor.Exit(CatalogWriteLock);
     end;
-    Result.Found := True;
-    Result.Title := NodeText(Node, 'name');
-    Result.Description := NodeText(Node, 'desc');
-    Result.Developer := NodeText(Node, 'developer');
-    Result.Genre := NodeText(Node, 'genre');
-    Result.Players := NodeText(Node, 'players');
   finally
     Data.Free;
     Response.Free;
@@ -932,11 +1130,13 @@ end;
 
 initialization
   StatusLock := TObject.Create;
+  CatalogWriteLock := TObject.Create;
 
 finalization
   if QuotaWorker <> nil then
     QuotaWorker.Terminate;
   QuotaWorker.Free;
+  CatalogWriteLock.Free;
   StatusLock.Free;
 
 end.

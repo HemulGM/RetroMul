@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Generics.Collections, SWF.Reader,
-  Media.Image.PixelBuffer;
+  Media.Image.PixelBuffer, SWF.State;
 
 type
   TAVMObject = class;
@@ -181,13 +181,15 @@ type
     procedure VisitRoots(const Visit: TProc<TAVMObject>); virtual;
     procedure VisitObjectReferences(O: TAVMObject; const Visit: TProc<TAVMObject>); virtual;
     procedure SweepUnreachable; virtual;
+    function PendingEventCurrent(Target: TAVMObject; Generation: UInt64): Boolean; virtual;
   end;
 
   TAVMPendingCall = record
     Target: TAVMObject;
     MethodName: string;
     Args: TArray<TAVMValue>;
-    IsCurrent: TFunc<Boolean>;
+    Guarded: Boolean;
+    Generation: UInt64;
   end;
 
   TAVMTimer = record
@@ -196,6 +198,8 @@ type
     Args: TArray<TAVMValue>;
     Deadline, Interval: Double;
   end;
+
+  TAVMNativeState = procedure(S: TFlashState; O: TAVMObject) of object;
 
   TAVM1 = class
   private
@@ -244,6 +248,8 @@ type
     Milliseconds: Int64;
     constructor Create(Host: TAVMHost);
     destructor Destroy; override;
+    procedure RegisterState(S: TFlashState);
+    procedure TransferState(S: TFlashState; const Native: TAVMNativeState);
     function NewObject(const ClassName: string = 'Object'): TAVMObject;
     function NativeFunction(const Name: string): TAVMValue;
     function Get(O: TAVMObject; const Name: string): TAVMValue;
@@ -287,7 +293,7 @@ type
     procedure WriteDisplayMatrix(O: TAVMObject; const Value: TSWFMatrix);
     function DisplayBounds(O: TAVMObject; out Bounds: TSWFRect): Boolean;
     procedure RunTimers;
-    procedure QueueEvent(Target: TAVMObject; const MethodName: string; const Args: TArray<TAVMValue>; const IsCurrent: TFunc<Boolean> = nil);
+    procedure QueueEvent(Target: TAVMObject; const MethodName: string; const Args: TArray<TAVMValue>; Guarded: Boolean = False; Generation: UInt64 = 0);
     function Box(const Value: TAVMValue): TAVMObject;
     function Construct(const Fn: TAVMValue; const Args: TArray<TAVMValue>): TAVMValue;
     procedure ConstructOnExisting(const Fn: TAVMValue; O: TAVMObject; const Args: TArray<TAVMValue>);
@@ -313,6 +319,10 @@ function AVMBlendName(Mode: TAVMBitmapBlend): string;
 function TryAVMBlendCode(Code: Integer; out Mode: TAVMBitmapBlend): Boolean;
 
 function TryAVMBlend(const Value: TAVMValue; out Mode: TAVMBitmapBlend): Boolean;
+
+procedure StateAVMValue(S: TFlashState; var V: TAVMValue);
+
+procedure TransferAVM1TextFormat(S: TFlashState; var Value: TAVMTextFormatData);
 
 implementation
 
@@ -1681,7 +1691,12 @@ begin
   end;
 end;
 
-procedure TAVM1.QueueEvent(Target: TAVMObject; const MethodName: string; const Args: TArray<TAVMValue>; const IsCurrent: TFunc<Boolean>);
+function TAVMHost.PendingEventCurrent(Target: TAVMObject; Generation: UInt64): Boolean;
+begin
+  Result := False;
+end;
+
+procedure TAVM1.QueueEvent(Target: TAVMObject; const MethodName: string; const Args: TArray<TAVMValue>; Guarded: Boolean; Generation: UInt64);
 var
   EventValue: TAVMPendingCall;
 begin
@@ -1690,7 +1705,8 @@ begin
   EventValue.Target := Target;
   EventValue.MethodName := MethodName;
   EventValue.Args := Args;
-  EventValue.IsCurrent := IsCurrent;
+  EventValue.Guarded := Guarded;
+  EventValue.Generation := Generation;
   FPending.Add(EventValue);
 end;
 
@@ -1705,7 +1721,7 @@ begin
   PendingCalls := FPending.ToArray;
   FPending.Clear;
   for PendingCall in PendingCalls do
-    if not Assigned(PendingCall.IsCurrent) or PendingCall.IsCurrent() then
+    if not PendingCall.Guarded or FHost.PendingEventCurrent(PendingCall.Target, PendingCall.Generation) then
       Call(Get(PendingCall.Target, PendingCall.MethodName), PendingCall.Target, PendingCall.Args);
   for Id in FTimers.Keys.ToArray do
   begin
@@ -3996,6 +4012,200 @@ begin
       Stack.Free;
     Dec(FBlockDepth);
   end;
+end;
+
+procedure StateAVMObject(S: TFlashState; var V: TAVMObject);
+begin
+  S.Link(V, TAVMObject);
+end;
+
+procedure StateAVMValue(S: TFlashState; var V: TAVMValue);
+begin
+  S.Data(V.Kind, SizeOf(V.Kind));
+  S.Data(V.Number, SizeOf(V.Number));
+  S.Text(V.Text);
+  S.Link(V.Obj, TAVMObject);
+end;
+
+procedure StateAVMParam(S: TFlashState; var V: TAVMParam);
+begin
+  S.Text(V.Name);
+  S.Data(V.RegisterIndex, SizeOf(V.RegisterIndex));
+end;
+
+procedure StateAVMAccessor(S: TFlashState; var V: TAVMAccessor);
+begin
+  S.Link(V.Getter, TAVMObject);
+  S.Link(V.Setter, TAVMObject);
+end;
+
+procedure StateAVMWatcher(S: TFlashState; var V: TAVMWatcher);
+begin
+  S.Link(V.Callback, TAVMObject);
+  StateAVMValue(S, V.UserData);
+end;
+
+procedure StateAVMTimer(S: TFlashState; var V: TAVMTimer);
+begin
+  StateAVMValue(S, V.Callback);
+  S.Link(V.ThisObj, TAVMObject);
+  S.ArrayOf<TAVMValue>(V.Args, StateAVMValue);
+  S.Data(V.Deadline, SizeOf(V.Deadline));
+  S.Data(V.Interval, SizeOf(V.Interval));
+end;
+
+procedure TransferAVM1TextFormat(S: TFlashState; var Value: TAVMTextFormatData);
+var
+  Present: Boolean;
+begin
+  Present := Value <> nil;
+  S.Data(Present, SizeOf(Present));
+  if S.Loading then
+  begin
+    FreeAndNil(Value);
+    if Present then
+      Value := TAVMTextFormatData.Create;
+  end;
+  if Present then
+  begin
+    for var I := Low(Value.Values) to High(Value.Values) do
+      StateAVMValue(S, Value.Values[I]);
+    S.ArrayOf<Double>(Value.TabStops, TFlashState.Scalar<Double>);
+  end;
+end;
+
+procedure StateAVMPendingCall(S: TFlashState; var V: TAVMPendingCall);
+begin
+  S.Data(V.Guarded, SizeOf(V.Guarded));
+  S.Data(V.Generation, SizeOf(V.Generation));
+  S.Link(V.Target, TAVMObject);
+  S.Text(V.MethodName);
+  S.ArrayOf<TAVMValue>(V.Args, StateAVMValue);
+end;
+
+procedure TAVM1.RegisterState(S: TFlashState);
+var
+  N: Integer;
+  HasPixelPool: Boolean;
+begin
+  if (FDepth <> 0) or (FBlockDepth <> 0) or (FPropertyCalls.Count <> 0) then
+    raise EStreamError.Create('Flash state requires an idle AVM1');
+  HasPixelPool := FPixelPool <> nil;
+  S.Data(HasPixelPool, SizeOf(HasPixelPool));
+  if S.Loading and HasPixelPool then
+    FPixelPool := CreateImagePixelPool(32 * 1024 * 1024);
+  S.RegisterBitmapPool(FPixelPool);
+  N := FObjects.Count;
+  S.Count(N, 100000);
+  if S.Loading then
+  begin
+    FObjects.Clear;
+    for var I := 1 to N do
+      FObjects.Add(TAVMObject.Create);
+  end;
+  for var O in FObjects do
+    S.RegisterObject(O);
+end;
+
+procedure TAVM1.TransferState(S: TFlashState; const Native: TAVMNativeState);
+var
+  TraceText: string;
+  HasColor: Boolean;
+  Channel: Double;
+begin
+  for var O in FObjects do
+  begin
+    S.Data(O.FNextPropertyID, SizeOf(O.FNextPropertyID));
+    for var I := Low(O.FEventMemberCount) to High(O.FEventMemberCount) do
+      S.Data(O.FEventMemberCount[I], SizeOf(O.FEventMemberCount[I]));
+    S.Link(O.FPrototype, TAVMObject);
+    S.MapOf<string, TAVMValue>(O.Members, TFlashState.StringValue, StateAVMValue);
+    S.ArrayOf<TAVMObject>(O.Interfaces, StateAVMObject);
+    S.Data(O.InterfacesDeclared, SizeOf(O.InterfacesDeclared));
+    S.ListOf<string>(O.MemberOrder, TFlashState.StringValue);
+    S.MapOf<string, Word>(O.Attributes, TFlashState.StringValue, TFlashState.Scalar<Word>);
+    S.MapOf<string, string>(O.CaseNames, TFlashState.StringValue, TFlashState.StringValue);
+    S.MapOf<string, TAVMAccessor>(O.Accessors, TFlashState.StringValue, StateAVMAccessor);
+    S.MapOf<string, Integer>(O.PropertyIDs, TFlashState.StringValue, TFlashState.Scalar<Integer>);
+    S.MapOf<string, TAVMWatcher>(O.Watchers, TFlashState.StringValue, StateAVMWatcher);
+    S.ListOf<string>(O.WatchOrder, TFlashState.StringValue);
+    S.MapOf<string, string>(O.WatchCaseNames, TFlashState.StringValue, TFlashState.StringValue);
+    S.Link(O.Scope, TAVMObject);
+    S.Link(O.Target, TAVMObject);
+    S.Link(O.WithObject, TAVMObject);
+    S.Link(O.MovieRoot, TAVMObject);
+    S.Data(O.MovieVersion, SizeOf(O.MovieVersion));
+    S.Link(O.MovieContext, TObject);
+    S.Link(O.SuperThis, TAVMObject);
+    S.Data(O.SuperDepth, SizeOf(O.SuperDepth));
+    S.Text(O.ClassName);
+    S.Text(O.Native);
+    S.Bytes(O.Code);
+    S.ArrayOf<string>(O.Pool, TFlashState.StringValue);
+    S.ArrayOf<TAVMParam>(O.Params, StateAVMParam);
+    S.Data(O.Flags, SizeOf(O.Flags));
+    S.Data(O.RegisterCount, SizeOf(O.RegisterCount));
+    S.Data(O.IsFunction, SizeOf(O.IsFunction));
+    S.Data(O.IsBoxed, SizeOf(O.IsBoxed));
+    S.Data(O.IsDate, SizeOf(O.IsDate));
+    S.Data(O.DateValue, SizeOf(O.DateValue));
+    S.Bitmap(O.BitmapData);
+    S.Data(O.IsTransform, SizeOf(O.IsTransform));
+    S.Link(O.TransformTarget, TAVMObject);
+    S.Text(O.TransformPath);
+    StateAVMValue(S, O.PrimitiveValue);
+    S.Link(O.HostData, TObject);
+    TransferAVM1TextFormat(S, O.TextFormatData);
+    HasColor := O.ColorData <> nil;
+    S.Data(HasColor, SizeOf(HasColor));
+    if HasColor then
+    begin
+      if S.Loading then
+        O.ColorData := TAVMColorData.Create;
+      for var I := 0 to 7 do
+      begin
+        Channel := O.ColorData[I];
+        S.Data(Channel, SizeOf(Channel));
+        if S.Loading then
+          O.ColorData[I] := Channel;
+      end;
+    end;
+    Native(S, O);
+  end;
+  S.Data(FTraceLimit, SizeOf(FTraceLimit));
+  S.Data(FRNG, SizeOf(FRNG));
+  S.Data(FSWFVersion, SizeOf(FSWFVersion));
+  for var I := Low(FRegisteredClasses) to High(FRegisteredClasses) do
+    S.Link(FRegisteredClasses[I], TAVMObject);
+  S.Link(FObjectPrototype, TAVMObject);
+  S.Link(FDatePrototype, TAVMObject);
+  S.Link(FColorPrototype, TAVMObject);
+  S.ArrayOf<TAVMObject>(FGeometryPrototypes, StateAVMObject);
+  S.Link(FTransformPrototype, TAVMObject);
+  S.Link(FTextFormatPrototype, TAVMObject);
+  S.Link(FBitmapDataPrototype, TAVMObject);
+  S.Link(FMovieClipPrototype, TAVMObject);
+  S.Link(FButtonPrototype, TAVMObject);
+  S.Link(FFunctionPrototype, TAVMObject);
+  S.Link(FArrayPrototype, TAVMObject);
+  S.Link(FStringPrototype, TAVMObject);
+  S.Link(FNumberPrototype, TAVMObject);
+  S.Link(FBooleanPrototype, TAVMObject);
+  S.MapOf<Integer, TAVMTimer>(FTimers, TFlashState.Scalar<Integer>, StateAVMTimer);
+  S.Data(FNextTimer, SizeOf(FNextTimer));
+  S.Link(FCallee, TAVMObject);
+  S.ListOf<TAVMPendingCall>(FPending, StateAVMPendingCall);
+  S.MapOf<string, TAVMObject>(FShared, TFlashState.StringValue, StateAVMObject);
+  S.Link(Global, TAVMObject);
+  S.Link(Root, TAVMObject);
+  S.Link(Level0, TAVMObject);
+  S.Link(CurrentTarget, TAVMObject);
+  S.Link(MovieContext, TObject);
+  S.Data(Milliseconds, SizeOf(Milliseconds));
+  TraceText := Trace.Text;
+  S.Text(TraceText);
+  if S.Loading then
+    Trace.Text := TraceText;
 end;
 
 end.

@@ -62,7 +62,9 @@ type
     ComboSpectrum: TComboBox;
     SpectrumPaintBox: TPaintBox;
     ButtonInfo: TButton;
-    ButtonFormats: TButton;
+    ButtonFormats, ButtonSoundFont: TButton;
+    ScrollPlayer: TVertScrollBox;
+    LayoutTuneOpenActions, LayoutTuneFooterActions, LayoutTuneTransportButtons, LayoutTuneTitle: TLayout;
     procedure SpectrumChange(Sender: TObject);
     procedure SpectrumPaint(Sender: TObject; Canvas: TCanvas);
     procedure FormCreate(Sender: TObject);
@@ -81,10 +83,10 @@ type
     procedure PositionChange(Sender: TObject);
     procedure PositionTracking(Sender: TObject);
   private
-    FContentScroll: TVertScrollBox;
     FUpdatingLayout: Boolean;
-    FSoundFontButton: TButton;
     FSoundFontMenu: TPopupMenu;
+    FSoundFontPresets: TArray<TMenuItem>;
+    FSoundFontCustom: TMenuItem;
     FStandardSoundFonts: TArray<TStandardSoundFont>;
     FPlayer: TAudioPlayer;
     FExport: TAudioWavExport;
@@ -171,12 +173,12 @@ begin
   SaveDialog.Title := Translate('Export WAV');
   FHistory := TBitmap.Create(AudioSpectrumBands, 128);
   ResetSpectrum;
-  FSoundFontButton := FindComponent('ButtonSoundFont') as TButton;
-  FSoundFontButton.OnClick := SoundFontClick;
+  ButtonSoundFont.OnClick := SoundFontClick;
   FSoundFontMenu := TPopupMenu.Create(Self);
   FSoundFontMenu.Parent := Self;
   FSoundFontMenu.Name := 'MenuSoundFonts';
   FStandardSoundFonts := StandardSoundFonts(ExtractFilePath(ParamStr(0)));
+  SetLength(FSoundFontPresets, Length(FStandardSoundFonts));
   for var Index := 0 to High(FStandardSoundFonts) do
   begin
     var Item := TMenuItem.Create(Self);
@@ -189,19 +191,20 @@ begin
     Item.AutoCheck := False;
     Item.OnClick := SoundFontChoice;
     FSoundFontMenu.AddObject(Item);
+    FSoundFontPresets[Index] := Item;
   end;
   var Separator := TMenuItem.Create(Self);
   Separator.Text := '-';
   FSoundFontMenu.AddObject(Separator);
-  var CustomItem := TMenuItem.Create(Self);
-  CustomItem.Name := 'SoundFontCustom';
+  FSoundFontCustom := TMenuItem.Create(Self);
+  FSoundFontCustom.Name := 'SoundFontCustom';
   if Lang.Lang = 'ru' then
-    CustomItem.Text := 'Свой SF2…'
+    FSoundFontCustom.Text := 'Свой SF2…'
   else
-    CustomItem.Text := 'Custom SF2…';
-  CustomItem.AutoTranslate := False;
-  CustomItem.OnClick := CustomSoundFontClick;
-  FSoundFontMenu.AddObject(CustomItem);
+    FSoundFontCustom.Text := 'Custom SF2…';
+  FSoundFontCustom.AutoTranslate := False;
+  FSoundFontCustom.OnClick := CustomSoundFontClick;
+  FSoundFontMenu.AddObject(FSoundFontCustom);
   var Settings := TIniFile.Create(TPath.Combine(TPath.GetHomePath, 'RetroTune.ini'));
   try
     var BankPath := Settings.ReadString('MIDI', 'SoundFont', '');
@@ -223,10 +226,9 @@ begin
     Settings.Free;
   end;
   UpdateSoundFontMenu;
-  FContentScroll := FindComponent('ScrollPlayer') as TVertScrollBox;
-  FContentScroll.ScrollAnimation := TBehaviorBoolean.True;
+  ScrollPlayer.ScrollAnimation := TBehaviorBoolean.True;
   LayoutContent.OnResize := UpdateLayout;
-  FContentScroll.OnResize := UpdateLayout;
+  ScrollPlayer.OnResize := UpdateLayout;
   OnResize := UpdateLayout;
   {$IF CompilerVersion >= 37.0}
   OnSafeAreaChanged := SafeAreaChanged;
@@ -258,35 +260,31 @@ end;
 
 procedure TFormMain.UpdateLayout(Sender: TObject);
 begin
-  if FUpdatingLayout or (FContentScroll = nil) then
+  if FUpdatingLayout or (ScrollPlayer = nil) then
     Exit;
   FUpdatingLayout := True;
   try
-    var Compact := FContentScroll.Width < 700;
+    var Compact := ScrollPlayer.Width < 700;
     var Inset := IfThen(Compact, 12, 24);
     LayoutContent.Margins.Rect := RectF(Inset, Inset, Inset, Inset);
     var W := LayoutContent.Width;
     if W <= 0 then
       Exit;
-    var OpenActions := FindComponent('LayoutTuneOpenActions') as TLayout;
-    var FooterActions := FindComponent('LayoutTuneFooterActions') as TLayout;
-    var TransportButtons := FindComponent('LayoutTuneTransportButtons') as TLayout;
-    var TitleRow := FindComponent('LayoutTuneTitle') as TLayout;
     LayoutHeader.Height := IfThen(Compact, 112, 56);
-    OpenActions.Margins.Top := IfThen(Compact, 12, 8);
-    OpenActions.Align := TAlignLayout.Right;
-    OpenActions.Width := 332;
+    LayoutTuneOpenActions.Margins.Top := IfThen(Compact, 12, 8);
+    LayoutTuneOpenActions.Align := TAlignLayout.Right;
+    LayoutTuneOpenActions.Width := 332;
     if Compact then
     begin
-      OpenActions.Align := TAlignLayout.Bottom;
-      OpenActions.Height := 44;
+      LayoutTuneOpenActions.Align := TAlignLayout.Bottom;
+      LayoutTuneOpenActions.Height := 44;
     end;
     ButtonOpen.Width := IfThen(Compact, Max(44, (W - 8) / 2), 160);
     ButtonExport.Margins.Right := IfThen(Compact, 8, 12);
     PanelArtwork.Visible := not Compact;
     PanelNowPlaying.Height := IfThen(Compact, 184, 144);
     LayoutMetadata.Margins.Rect := RectF(IfThen(Compact, 12, 20), IfThen(Compact, 12, 16), IfThen(Compact, 12, 20), IfThen(Compact, 12, 16));
-    TitleRow.Height := IfThen(Compact, 56, 44);
+    LayoutTuneTitle.Height := IfThen(Compact, 56, 44);
     LabelTitle.TextSettings.WordWrap := Compact;
     LabelArtist.Height := IfThen(Compact, 40, 24);
     LabelCopyright.Height := 20;
@@ -299,12 +297,12 @@ begin
     LayoutTimeline.Height := 64;
     TrackBarPosition.Height := 44;
     LayoutPlayback.Height := IfThen(Compact, 120, 56);
-    TransportButtons.Align := TAlignLayout.Left;
-    TransportButtons.Width := 336;
+    LayoutTuneTransportButtons.Align := TAlignLayout.Left;
+    LayoutTuneTransportButtons.Width := 336;
     if Compact then
     begin
-      TransportButtons.Align := TAlignLayout.Top;
-      TransportButtons.Height := 44;
+      LayoutTuneTransportButtons.Align := TAlignLayout.Top;
+      LayoutTuneTransportButtons.Height := 44;
       LayoutVolume.Align := TAlignLayout.Bottom;
       LayoutVolume.Height := 64;
       LayoutVolume.Margins.Rect := RectF(0, 12, 0, 0);
@@ -325,14 +323,14 @@ begin
       ComboSpectrum.Margins.Rect := RectF(0, 8, 0, 0);
     end;
     ComboSpectrum.ItemHeight := 44;
-    PanelSpectrum.Height := IfThen(Compact, 232, Max(196, FContentScroll.Height - 2 * Inset - LayoutHeader.Height - PanelNowPlaying.Height - PanelTransport.Height - 96 - IfThen(LayoutExport.Visible, 76, 0)));
-    FooterActions.Align := TAlignLayout.Right;
-    FooterActions.Width := 268;
+    PanelSpectrum.Height := IfThen(Compact, 232, Max(196, ScrollPlayer.Height - 2 * Inset - LayoutHeader.Height - PanelNowPlaying.Height - PanelTransport.Height - 96 - IfThen(LayoutExport.Visible, 76, 0)));
+    LayoutTuneFooterActions.Align := TAlignLayout.Right;
+    LayoutTuneFooterActions.Width := 268;
     LayoutFooter.Height := IfThen(Compact, 84, 44);
     if Compact then
     begin
-      FooterActions.Align := TAlignLayout.Bottom;
-      FooterActions.Height := 44;
+      LayoutTuneFooterActions.Align := TAlignLayout.Bottom;
+      LayoutTuneFooterActions.Height := 44;
     end;
     ButtonFormats.Width := IfThen(Compact, Max(44, (W - 8) / 2), 136);
     ButtonFormats.Margins.Rect := RectF(IfThen(Compact, 8, 12), 0, 0, 0);
@@ -343,8 +341,8 @@ begin
         ContentHeight := ContentHeight + TControl(Child).Height + TControl(Child).Margins.Top + TControl(Child).Margins.Bottom;
     LayoutContent.Height := ContentHeight;
     UpdatePlayButton;
-    FContentScroll.InvalidateContentSize;
-    FContentScroll.RealignContent;
+    ScrollPlayer.InvalidateContentSize;
+    ScrollPlayer.RealignContent;
   finally
     FUpdatingLayout := False;
   end;
@@ -466,14 +464,14 @@ begin
   var StandardSelected := False;
   for var Index := 0 to High(FStandardSoundFonts) do
   begin
-    var Item := TMenuItem(FindComponent('SoundFontPreset' + Index.ToString));
+    var Item := FSoundFontPresets[Index];
     Item.Enabled := StandardSoundFontAvailable(FStandardSoundFonts[Index].Path);
     Item.IsChecked := SameFileName(ActivePath, FStandardSoundFonts[Index].Path) or
       ((ActivePath = '') and not StandardSelected and Item.Enabled);
     StandardSelected := StandardSelected or Item.IsChecked;
   end;
-  TMenuItem(FindComponent('SoundFontCustom')).IsChecked := (ActivePath <> '') and not StandardSelected;
-  FSoundFontButton.Hint := MidiSoundFontName;
+  FSoundFontCustom.IsChecked := (ActivePath <> '') and not StandardSelected;
+  ButtonSoundFont.Hint := MidiSoundFontName;
 end;
 
 procedure TFormMain.SoundFontClick(Sender: TObject);
@@ -481,7 +479,7 @@ begin
   if FExport <> nil then
     Exit;
   UpdateSoundFontMenu;
-  var Point := FSoundFontButton.LocalToScreen(PointF(0, FSoundFontButton.Height));
+  var Point := ButtonSoundFont.LocalToScreen(PointF(0, ButtonSoundFont.Height));
   FSoundFontMenu.Popup(Point.X, Point.Y);
 end;
 
@@ -665,7 +663,7 @@ procedure TFormMain.UpdateExport;
 var
   State: TAudioExportStatus;
 begin
-  FSoundFontButton.Enabled := FExport = nil;
+  ButtonSoundFont.Enabled := FExport = nil;
   ButtonOpen.Enabled := FExport = nil;
   ButtonCloseExport.Enabled := FExport = nil;
   ButtonExport.Enabled := (FPlayer <> nil) or (FExport <> nil);

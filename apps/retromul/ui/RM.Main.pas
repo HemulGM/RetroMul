@@ -103,7 +103,8 @@ type
     LabelAchievementNoticeCaption: TLabel;
     LabelAchievementNotice: TLabel;
     ImageNoBox: TImage;
-    LayoutHead: TLayout;
+    LayoutHead, LayoutGameActions, LayoutGameIdentity: TLayout;
+    ToolbarBackground: TPanel;
     LabelStatus: TLabel;
     ButtonCloseRom: TButton;
     procedure LayoutAchievementNoticeCornerResize(Sender: TObject);
@@ -867,8 +868,8 @@ end;
 procedure TFormMain.InitializeLibrary;
 begin
   TMainControllers(FControllers).Browser.InitializeLibrary;
-  (State.Browser.View.FindComponent('ButtonHelp') as TButton).OnClick := OpenHelpClick;
-  (State.Browser.View.FindComponent('ButtonCompactHelp') as TButton).OnClick := OpenHelpClick;
+  State.Browser.View.ButtonHelp.OnClick := OpenHelpClick;
+  State.Browser.View.ButtonCompactHelp.OnClick := OpenHelpClick;
 end;
 
 destructor TFormMain.Destroy;
@@ -1798,7 +1799,7 @@ begin
   {$ENDIF}
   if HandleRetroDialogKey(Self, Key, KeyChar) then
   begin
-    if Key = vkTab then
+    if (Key <> 0) or (KeyChar <> #0) then
       inherited;
     Exit;
   end;

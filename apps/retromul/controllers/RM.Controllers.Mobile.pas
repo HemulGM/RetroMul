@@ -60,7 +60,7 @@ begin
     end;
   FView.GameStatus.Visible := False;
   FView.GamePlatform.Visible := False;
-  (FView.FindComponent('ToolbarBackground') as TControl).Visible := False;
+  FView.ToolbarBackground.Visible := False;
   FView.LabelPaused.TextSettings.Font.Size := 60;
   FView.LabelStatus.Align := TAlignLayout.Client;
   FView.LabelStatus.StyledSettings := [TStyledSetting.Family, TStyledSetting.Size,

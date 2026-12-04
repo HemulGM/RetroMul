@@ -34,7 +34,7 @@ type
     procedure RebuildMap;
     function MapIndex(var Address: Cardinal; CPU: Integer): Integer;
     function BankAddress(Bank, CPU: Integer): Int64;
-    function BGPixel(Engine, BG, X, Y: Integer): Integer;
+    procedure BGAffineLine(Engine, BG, Y: Integer; DisplayControl: Cardinal; out Line: TNDSPixelLine);
     procedure BGLine(Engine, BG, Y: Integer; out Line: TNDSPixelLine);
     function Register16(Engine, Offset: Integer): Word; inline;
     function Register32(Engine, Offset: Integer): Cardinal; inline;
@@ -72,20 +72,31 @@ const
   BankStart: array[0..8] of Integer = (0, $20000, $40000, $60000, $80000, $90000, $94000, $98000, $A0000);
   BankSize: array[0..8] of Integer = ($20000, $20000, $20000, $20000, $10000, $4000, $4000, $8000, $4000);
 
-function Color32(V: Word): Cardinal; inline;
+var
+  RGB555ToARGB: array[0..$7FFF] of Cardinal;
+
+procedure InitColorTable;
 begin
-  var R := Integer(V and 31);
-  var G := Integer((V shr 5) and 31);
-  var B := Integer((V shr 10) and 31);
-  Result := $FF000000 or (Cardinal((R shl 3) or (R shr 2)) shl 16) or
-    (Cardinal((G shl 3) or (G shr 2)) shl 8) or Cardinal((B shl 3) or (B shr 2));
+  for var I := 0 to High(RGB555ToARGB) do
+  begin
+    var R := Cardinal(I and 31);
+    var G := Cardinal((I shr 5) and 31);
+    var B := Cardinal((I shr 10) and 31);
+    RGB555ToARGB[I] := $FF000000 or (((R shl 3) or (R shr 2)) shl 16) or
+      (((G shl 3) or (G shr 2)) shl 8) or ((B shl 3) or (B shr 2));
+  end;
 end;
 
 function Mix(A, B: Word; EVA, EVB: Integer): Word;
 begin
-  Result := Min(31, ((A and 31) * EVA + (B and 31) * EVB) shr 4) or
-    (Min(31, (((A shr 5) and 31) * EVA + ((B shr 5) and 31) * EVB) shr 4) shl 5) or
-    (Min(31, (((A shr 10) and 31) * EVA + ((B shr 10) and 31) * EVB) shr 4) shl 10);
+  // Each weighted channel sum fits in ten bits, so R and B can
+  // share one calculation. Expand any sixth result bit to 31.
+  var RB := (((A and $7C1F) * EVA + (B and $7C1F) * EVB) shr 4);
+  var G := (((A and $03E0) * EVA + (B and $03E0) * EVB) shr 4);
+  var ExcessRB := RB and $8020;
+  var ExcessG := G and $0400;
+  Result := (RB and $7C1F) or (G and $03E0) or
+    (ExcessRB - (ExcessRB shr 5)) or (ExcessG - (ExcessG shr 5));
 end;
 
 function Brighten(A: Word; Factor: Integer; Up: Boolean): Word;
@@ -344,6 +355,13 @@ end;
 
 function TNDSVideo.Read16(Address: Cardinal): Word;
 begin
+  if Address and 1 = 0 then
+  begin
+    var Memory := DirectMemory(Address, 0);
+    if Memory <> nil then
+      Exit(PWord(Memory)^);
+  end;
+  // Overlapping banks are ORed, and an odd read can cross a mapping boundary.
   Result := ReadMemory(Address) or (Word(ReadMemory(Address + 1)) shl 8);
 end;
 
@@ -381,194 +399,152 @@ begin
     Dec(Result, $10000000);
 end;
 
-function TNDSVideo.BGPixel(Engine, BG, X, Y: Integer): Integer;
-begin
-  Result := -1;
-  var D := Register32(Engine, 0);
-  var C := Register16(Engine, 8 + BG * 2);
-  if (Engine = 0) and (BG = 0) and (D and 8 <> 0) then
-  begin
-    X := (X + (Register16(0, $10) and $1FF)) and $1FF;
-    if (X < 256) and (Geometry.Alpha[Y * 256 + X] <> 0) then
-      Result := Geometry.Pixels[Y * 256 + X];
-    Exit;
-  end;
+procedure TNDSVideo.BGAffineLine(Engine, BG, Y: Integer; DisplayControl: Cardinal; out Line: TNDSPixelLine);
+var
+  Kind, Width, Height, PaletteBase: Integer;
+  CharAddress, MapAddress, ExtendedPalette: Cardinal;
+  Wrap, Bitmap, DirectColor: Boolean;
 
-  var Mode := D and 7;
-  var Kind := 0; // text, affine, extended, large bitmap
-  case Mode of
-    1:
-      if BG = 3 then
-        Kind := 1;
-    2:
-      if BG >= 2 then
-        Kind := 1;
-    3:
-      if BG = 3 then
-        Kind := 2;
-    4:
-      if BG = 2 then
-        Kind := 1
-      else if BG = 3 then
-        Kind := 2;
-    5:
-      if BG >= 2 then
-        Kind := 2;
-    6:
-      if (BG = 2) and (Engine = 0) then
-        Kind := 3
-      else
-        Exit;
-    7:
-      Exit;
-  end;
-
-  var Base: Cardinal := $06000000 + Cardinal(Engine) * $200000;
-  var CharBase: Cardinal := ((C shr 2) and 15) * $4000;
-  var MapBase: Cardinal := ((C shr 8) and 31) * $800;
-  if Engine = 0 then
+  function Pixel(X, Y: Integer): Integer;
   begin
-    Inc(CharBase, ((D shr 24) and 7) * $10000);
-    Inc(MapBase, ((D shr 27) and 7) * $10000);
-  end;
-  var Size := C shr 14;
-  var W := 256;
-  var H := 256;
-  var Tile, Index, PaletteNo: Integer;
-  PaletteNo := 0;
-  var LineY := Y;
-  if C and $40 <> 0 then
-  begin
-    var Mosaic := Register16(Engine, $4C);
-    X := X - X mod ((Mosaic and 15) + 1);
-    Y := Y - Y mod (((Mosaic shr 4) and 15) + 1);
-  end;
-  if Kind = 0 then
-  begin
-    if Size and 1 <> 0 then
-      W := 512;
-    if Size and 2 <> 0 then
-      H := 512;
-    X := (X + Register16(Engine, $10 + BG * 4)) and (W - 1);
-    Y := (Y + Register16(Engine, $12 + BG * 4)) and (H - 1);
-    var MapOffset := ((Y shr 3) and 31) * 32 + ((X shr 3) and 31);
-    Inc(MapOffset, ((X shr 8) + (Y shr 8) * (W shr 8)) * 1024);
-    Tile := Read16(Base + MapBase + Cardinal(MapOffset) * 2);
-    X := X and 7;
-    Y := Y and 7;
-    if Tile and $400 <> 0 then
-      X := 7 - X;
-    if Tile and $800 <> 0 then
-      Y := 7 - Y;
-    PaletteNo := Tile shr 12;
-    if C and $80 <> 0 then
-      Index := ReadMemory(Base + CharBase + Cardinal(Tile and $3FF) * 64 + Cardinal(Y * 8 + X))
-    else
+    Result := -1;
+    if Wrap then
     begin
-      Index := ReadMemory(Base + CharBase + Cardinal(Tile and $3FF) * 32 + Cardinal(Y * 4 + (X shr 1)));
-      Index := (Index shr ((X and 1) * 4)) and 15;
-    end;
-  end
-  else
-  begin
-    var O := $20 + (BG - 2) * $10;
-    var MosaicY := LineY - Y;
-    var XX := FAffine[Engine, BG - 2, 0] + Int64(Signed16(Register16(Engine, O))) * X - Int64(Signed16(Register16(Engine, O + 2))) * MosaicY;
-    var YY := FAffine[Engine, BG - 2, 1] + Int64(Signed16(Register16(Engine, O + 4))) * X - Int64(Signed16(Register16(Engine, O + 6))) * MosaicY;
-    X := Integer(XX shr 8);
-    Y := Integer(YY shr 8);
-    W := 128 shl Size;
-    H := W;
-    if ((Kind = 2) and (C and $80 <> 0)) then
-      case Size of
-        0:
-          begin
-            W := 128;
-            H := 128;
-          end;
-        1:
-          begin
-            W := 256;
-            H := 256;
-          end;
-        2:
-          begin
-            W := 512;
-            H := 256;
-          end;
-        3:
-          begin
-            W := 512;
-            H := 512;
-          end;
-      end;
-    if Kind = 3 then
-      if Size and 1 = 0 then
-      begin
-        W := 512;
-        H := 1024;
-      end
-      else
-      begin
-        W := 1024;
-        H := 512;
-      end;
-    if C and $2000 <> 0 then
-    begin
-      X := X and (W - 1);
-      Y := Y and (H - 1);
+      X := X and (Width - 1);
+      Y := Y and (Height - 1);
     end
-    else if (X < 0) or (Y < 0) or (X >= W) or (Y >= H) then
+    else if (X < 0) or (Y < 0) or (X >= Width) or (Y >= Height) then
       Exit;
-    if (Kind = 3) or ((Kind = 2) and (C and $80 <> 0)) then
+
+    var Index: Integer;
+    var Palette := 0;
+    if Bitmap then
     begin
-      MapBase := ((C shr 8) and 31) * $4000;
-      if Kind = 3 then
-        MapBase := 0;
-      if (Kind = 2) and (C and 4 <> 0) then
+      var Offset := Cardinal(Y * Width + X);
+      if DirectColor then
       begin
-        var Color := Read16(Base + MapBase + Cardinal(Y * W + X) * 2);
+        var Color := Read16(MapAddress + Offset * 2);
         if Color and $8000 <> 0 then
           Result := Color and $7FFF;
         Exit;
       end;
-      Index := ReadMemory(Base + MapBase + Cardinal(Y * W + X));
-    end
-    else if Kind = 1 then
-    begin
-      Tile := ReadMemory(Base + MapBase + Cardinal((Y shr 3) * (W shr 3) + (X shr 3)));
-      Index := ReadMemory(Base + CharBase + Cardinal(Tile * 64 + (Y and 7) * 8 + (X and 7)));
+      Index := ReadMemory(MapAddress + Offset);
     end
     else
     begin
-      Tile := Read16(Base + MapBase + Cardinal((Y shr 3) * (W shr 3) + (X shr 3)) * 2);
-      X := X and 7;
-      Y := Y and 7;
-      if Tile and $400 <> 0 then
-        X := 7 - X;
-      if Tile and $800 <> 0 then
-        Y := 7 - Y;
-      PaletteNo := Tile shr 12;
-      Index := ReadMemory(Base + CharBase + Cardinal((Tile and $3FF) * 64 + Y * 8 + X));
+      var MapOffset := Cardinal((Y shr 3) * (Width shr 3) + (X shr 3));
+      var TX := X and 7;
+      var TY := Y and 7;
+      var Tile: Integer;
+      if Kind = 1 then
+        Tile := ReadMemory(MapAddress + MapOffset)
+      else
+      begin
+        Tile := Read16(MapAddress + MapOffset * 2);
+        if Tile and $400 <> 0 then
+          TX := 7 - TX;
+        if Tile and $800 <> 0 then
+          TY := 7 - TY;
+        Palette := Tile shr 12;
+        Tile := Tile and $3FF;
+      end;
+      Index := ReadMemory(CharAddress + Cardinal(Tile * 64 + TY * 8 + TX));
+    end;
+    if Index <> 0 then
+      if ExtendedPalette <> 0 then
+        Result := Read16(ExtendedPalette + Cardinal(Palette * $200 + Index * 2))
+      else
+        Result := Palette16(PaletteBase + Index * 2);
+  end;
+
+begin
+  case DisplayControl and 7 of
+    1, 2:
+      Kind := 1;
+    3, 5:
+      Kind := 2;
+    4:
+      Kind := BG - 1;
+    6:
+      if (Engine = 0) and (BG = 2) then
+        Kind := 3
+      else
+        Kind := 0;
+  else
+    Kind := 0;
+  end;
+  if Kind = 0 then
+  begin
+    FillChar(Line, SizeOf(Line), $FF);
+    Exit;
+  end;
+
+  var Control := Register16(Engine, 8 + BG * 2);
+  var Size := Control shr 14;
+  var Base: Cardinal := $06000000 + Cardinal(Engine) * $200000;
+  CharAddress := Base + ((Control shr 2) and 15) * $4000;
+  MapAddress := Base + ((Control shr 8) and 31) * $800;
+  if Engine = 0 then
+  begin
+    Inc(CharAddress, ((DisplayControl shr 24) and 7) * $10000);
+    Inc(MapAddress, ((DisplayControl shr 27) and 7) * $10000);
+  end;
+  Wrap := Control and $2000 <> 0;
+  Bitmap := (Kind = 3) or ((Kind = 2) and (Control and $80 <> 0));
+  DirectColor := Bitmap and (Kind = 2) and (Control and 4 <> 0);
+  Width := 128 shl Size;
+  Height := Width;
+  if Bitmap then
+  begin
+    MapAddress := Base + ((Control shr 8) and 31) * $4000;
+    if Kind = 3 then
+    begin
+      MapAddress := Base;
+      Width := 512 shl (Size and 1);
+      Height := 1024 shr (Size and 1);
+    end
+    else
+    begin
+      Width := 128 shl Min(Size, 2);
+      if Size = 2 then
+        Height := 256
+      else
+        Height := Width;
     end;
   end;
-  if Index = 0 then
-    Exit;
+  PaletteBase := Engine * $400;
+  ExtendedPalette := 0;
+  if (Kind = 2) and not Bitmap and (DisplayControl and $40000000 <> 0) then
+    ExtendedPalette := NDS_BG_PALETTE + Cardinal(Engine) * $100000 + Cardinal(BG) * $2000;
 
-  if ((Kind = 0) and (C and $80 <> 0)) or ((Kind = 2) and (C and $80 = 0)) then
+  var MosaicWidth := 1;
+  var MosaicY := 0;
+  if Control and $40 <> 0 then
   begin
-    if D and $40000000 <> 0 then
+    var Mosaic := Register16(Engine, $4C);
+    MosaicWidth := (Mosaic and 15) + 1;
+    MosaicY := Y mod (((Mosaic shr 4) and 15) + 1);
+  end;
+  var Offset := $20 + (BG - 2) * $10;
+  var StepX := Signed16(Register16(Engine, Offset));
+  var StepY := Signed16(Register16(Engine, Offset + 4));
+  var ShiftX := Signed16(Register16(Engine, Offset + 2)) * MosaicY;
+  var ShiftY := Signed16(Register16(Engine, Offset + 6)) * MosaicY;
+  var StartX := FAffine[Engine, BG - 2, 0];
+  var StartY := FAffine[Engine, BG - 2, 1];
+  var X := 0;
+  while X < 256 do
+  begin
+    var SX := Integer((StartX + StepX * X - ShiftX) shr 8);
+    var SY := Integer((StartY + StepY * X - ShiftY) shr 8);
+    var Color := Pixel(SX, SY);
+    var Last := Min(256, X + MosaicWidth);
+    while X < Last do
     begin
-      var Slot := BG;
-      if (BG < 2) and (C and $2000 <> 0) then
-        Inc(Slot, 2);
-      Exit(Read16(NDS_BG_PALETTE + Cardinal(Engine) * $100000 + Cardinal(Slot * $2000 + PaletteNo * $200 + Index * 2)));
+      Line[X] := Color;
+      Inc(X);
     end;
-    PaletteNo := 0;
-  end
-  else if (Kind <> 0) or (C and $80 <> 0) then
-    PaletteNo := 0;
-  Result := Palette16(Engine * $400 + (PaletteNo * 16 + Index) * 2);
+  end;
 end;
 
 procedure TNDSVideo.BGLine(Engine, BG, Y: Integer; out Line: TNDSPixelLine);
@@ -590,10 +566,9 @@ begin
   var Mode := D and 7;
   var Text := (Mode = 0) or ((Mode in [1, 3]) and (BG < 3)) or
     ((Mode in [2, 4, 5]) and (BG < 2));
-  if not Text or ((Engine = 0) and (BG = 0) and (D and 8 <> 0)) then
+  if not Text then
   begin
-    for var X := 0 to 255 do
-      Line[X] := BGPixel(Engine, BG, X, Y);
+    BGAffineLine(Engine, BG, Y, D, Line);
     Exit;
   end;
 
@@ -626,9 +601,10 @@ begin
   var MapRow := ((Y shr 3) and 31) * 64 + (Y shr 8) * (W shr 8) * $800;
   var LastTileX := -1;
   var Row: array[0..7] of Integer;
+  var SX := ScrollX and (W - 1);
+  var MosaicLeft := MosaicX;
   for var X := 0 to 255 do
   begin
-    var SX := (X - X mod MosaicX + ScrollX) and (W - 1);
     var TileX := SX shr 3;
     if TileX <> LastTileX then
     begin
@@ -673,6 +649,12 @@ begin
       end;
     end;
     Line[X] := Row[SX and 7];
+    Dec(MosaicLeft);
+    if MosaicLeft = 0 then
+    begin
+      SX := (SX + MosaicX) and (W - 1);
+      MosaicLeft := MosaicX;
+    end;
   end;
 end;
 
@@ -783,11 +765,11 @@ const
   ObjHeight: array[0..2, 0..3] of Integer = ((8, 16, 32, 64), (8, 8, 16, 32), (16, 32, 32, 64));
 var
   Colors, Below: array[0..255] of Word;
-  Priorities, Layers, BelowLayers: array[0..255] of Integer;
+  Priorities, Layers, BelowLayers: array[0..255] of Byte;
   Semi, ObjWindow: array[0..255] of Boolean;
   ObjColors: array[0..255] of Integer;
-  ObjPriorities: array[0..255] of Integer;
-  ObjAlpha: array[0..255] of Integer;
+  ObjPriorities, ObjAlpha: array[0..255] of Byte;
+  BGPriority: array[0..3] of Byte;
   ObjSemi: array[0..255] of Boolean;
   Background: TNDSPixelLine;
   Masks: array[0..255] of Byte;
@@ -800,23 +782,22 @@ var
       Result := (V >= First) or (V < Last);
   end;
 
-  function WindowMask(E, X: Integer; D: Cardinal): Integer;
+  procedure ApplyWindow(Engine, Number: Integer);
   begin
-    Result := 63;
-    if D and $E000 = 0 then
+    var Vertical := Register16(Engine, $44 + Number * 2);
+    if not InRange(Y, Vertical shr 8, Vertical and 255) then
       Exit;
-
-    Result := Register16(E, $4A) and 63;
-    if ObjWindow[X] and (D and $8000 <> 0) then
-      Result := (Register16(E, $4A) shr 8) and 63;
-    for var N := 1 downto 0 do
-      if D and (Cardinal($2000) shl N) <> 0 then
-      begin
-        var WH := Register16(E, $40 + N * 2);
-        var WV := Register16(E, $44 + N * 2);
-        if InRange(X, WH shr 8, WH and 255) and InRange(Y and 255, WV shr 8, WV and 255) then
-          Result := (Register16(E, $48) shr (N * 8)) and 63;
-      end;
+    var Horizontal := Register16(Engine, $40 + Number * 2);
+    var First := Horizontal shr 8;
+    var Last := Horizontal and 255;
+    var Mask := (Register16(Engine, $48) shr (Number * 8)) and 63;
+    if First < Last then
+      FillChar(Masks[First], Last - First, Mask)
+    else if First > Last then
+    begin
+      FillChar(Masks[First], 256 - First, Mask);
+      FillChar(Masks[0], Last, Mask);
+    end;
   end;
 
 begin
@@ -854,57 +835,68 @@ begin
           FFIFOLine[X] := FIFOPixel;
     end;
     FillChar(ObjWindow, SizeOf(ObjWindow), 0);
-    FillChar(ObjSemi, SizeOf(ObjSemi), 0);
-    for var X := 0 to 255 do
-    begin
-      ObjColors[X] := -1;
-      ObjPriorities[X] := 4;
-      ObjAlpha[X] := 0;
-    end;
+    FillChar(ObjColors, SizeOf(ObjColors), $FF);
+    FillChar(ObjPriorities, SizeOf(ObjPriorities), 4);
     if D and $1000 <> 0 then
       for var N := 127 downto 0 do
       begin
         var A := OAM16(E * $400 + N * 8);
-        var B := OAM16(E * $400 + N * 8 + 2);
-        var C := OAM16(E * $400 + N * 8 + 4);
         if ((A and $100 = 0) and (A and $200 <> 0)) or (A shr 14 = 3) then
           Continue;
-        var W := ObjWidth[A shr 14, B shr 14];
-        var H := ObjHeight[A shr 14, B shr 14];
-        var DW := W;
-        var DH := H;
-        if A and $300 = $300 then
-        begin
-          DW := W * 2;
-          DH := H * 2;
-        end;
         var OY := (Y - (A and 255)) and 255;
+        if OY >= 128 then
+          Continue;
+        var B := OAM16(E * $400 + N * 8 + 2);
+        var H := ObjHeight[A shr 14, B shr 14];
+        var DoubleSize := Ord(A and $300 = $300);
+        var DH := H shl DoubleSize;
         if OY >= DH then
           Continue;
+        var W := ObjWidth[A shr 14, B shr 14];
+        var DW := W shl DoubleSize;
+        var C := OAM16(E * $400 + N * 8 + 4);
+        var Mode := (A shr 10) and 3;
+        if (Mode = 3) and (C shr 12 = 0) then
+          Continue;
+        var Priority := (C shr 10) and 3;
+        var MosaicX := 1;
+        if A and $1000 <> 0 then
+        begin
+          var Mosaic := Register16(E, $4C);
+          MosaicX := ((Mosaic shr 8) and 15) + 1;
+          Dec(OY, OY mod (((Mosaic shr 12) and 15) + 1));
+        end;
+        var Depth := 32;
+        if A and $2000 <> 0 then
+          Depth := 64;
         var OX := Integer(B and 511);
         if OX >= 256 then
           Dec(OX, 512);
+        var Affine := A and $100 <> 0;
+        var PA, PC, CenterX, BaseTX, BaseTY: Integer;
+        if Affine then
+        begin
+          var M := E * $400 + ((B shr 9) and 31) * 32;
+          PA := SmallInt(OAM16(M + 6));
+          PC := SmallInt(OAM16(M + 22));
+          var CenteredY := OY - DH div 2;
+          BaseTX := SmallInt(OAM16(M + 14)) * CenteredY;
+          BaseTY := SmallInt(OAM16(M + 30)) * CenteredY;
+          CenterX := DW div 2;
+        end;
         for var PX := Max(0, OX) to Min(255, OX + DW - 1) do
         begin
+          if (Mode <> 2) and (Priority > ObjPriorities[PX]) then
+            Continue;
           var TX := PX - OX;
           var TY := OY;
-          if A and $1000 <> 0 then
+          if MosaicX > 1 then
+            Dec(TX, TX mod MosaicX);
+          if Affine then
           begin
-            var Mosaic := Register16(E, $4C);
-            Dec(TX, TX mod (((Mosaic shr 8) and 15) + 1));
-            Dec(TY, TY mod (((Mosaic shr 12) and 15) + 1));
-          end;
-          if A and $100 <> 0 then
-          begin
-            var M := E * $400 + ((B shr 9) and 31) * 32;
-            var PA := SmallInt(OAM16(M + 6));
-            var PB := SmallInt(OAM16(M + 14));
-            var PC := SmallInt(OAM16(M + 22));
-            var PD := SmallInt(OAM16(M + 30));
-            var SX := TX;
-            var SY := TY;
-            TX := ((PA * (TX - DW div 2) + PB * (TY - DH div 2)) div 256) + W div 2;
-            TY := ((PC * (SX - DW div 2) + PD * (SY - DH div 2)) div 256) + H div 2;
+            var CenteredX := TX - CenterX;
+            TX := ((PA * CenteredX + BaseTX) div 256) + W div 2;
+            TY := ((PC * CenteredX + BaseTY) div 256) + H div 2;
             if (TX < 0) or (TY < 0) or (TX >= W) or (TY >= H) then
               Continue;
           end
@@ -915,13 +907,10 @@ begin
             if B and $2000 <> 0 then
               TY := H - 1 - TY;
           end;
-          var Mode := (A shr 10) and 3;
           var Address: Cardinal := $06400000 + Cardinal(E) * $200000;
           var Index, Color: Integer;
           if Mode = 3 then
           begin
-            if C shr 12 = 0 then
-              Continue;
             if D and $40 <> 0 then
               Inc(Address, Cardinal(C and $3FF) * (128 shl ((D shr 22) and 1)) + Cardinal(TY * W + TX) * 2)
             else
@@ -937,9 +926,6 @@ begin
           end
           else
           begin
-            var Depth := 32;
-            if A and $2000 <> 0 then
-              Depth := 64;
             var Tile := Integer(C and $3FF);
             if D and $10 <> 0 then
               Inc(Address, Cardinal(Tile) * (32 shl ((D shr 20) and 3)) + Cardinal((TY shr 3) * (W shr 3) + (TX shr 3)) * Cardinal(Depth))
@@ -968,9 +954,6 @@ begin
               Color := Palette16(E * $400 + $200 + Index * 2);
             end;
           end;
-          var Priority := (C shr 10) and 3;
-          if Priority > ObjPriorities[PX] then
-            Continue;
           ObjColors[PX] := Color;
           ObjPriorities[PX] := Priority;
           ObjSemi[PX] := Mode in [1, 3];
@@ -980,25 +963,38 @@ begin
         end;
       end;
 
+    var Backdrop := Palette16(E * $400);
     for var X := 0 to 255 do
     begin
-      Colors[X] := Palette16(E * $400);
-      Below[X] := Colors[X];
-      Priorities[X] := 4;
-      Layers[X] := 5;
-      BelowLayers[X] := 5;
-      Semi[X] := False;
+      Colors[X] := Backdrop;
+      Below[X] := Backdrop;
     end;
+    FillChar(Priorities, SizeOf(Priorities), 4);
+    FillChar(Layers, SizeOf(Layers), 5);
+    FillChar(BelowLayers, SizeOf(BelowLayers), 5);
+    FillChar(Semi, SizeOf(Semi), 0);
+    for var BG := 0 to 3 do
+      BGPriority[BG] := Register16(E, 8 + BG * 2) and 3;
     if D and $E000 = 0 then
       FillChar(Masks, SizeOf(Masks), 63)
     else
-      for var X := 0 to 255 do
-        Masks[X] := WindowMask(E, X, D);
+    begin
+      var Outside := Register16(E, $4A);
+      FillChar(Masks, SizeOf(Masks), Outside and 63);
+      if D and $8000 <> 0 then
+        for var X := 0 to 255 do
+          if ObjWindow[X] then
+            Masks[X] := (Outside shr 8) and 63;
+      if D and $4000 <> 0 then
+        ApplyWindow(E, 1);
+      if D and $2000 <> 0 then
+        ApplyWindow(E, 0);
+    end;
     for var BG := 3 downto 0 do
       if (D and (Cardinal($100) shl BG) <> 0) then
       begin
         BGLine(E, BG, Y, Background);
-        var Priority := Register16(E, 8 + BG * 2) and 3;
+        var Priority := BGPriority[BG];
         for var X := 0 to 255 do
         begin
           if Masks[X] and (1 shl BG) = 0 then
@@ -1014,7 +1010,7 @@ begin
             Layers[X] := BG;
             Priorities[X] := Priority;
           end
-          else if (BelowLayers[X] = 5) or (Priority <= (Register16(E, 8 + BelowLayers[X] * 2) and 3)) then
+          else if (BelowLayers[X] = 5) or (Priority <= BGPriority[BelowLayers[X]]) then
           begin
             Below[X] := Color;
             BelowLayers[X] := BG;
@@ -1028,6 +1024,13 @@ begin
     var EVY := Min(16, Register16(E, $54) and 31);
     var Scroll3D := Register16(0, $10) and $1FF;
     var Master := Register16(E, $6C);
+    var MasterMode := Master shr 14;
+    var MasterFactor := Min(16, Master and 31);
+    var DisplayMode := (D shr 16) and 3;
+    var ForcedWhite := (Power and 1 = 0) or (D and $80 <> 0) or (DisplayMode = 0);
+    var DisplayBank := (D shr 18) and 3;
+    var VRAMMapped := FBankControl[DisplayBank] and $87 = $80;
+    var VRAMOffset := DisplayBank * $20000 + Cardinal(Y * 512);
     for var X := 0 to 255 do
     begin
       var Mask := Masks[X];
@@ -1040,7 +1043,7 @@ begin
           Layers[X] := 4;
           Semi[X] := ObjSemi[X];
         end
-        else if (BelowLayers[X] = 5) or (ObjPriorities[X] <= (Register16(E, 8 + BelowLayers[X] * 2) and 3)) then
+        else if (BelowLayers[X] = 5) or (ObjPriorities[X] <= BGPriority[BelowLayers[X]]) then
         begin
           Below[X] := ObjColors[X];
           BelowLayers[X] := 4;
@@ -1055,11 +1058,11 @@ begin
           (Blend and (1 shl (8 + BelowLayers[X])) <> 0) then
         begin
           var A := Geometry.Alpha[Y * 256 + GX] + 1;
-          var ResultColor := 0;
-          for var Channel := 0 to 2 do
-            ResultColor := ResultColor or (((((Color shr (Channel * 5)) and 31) * A +
-              ((Below[X] shr (Channel * 5)) and 31) * (32 - A)) shr 5) shl (Channel * 5));
-          Color := ResultColor;
+          var B := 32 - A;
+          var Under := Below[X];
+          var RB := ((Color and $7C1F) * A + (Under and $7C1F) * B) shr 5;
+          var Green := ((Color and $03E0) * A + (Under and $03E0) * B) shr 5;
+          Color := (RB and $7C1F) or (Green and $03E0);
         end
         else if ((Semi[X] or ((BlendMode = 1) and (Blend and (1 shl Layers[X]) <> 0))) and
           (Blend and (1 shl (8 + BelowLayers[X])) <> 0)) then
@@ -1069,20 +1072,22 @@ begin
       end;
       if E = 0 then
         FGraphicsLine[X] := Color or $8000;
-      if (E = 0) and (D and $30000 = $30000) then
-        Color := FFIFOLine[X];
-      if (E = 0) and (D and $30000 = $20000) then
-      begin
-        var Address := ((D shr 18) and 3) * $20000 + Cardinal(Y * 256 + X) * 2;
-        Color := 0;
-        if FBankControl[(D shr 18) and 3] and $87 = $80 then
-          Color := VRAM[Address] or (Word(VRAM[Address + 1]) shl 8);
-      end;
-      if (Power and 1 = 0) or (D and $80 <> 0) or (D and $30000 = 0) then
-        Color := $7FFF;
-      if Master shr 14 in [1, 2] then
-        Color := Brighten(Color, Min(16, Master and 31), Master shr 14 = 1);
-      Pixels[OutputY * 256 + X] := Color32(Color);
+      if ForcedWhite then
+        Color := $7FFF
+      else if E = 0 then
+        case DisplayMode of
+          2:
+            begin
+              Color := 0;
+              if VRAMMapped then
+                Color := PWord(@VRAM[VRAMOffset + Cardinal(X) * 2])^;
+            end;
+          3:
+            Color := FFIFOLine[X];
+        end;
+      if MasterMode in [1, 2] then
+        Color := Brighten(Color, MasterFactor, MasterMode = 1);
+      Pixels[OutputY * 256 + X] := RGB555ToARGB[Color and $7FFF];
     end;
     if E = 0 then
       CaptureLine(Y);
@@ -1118,6 +1123,9 @@ begin
   if State.Loading then
     RebuildMap;
 end;
+
+initialization
+  InitColorTable;
 
 end.
 

@@ -1,4 +1,4 @@
-unit PS1.Firmware;
+﻿unit PS1.Firmware;
 
 interface
 
@@ -32,8 +32,9 @@ function LoadBuiltinPS1BIOS(const Name: string): TBytes;
 
 implementation
 
-// firmware/openbios.bin (MIT PCSX-Redux and uC-sdk notices in
-// firmware/LICENSE.openbios.txt).
+uses
+  Core.EmbeddedFirmware;
+
 {$R 'PS1.Firmware.res' 'PS1.Firmware.rc'}
 
 type
@@ -61,7 +62,7 @@ const
     (SHA1: 'beb0ac693c0dc26daf5665b3314db81480fa5c7c'; Name: 'SCPH-102 (A)'; Region: TPS1Region.Europe),
     (SHA1: 'dbc7339e5d85827c095764fc077b41f78fd2ecae'; Name: 'SCPH-102 (B)'; Region: TPS1Region.Europe));
   BuiltinNames: array[0..0] of string = (PS1BuiltinOpenBIOS);
-  BuiltinResources: array[0..0] of string = ('PS1_OPENBIOS');
+  BuiltinResources: array[0..0] of string = ('RDCDA7CE41E4ACF25');
   BuiltinHashes: array[0..0] of string = (PS1OpenBIOSSHA256);
   ResourceType = PChar(10); // RCDATA
 
@@ -106,7 +107,7 @@ begin
     begin
       if FindResource(HInstance, PChar(BuiltinResources[I]), ResourceType) = 0 then
         raise EPS1Error.CreateFmt('Built-in PS1 BIOS %s is not included in this build', [Name]);
-      var Stream := TResourceStream.Create(HInstance, BuiltinResources[I], ResourceType);
+      var Stream := OpenEmbeddedFirmware(HInstance, BuiltinResources[I]);
       try
         if Stream.Size <> PS1BIOSSize then
           raise EPS1Error.Create('Invalid built-in PS1 BIOS size');

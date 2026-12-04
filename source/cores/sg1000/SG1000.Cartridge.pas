@@ -17,7 +17,7 @@ const
 
 type
   TSGMapper = (Standard, Ram2K, Ram8K, Basic32K, Music10K, DahjeeA, DahjeeB, SegaBanked, System2K,
-    Terebi, Survivors, Megacart);
+    Terebi, Survivors, Megacart, System8K);
 
   TSGCartridge = class
   private
@@ -115,6 +115,10 @@ begin
       FMapper := TSGMapper.DahjeeB;
     $7F7F009D:  // Korean Circus Charlie requires 2 KiB at $C000, mirrored through $FFFF. The ordinary 1 KiB SG RAM aliases its stack and game work area.
       FMapper := TSGMapper.System2K;
+    // FudeBrowser-generated ROMs (including the standalone Winnie Cooper)
+    // expect 8 KiB at $C000, so their work buffers and stack do not alias.
+      $0F8A5A2A, $16695BA9, $280876DC, $2AEF0693, $4A696389, $4F95660E, $5D9AA9A7, $697925EC, $6FBE54B1, $C2FEE1E4, $C9A6217A, $DDA01774, $DDA0619B, $DE6CC6E6:
+      FMapper := TSGMapper.System8K;
     $DD4A661B:
       FMapper := TSGMapper.Terebi;
     $3003D9BD, $626E30CC:  // These unbanked translations are padded to 65535 bytes, not banked carts.
@@ -183,7 +187,7 @@ begin
         Result := $2000 + (Address and $7FF);
       TSGMapper.DahjeeA:
         Result := $2000 + (Address and $3FF);
-      TSGMapper.DahjeeB:
+      TSGMapper.DahjeeB, TSGMapper.System8K:
         Result := Address and $1FFF;
       TSGMapper.System2K:
         Result := Address and $7FF;
@@ -193,7 +197,8 @@ end;
 function TSGCartridge.OverridesSystemRAM: Boolean;
 begin
   Result := FMapper in [TSGMapper.Basic32K, TSGMapper.Music10K,
-      TSGMapper.DahjeeA, TSGMapper.DahjeeB, TSGMapper.System2K, TSGMapper.Survivors, TSGMapper.Megacart];
+      TSGMapper.DahjeeA, TSGMapper.DahjeeB, TSGMapper.System2K, TSGMapper.System8K,
+      TSGMapper.Survivors, TSGMapper.Megacart];
 end;
 
 function TSGCartridge.ROM(Address: Integer): Byte;

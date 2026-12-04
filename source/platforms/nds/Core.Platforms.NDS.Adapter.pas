@@ -5,7 +5,7 @@ interface
 uses
   Core.Emulation.Types, System.SysUtils, System.Classes, System.IniFiles,
   System.SyncObjs, System.Types, Core.Storage, Core.Emulation, Core.Snapshots,
-  NDS.Console, Core.Platforms.NDS.Display;
+  NDS.Console, Core.Platforms.NDS.Display, Core.Microphone;
 
 const
   NDS_BUTTONS: TEmulatorButtons = [TEmulatorButton.Up, TEmulatorButton.Down,
@@ -41,6 +41,8 @@ type
     FSnapshots: TSnapshotQueue;
     FLastBattery: TBytes;
     FInput: TEmulatorButtons;
+    FMicrophone: IMicrophoneSource;
+    FMicrophoneOverridden: Boolean;
     FTouchX, FTouchY: Integer;
     FPen, FPaused, FReset, FAvailable, FAudioEnabled, FFaulted: Boolean;
     FVolume: Single;
@@ -57,6 +59,7 @@ type
     procedure Snapshot(const Name: string; Loading: Boolean);
     procedure Configure(const Input: TEmulatorButtons; Paused, AudioEnabled: Boolean; Volume: Single);
     procedure Touch(X, Y: Integer; Pressed: Boolean);
+    procedure SetMicrophoneSource(const Source: IMicrophoneSource);
     procedure RequestReset;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
     function TakeError: string;
@@ -64,13 +67,15 @@ type
     function HasFaulted: Boolean;
   end;
 
-  TNDSCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationPointerInput, IEmulationMouseInput, IEmulationLiveSettings, IEmulationGameActions, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationVideoRegions, IEmulationAchievements)
+  TNDSCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationPointerInput, IEmulationMouseInput, IEmulationLiveSettings, IEmulationGameActions, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationVideoRegions, IEmulationAchievements, IEmulationMicrophoneInput)
   private
     FData: TBytes;
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
     FConfigObject: TNDSConfig;
     FWorker: TNDSWorker;
+    FMicrophone: IMicrophoneSource;
+    FMicrophoneOverridden: Boolean;
     FKeyboard, FGamepad: TEmulatorButtons;
     FPaused, FPointerValid, FPen: Boolean;
     FPointerX, FPointerY: Integer;
@@ -109,6 +114,7 @@ type
     function IsPaused: Boolean;
     function GetUsesPointer: Boolean;
     procedure SetPointer(X, Y: Integer; Valid: Boolean);
+    procedure SetMicrophoneSource(const Source: IMicrophoneSource);
     procedure SendMouseDelta(DX, DY: Integer; Buttons: Byte);
     procedure ApplyLiveSettings;
     function GetGameActions: TArray<TEmulationGameAction>;
@@ -267,6 +273,18 @@ begin
   end;
 end;
 
+procedure TNDSWorker.SetMicrophoneSource(const Source: IMicrophoneSource);
+begin
+  FLock.Acquire;
+  try
+    FMicrophone := Source;
+    FMicrophoneOverridden := True;
+  finally
+    FLock.Release;
+  end;
+  FWake.SetEvent;
+end;
+
 procedure TNDSWorker.RequestReset;
 begin
   FLock.Acquire;
@@ -280,7 +298,7 @@ end;
 
 procedure TNDSWorker.Execute;
 const
-  FrameRate = NDS_BUS_CLOCK / (2130.0 * 263.0);
+  FrameRate = NDS_BUS_CLOCK / NDS_FRAME_CLOCKS;
 var
   Audio: TPCMAudio;
   Performance: TEmulationPerformanceHints;
@@ -294,6 +312,8 @@ begin
   Performance := nil;
   var AudioFailed := False;
   var WasPaused := False;
+  var TriedHostMicrophone := False;
+  var HostMicrophone, Source: IMicrophoneSource;
   var Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
   var StartTime := Deadline;
   var StartFrame := FConsole.FrameNumber;
@@ -302,6 +322,7 @@ begin
       Performance := TEmulationPerformanceHints.Create(Round(1000000000.0 / FrameRate), 'Nintendo DS', True);
       while not Terminated do
       begin
+        var RestoredState := False;
         FSnapshots.Process(
           procedure(const Name: string; Loading: Boolean)
           begin
@@ -323,6 +344,7 @@ begin
                 Candidate := nil;
                 Previous.Free;
                 FConsole.Cartridge.MarkBatteryDirty;
+                RestoredState := True;
               finally
                 Candidate.Free;
               end;
@@ -358,7 +380,7 @@ begin
             end;
           end);
         var Input: TEmulatorButtons;
-        var Paused, Reset, Enabled, Pen: Boolean;
+        var Paused, Reset, Enabled, Pen, UseHostMicrophone: Boolean;
         var X, Y: Integer;
         var Volume: Single;
         FLock.Acquire;
@@ -372,6 +394,8 @@ begin
           X := FTouchX;
           Y := FTouchY;
           Pen := FPen;
+          Source := FMicrophone;
+          UseHostMicrophone := not FMicrophoneOverridden;
         finally
           FLock.Release;
         end;
@@ -394,6 +418,20 @@ begin
         end;
         if Audio <> nil then
           Audio.SetPaused(Paused or not Enabled);
+        if (Source <> nil) and (Reset or RestoredState or (Paused <> WasPaused)) then
+          Source.Clear;
+        if Paused or not UseHostMicrophone or not FConsole.MicrophonePowered then
+        begin
+          HostMicrophone := nil;
+          TriedHostMicrophone := False;
+        end
+        else if not TriedHostMicrophone then
+        begin
+          HostMicrophone := OpenHostMicrophone;
+          TriedHostMicrophone := True;
+        end
+        else if RestoredState and (HostMicrophone <> nil) then
+          HostMicrophone.Clear;
         if Paused then
         begin
           if not WasPaused then
@@ -413,6 +451,10 @@ begin
         WasPaused := False;
         FConsole.SetInput(Input);
         FConsole.SetTouch(X, Y, Pen);
+        if UseHostMicrophone then
+          FConsole.CaptureMicrophoneFrame(HostMicrophone)
+        else
+          FConsole.CaptureMicrophoneFrame(Source);
         Performance.BeginWork;
         try
           FConsole.RunFrame;
@@ -492,6 +534,7 @@ begin
       end;
     end;
   finally
+    HostMicrophone := nil;
     Audio.Free;
     Performance.Free;
     try
@@ -613,6 +656,8 @@ begin
   FWorker := TNDSWorker.Create(FData, FConfigObject.SaveSize, FStorage, FSavePath, FSnapshotDirectory);
   Configure;
   FWorker.Touch(FPointerX, FPointerY, FPen and FPointerValid);
+  if FMicrophoneOverridden then
+    FWorker.SetMicrophoneSource(FMicrophone);
   FWorker.Start;
 end;
 
@@ -798,6 +843,14 @@ begin
   FPointerValid := FPresentedLayout.TouchPoint(X, Y, FPointerX, FPointerY) and Valid;
   if FWorker <> nil then
     FWorker.Touch(FPointerX, FPointerY, FPen and FPointerValid);
+end;
+
+procedure TNDSCoreAdapter.SetMicrophoneSource(const Source: IMicrophoneSource);
+begin
+  FMicrophone := Source;
+  FMicrophoneOverridden := True;
+  if FWorker <> nil then
+    FWorker.SetMicrophoneSource(Source);
 end;
 
 procedure TNDSCoreAdapter.SendMouseDelta(DX, DY: Integer; Buttons: Byte);

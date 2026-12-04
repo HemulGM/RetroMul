@@ -41,7 +41,7 @@ type
 implementation
 
 uses
-  System.Classes;
+  System.Classes, Core.EmbeddedFirmware;
 
 function GSRead(Context: Pointer; Address: Cardinal): Cardinal;
 begin
@@ -72,7 +72,7 @@ constructor TZXGeneralSound.Create(RAMKB: Integer);
 begin
   if (RAMKB <> 128) and (RAMKB <> 512) then
     raise EArgumentException.Create('Unsupported General Sound RAM size');
-  CreateBoard(RAMKB, 'ZX_GS105B', 32768);
+  CreateBoard(RAMKB, 'R92056EE7C2D95A89', 32768);
   Reset;
 end;
 
@@ -81,7 +81,7 @@ begin
   inherited Create;
   FRAMKB := RAMKB;
   SetLength(FRAM, RAMKB * 1024);
-  var Stream := TResourceStream.Create(HInstance, Resource, PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, Resource);
   try
     if Stream.Size <> ROMSize then
       raise EReadError.Create('Invalid General Sound ROM');

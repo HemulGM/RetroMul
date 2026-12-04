@@ -503,6 +503,55 @@ object LibraryView: TLibraryView
       ShowScrollBars = False
       Viewport.Width = 240.000000000000000000
       Viewport.Height = 223.000000000000000000
+      object ButtonSidebarAll: TButton
+        Align = MostTop
+        StyledSettings = [Family, Style, FontColor]
+        Size.Width = 240.000000000000000000
+        Size.Height = 42.000000000000000000
+        Size.PlatformDefault = False
+        StyleLookup = 'buttonstyle_subtle'
+        TabOrder = 0
+        Text = 'All'
+        TextSettings.HorzAlign = Leading
+        TextSettings.Trimming = Character
+        object PathSidebarAllIcon: TPath
+          Align = Left
+          Data.Path = {
+            1400000000000000000000400000004001000000000020410000004001000000
+            0000204100002041010000000000004000002041030000000000004000000040
+            000000000000804100000040010000000000C04100000040010000000000C041
+            0000204101000000000080410000204103000000000080410000004000000000
+            000000400000804101000000000020410000804101000000000020410000C041
+            01000000000000400000C0410300000000000040000080410000000000008041
+            00008041010000000000C04100008041010000000000C0410000C04101000000
+            000080410000C041030000000000804100008041}
+          Fill.Kind = None
+          HitTest = False
+          Margins.Left = 12.000000000000000000
+          Margins.Top = 10.000000000000000000
+          Margins.Bottom = 10.000000000000000000
+          Position.X = 12.000000000000000000
+          Position.Y = 10.000000000000000000
+          Size.Width = 22.000000000000000000
+          Size.Height = 22.000000000000000000
+          Size.PlatformDefault = False
+          Stroke.Color = xFFA9AAB9
+          Stroke.Thickness = 1.600000023841858000
+          WrapMode = Fit
+        end
+        object RectangleSidebarAllSelection: TRectangle
+          Align = Contents
+          Fill.Kind = None
+          HitTest = False
+          Size.Width = 50.000000000000000000
+          Size.Height = 50.000000000000000000
+          Size.PlatformDefault = False
+          Stroke.Thickness = 2.000000000000000000
+          Visible = False
+          XRadius = 6.000000000000000000
+          YRadius = 6.000000000000000000
+        end
+      end
     end
     object LayoutLibraryBrand: TLayout
       Align = MostTop
@@ -691,7 +740,7 @@ object LibraryView: TLibraryView
               WrapMode = Fit
             end
           end
-          object ButtonFavorite: TButton
+          object LayoutInspectorActions: TLayout
             Align = Top
             Margins.Bottom = 8.000000000000000000
             Position.Y = 502.000000000000000000
@@ -699,8 +748,26 @@ object LibraryView: TLibraryView
             Size.Height = 40.000000000000000000
             Size.PlatformDefault = False
             TabOrder = 5
-            Text = 'Add to favorites'
-            TextSettings.Trimming = Character
+            object ButtonHide: TButton
+              Align = Right
+              Margins.Left = 8.000000000000000000
+              Position.X = 152.000000000000000000
+              Size.Width = 80.000000000000000000
+              Size.Height = 40.000000000000000000
+              Size.PlatformDefault = False
+              TabOrder = 1
+              Text = 'Hide game'
+              TextSettings.Trimming = Character
+            end
+            object ButtonFavorite: TButton
+              Align = Client
+              Size.Width = 144.000000000000000000
+              Size.Height = 40.000000000000000000
+              Size.PlatformDefault = False
+              TabOrder = 0
+              Text = 'Add to favorites'
+              TextSettings.Trimming = Character
+            end
           end
         end
         object LayoutInspectorDetails: TLayout
@@ -3514,6 +3581,7 @@ object LibraryView: TLibraryView
       StyleLookup = 'retromul_panel_top'
       object ButtonInspectorBack: TButton
         Align = Left
+        StyledSettings = [Size, Style, FontColor]
         Position.X = 8.000000000000000000
         Position.Y = 8.000000000000000000
         Size.Width = 140.000000000000000000

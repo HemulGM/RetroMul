@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, AVM1.Runtime, SWF.Video, SWF.FLV,
-  Flash.Audio, Media.Image.PixelBuffer;
+  Flash.Audio, Media.Image.PixelBuffer, SWF.State;
 
 type
   TFlashNetRead = reference to function(const BaseURI, URL: string; out Data: TBytes; out ResolvedURI: string): Boolean;
@@ -16,6 +16,7 @@ type
     Runtime: TFlashNetRuntime;
     Obj: TAVMObject;
     Media: TFLVMovie;
+    MediaBytes: TBytes;
     Video: TSWFVideoState;
     URI, BaseURI: string;
     Time, LastTick: Int64;
@@ -51,6 +52,9 @@ type
     function IsStream(O: TAVMObject): Boolean;
     function Bitmap(O: TAVMObject): IImagePixelBuffer;
     procedure Tick;
+    function PendingEventCurrent(Receiver: TAVMObject; Generation: UInt64): Boolean;
+    procedure TransferState(S: TFlashState);
+    procedure TransferNativeState(S: TFlashState; O: TAVMObject);
     procedure VisitRoots(const Visit: TProc<TAVMObject>);
     property VideoPrototype: TAVMObject read FVideoPrototype;
   end;
@@ -81,7 +85,8 @@ begin
   if Runtime <> nil then
   begin
     Runtime.Reset(Self);
-    Runtime.FStreams.Remove(Self);
+    if Runtime.FStreams <> nil then
+      Runtime.FStreams.Remove(Self);
   end;
   inherited;
 end;
@@ -152,6 +157,7 @@ begin
   if State.Media <> nil then
     Dec(FMemory, State.Media.MemorySize);
   FreeAndNil(State.Media);
+  State.MediaBytes := nil;
   State.Video := Default(TSWFVideoState);
   State.Pending := False;
   State.Paused := False;
@@ -193,6 +199,7 @@ begin
     if Int64(Length(Data)) + FMemory > FlashStreamMemoryLimit then
       raise ESWFError.Create('Flash stream memory limit');
     State.Media := TFLVMovie.Create(Data);
+    State.MediaBytes := Data;
     Inc(FMemory, State.Media.MemorySize);
     if FMemory > FlashStreamMemoryLimit then
       raise ESWFError.Create('Flash stream memory limit');
@@ -240,14 +247,15 @@ end;
 
 procedure TFlashNetRuntime.QueueScript(Receiver: TAVMObject; Generation: UInt64; const Name: string; const Value: TAVMValue);
 begin
-  FVM.QueueEvent(Receiver, Name, [Value],
-    function: Boolean
-    var
-      State: TFlashStreamState;
-    begin
-      State := StreamOf(Receiver);
-      Result := (State <> nil) and (State.ScriptGeneration = Generation);
-    end);
+  FVM.QueueEvent(Receiver, Name, [Value], True, Generation);
+end;
+
+function TFlashNetRuntime.PendingEventCurrent(Receiver: TAVMObject; Generation: UInt64): Boolean;
+var
+  State: TFlashStreamState;
+begin
+  State := StreamOf(Receiver);
+  Result := (State <> nil) and (State.ScriptGeneration = Generation);
 end;
 
 function TFlashNetRuntime.DispatchScripts(State: TFlashStreamState; var ByteBudget, ValueBudget, EventBudget: Integer): Boolean;
@@ -560,6 +568,84 @@ begin
     Result := TAVMValue.Num(0);
     if State.Media <> nil then
       Result := TAVMValue.Num(State.Media.Bytes);
+  end;
+end;
+
+procedure StateFlashStream(S: TFlashState; var State: TFlashStreamState);
+begin
+  S.Link(State, TFlashStreamState);
+end;
+
+procedure TFlashNetRuntime.TransferState(S: TFlashState);
+begin
+  S.Link(FVideoPrototype, TAVMObject);
+  S.Data(FScriptGeneration, SizeOf(FScriptGeneration));
+  S.ListOf<TFlashStreamState>(FStreams, StateFlashStream);
+  if FStreams = nil then
+    raise EReadError.Create('Missing Flash state stream list');
+end;
+
+procedure TFlashNetRuntime.TransferNativeState(S: TFlashState; O: TAVMObject);
+var
+  Kind: Byte;
+  State: TFlashStreamState;
+  Connection: TFlashConnectionState;
+begin
+  Kind := 0;
+  if O.OwnedNativeData is TFlashConnectionState then
+    Kind := 1
+  else if O.OwnedNativeData is TFlashStreamState then
+    Kind := 2
+  else if O.OwnedNativeData <> nil then
+    raise EWriteError.CreateFmt('Flash state cannot save %s', [O.OwnedNativeData.ClassName]);
+  S.Data(Kind, SizeOf(Kind));
+  case Kind of
+    0:
+      Exit;
+    1:
+      begin
+        if S.Loading then
+          O.OwnedNativeData := TFlashConnectionState.Create;
+        Connection := TFlashConnectionState(O.OwnedNativeData);
+        S.Data(Connection.Connected, SizeOf(Connection.Connected));
+      end;
+    2:
+      begin
+        if S.Loading then
+        begin
+          State := TFlashStreamState.Create;
+          State.Runtime := Self;
+          State.Obj := O;
+          O.OwnedNativeData := State;
+        end
+        else
+          State := TFlashStreamState(O.OwnedNativeData);
+        S.RegisterObject(State);
+        S.Bytes(State.MediaBytes);
+        if S.Loading and (Length(State.MediaBytes) <> 0) then
+        begin
+          State.Media := TFLVMovie.Create(State.MediaBytes);
+          Inc(FMemory, State.Media.MemorySize);
+          if FMemory > FlashStreamMemoryLimit then
+            raise EReadError.Create('Flash state stream memory limit');
+        end;
+        if (State.Media <> nil) and (State.Media.Audio <> nil) then
+          S.RegisterObject(State.Media.Audio);
+        TransferSWFVideoState(S, State.Video);
+        S.Text(State.URI);
+        S.Text(State.BaseURI);
+        S.Data(State.Time, SizeOf(State.Time));
+        S.Data(State.LastTick, SizeOf(State.LastTick));
+        S.Data(State.NextScript, SizeOf(State.NextScript));
+        S.Data(State.ScriptGeneration, SizeOf(State.ScriptGeneration));
+        S.Data(State.Pending, SizeOf(State.Pending));
+        S.Data(State.Paused, SizeOf(State.Paused));
+        S.Data(State.Finished, SizeOf(State.Finished));
+        S.Data(State.AudioStarted, SizeOf(State.AudioStarted));
+        S.Data(State.BufferTime, SizeOf(State.BufferTime));
+      end;
+  else
+    raise EReadError.Create('Invalid Flash state native object');
   end;
 end;
 

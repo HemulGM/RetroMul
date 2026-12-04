@@ -12,18 +12,18 @@ function DefaultSMSBIOSJapanese(const ROM: TBytes): Boolean;
 implementation
 
 uses
-  System.Classes, System.Hash;
+  Core.EmbeddedFirmware, System.Classes, System.Hash;
 
 {$R 'SMS.Firmware.res' 'SMS.Firmware.rc'}
 
 function LoadBuiltinSMSBIOS(Japanese: Boolean): TBytes;
 const
-  IDs: array[Boolean] of string = ('SMS_BIOS_EXPORT', 'SMS_BIOS_JAPAN');
+  IDs: array[Boolean] of string = ('RA5EE8879B084BF4C', 'R0CB5BAF5C298F6DE');
   Hashes: array[Boolean] of string = (
     'c315672807d8ddb8d91443729405c766dd95cae7',
     'a8c1b39a2e41137835eda6a5de6d46dd9fadbaf2');
 begin
-  var Stream := TResourceStream.Create(HInstance, IDs[Japanese], PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, IDs[Japanese]);
   try
     if Stream.Size <> 8192 then
       raise EReadError.Create('Invalid built-in SMS BIOS size');

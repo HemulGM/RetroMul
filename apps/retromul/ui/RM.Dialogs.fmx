@@ -26,7 +26,7 @@ object RetroDialog: TRetroDialog
       Size.Width = 512.000000000000000000
       Size.Height = 94.000000000000000000
       Size.PlatformDefault = False
-      TabOrder = 3
+      TabOrder = 4
       TabStop = False
       Viewport.Width = 512.000000000000000000
       Viewport.Height = 94.000000000000000000
@@ -70,6 +70,61 @@ object RetroDialog: TRetroDialog
           Size.Height = 40.000000000000000000
           Size.PlatformDefault = False
           TabOrder = 0
+        end
+      end
+    end
+    object LayoutHiddenGames: TLayout
+      Align = Client
+      Size.Width = 512.000000000000000000
+      Size.Height = 300.000000000000000000
+      Size.PlatformDefault = False
+      Visible = False
+      TabOrder = 3
+      object EditHiddenGameSearch: TEdit
+        Touch.InteractiveGestures = [LongTap, DoubleTap]
+        Align = Top
+        TabOrder = 0
+        Margins.Bottom = 8.000000000000000000
+        Size.Width = 512.000000000000000000
+        Size.Height = 40.000000000000000000
+        Size.PlatformDefault = False
+      end
+      object LabelHiddenGameError: TLabel
+        Align = Bottom
+        Margins.Top = 8.000000000000000000
+        Size.Width = 512.000000000000000000
+        Size.Height = 52.000000000000000000
+        Size.PlatformDefault = False
+        Visible = False
+      end
+      object LayoutHiddenGameResults: TLayout
+        Align = Client
+        Size.Width = 512.000000000000000000
+        Size.Height = 252.000000000000000000
+        Size.PlatformDefault = False
+        TabOrder = 1
+        object ListBoxHiddenGames: TListBox
+          Align = Client
+          ClipChildren = True
+          Size.Width = 512.000000000000000000
+          Size.Height = 252.000000000000000000
+          Size.PlatformDefault = False
+          TabOrder = 0
+          DisableFocusEffect = True
+          ItemHeight = 42.000000000000000000
+          DefaultItemStyles.ItemStyle = ''
+          DefaultItemStyles.GroupHeaderStyle = ''
+          DefaultItemStyles.GroupFooterStyle = ''
+          Viewport.Width = 512.000000000000000000
+          Viewport.Height = 252.000000000000000000
+        end
+        object LabelHiddenGamesEmpty: TLabel
+          Align = Contents
+          Size.Width = 512.000000000000000000
+          Size.Height = 252.000000000000000000
+          Size.PlatformDefault = False
+          TextSettings.HorzAlign = Center
+          Visible = False
         end
       end
     end

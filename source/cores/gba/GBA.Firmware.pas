@@ -3,48 +3,32 @@
 interface
 
 uses
-  System.SysUtils, System.Classes;
+  System.SysUtils;
 
-// Unmodified emibios 0.1.6 (LGPL-3.0-or-later). The source and license are
-// also embedded, and accompany the original binary in firmware/.
+// Unmodified emibios 0.1.6 (LGPL-3.0-or-later).
+// The source and license are in firmware/emibios-0.1.6-source.zip.
 function LoadBuiltinGBABIOS: TBytes;
-
-function LoadBuiltinGBABIOSSource: TBytes;
-
-function LoadBuiltinGBABIOSLicense: TBytes;
 
 implementation
 
+uses
+  System.Classes, Core.EmbeddedFirmware;
+
 {$R 'GBA.Firmware.res' 'GBA.Firmware.rc'}
 
-function ResourceBytes(const Name: string): TBytes;
+function LoadBuiltinGBABIOS: TBytes;
+const
+  BIOSSize = 16384;
 begin
-  var Stream := TResourceStream.Create(HInstance, Name, PChar(10));
+  var Stream := OpenEmbeddedFirmware(HInstance, 'R7E47E21F3297E9FC');
   try
-    SetLength(Result, Stream.Size);
-    if Stream.Size > 0 then
-      Stream.ReadBuffer(Result[0], Stream.Size);
+    if Stream.Size <> BIOSSize then
+      raise EReadError.Create('Invalid built-in GBA BIOS resource');
+    SetLength(Result, BIOSSize);
+    Stream.ReadBuffer(Result[0], BIOSSize);
   finally
     Stream.Free;
   end;
 end;
 
-function LoadBuiltinGBABIOS: TBytes;
-begin
-  Result := ResourceBytes('GBA_EMIBIOS');
-  if Length(Result) <> 16384 then
-    raise EReadError.Create('Invalid built-in GBA BIOS resource');
-end;
-
-function LoadBuiltinGBABIOSSource: TBytes;
-begin
-  Result := ResourceBytes('GBA_EMIBIOS_SOURCE');
-end;
-
-function LoadBuiltinGBABIOSLicense: TBytes;
-begin
-  Result := ResourceBytes('GBA_EMIBIOS_LICENSE');
-end;
-
 end.
-

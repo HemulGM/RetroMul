@@ -887,7 +887,7 @@ begin
   FState.Browser.Tools[1].Name := 'ToolbarSplitButtonSave';
   FState.Browser.Tools[3] := FView.GameFullscreen;
   FState.Browser.Tools[4] := FView.GameSettings;
-  FState.Browser.Tools[1].Parent := FView.FindComponent('LayoutGameActions') as TLayout;
+  FState.Browser.Tools[1].Parent := FView.LayoutGameActions;
   FState.Browser.Tools[1].Width := 104;
   FState.Browser.Tools[0].OnClick := FView.PauseClick;
   FState.Browser.Tools[1].OnClick := FView.SaveStateClick;

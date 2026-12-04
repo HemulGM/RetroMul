@@ -276,6 +276,20 @@ begin
   Lang.Original.Add(GBAEmulationModeDescription);
   Lang.Original.Add('Cycle-accurate');
   Lang.Original.Add('Fast');
+  Lang.Original.Add('Show hidden games');
+  Lang.Original.Add('Include games marked as hidden in gamelist.xml.');
+  Lang.Original.Add('Hidden games');
+  Lang.Original.Add('No hidden games');
+  Lang.Original.Add('Manage hidden games');
+  if Lang.Original.IndexOf('Edit') < 0 then
+    Lang.Original.Add('Edit');
+  Lang.Original.Add('No matching hidden games');
+  Lang.Original.Add('Unhide');
+  Lang.Original.Add('Game is now visible in the library.');
+  Lang.Original.Add('Unable to unhide the game: ');
+  Lang.Original.Add('Unable to hide the game: ');
+  Lang.Original.Add('Hide game');
+  Lang.Original.Add('ROM file not found.');
   Lang.LangStr['ru'].Values['Pause on startup'] := 'Ставить на паузу при запуске';
   Lang.LangStr['ru'].Values[PauseOnStartupDescription] :=
     'При запуске из сохранения игра встанет на паузу и откроется меню. Новая игра запускается сразу.';
@@ -292,10 +306,38 @@ begin
     'Быстрый режим ускоряет обработку инструкций и фоновых слоёв, сохраняя аппаратные тайминги.';
   Lang.LangStr['ru'].Values['Cycle-accurate'] := 'Потактовый';
   Lang.LangStr['ru'].Values['Fast'] := 'Быстрый';
+  Lang.LangStr['ru'].Values['Show hidden games'] := 'Отображать скрытые игры';
+  Lang.LangStr['ru'].Values['Include games marked as hidden in gamelist.xml.'] :=
+    'Показывать игры, отмеченные как скрытые в gamelist.xml.';
+  Lang.LangStr['ru'].Values['Hidden games'] := 'Скрытые игры';
+  Lang.LangStr['ru'].Values['No hidden games'] := 'Нет скрытых игр';
+  Lang.LangStr['ru'].Values['Manage hidden games'] := 'Управление скрытыми играми';
+  Lang.LangStr['ru'].Values['No matching hidden games'] := 'Скрытые игры не найдены';
+  Lang.LangStr['ru'].Values['Edit'] := 'Редактировать';
+  Lang.LangStr['ru'].Values['Unhide'] := 'Убрать из скрытых';
+  Lang.LangStr['ru'].Values['Game is now visible in the library.'] := 'Игра снова отображается в библиотеке.';
+  Lang.LangStr['ru'].Values['Unable to unhide the game: '] := 'Не удалось убрать игру из скрытых: ';
+  Lang.LangStr['ru'].Values['Unable to hide the game: '] := 'Не удалось скрыть игру: ';
+  Lang.LangStr['ru'].Values['Hide game'] := 'Скрыть';
+  Lang.LangStr['ru'].Values['ROM file not found.'] := 'Файл ROM не найден.';
   Lang.LangStr['pt'].Values['Pause on startup'] := 'Pausar ao iniciar';
   Lang.LangStr['pt'].Values[PauseOnStartupDescription] :=
     'Ao iniciar a partir de um estado salvo, o jogo fica em pausa e o menu é aberto. Um jogo novo começa imediatamente.';
   Lang.LangStr['pt'].Values['Hard reset'] := 'Reinicialização completa';
+  Lang.LangStr['pt'].Values['Show hidden games'] := 'Mostrar jogos ocultos';
+  Lang.LangStr['pt'].Values['Include games marked as hidden in gamelist.xml.'] :=
+    'Mostrar jogos marcados como ocultos em gamelist.xml.';
+  Lang.LangStr['pt'].Values['Hidden games'] := 'Jogos ocultos';
+  Lang.LangStr['pt'].Values['No hidden games'] := 'Nenhum jogo oculto';
+  Lang.LangStr['pt'].Values['Manage hidden games'] := 'Gerenciar jogos ocultos';
+  Lang.LangStr['pt'].Values['No matching hidden games'] := 'Nenhum jogo oculto encontrado';
+  Lang.LangStr['pt'].Values['Edit'] := 'Editar';
+  Lang.LangStr['pt'].Values['Unhide'] := 'Mostrar jogo';
+  Lang.LangStr['pt'].Values['Game is now visible in the library.'] := 'O jogo está visível na biblioteca.';
+  Lang.LangStr['pt'].Values['Unable to unhide the game: '] := 'Não foi possível mostrar o jogo: ';
+  Lang.LangStr['pt'].Values['Unable to hide the game: '] := 'Não foi possível ocultar o jogo: ';
+  Lang.LangStr['pt'].Values['Hide game'] := 'Ocultar';
+  Lang.LangStr['pt'].Values['ROM file not found.'] := 'Arquivo ROM não encontrado.';
   Lang.LangStr['pt'].Values[GBAEmulationModeDescription] :=
     'O modo rápido reduz o trabalho de processamento de instruções e camadas de fundo, preservando a temporização do hardware.';
   Lang.LangStr['pt'].Values[SnesEmulationModeDescription] :=

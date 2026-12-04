@@ -12,7 +12,7 @@ interface
 uses
   System.SysUtils, System.Generics.Collections, Xml.XMLIntf,
   Media.Image.PixelBuffer, SWF.Reader, AVM2.ABC
-  {$IFDEF AVM2_WIN64_JIT}, HW.JIT{$ENDIF};
+  {$IFDEF AVM2_WIN64_JIT}, HW.JIT{$ENDIF}, SWF.State;
 
 type
   TAVM2Object = class;
@@ -73,6 +73,10 @@ type
 
   TAVM2ResourceReader = reference to function(const BaseURI, URL: string; out Data: TBytes; out ResolvedURI: string): Boolean;
 
+  TAVM2ExternalLinkRequest = procedure(const URL: string) of object;
+
+  TAVM2ClockReader = function: Double of object;
+
   TAVM2BitmapMethod = (abDraw, abCopyPixels, abFillRect, abGetPixel, abGetPixel32, abSetPixel,
     abSetPixel32, abClone, abDispose, abLock, abUnlock, abColorBounds);
 
@@ -92,7 +96,8 @@ type
 
   TAVM2SharedMethod = (asGetLocal, asFlush, asClear, asSetProperty, asSetDirty);
 
-  TAVM2URLMethod = (auLoad, auClose, auDecode, auEncode, auLoadBytes, auUnload, auUnloadAndStop);
+  TAVM2URLMethod = (auLoad, auClose, auDecode, auEncode, auLoadBytes, auUnload, auUnloadAndStop,
+    auNavigateToURL);
 
   TAVM2ConnectionMethod = (acConnect, acClose, acSend, acAllowDomain, acAllowInsecureDomain);
 
@@ -255,6 +260,7 @@ type
     function TimelineFrame(Display: TObject; Total: Boolean): Integer; virtual; abstract;
     function TimelineLabels(Display: TObject): TArray<TAVM2FrameLabel>; virtual;
     procedure SetProperty(Display: TObject; const Name: string; Value: Double); virtual; abstract;
+    procedure SetStageQuality(const Value: string); virtual;
     procedure Draw(Display: TObject; Command: TAVM2DisplayMethod; const Args: TArray<Double>); virtual; abstract;
     procedure TransformPoint(Display: TObject; ToGlobal: Boolean; var X, Y: Double); virtual; abstract;
     function GetScrollRect(Display: TObject; out Rect: TAVM2Rectangle): Boolean; virtual; abstract;
@@ -426,8 +432,8 @@ type
   {$ENDIF}
 
   {$IFDEF AVM2_BOX2D_AOT}
-  TAVM2Box2DRegion = function(Module: TAVM2Module; Locals, Registers: Pointer;
-    const Code: TArray<TAVM2NumericInstruction>): Boolean;
+
+  TAVM2Box2DRegion = function(Module: TAVM2Module; Locals, Registers: Pointer; const Code: TArray<TAVM2NumericInstruction>): Boolean;
   {$ENDIF}
 
   TAVM2NumericRegion = record
@@ -461,6 +467,7 @@ type
 
   TAVM2Module = class
     ABC: TABCFile;
+    ABCData: TBytes;
     {$IFDEF AVM2_BOX2D_AOT}
     Box2DAOT: Boolean;
     Box2DPasses: Boolean;
@@ -576,6 +583,8 @@ type
     FReadSharedObject: TAVM2SharedReader;
     FWriteSharedObject: TAVM2SharedWriter;
     FReadResource: TAVM2ResourceReader;
+    FOnExternalLink: TAVM2ExternalLinkRequest;
+    FReadClock: TAVM2ClockReader;
     FMovieURL: string;
     FLocalConnections: TDictionary<string, TAVM2Object>;
     FConnectionMessages: TList<TAVM2ConnectionMessage>;
@@ -595,6 +604,8 @@ type
     FDisplayObjects: TDictionary<TObject, TAVM2Object>;
     FWork, FDepth: Integer;
     FIndexedNames: array[0..511] of TAVM2IndexedNames;
+    procedure RegisterStateObjects(S: TFlashState; List: TObjectList<TAVM2Object>; Managed: Boolean);
+    procedure TransferStateObject(S: TFlashState; O: TAVM2Object);
     function FrameLabelProperty(Display: TObject; const Name: string): TAVM2Value;
     procedure InstallBitmapClasses;
     function NewFilter(const Data: TSWFFilter): TAVM2Object;
@@ -784,11 +795,12 @@ type
     function InvokeNative(FunctionObject: TAVM2Object; const Receiver: TAVM2Value; const Args: TArray<TAVM2Value>): TAVM2Value;
     function InvokeScript(FunctionObject: TAVM2Object; Receiver: TAVM2Value; const Args: array of TAVM2Value): TAVM2Value;
     {$IFDEF AVM2_BOX2D_AOT}
-    function TryBox2DMethod(Module: TAVM2Module; MethodIndex: Integer;
-      const Receiver: TAVM2Value; const Outer, Args: array of TAVM2Value; out Value: TAVM2Value): Boolean;
+    function TryBox2DMethod(Module: TAVM2Module; MethodIndex: Integer; const Receiver: TAVM2Value; const Outer, Args: array of TAVM2Value; out Value: TAVM2Value): Boolean;
     {$ENDIF}
     function Execute(Module: TAVM2Module; MethodIndex: Integer; const Receiver: TAVM2Value; Script, OwnerClass: TAVM2Object; const Outer: TArray<TAVM2Value>; const Args: array of TAVM2Value; CurrentFunction: TAVM2Object = nil): TAVM2Value;
   public
+    procedure RegisterState(S: TFlashState);
+    procedure TransferState(S: TFlashState);
     constructor Create(const Trace: TProc<string>; Display: TAVM2DisplayHost = nil; SWFVersion: Integer = 13);
     destructor Destroy; override;
     procedure BeginFrame(Milliseconds: Int64 = -1);
@@ -798,6 +810,8 @@ type
     procedure RunFrameScript(Handle: TObject; Frame: Integer);
     procedure SyncTimelineDisplay(Handle: TObject);
     procedure SetStageSize(Width, Height: Integer);
+    property ReadClock: TAVM2ClockReader read FReadClock write FReadClock;
+    property OnExternalLink: TAVM2ExternalLinkRequest read FOnExternalLink write FOnExternalLink;
     property ReadResource: TAVM2ResourceReader read FReadResource write FReadResource;
     property ReadSharedObject: TAVM2SharedReader read FReadSharedObject write FReadSharedObject;
     property WriteSharedObject: TAVM2SharedWriter read FWriteSharedObject write FWriteSharedObject;
@@ -816,7 +830,7 @@ implementation
 
 uses
   System.RTLConsts, System.Diagnostics, System.Classes, System.Character,
-  {$IFDEF AVM2_BOX2D_AOT}System.Hash,{$ENDIF}
+  {$IFDEF AVM2_BOX2D_AOT}System.Hash, {$ENDIF}
   System.Math, System.RegularExpressionsAPI, System.StrUtils, System.ZLib,
   System.NetEncoding, System.Variants, System.DateUtils, Xml.XMLDoc, Xml.xmldom,
   Xml.OmniXMLDom, AVM1.TextFormat, AVM1.Coercion, AVM1.Strings,
@@ -907,10 +921,14 @@ const
   SharedItemLimit = 32768;
   URLMethodBase = -576;
   URLMethods: array[TAVM2URLMethod] of string = ('load', 'close', 'decode', 'toString',
-    'loadBytes', 'unload', 'unloadAndStop');
+    'loadBytes', 'unload', 'unloadAndStop', 'navigateToURL');
   ConnectionMethodBase = -560;
   ConnectionMethods: array[TAVM2ConnectionMethod] of string =
     ('connect', 'close', 'send', 'allowDomain', 'allowInsecureDomain');
+  StageQualityConstants: array[0..7] of string =
+    ('LOW', 'MEDIUM', 'HIGH', 'BEST', 'HIGH_8X8', 'HIGH_8X8_LINEAR', 'HIGH_16X16', 'HIGH_16X16_LINEAR');
+  StageQualityValues: array[0..7] of string =
+    ('low', 'medium', 'high', 'best', '8x8', '8x8linear', '16x16', '16x16linear');
   MatrixFields: array[0..5] of string = (#0 + 'a', #0 + 'b', #0 + 'c', #0 + 'd', #0 + 'tx', #0 + 'ty');
   Vector3DFields: array[0..3] of string = (#0 + 'x', #0 + 'y', #0 + 'z', #0 + 'w');
   MatrixNames: array[TAVM2MatrixMethod] of string = ('clone', 'concat', 'identity', 'invert',
@@ -1233,15 +1251,16 @@ constructor TAVM2Module.Create(const Data: TBytes; AId: Integer);
 const
   NativeMethods: array[0..25] of Integer =
     (5950, 5951, 5953, 5955, 5966, 6223, 6227, 6239, 7296, 7300, 7305,
-     7312, 7317, 7319, 7412, 7415, 7417, 7629, 7630, 7635, 7636, 7648, 7651, 7657, 8189, 8190);
+    7312, 7317, 7319, 7412, 7415, 7417, 7629, 7630, 7635, 7636, 7648, 7651, 7657, 8189, 8190);
   NativeGetters: array[0..12, 0..1] of Word =
     ((6137, 3625), (6142, 3624), (6144, 3631), (6151, 3626), (6153, 3627),
-     (6184, 3688), (6217, 3313), (6232, 3152), (6234, 3707), (7069, 3313),
-     (7410, 4832), (7419, 4830), (7420, 4831));
+    (6184, 3688), (6217, 3313), (6232, 3152), (6234, 3707), (7069, 3313),
+    (7410, 4832), (7419, 4830), (7420, 4831));
 {$ENDIF}
 begin
   inherited Create;
   Id := AId;
+  ABCData := Data;
   ABC := TABCFile.Create(Data);
   {$IFDEF AVM2_BOX2D_AOT}
   // The compiled entry points refer to the exact ABC tables and bytecode.
@@ -1677,6 +1696,10 @@ begin
   Result := nil;
 end;
 
+procedure TAVM2DisplayHost.SetStageQuality(const Value: string);
+begin
+end;
+
 function TAVM2DisplayHost.EmbeddedBytes(const ClassName: string; out Data: TBytes): Boolean;
 begin
   Data := nil;
@@ -2072,12 +2095,12 @@ begin
   FStage.DisplayChildren := TList<TAVM2Object>.Create;
   FStage.Props.Add(#0 + 'numChildren', TAVM2Value.Num(0, a2Int));
   FStage.Props.Add(#0 + 'root', TAVM2Value.Ref(FStage));
-  FStage.Props.Add(#0 + 'quality', TAVM2Value.Str('HIGH'));
+  FStage.Props.Add(#0 + 'quality', TAVM2Value.Str('high'));
   Native := NewObject(a2Class);
   Native.DisplayName := 'flash.display.StageQuality';
   Native.Parent := ObjectClass;
-  for Name in ['LOW', 'MEDIUM', 'HIGH', 'BEST', '8X8', '8X8_LINEAR', '16X16', '16X16_LINEAR'] do
-    Native.Props.Add(#0 + Name, TAVM2Value.Str(Name));
+  for var Quality := Low(StageQualityConstants) to High(StageQualityConstants) do
+    Native.Props.Add(#0 + StageQualityConstants[Quality], TAVM2Value.Str(StageQualityValues[Quality]));
   FNative.Props.Add('flash.display' + #0 + 'StageQuality', TAVM2Value.Ref(Native));
   for Command := adAddChild to adContains do
     FStage.Props.Add(#0 + DisplayMethods[Command], TAVM2Value.Ref(FDisplayFunctions[Command]));
@@ -4306,7 +4329,19 @@ begin
       Obj.SharedKey := Key;
       Data := nil;
       if Assigned(FReadSharedObject) and FReadSharedObject(FMovieURL, Key, Bytes) then
+      begin
         Data := DecodeSharedObject(Bytes);
+        // Older RetroMul builds supplied uppercase StageQuality values to Crazy Racers.
+        if (Data <> nil) and (LocalPath = '/') and (Name = 'TrucksCookieoption') then
+        begin
+          var Cookie: TAVM2Value;
+          var Quality: TAVM2Value;
+          if Data.Props.TryGetValue(#0 + 'cookie', Cookie) and (Cookie.Obj <> nil) and
+            Cookie.Obj.Props.TryGetValue(#0 + 'key_stageQuality', Quality) and
+            (Quality.Kind = a2String) and MatchStr(Quality.Text, ['LOW', 'MEDIUM', 'HIGH']) then
+            Cookie.Obj.Props[#0 + 'key_stageQuality'] := TAVM2Value.Str(LowerCase(Quality.Text));
+        end;
+      end;
       if Data = nil then
       begin
         Data := NewObject(a2PlainObject, True);
@@ -4387,6 +4422,9 @@ begin
     Native.Index := URLMethodBase - Ord(Method);
     Prototype.Props.Add(#0 + URLMethods[Method], TAVM2Value.Ref(Native));
   end;
+  Native := NewObject(a2Function);
+  Native.Index := URLMethodBase - Ord(auNavigateToURL);
+  FNative.Props.Add('flash.net' + #0 + URLMethods[auNavigateToURL], TAVM2Value.Ref(Native));
 end;
 
 procedure TAVM2Runtime.DecodeVariables(Receiver: TAVM2Object; const Text: string);
@@ -4414,6 +4452,19 @@ var
   IsDisplayLoader: Boolean;
 begin
   Result := Default(TAVM2Value);
+  if Method = auNavigateToURL then
+  begin
+    if Length(Args) = 0 then
+      RaiseScriptError('ArgumentError', 1063, 'navigateToURL requires a URLRequest.');
+    Request := CoerceValue(Args[0], atClass, FURLRequestClass, 'flash.net.URLRequest').Obj;
+    if Request = nil then
+      RaiseScriptError('TypeError', 2007, 'URLRequest must be non-null.');
+    if Assigned(FOnExternalLink) then
+      FOnExternalLink(CoerceText(Request.Props[#0 + 'url']))
+    else if Assigned(FTrace) then
+      FTrace('External URL navigation is disabled');
+    Exit;
+  end;
   if Receiver = nil then
     RaiseScriptError('TypeError', 1004, 'Incompatible URL method receiver.');
   if Method in [auDecode, auEncode] then
@@ -9296,6 +9347,17 @@ begin
   Key := Keys[0];
   for Candidate in Keys do
   begin
+    if (Receiver = FStage) and (Candidate = #0 + 'quality') then
+    begin
+      Name := LowerCase(CoerceText(Value));
+      if IndexStr(Name, StageQualityValues) >= 0 then
+      begin
+        Receiver.Props[Candidate] := TAVM2Value.Str(Name);
+        if FDisplay <> nil then
+          FDisplay.SetStageQuality(Name);
+      end;
+      Exit;
+    end;
     if ((Receiver.IsMatrix and (IndexStr(Candidate, MatrixFields) >= 0)) or
       (Receiver.IsVector3D and (IndexStr(Candidate, Vector3DFields) >= 0))) then
     begin
@@ -10149,7 +10211,14 @@ begin
   end
   else if ClassObject = FDateClass then
   begin
-    Instance.Props.Add(#0 + 'time', TAVM2Value.Num(DateTimeToUnix(Now, False) * 1000.0 + MilliSecondOf(Now)));
+    if Assigned(FReadClock) then
+      MessageValue := TAVM2Value.Num(FReadClock())
+    else
+    begin
+      var Time := Now;
+      MessageValue := TAVM2Value.Num(DateTimeToUnix(Time, False) * 1000.0 + MilliSecondOf(Time));
+    end;
+    Instance.Props.Add(#0 + 'time', MessageValue);
     if Length(Args) > 0 then
       DateCall(admSetTime, Instance, Args);
   end
@@ -13587,7 +13656,7 @@ var
     // Only existing fields with static names can be read here. If a field
     // requires a getter, a proxy or a lexical lookup, the interpreter handles it.
     while (Value.Obj <> nil) and (StackTop < StackLimit) and (FWork > 0) and
-      (Code.Position < CodeLength) and (Code.Data[Code.Position] = $66) do
+        (Code.Position < CodeLength) and (Code.Data[Code.Position] = $66) do
     begin
       Position := Code.Position;
       Inc(Code.Position);
@@ -13713,10 +13782,10 @@ var
             Dec(StackTop);
             if ArgumentCount = 0 then
               Exit(Execute(FunctionObject.Module, FunctionObject.Index, Stack[StackTop], FunctionObject.Script,
-                FunctionObject.ClassObject, FunctionObject.Scope, [], FunctionObject));
+                  FunctionObject.ClassObject, FunctionObject.Scope, [], FunctionObject));
             Exit(Execute(FunctionObject.Module, FunctionObject.Index, Stack[StackTop], FunctionObject.Script,
-              FunctionObject.ClassObject, FunctionObject.Scope, Slice(PFrameCells(@Stack[FirstArgument])^,
-              ArgumentCount), FunctionObject));
+                FunctionObject.ClassObject, FunctionObject.Scope, Slice(PFrameCells(@Stack[FirstArgument])^,
+                  ArgumentCount), FunctionObject));
           end;
         end;
       end;
@@ -13831,110 +13900,110 @@ var
     begin
     {$ENDIF}
     {$IFDEF AVM2_WIN64_JIT}
-    if (Region.NativeCode = nil) and FNumericJitEnabled and
-      (Region.Warmups < NumericJitWarmups) then
-    begin
-      Capture := (Region.Warmups = NumericJitWarmups - 1) and
-        (FNumericCompiles < NumericJitCompilesPerFrame) and (FNumericJitBudget >= NumericJitBufferBytes);
-      if Capture then
-        SetLength(Samples, Region.Limit - Region.First)
-      else if Region.Warmups < NumericJitWarmups - 1 then
-        Inc(Region.Warmups);
-    end
-    else
-      Capture := False;
-    if (Region.NativeCode = nil) or
-      (Region.NativeCode.Invoke(Region.NativeEntry, NativeUInt(@Locals[0]), NativeUInt(@Scratch.Numeric[0]), 0, 0) = 0) then
-    {$ENDIF}
-      for Index := Region.First to Region.Limit - 1 do
+      if (Region.NativeCode = nil) and FNumericJitEnabled and
+        (Region.Warmups < NumericJitWarmups) then
       begin
-        Reg := @Scratch.Numeric[Instr.Target];
-        case Instr.Kind of
-          anLoadLocal:
-            if not LoadNumericRegister(Locals[Instr.Operand], Reg^) then
-              Exit;
-          anLoadField, anLoadLocalField:
-            begin
-              if Instr.Kind = anLoadLocalField then
-              begin
-                if Locals[Instr.Source].Kind <> a2Object then
-                  Exit;
-                FieldOwner := Locals[Instr.Source].Obj;
-              end
-              else
-                FieldOwner := Reg.Obj;
-              if (FieldOwner <> nil) and (Instr.FieldLayout <> nil) and
-                (FieldOwner.DeclaredSlots = Instr.FieldLayout) and (Instr.FieldSlot < FieldOwner.Props.FDeclaredCount) then
-                Value := @FieldOwner.Props.FEntries[Instr.FieldSlot].Value
-              else
-              begin
-                Value := FindAVM2DeclaredField(Module, FieldOwner, Instr.Operand, SlotReadable);
-                if Value <> nil then
-                begin
-                  Instr.FieldLayout := FieldOwner.DeclaredSlots;
-                  Instr.FieldSlot := (NativeInt(Value) - NativeInt(@FieldOwner.Props.FEntries[0].Value)) div
-                    SizeOf(FieldOwner.Props.FEntries[0]);
-                end;
-              end;
-            {$IFDEF AVM2_WIN64_JIT}
-              if Capture and (Value <> nil) then
-              begin
-                Samples[Index - Region.First].Layout := Instr.FieldLayout;
-                Samples[Index - Region.First].SlotIndex := Instr.FieldSlot;
-              end;
-            {$ENDIF}
-              if (Value = nil) or ((Value.Obj <> nil) and (Value.Obj.Kind = a2Function)) or
-                not LoadNumericRegister(Value^, Reg^) then
-                Exit;
-            end;
-          anInt, anUInt, anNumber, anBoolean:
-            begin
-              case Instr.Kind of
-                anInt:
-                  Reg.Kind := a2Int;
-                anUInt:
-                  Reg.Kind := a2UInt;
-                anNumber:
-                  Reg.Kind := a2Number;
-                anBoolean:
-                  Reg.Kind := a2Boolean;
-              end;
-              Reg.Number := Instr.Number;
-              Reg.Obj := nil;
-            end;
-          anConvert, anNegate, anAdd, anSubtract, anMultiply, anDivide:
-            begin
-              if not (Reg.Kind in [a2Boolean, a2Int, a2UInt, a2Number]) then
-                Exit;
-              if Instr.Kind >= anAdd then
-              begin
-                if not (Scratch.Numeric[Instr.Source].Kind in [a2Boolean, a2Int, a2UInt, a2Number]) then
-                  Exit;
-                Right := Scratch.Numeric[Instr.Source].Number;
-              end
-              else
-                Right := 0;
-              case Instr.Kind of
-                anNegate:
-                  Reg.Number := -Reg.Number;
-                anAdd:
-                  Reg.Number := Reg.Number + Right;
-                anSubtract:
-                  Reg.Number := Reg.Number - Right;
-                anMultiply:
-                  Reg.Number := Reg.Number * Right;
-                anDivide:
-                  Reg.Number := Reg.Number / Right;
-              end;
-              Reg.Kind := a2Number;
-            end;
-        end;
-      {$IFDEF AVM2_WIN64_JIT}
+        Capture := (Region.Warmups = NumericJitWarmups - 1) and
+          (FNumericCompiles < NumericJitCompilesPerFrame) and (FNumericJitBudget >= NumericJitBufferBytes);
         if Capture then
-          Samples[Index - Region.First].Kind := Reg.Kind;
+          SetLength(Samples, Region.Limit - Region.First)
+        else if Region.Warmups < NumericJitWarmups - 1 then
+          Inc(Region.Warmups);
+      end
+      else
+        Capture := False;
+      if (Region.NativeCode = nil) or
+        (Region.NativeCode.Invoke(Region.NativeEntry, NativeUInt(@Locals[0]), NativeUInt(@Scratch.Numeric[0]), 0, 0) = 0) then
+    {$ENDIF}
+        for Index := Region.First to Region.Limit - 1 do
+        begin
+          Reg := @Scratch.Numeric[Instr.Target];
+          case Instr.Kind of
+            anLoadLocal:
+              if not LoadNumericRegister(Locals[Instr.Operand], Reg^) then
+                Exit;
+            anLoadField, anLoadLocalField:
+              begin
+                if Instr.Kind = anLoadLocalField then
+                begin
+                  if Locals[Instr.Source].Kind <> a2Object then
+                    Exit;
+                  FieldOwner := Locals[Instr.Source].Obj;
+                end
+                else
+                  FieldOwner := Reg.Obj;
+                if (FieldOwner <> nil) and (Instr.FieldLayout <> nil) and
+                  (FieldOwner.DeclaredSlots = Instr.FieldLayout) and (Instr.FieldSlot < FieldOwner.Props.FDeclaredCount) then
+                  Value := @FieldOwner.Props.FEntries[Instr.FieldSlot].Value
+                else
+                begin
+                  Value := FindAVM2DeclaredField(Module, FieldOwner, Instr.Operand, SlotReadable);
+                  if Value <> nil then
+                  begin
+                    Instr.FieldLayout := FieldOwner.DeclaredSlots;
+                    Instr.FieldSlot := (NativeInt(Value) - NativeInt(@FieldOwner.Props.FEntries[0].Value)) div
+                      SizeOf(FieldOwner.Props.FEntries[0]);
+                  end;
+                end;
+            {$IFDEF AVM2_WIN64_JIT}
+                if Capture and (Value <> nil) then
+                begin
+                  Samples[Index - Region.First].Layout := Instr.FieldLayout;
+                  Samples[Index - Region.First].SlotIndex := Instr.FieldSlot;
+                end;
+            {$ENDIF}
+                if (Value = nil) or ((Value.Obj <> nil) and (Value.Obj.Kind = a2Function)) or
+                  not LoadNumericRegister(Value^, Reg^) then
+                  Exit;
+              end;
+            anInt, anUInt, anNumber, anBoolean:
+              begin
+                case Instr.Kind of
+                  anInt:
+                    Reg.Kind := a2Int;
+                  anUInt:
+                    Reg.Kind := a2UInt;
+                  anNumber:
+                    Reg.Kind := a2Number;
+                  anBoolean:
+                    Reg.Kind := a2Boolean;
+                end;
+                Reg.Number := Instr.Number;
+                Reg.Obj := nil;
+              end;
+            anConvert, anNegate, anAdd, anSubtract, anMultiply, anDivide:
+              begin
+                if not (Reg.Kind in [a2Boolean, a2Int, a2UInt, a2Number]) then
+                  Exit;
+                if Instr.Kind >= anAdd then
+                begin
+                  if not (Scratch.Numeric[Instr.Source].Kind in [a2Boolean, a2Int, a2UInt, a2Number]) then
+                    Exit;
+                  Right := Scratch.Numeric[Instr.Source].Number;
+                end
+                else
+                  Right := 0;
+                case Instr.Kind of
+                  anNegate:
+                    Reg.Number := -Reg.Number;
+                  anAdd:
+                    Reg.Number := Reg.Number + Right;
+                  anSubtract:
+                    Reg.Number := Reg.Number - Right;
+                  anMultiply:
+                    Reg.Number := Reg.Number * Right;
+                  anDivide:
+                    Reg.Number := Reg.Number / Right;
+                end;
+                Reg.Kind := a2Number;
+              end;
+          end;
+      {$IFDEF AVM2_WIN64_JIT}
+          if Capture then
+            Samples[Index - Region.First].Kind := Reg.Kind;
       {$ENDIF}
-        Inc(Instr);
-      end;
+          Inc(Instr);
+        end;
     {$IFDEF AVM2_BOX2D_AOT}
     end
     else
@@ -14083,6 +14152,8 @@ var
 
   {$I AVM2.Box2D.Passes.inc}
   {$ENDIF}
+
+
 
 begin
   if FDepth >= 128 then
@@ -14866,6 +14937,605 @@ begin
     end;
     Dec(FDepth);
   end;
+end;
+
+procedure StateAVM2Object(S: TFlashState; var V: TAVM2Object);
+begin
+  S.Link(V, TAVM2Object);
+end;
+
+procedure StateAVM2Value(S: TFlashState; var V: TAVM2Value);
+begin
+  S.Data(V.Kind, SizeOf(V.Kind));
+  S.Data(V.Number, SizeOf(V.Number));
+  S.Text(V.Text);
+  S.Link(V.Obj, TAVM2Object);
+end;
+
+procedure StateAVM2Accessor(S: TFlashState; var V: TAVM2Accessor);
+begin
+  S.Link(V.Getter, TAVM2Object);
+  S.Link(V.Setter, TAVM2Object);
+end;
+
+procedure StateAVM2DynamicProperty(S: TFlashState; var V: TAVM2DynamicProperty);
+begin
+  S.Text(V.Key);
+  S.Data(V.Enumerable, SizeOf(V.Enumerable));
+  S.Link(V.ObjectKey, TAVM2Object);
+end;
+
+procedure StateAVM2DictionaryEntry(S: TFlashState; var V: TAVM2DictionaryEntry);
+begin
+  S.Data(V.Slot, SizeOf(V.Slot));
+  StateAVM2Value(S, V.Value);
+end;
+
+procedure StateAVM2Listener(S: TFlashState; var V: TAVM2Listener);
+begin
+  S.Text(V.Name);
+  S.Link(V.Callback, TAVM2Object);
+  S.Data(V.Capture, SizeOf(V.Capture));
+  S.Data(V.Priority, SizeOf(V.Priority));
+end;
+
+procedure StateAVM2ConnectionMessage(S: TFlashState; var V: TAVM2ConnectionMessage);
+begin
+  S.Link(V.Sender, TAVM2Object);
+  S.Text(V.Channel);
+  S.Text(V.Method);
+  S.ArrayOf<TAVM2Value>(V.Arguments, StateAVM2Value);
+end;
+
+procedure StateAVM2URLLoad(S: TFlashState; var V: TAVM2URLLoad);
+begin
+  S.Link(V.Loader, TAVM2Object);
+  S.Text(V.URL);
+  S.Text(V.Method);
+  S.Data(V.Ticket, SizeOf(V.Ticket));
+  S.Data(V.FromBytes, SizeOf(V.FromBytes));
+  S.Bytes(V.Bytes);
+end;
+
+procedure StateAVM2TimedCall(S: TFlashState; var V: TAVM2TimedCall);
+begin
+  S.Data(V.Id, SizeOf(V.Id));
+  S.Data(V.Interval, SizeOf(V.Interval));
+  S.Data(V.Due, SizeOf(V.Due));
+  S.Link(V.Owner, TAVM2Object);
+  S.Link(V.Callback, TAVM2Object);
+  S.ArrayOf<TAVM2Value>(V.Args, StateAVM2Value);
+  S.Data(V.Once, SizeOf(V.Once));
+end;
+
+procedure StateAVM2SlotType(S: TFlashState; var V: TPair<TAVM2Module, Integer>);
+begin
+  S.Link(V.Key, TAVM2Module);
+  S.Data(V.Value, SizeOf(V.Value));
+end;
+
+procedure StateAVM2Property(S: TFlashState; var V: TPair<string, TAVM2Value>);
+begin
+  S.Text(V.Key);
+  StateAVM2Value(S, V.Value);
+end;
+
+procedure StateAVM2Display(S: TFlashState; var V: TObject);
+begin
+  S.Link(V, TObject);
+end;
+
+procedure TAVM2Runtime.RegisterStateObjects(S: TFlashState; List: TObjectList<TAVM2Object>; Managed: Boolean);
+var
+  N: Integer;
+  O: TAVM2Object;
+  HasLayout, HasArray: Boolean;
+begin
+  N := List.Count;
+  if Managed then
+    S.Count(N, TemporaryObjectLimit)
+  else
+    S.Count(N, ObjectLimit);
+  if S.Loading then
+    List.Clear;
+  for var I := 0 to N - 1 do
+  begin
+    if S.Loading then
+    begin
+      O := TAVM2Object.Create(a2PlainObject);
+      O.HostManaged := Managed;
+      List.Add(O);
+    end
+    else
+      O := List[I];
+    S.RegisterObject(O);
+    HasLayout := O.InstanceSlots <> nil;
+    HasArray := O.ArrayData <> nil;
+    S.Data(HasLayout, SizeOf(HasLayout));
+    S.Data(HasArray, SizeOf(HasArray));
+    if HasLayout then
+    begin
+      if S.Loading then
+        O.InstanceSlots := TAVM2SlotLayout.Create;
+      S.RegisterObject(O.InstanceSlots);
+    end;
+    if HasArray then
+    begin
+      if S.Loading then
+        O.ArrayData := TAVM2Array.Create;
+      S.RegisterObject(O.ArrayData);
+    end;
+  end;
+end;
+
+procedure TAVM2Runtime.RegisterState(S: TFlashState);
+var
+  N, Id: Integer;
+  Data: TBytes;
+  M: TAVM2Module;
+begin
+  if (FDepth <> 0) or (FForwardDepth <> 0) then
+    raise EStreamError.Create('Flash state requires an idle AVM2');
+  S.RegisterBitmapPool(FBitmapPool);
+  N := FModules.Count;
+  S.Count(N, 4096);
+  for var I := 0 to N - 1 do
+  begin
+    Id := 0;
+    Data := nil;
+    if not S.Loading then
+    begin
+      Id := FModules[I].Id;
+      Data := FModules[I].ABCData;
+    end;
+    S.Data(Id, SizeOf(Id));
+    S.Bytes(Data);
+    if S.Loading then
+    begin
+      M := TAVM2Module.Create(Data, Id);
+      FModules.Add(M);
+    end
+    else
+      M := FModules[I];
+    S.RegisterObject(M);
+  end;
+  RegisterStateObjects(S, FObjects, False);
+  RegisterStateObjects(S, FHostObjects, True);
+end;
+
+procedure TAVM2Runtime.TransferStateObject(S: TFlashState; O: TAVM2Object);
+var
+  N: Integer;
+  HasDeclared, Present: Boolean;
+  Key: string;
+  Value: TAVM2Value;
+begin
+  S.Data(O.Kind, SizeOf(O.Kind));
+  S.Data(O.HasPlainInstances, SizeOf(O.HasPlainInstances));
+  S.MapOf<string, TAVM2Accessor>(O.Accessors, TFlashState.StringValue, StateAVM2Accessor);
+  S.ListOf<TAVM2DynamicProperty>(O.DynamicProperties, StateAVM2DynamicProperty);
+  S.MapOf<string, Integer>(O.DynamicIndices, TFlashState.StringValue, TFlashState.Scalar<Integer>);
+  S.MapOf<TAVM2Object, TAVM2DictionaryEntry>(O.DictionaryKeys, StateAVM2Object, StateAVM2DictionaryEntry);
+  S.MapOf<TAVM2Object, TAVM2Object>(O.BoundNativeMethods, StateAVM2Object, StateAVM2Object);
+  S.MapOf<string, TAVM2Object>(O.TimelineBindings, TFlashState.StringValue, StateAVM2Object);
+  S.MapOf<Integer, TAVM2Object>(O.TraitMethods, TFlashState.Scalar<Integer>, StateAVM2Object);
+  S.MapOf<Integer, TAVM2Object>(O.FrameScripts, TFlashState.Scalar<Integer>, StateAVM2Object);
+  S.Data(O.NeedsMethodReceiver, SizeOf(O.NeedsMethodReceiver));
+  S.MapOf<Integer, string>(O.Slots, TFlashState.Scalar<Integer>, TFlashState.StringValue);
+  S.Link(O.DeclaredSlots, TAVM2SlotLayout);
+  S.Data(O.SoundFinished, SizeOf(O.SoundFinished));
+  S.Bitmap(O.BitmapData);
+  S.ListOf<TAVM2Value>(O.VectorData, StateAVM2Value);
+  S.Data(O.VectorFixed, SizeOf(O.VectorFixed));
+  S.Data(O.VectorJoining, SizeOf(O.VectorJoining));
+  S.Data(O.HasNamespaceURI, SizeOf(O.HasNamespaceURI));
+  S.Text(O.NamespaceURI);
+  S.Data(O.IsVectorType, SizeOf(O.IsVectorType));
+  S.Link(O.VectorElementType, TAVM2Object);
+  S.Link(O.VectorSpecialization, TAVM2Object);
+  S.Link(O.Module, TAVM2Module);
+  S.Link(O.Parent, TAVM2Object);
+  S.Link(O.ClassObject, TAVM2Object);
+  S.Link(O.Script, TAVM2Object);
+  S.ArrayOf<TAVM2Value>(O.Scope, StateAVM2Value);
+  S.ArrayOf<TAVM2Value>(O.InstanceScope, StateAVM2Value);
+  S.Data(O.Index, SizeOf(O.Index));
+  S.Data(O.State, SizeOf(O.State));
+  S.Text(O.DisplayName);
+  S.Data(O.DisplayKind, SizeOf(O.DisplayKind));
+  S.Link(O.DisplayData, TObject);
+  S.Link(O.DisplayParent, TAVM2Object);
+  S.ListOf<TAVM2Object>(O.DisplayChildren, StateAVM2Object);
+  S.Data(O.TimelinePlaced, SizeOf(O.TimelinePlaced));
+  S.Data(O.TimelineConstructorPending, SizeOf(O.TimelineConstructorPending));
+  S.Data(O.DisplayRemoving, SizeOf(O.DisplayRemoving));
+  StateAVM2Value(S, O.BoundReceiver);
+  S.Link(O.FunctionPrototype, TAVM2Object);
+  S.Link(O.InstancePrototype, TAVM2Object);
+  S.Data(O.PrimitiveKind, SizeOf(O.PrimitiveKind));
+  S.Data(O.CanDispatch, SizeOf(O.CanDispatch));
+  S.Data(O.NativeError, SizeOf(O.NativeError));
+  S.ListOf<TAVM2Listener>(O.Listeners, StateAVM2Listener);
+  S.Data(O.EventKind, SizeOf(O.EventKind));
+  S.Data(O.IsTimer, SizeOf(O.IsTimer));
+  S.Data(O.IsLocalConnection, SizeOf(O.IsLocalConnection));
+  S.Text(O.ConnectionName);
+  S.Text(O.SharedKey);
+  S.Data(O.URLTicket, SizeOf(O.URLTicket));
+  S.Data(O.IsPoint, SizeOf(O.IsPoint));
+  S.Data(O.IsRectangle, SizeOf(O.IsRectangle));
+  S.Data(O.IsMatrix, SizeOf(O.IsMatrix));
+  S.Data(O.IsVector3D, SizeOf(O.IsVector3D));
+  S.Data(O.Matrix3DActive, SizeOf(O.Matrix3DActive));
+  S.Link(O.TransformOwner, TAVM2Object);
+  S.Data(O.TimerID, SizeOf(O.TimerID));
+  S.Data(O.EventStop, SizeOf(O.EventStop));
+  S.Data(O.EventCancelled, SizeOf(O.EventCancelled));
+  S.Data(O.EventDispatching, SizeOf(O.EventDispatching));
+  S.MapOf<string, TPair<TAVM2Module, Integer>>(O.SlotTypes, TFlashState.StringValue, StateAVM2SlotType);
+  N := O.Props.FCount;
+  S.Count(N);
+  S.Data(O.Props.FDeclaredCount, SizeOf(O.Props.FDeclaredCount));
+  HasDeclared := O.Props.FDeclaredIndices <> nil;
+  S.Data(HasDeclared, SizeOf(HasDeclared));
+  S.Data(O.Props.FMayHaveNumericNames, SizeOf(O.Props.FMayHaveNumericNames));
+  if S.Loading then
+  begin
+    O.Props.FCount := N;
+    SetLength(O.Props.FEntries, N);
+  end;
+  for var I := 0 to N - 1 do
+  begin
+    Key := O.Props.FEntries[I].Key;
+    Value := O.Props.FEntries[I].Value;
+    S.Text(Key);
+    StateAVM2Value(S, Value);
+    if S.Loading then
+    begin
+      O.Props.FEntries[I].Key := Key;
+      O.Props.StoreValue(O.Props.FEntries[I].Value, Value);
+    end;
+  end;
+  S.MapOf<string, Integer>(O.Props.FIndices, TFlashState.StringValue, TFlashState.Scalar<Integer>);
+  if S.Loading and HasDeclared then
+  begin
+    if (O.DeclaredSlots = nil) or (O.DeclaredSlots.PropertyIndices = nil) then
+      raise EReadError.Create('Missing Flash state slot layout');
+    O.Props.FDeclaredIndices := O.DeclaredSlots.PropertyIndices;
+  end;
+  if O.ArrayData <> nil then
+  begin
+    S.MapOf<Cardinal, TAVM2Value>(O.ArrayData.Elements, TFlashState.Scalar<Cardinal>, StateAVM2Value);
+    S.ArrayOf<Cardinal>(O.ArrayData.OrderedKeys, TFlashState.Scalar<Cardinal>);
+    S.Data(O.ArrayData.ArrayLength, SizeOf(O.ArrayData.ArrayLength));
+    S.Link(O.ArrayData.Prototype, TAVM2Array);
+    S.Data(O.ArrayData.Joining, SizeOf(O.ArrayData.Joining));
+  end;
+  Present := O.ByteArrayData <> nil;
+  S.Data(Present, SizeOf(Present));
+  if Present then
+  begin
+    if S.Loading then
+      O.ByteArrayData := TAVM2ByteArray.Create;
+    S.Bytes(O.ByteArrayData.Buffer);
+    S.Data(O.ByteArrayData.Size, SizeOf(O.ByteArrayData.Size));
+    S.Data(O.ByteArrayData.Position, SizeOf(O.ByteArrayData.Position));
+    S.Data(O.ByteArrayData.LittleEndian, SizeOf(O.ByteArrayData.LittleEndian));
+    if (O.ByteArrayData.Size < 0) or (O.ByteArrayData.Size > Length(O.ByteArrayData.Buffer)) then
+      raise EReadError.Create('Invalid Flash state ByteArray');
+  end;
+  Present := O.RegExp <> nil;
+  S.Data(Present, SizeOf(Present));
+  if Present then
+  begin
+    if S.Loading then
+      O.RegExp := TAVM2RegExp.Create;
+    S.Text(O.RegExp.Source);
+    S.Data(O.RegExp.Flags, SizeOf(O.RegExp.Flags));
+    S.Data(O.RegExp.LastIndex, SizeOf(O.RegExp.LastIndex));
+  end;
+  Present := O.FilterData <> nil;
+  S.Data(Present, SizeOf(Present));
+  if Present then
+  begin
+    if S.Loading then
+      New(O.FilterData);
+    StateSWFFilter(S, O.FilterData^);
+  end;
+end;
+
+procedure TransferAVM2XML(S: TFlashState; O: TAVM2Object; Docs: TList<IXMLDocument>; Nodes: TList<IXMLNode>);
+
+  procedure NodePath(const Node, Root: IXMLNode; var Path: TArray<Integer>; Depth: Integer);
+  var
+    Parent: IXMLNode;
+    Children: IXMLNodeList;
+    Index: Integer;
+  begin
+    if Node = Root then
+      Exit;
+    if (Node = nil) or (Depth >= 256) then
+      raise EWriteError.Create('Invalid Flash state XML node path');
+    Parent := Node.ParentNode;
+    if Parent = nil then
+      raise EWriteError.Create('Missing Flash state XML parent');
+    NodePath(Parent, Root, Path, Depth + 1);
+    if Node.NodeType = ntAttribute then
+      Children := Parent.AttributeNodes
+    else
+      Children := Parent.ChildNodes;
+    Index := 0;
+    while (Index < Children.Count) and (Children[Index] <> Node) do
+      Inc(Index);
+    if Index = Children.Count then
+      raise EWriteError.Create('Missing Flash state XML node');
+    if Node.NodeType = ntAttribute then
+      Index := -Index - 1;
+    Path := Path + [Index];
+  end;
+
+var
+  DocId, NodeId, Count: Integer;
+  Text: string;
+  Document: IXMLDocument;
+  NativeDocument: TXMLDocument;
+  Node: IXMLNode;
+  Path: TArray<Integer>;
+  Detached: Boolean;
+begin
+  DocId := 0;
+  if not S.Loading and (O.XMLDocument <> nil) then
+  begin
+    DocId := Docs.IndexOf(O.XMLDocument) + 1;
+    if DocId = 0 then
+      DocId := Docs.Count + 1;
+  end;
+  S.Count(DocId, Docs.Count + 1);
+  if DocId = 0 then
+    Exit;
+  if DocId > Docs.Count then
+  begin
+    if not S.Loading then
+    begin
+      Document := O.XMLDocument;
+      if Document.DocumentElement <> nil then
+        Text := Document.XML.Text
+      else
+        Text := '';
+    end;
+    S.Text(Text);
+    if S.Loading then
+    begin
+      if (Pos('<!DOCTYPE', Text) > 0) or (Pos('<!ENTITY', Text) > 0) then
+        raise EReadError.Create('Invalid Flash state XML declarations');
+      NativeDocument := TXMLDocument.Create(nil);
+      Document := NativeDocument;
+      NativeDocument.DOMVendor := GetDOMVendor(sOmniXmlVendor);
+      Document.Options := [];
+      if Text = '' then
+        Document.Active := True
+      else
+        Document.LoadFromXML(Text);
+    end;
+    Docs.Add(Document);
+  end
+  else
+    Document := Docs[DocId - 1];
+  if S.Loading then
+    O.XMLDocument := Document;
+  Count := Length(O.XMLNodes);
+  S.Count(Count);
+  if S.Loading then
+    SetLength(O.XMLNodes, Count);
+  for var I := 0 to Count - 1 do
+  begin
+    NodeId := 0;
+    if not S.Loading then
+    begin
+      Node := O.XMLNodes[I];
+      NodeId := Nodes.IndexOf(Node) + 1;
+      if NodeId = 0 then
+        NodeId := Nodes.Count + 1;
+    end;
+    S.Count(NodeId, Nodes.Count + 1);
+    if NodeId = 0 then
+      raise EReadError.Create('Invalid Flash state XML node ID');
+    if NodeId > Nodes.Count then
+    begin
+      Detached := not S.Loading and (Document.DocumentElement = nil);
+      S.Data(Detached, SizeOf(Detached));
+      if Detached then
+      begin
+        if not S.Loading then
+          Text := Node.Text;
+        S.Text(Text);
+        if S.Loading then
+        begin
+          Node := Document.CreateNode('', ntText);
+          Node.Text := Text;
+        end;
+      end
+      else
+      begin
+        Path := nil;
+        if not S.Loading then
+          NodePath(Node, Document.DocumentElement, Path, 0);
+        S.ArrayOf<Integer>(Path, TFlashState.Scalar<Integer>);
+        if S.Loading then
+        begin
+          Node := Document.DocumentElement;
+          for var Index in Path do
+          begin
+            if Node = nil then
+              raise EReadError.Create('Invalid Flash state XML path');
+            if Index < 0 then
+              Node := Node.AttributeNodes[-(Index + 1)]
+            else
+              Node := Node.ChildNodes[Index];
+          end;
+        end;
+      end;
+      if Node = nil then
+        raise EReadError.Create('Missing Flash state XML node');
+      Nodes.Add(Node);
+    end
+    else if S.Loading then
+      Node := Nodes[NodeId - 1];
+    if S.Loading then
+      O.XMLNodes[I] := Node;
+  end;
+end;
+
+procedure TAVM2Runtime.TransferState(S: TFlashState);
+var
+  Docs: TList<IXMLDocument>;
+  Nodes: TList<IXMLNode>;
+
+  procedure Layout(O: TAVM2Object);
+  var
+    L: TAVM2SlotLayout;
+  begin
+    L := O.InstanceSlots;
+    if L = nil then
+      Exit;
+    S.MapOf<Integer, string>(L.Names, TFlashState.Scalar<Integer>, TFlashState.StringValue);
+    S.MapOf<string, TPair<TAVM2Module, Integer>>(L.Types, TFlashState.StringValue, StateAVM2SlotType);
+    S.ArrayOf<Integer>(L.Offsets, TFlashState.Scalar<Integer>);
+    S.Bytes(L.Flags);
+    S.MapOf<string, Integer>(L.PropertyIndices, TFlashState.StringValue, TFlashState.Scalar<Integer>);
+    S.ArrayOf<TPair<string, TAVM2Value>>(L.Defaults, StateAVM2Property);
+  end;
+
+begin
+  for var O in FObjects do
+    Layout(O);
+  for var O in FHostObjects do
+    Layout(O);
+  Docs := TList<IXMLDocument>.Create;
+  Nodes := nil;
+  try
+    Nodes := TList<IXMLNode>.Create;
+    for var O in FObjects do
+    begin
+      TransferStateObject(S, O);
+      TransferAVM2XML(S, O, Docs, Nodes);
+    end;
+    for var O in FHostObjects do
+    begin
+      TransferStateObject(S, O);
+      TransferAVM2XML(S, O, Docs, Nodes);
+    end;
+  finally
+    Nodes.Free;
+    Docs.Free;
+  end;
+  for var M in FModules do
+  begin
+    S.ArrayOf<TAVM2Object>(M.Scripts, StateAVM2Object);
+    S.ArrayOf<TAVM2Object>(M.Classes, StateAVM2Object);
+    S.ArrayOf<TAVM2Object>(M.NamespaceObjects, StateAVM2Object);
+  end;
+  S.MapOf<string, TAVM2Object>(FDefinitions, TFlashState.StringValue, StateAVM2Object);
+  S.Data(FDefinitionGeneration, SizeOf(FDefinitionGeneration));
+  S.MapOf<Integer, Boolean>(FLoadedTags, TFlashState.Scalar<Integer>, TFlashState.Scalar<Boolean>);
+  S.Link(FNative, TAVM2Object);
+  S.Link(FDocument, TAVM2Object);
+  S.Link(FAddFrameScript, TAVM2Object);
+  S.Link(FPlayMovieClip, TAVM2Object);
+  S.Link(FStopMovieClip, TAVM2Object);
+  S.Link(FErrorToString, TAVM2Object);
+  S.Link(FGotoAndPlay, TAVM2Object);
+  S.Link(FGotoAndStop, TAVM2Object);
+  S.Link(FByteArrayClass, TAVM2Object);
+  S.Link(FDictionaryClass, TAVM2Object);
+  S.Link(FNamespaceClass, TAVM2Object);
+  for var I := Low(FByteArrayMethods) to High(FByteArrayMethods) do
+    S.Link(FByteArrayMethods[I], TAVM2Object);
+  S.Data(FByteArrayCapacity, SizeOf(FByteArrayCapacity));
+  S.Link(FArrayClass, TAVM2Object);
+  S.Link(FArrayPrototype, TAVM2Object);
+  S.Link(FFunctionClass, TAVM2Object);
+  S.Link(FFunctionPrototype, TAVM2Object);
+  S.Link(FObjectClass, TAVM2Object);
+  S.Link(FObjectPrototype, TAVM2Object);
+  S.Link(FClassClass, TAVM2Object);
+  S.Link(FClassPrototype, TAVM2Object);
+  for var I := Low(FPrimitiveClasses) to High(FPrimitiveClasses) do
+    S.Link(FPrimitiveClasses[I], TAVM2Object);
+  for var I := Low(FPrimitiveMethods) to High(FPrimitiveMethods) do
+    S.Link(FPrimitiveMethods[I], TAVM2Object);
+  S.Link(FRegExpClass, TAVM2Object);
+  for var I := Low(FArrayMethods) to High(FArrayMethods) do
+    S.Link(FArrayMethods[I], TAVM2Object);
+  S.Data(FArrayElements, SizeOf(FArrayElements));
+  S.Link(FVectorClass, TAVM2Object);
+  S.Link(FVectorWildcard, TAVM2Object);
+  for var I := Low(FVectorMethods) to High(FVectorMethods) do
+    S.Link(FVectorMethods[I], TAVM2Object);
+  S.Data(FSWFVersion, SizeOf(FSWFVersion));
+  S.Data(FRandomState, SizeOf(FRandomState));
+  for var I := Low(FDisplayFunctions) to High(FDisplayFunctions) do
+    S.Link(FDisplayFunctions[I], TAVM2Object);
+  S.Link(FStage, TAVM2Object);
+  S.Link(FEnterFrameClass, TAVM2Object);
+  S.Link(FKeyboardClass, TAVM2Object);
+  S.Link(FMouseClass, TAVM2Object);
+  S.Link(FFocusClass, TAVM2Object);
+  S.Link(FFocus, TAVM2Object);
+  S.Data(FMouseVisible, SizeOf(FMouseVisible));
+  S.Link(FLoaderInfo, TAVM2Object);
+  S.Link(FFrameLabelClass, TAVM2Object);
+  S.Link(FLocalConnectionClass, TAVM2Object);
+  S.Link(FStatusEventClass, TAVM2Object);
+  S.Link(FLoaderClass, TAVM2Object);
+  S.Link(FLoaderContextClass, TAVM2Object);
+  S.Link(FURLRequestClass, TAVM2Object);
+  S.Link(FURLVariablesClass, TAVM2Object);
+  S.Link(FURLLoaderClass, TAVM2Object);
+  S.Link(FIOErrorEventClass, TAVM2Object);
+  S.ListOf<TAVM2URLLoad>(FURLLoads, StateAVM2URLLoad);
+  S.Data(FURLSerial, SizeOf(FURLSerial));
+  S.Link(FEventDispatcherInterface, TAVM2Object);
+  S.Link(FBitmapClass, TAVM2Object);
+  S.Link(FBitmapDataClass, TAVM2Object);
+  S.Link(FColorTransformClass, TAVM2Object);
+  S.Link(FBitmapFilterClass, TAVM2Object);
+  S.Link(FGlowFilterClass, TAVM2Object);
+  S.Link(FProxyClass, TAVM2Object);
+  S.Link(FDateClass, TAVM2Object);
+  S.Link(FQNameClass, TAVM2Object);
+  S.Link(FStyleSheetClass, TAVM2Object);
+  S.Link(FTextFieldClass, TAVM2Object);
+  S.Link(FTextFormatClass, TAVM2Object);
+  S.Link(FSoundClass, TAVM2Object);
+  S.Link(FSoundChannelClass, TAVM2Object);
+  S.Link(FSoundTransformClass, TAVM2Object);
+  S.ListOf<TAVM2Object>(FSoundChannels, StateAVM2Object);
+  S.Link(FXMLClass, TAVM2Object);
+  S.Link(FXMLListClass, TAVM2Object);
+  for var I := Low(FXMLMethods) to High(FXMLMethods) do
+    S.Link(FXMLMethods[I], TAVM2Object);
+  S.Link(FSharedObjectClass, TAVM2Object);
+  S.MapOf<string, TAVM2Object>(FSharedObjects, TFlashState.StringValue, StateAVM2Object);
+  S.Text(FMovieURL);
+  S.MapOf<string, TAVM2Object>(FLocalConnections, TFlashState.StringValue, StateAVM2Object);
+  S.ListOf<TAVM2ConnectionMessage>(FConnectionMessages, StateAVM2ConnectionMessage);
+  for var I := Low(FEventFunctions) to High(FEventFunctions) do
+    S.Link(FEventFunctions[I], TAVM2Object);
+  S.Link(FTimerClass, TAVM2Object);
+  S.Link(FTimerEventClass, TAVM2Object);
+  S.Link(FPointClass, TAVM2Object);
+  S.Link(FRectangleClass, TAVM2Object);
+  S.Link(FMatrixClass, TAVM2Object);
+  S.Link(FTransformClass, TAVM2Object);
+  S.Link(FVector3DClass, TAVM2Object);
+  S.ListOf<TAVM2TimedCall>(FTimers, StateAVM2TimedCall);
+  S.Data(FTimerSerial, SizeOf(FTimerSerial));
+  S.Data(FMilliseconds, SizeOf(FMilliseconds));
+  S.Data(FNewHostObjects, SizeOf(FNewHostObjects));
+  for var I := Low(FFrameEventTargets) to High(FFrameEventTargets) do
+    S.ListOf<TAVM2Object>(FFrameEventTargets[I], StateAVM2Object);
+  S.MapOf<TObject, TAVM2Object>(FDisplayObjects, StateAVM2Display, StateAVM2Object);
 end;
 
 end.

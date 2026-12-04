@@ -80,7 +80,7 @@ function ResolveAtari8BootOptions(const Storage: IStorage; const RomName: string
 implementation
 
 uses
-  System.Hash, System.IOUtils, System.UITypes, System.ZLib, A5200.Console,
+  System.Hash, System.IOUtils, System.UITypes, System.ZLib, HW.Atari.Machine,
   A5200.Controller, A8.Media, A8.POKEY, Core.Snapshots, Core.Archive.Container,
   Core.Archive.Zip;
 

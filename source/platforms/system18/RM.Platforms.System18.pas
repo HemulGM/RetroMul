@@ -20,7 +20,7 @@ implementation
 uses
   RA.Console, System.Classes, Core.Emulation, Core.Platforms, Core.Snapshots,
   S18.RomSets, Core.Platforms.System18.Adapter, RM.Platforms.SegaArcade,
-  SegaArcade.RomSets, Core.PlatformServices;
+  HW.SegaArcade.RomSets, Core.PlatformServices;
 
 type
   TSystem18Settings = class(TSegaArcadeSettings)

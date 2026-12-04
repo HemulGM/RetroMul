@@ -32,6 +32,7 @@ initialization
   TA2600Platform.RegisterPlatform;
   TColecoVisionPlatform.RegisterPlatform;
   TIntvPlatform.RegisterPlatform;
+  TA2600Platform.RegisterSystemChanger;
   TBKPlatform.RegisterPlatform;
   TC64Platform.RegisterPlatform;
   TCPCPlatform.RegisterPlatform;

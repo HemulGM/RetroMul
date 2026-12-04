@@ -11,7 +11,7 @@ implementation
 
 uses
   System.Math, System.Generics.Collections, System.Generics.Defaults,
-  Audio.Binary, MD.Sound, Core.AudioFilter;
+  Audio.Binary, MD.Sound, HW.Sound.YM2612, Core.AudioFilter;
 
 type
   TXGMEvent = record

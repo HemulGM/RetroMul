@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, A2600.CPU, A2600.Cartridge, A2600.RIOT, A2600.TIA,
+  System.SysUtils, HW.MOS6507, A2600.Cartridge, HW.RIOT, A2600.TIA,
   A2600.Controller, Core.Emulation.Types, Core.Snapshots, Core.InputConfig;
 
 type
@@ -13,7 +13,7 @@ type
   private
     FCPU: TCPU6507;
     FCartridge: TA2600Cartridge;
-    FRIOT: TA2600RIOT;
+    FRIOT: TRIOT;
     FTIA: TA2600TIA;
     FController: TA2600Controller;
     FPAL: Boolean;
@@ -61,7 +61,7 @@ begin
   FClock := A2600CPUClock(PAL);
   ConsoleSwitches := $3F;
   FCartridge := TA2600Cartridge.Create(Data, Mapper);
-  FRIOT := TA2600RIOT.Create;
+  FRIOT := TRIOT.Create;
   FTIA := TA2600TIA.Create(PAL, VideoEnabled);
   FController := TA2600Controller.Create;
   FCPU := TCPU6507.Create;

@@ -5,10 +5,6 @@ interface
 uses
   FMXInput, Core.EmulatorRegistry, RM.Input, System.SysUtils;
 
-const
-  ROM_SYSTEM_SMS = 'sms';
-  ROM_SYSTEM_GG = 'gg';
-
 type
   TSMSPlatform = class
   strict private
@@ -31,7 +27,7 @@ implementation
 uses
   RA.Console, RM.Input.Gamepads, RM.Settings.Catalog, RM.Platforms.SMS.Keyboard,
   Core.Emulation, Core.Platforms, Core.PlatformServices, Core.Snapshots,
-  Core.Platforms.SMS.Adapter, SG1000.Console, RM.Platforms.SMS.Settings,
+  Core.Platforms.Sega8.Adapter, HW.Sega8.Console, RM.Platforms.SMS.Settings,
   RM.Platforms.Presentation, RM.Gamepad.Factory, RM.Platforms.SMS.Gamepads,
   System.UITypes, RM.Input.Runtime, RM.Keyboard.Input, RM.Session.Runtime,
   RM.Keyboard.Session, RM.Window.Layout, RM.Keyboard.Window, RM.Settings.Runtime,
@@ -40,7 +36,7 @@ uses
 
 const
   PlatformIconGG =
-    'M29.7000007629395,38.4000015258789 C29.7000007629395,38.6761436462402 29.4761428833008,38.9000015258789 29.200' +
+ 'M29.7000007629395,38.4000015258789 C29.7000007629395,38.6761436462402 29.4761428833008,38.9000015258789 29.200' +
     '0007629395,38.9000015258789 C28.9238586425781,38.9000015258789 28.7000007629395,38.6761436462402 28.7000007629' +
     '395,38.4000015258789 C28.7000007629395,38.1238594055176 28.9238586425781,37.9000015258789 29.2000007629395,37.' +
     '9000015258789 C29.4761428833008,37.9000015258789 29.7000007629395,38.1238594055176 29.7000007629395,38.4000015' +
@@ -299,7 +295,7 @@ begin
       var Model := TSGModel.MasterSystem;
       if SystemId = 'gg' then
         Model := TSGModel.GameGear;
-      Result := TSMSCoreAdapter.Create(Input, Context.Storage, Context.RomName, False, Ord(Model));
+      Result := TSega8CoreAdapter.Create(Input, Context.Storage, Context.RomName, False, Ord(Model));
     end, True, SystemId, Encoding);
 end;
 

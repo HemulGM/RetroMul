@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, Core.Input.Keyboard, Core.Snapshots, NES.CPU,
-  INTV.KeyboardPeripherals;
+  System.SysUtils, System.UITypes, Core.Input.Keyboard, Core.Snapshots,
+  HW.MOS6502, INTV.KeyboardPeripherals;
 
 type
   TIntvKeyboardFirmware = record

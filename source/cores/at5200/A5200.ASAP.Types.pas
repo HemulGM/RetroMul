@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, A5200.POKEY.Types;
+  System.SysUtils, HW.Sound.POKEY.Types;
 
 type
   TASAP = class;

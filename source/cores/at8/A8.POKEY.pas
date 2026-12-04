@@ -3,12 +3,12 @@
 interface
 
 uses
-  A5200.POKEY, A8.Media, Core.Snapshots;
+  HW.Sound.POKEY, A8.Media, Core.Snapshots;
 
 type
   TA8Pots = array[0..7] of Byte;
 
-  TA8POKEY = class(TA5200POKEY)
+  TA8POKEY = class(TPokeyChip)
   private
     FKeyInput: Word;
     FBreakDown: Boolean;

@@ -3,13 +3,12 @@
 interface
 
 uses
-  System.SysUtils;
+  System.SysUtils, HW.Video.V99xx;
 
 type
   TMSXModel = (MSX1, MSX2, MSX2Plus);
 
-  TMSXVDPChip = (VDPAuto, VDPTMS9918A, VDPTMS9929A, VDPTMS9118, VDPTMS9129,
-    VDPT7937A, VDPT6950, VDPV9938A, VDPV9938B, VDPV9938C, VDPV9958);
+  TMSXVDPChip = TVDPChip;
 
   TMSXHostKeys = array[0..255] of Boolean;
 
@@ -23,6 +22,19 @@ type
     Mapper2, TapeBaud, TapeMode, MousePort, AudioSampleRAM: Integer; // tape: 0 stopped, 1 play, 2 record
     TapeCAS, DiskWriteProtected: Boolean;
   end;
+
+const
+  VDPAuto = HW.Video.V99xx.VDPAuto;
+  VDPTMS9918A = HW.Video.V99xx.VDPTMS9918A;
+  VDPTMS9929A = HW.Video.V99xx.VDPTMS9929A;
+  VDPTMS9118 = HW.Video.V99xx.VDPTMS9118;
+  VDPTMS9129 = HW.Video.V99xx.VDPTMS9129;
+  VDPT7937A = HW.Video.V99xx.VDPT7937A;
+  VDPT6950 = HW.Video.V99xx.VDPT6950;
+  VDPV9938A = HW.Video.V99xx.VDPV9938A;
+  VDPV9938B = HW.Video.V99xx.VDPV9938B;
+  VDPV9938C = HW.Video.V99xx.VDPV9938C;
+  VDPV9958 = HW.Video.V99xx.VDPV9958;
 
 function MSXSystemId(Model: TMSXModel): string;
 

@@ -24,7 +24,7 @@ type
 implementation
 
 uses
-  CPS1.Sound, CPS.RomSets, System.Math;
+  HW.Sound.YM2151OKI, CPS.RomSets, System.Math;
 
 constructor TCPSMultigameConsole.Create(Cart: TCPSCartridge);
 begin
@@ -121,7 +121,7 @@ begin
   Move(Raw[$200000 + FSamplePage * $20000], ROM[$20000], $20000);
   FSound.Free;
   FSound := nil;
-  FSound := TCPS1Sound.Create(ROM);
+  FSound := TYM2151OKISound.Create(ROM);
 end;
 
 procedure TCPSMultigameConsole.SelectBanks(ProgramPage, GraphicsPage, AudioPage, SamplePage: Integer; GraphicsHalf: Integer);

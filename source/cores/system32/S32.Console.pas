@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, S32.Cartridge, S32.Video, S32.Sound, HW.V60,
-  HW.EEPROM93Cxx, S32.Protection, S32.CD, Core.CD.Disc, S32.BusProtection,
-  S32.DriveBoard, S32.IRQ, Core.Emulation, Core.Snapshots;
+  System.SysUtils, System.UITypes, S32.Cartridge, S32.Video, HW.Sound.SegaArcade,
+  HW.V60, HW.EEPROM93Cxx, S32.Protection, S32.CD, Core.CD.Disc,
+  S32.BusProtection, S32.DriveBoard, S32.IRQ, Core.Emulation, Core.Snapshots;
 
 type
   TS32Console = class
@@ -14,7 +14,7 @@ type
     FCart: TS32Cartridge;
     FCPU: TV60;
     FVideo: TS32Video;
-    FSound: TS32Sound;
+    FSound: TSegaArcadeSound;
     FEEPROM: TSerialEEPROM93Cxx;
     FProtection: TS32V25Protection;
     FBusProtection: TS32BusProtection;
@@ -91,7 +91,7 @@ type
     property AudioSamples: TArray<SmallInt> read FAudioSamples;
     property Clock: Int64 read FTime;
     property Video: TS32Video read FVideo;
-    property Sound: TS32Sound read FSound;
+    property Sound: TSegaArcadeSound read FSound;
     property CPU: TV60 read FCPU;
     property FrameNumber: Int64 read FFrame;
   end;
@@ -127,7 +127,7 @@ begin
     Prefix := 'subpcb:';
   FROM := Cart[Prefix + 'maincpu'];
   FVideo := TS32Video.Create(Cart[Prefix + 'tiles'], Cart[Prefix + 'sprites']);
-  FSound := TS32Sound.Create(Cart[Prefix + 'soundcpu']);
+  FSound := TSegaArcadeSound.Create(Cart[Prefix + 'soundcpu']);
   FEEPROM := TSerialEEPROM93Cxx.Create;
   FEEPROM.ConfigureICT93C46A; // motherboard IC76: ICT 93C46AP
   // Self-timed EEPROM programming is not instantaneous. These durations

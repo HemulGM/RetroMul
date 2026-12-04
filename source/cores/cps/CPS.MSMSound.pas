@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, CPS1.Sound, HW.Sound.MSM5205, HW.Z80, Core.Snapshots;
+  System.SysUtils, HW.Sound.YM2151OKI, HW.Sound.MSM5205, HW.Z80, Core.Snapshots;
 
 type
   // Two LS157 byte latches, a VCK flip-flop and cascaded MSM5205 clocks.
@@ -23,7 +23,7 @@ type
     procedure EndFrame;
     procedure Bank(Value: Byte);
     procedure Data(Chip: Integer; Value: Byte);
-    procedure Advance(Cycles: Integer; Sound: TCPS1Sound; var CPU: TZ80State);
+    procedure Advance(Cycles: Integer; Sound: TYM2151OKISound; var CPU: TZ80State);
     procedure SerializeState(State: TStateArchive);
   end;
 
@@ -81,7 +81,7 @@ begin
   FByte[Chip] := Value;
 end;
 
-procedure TCPSMSMSound.Advance(Cycles: Integer; Sound: TCPS1Sound; var CPU: TZ80State);
+procedure TCPSMSMSound.Advance(Cycles: Integer; Sound: TYM2151OKISound; var CPU: TZ80State);
 begin
   while Cycles > 0 do
   begin

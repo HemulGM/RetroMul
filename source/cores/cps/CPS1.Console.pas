@@ -4,13 +4,13 @@ interface
 
 uses
   System.SysUtils, System.Classes, HW.M68k, HW.Z80, CPS.Cartridge, CPS.RomSets,
-  CPS.Video, Core.Emulation.Types, Core.Snapshots, CPS1.Sound;
+  CPS.Video, Core.Emulation.Types, Core.Snapshots, HW.Sound.YM2151OKI;
 
 type
   TCPS1Console = class
   protected
     FCart: TCPSCartridge;
-    FSound: TCPS1Sound;
+    FSound: TYM2151OKISound;
     FProgram, FAudio: TBytes;
     FCPU: TM68kState;
     FBus: TM68kReadWriteCallbacks;
@@ -111,7 +111,7 @@ begin
   FCart := Cart;
   FProgram := CPSProgram(Cart);
   FAudio := Cart['audiocpu'];
-  FSound := TCPS1Sound.Create(Cart['oki']);
+  FSound := TYM2151OKISound.Create(Cart['oki']);
   FBus.UserData := Self;
   FBus.ReadCallback := BusRead;
   FBus.WriteCallback := BusWrite;

@@ -3,13 +3,13 @@
 interface
 
 uses
-  System.SysUtils, SegaArcade.Console, SegaArcade.Video, S18.Video, S32.Sound,
-  Core.Snapshots;
+  System.SysUtils, HW.SegaArcade.Console, HW.SegaArcade.Video, S18.Video,
+  HW.Sound.SegaArcade, Core.Snapshots;
 
 type
   TS18Console = class(TSegaArcadeConsole)
   private
-    FAudio: TS32Sound;
+    FAudio: TSegaArcadeSound;
     FPorts: array[0..7] of Byte;
     FPortDirection, FCNT: Byte;
     FADC, FADCPlayer: Byte;
@@ -99,7 +99,7 @@ end;
 
 procedure TS18Console.CreateAudio;
 begin
-  FAudio := TS32Sound.Create(FCart['soundcpu'], True);
+  FAudio := TSegaArcadeSound.Create(FCart['soundcpu'], True);
   FAudio.OnReply := SoundReply;
 end;
 

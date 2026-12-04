@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Math, MD.Arithmetic;
+  System.SysUtils, System.Math, HW.Arithmetic;
 
 type
   TZ80InstructionMetadata = record

@@ -3,9 +3,10 @@
 interface
 
 uses
-  Audio.Types, System.SysUtils, Audio.Decoder, MD.Sound, NES.APU, GB.Sound,
-  GB.GPU, GB.Timer, GB.InterruptManager, GB.Joypad, Audio.Music.GBS,
-  Core.AudioFilter, HW.Sound.OPL, HW.Sound.OPL2, HW.Sound.OPL3, HW.Sound.YM2149;
+  Audio.Types, System.SysUtils, Audio.Decoder, MD.Sound, HW.Sound.YM2612,
+  NES.APU, GB.Sound, GB.GPU, GB.Timer, GB.InterruptManager, GB.Joypad,
+  Audio.Music.GBS, Core.AudioFilter, HW.Sound.OPL, HW.Sound.OPL2, HW.Sound.OPL3,
+  HW.Sound.YM2149;
 
 type
   TVGMDataBank = record

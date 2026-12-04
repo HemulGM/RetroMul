@@ -26,12 +26,12 @@ uses
   System.Types, System.UITypes, FMX.Types, Core.Emulation, Core.Emulation.Types,
   Core.Platforms, Core.PlatformServices, Core.Snapshots, Core.Storage,
   Core.Archive.Container, Core.CD.Disc, INTV.Cartridge, INTV.LuigiImage,
-  INTV.PlayCable, Core.Platforms.Intellivision.Adapter, RM.Platforms.Atari2600,
-  RM.Input.Gamepads, RM.Input.Runtime, RM.Gamepad, RM.Gamepad.Base,
-  RM.Gamepad.Factory, RM.VirtualController, RM.Platforms.Presentation,
-  RM.Session.Runtime, RM.Window.Layout, RM.Settings.Platform,
-  RM.Settings.Builder, RM.Settings.Catalog, RM.Settings.Runtime,
-  RM.ControlsHelp.Content, RM.Settings.Callouts, RM.Settings.Devices;
+  INTV.PlayCable, Core.Platforms.Intellivision.Adapter, RM.Input.Gamepads,
+  RM.Input.Runtime, RM.Gamepad, RM.Gamepad.Base, RM.Gamepad.Factory,
+  RM.VirtualController, RM.Platforms.Presentation, RM.Session.Runtime,
+  RM.Window.Layout, RM.Settings.Platform, RM.Settings.Builder,
+  RM.Settings.Catalog, RM.Settings.Runtime, RM.ControlsHelp.Content,
+  RM.Settings.Callouts, RM.Settings.Devices;
 
 const
   ConsolePath =
@@ -293,7 +293,6 @@ begin
     'Mattel Intellivision INTV', IntvPlatformId, ['intellivision', 'intv'],
     ['.int', '.itv', '.rom', '.bin', '.cc3', '.luigi', '.playcable', '.kiosk'], 'Intellivision', IntvPlatformId, 4);
   TPlatformRegistry.RegisterAlias('intv', IntvPlatformId);
-  TA2600Platform.RegisterSystemChanger;
   var SnapshotPolicy := TSnapshotPolicy.Create(8);
   SnapshotPolicy.AcceptedVersions := [1, 2, 3, 4, 5, 6, 7, 8];
   RegisterSnapshotPolicy(IntvCoreId, SnapshotPolicy);

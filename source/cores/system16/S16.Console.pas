@@ -3,7 +3,7 @@
 interface
 
 uses
-  SegaArcade.Console, SegaArcade.Video, S16.Sound, Core.Snapshots;
+  HW.SegaArcade.Console, HW.SegaArcade.Video, S16.Sound, Core.Snapshots;
 
 type
   TS16Console = class(TSegaArcadeConsole)
@@ -54,7 +54,7 @@ type
 implementation
 
 uses
-  System.Math, Core.Emulation.Types, HW.M68k, SegaArcade.RomSets, S16.Video;
+  System.Math, Core.Emulation.Types, HW.M68k, HW.SegaArcade.RomSets, S16.Video;
 
 destructor TS16Console.Destroy;
 begin

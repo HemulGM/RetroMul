@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, MD.Sound, HW.Sound.YM2149, Core.AudioFilter, Core.Snapshots;
+  System.SysUtils, HW.Sound.YamahaFM, HW.Sound.YM2612, HW.Sound.YM2149,
+  Core.AudioFilter, Core.Snapshots;
 
 type
   // OPN FM operators are shared with the existing OPN2 core. YM2203 runs

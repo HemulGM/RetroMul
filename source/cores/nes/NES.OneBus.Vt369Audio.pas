@@ -3,7 +3,7 @@
 interface
 
 uses
-  NES.CPU, NES.State, NES.Types, NES.OneBus.Vt369Io;
+  HW.MOS6502, NES.State, NES.Types, NES.OneBus.Vt369Io;
 
 type
   TVt369Audio = class
@@ -113,7 +113,7 @@ begin
   State.Field(FAdpcmAddress, SizeOf(FAdpcmAddress));
   State.Field(FAdderResult, SizeOf(FAdderResult));
   State.Field(FAdpcmResult, SizeOf(FAdpcmResult));
-  FCpu.SerializeState(State);
+  FCpu.SerializeStateFields(State.Field, State.Loading, State.Version);
 end;
 
 procedure TVt369Audio.ConnectPanelIo(PanelIo: TVt369Io);

@@ -3,7 +3,7 @@
 interface
 
 uses
-  Core.Archive.Container, SegaArcade.RomSets;
+  Core.Archive.Container, HW.SegaArcade.RomSets;
 
 function FindSystem18Rom(const Name: string; out RomSet: TSegaArcadeRomSet): Boolean;
 

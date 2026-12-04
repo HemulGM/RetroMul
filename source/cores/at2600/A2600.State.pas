@@ -3,9 +3,9 @@
 interface
 
 uses
-  Core.Snapshots, A2600.Cartridge, A2600.RIOT, A2600.TIA;
+  Core.Snapshots, A2600.Cartridge, HW.RIOT, A2600.TIA;
 
-procedure TransferA2600MachineState(State: TStateArchive; Cartridge: TA2600Cartridge; RIOT: TA2600RIOT; TIA: TA2600TIA; var Bus: Byte; var AudioPhase: Double);
+procedure TransferA2600MachineState(State: TStateArchive; Cartridge: TA2600Cartridge; RIOT: TRIOT; TIA: TA2600TIA; var Bus: Byte; var AudioPhase: Double);
 
 implementation
 
@@ -29,7 +29,7 @@ type
     AudioPhase: Double;
   end;
 
-procedure TransferA2600MachineState(State: TStateArchive; Cartridge: TA2600Cartridge; RIOT: TA2600RIOT; TIA: TA2600TIA; var Bus: Byte; var AudioPhase: Double);
+procedure TransferA2600MachineState(State: TStateArchive; Cartridge: TA2600Cartridge; RIOT: TRIOT; TIA: TA2600TIA; var Bus: Byte; var AudioPhase: Double);
 var
   Legacy: TA2600LegacyState;
 begin

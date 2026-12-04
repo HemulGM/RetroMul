@@ -4,8 +4,9 @@ interface
 
 uses
   Core.InputConfig, Core.Snapshots, System.Classes, System.SysUtils,
-  System.UITypes, MD.Cartridge, HW.M68k, HW.Z80, MD.VDP, MD.Sound,
-  Core.AudioFilter, MD.EEPROM, MD.Mapper, MD.Mars, MD.MegaCD, Core.CD.Disc;
+  System.UITypes, MD.Cartridge, HW.M68k, HW.Z80, HW.Video.Sega16VDP, MD.Sound,
+  HW.Sound.YM2612, Core.AudioFilter, HW.EEPROM24Cxx, MD.Mapper, MD.Mars,
+  MD.MegaCD, Core.CD.Disc;
 
 {$SCOPEDENUMS ON}
 
@@ -17,7 +18,7 @@ type
   TMDConsole = class
   private
     FCartridge: TMDCartridge;
-    FEEPROM: TMDEEPROM;
+    FEEPROM: TSerialEEPROM24Cxx;
     FMapper: TMDMapper;
     F32X: TMD32X;
     FCD: TMDMegaCD;
@@ -295,8 +296,8 @@ begin
   F32XAudioEnabled := True;
   FCartridge := TMDCartridge.Create(Data, Extension);
   FMapper := TMDMapper.Create(FCartridge);
-  if FCartridge.EEPROMConfig.Mode <> TMDEEPROMMode.None then
-    FEEPROM := TMDEEPROM.Create(FCartridge.EEPROMConfig);
+  if FCartridge.EEPROMConfig.Mode <> TEEPROM24CxxMode.None then
+    FEEPROM := TSerialEEPROM24Cxx.Create(FCartridge.EEPROMConfig);
   FCPUCallbacks.UserData := Self;
   FCPUCallbacks.ReadCallback := CPURead;
   FCPUCallbacks.WriteCallback := CPUWrite;
@@ -1239,9 +1240,6 @@ begin
   end;
   Result := ReadAchievementMemoryBlock(Address - $10000, Buffer, Count, FSRAM);
 end;
-
-initialization
-  MD.VDP.ConstantInitialise;
 
 end.
 

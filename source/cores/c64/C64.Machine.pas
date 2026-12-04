@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, Core.Input.Keyboard, Core.Snapshots, C64.CPU,
+  System.SysUtils, System.UITypes, Core.Input.Keyboard, Core.Snapshots, HW.MOS6510,
   C64.CIA, C64.Media, C64.Drive1541, HW.Sound.SID;
 
 const
@@ -70,7 +70,7 @@ type
 implementation
 
 uses
-  System.Classes, System.Math, NES.CPU;
+  System.Classes, System.Math, HW.MOS6502;
 
 const
   Palette: array[0..15] of TAlphaColor = (

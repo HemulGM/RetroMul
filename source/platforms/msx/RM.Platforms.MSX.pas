@@ -34,11 +34,10 @@ uses
   Core.PlatformServices, Core.Snapshots, System.StrUtils, Core.Emulation,
   Core.Platforms, Core.Platforms.MSX.Adapter, MSX.Cartridge,
   RM.Platforms.MSX.Settings, RM.Platforms.Presentation, RM.Gamepad.Factory,
-  RM.Platforms.SG1000.Gamepads, System.UITypes, RM.Input.Runtime,
-  RM.Keyboard.Input, RM.Session.Runtime, RM.Keyboard.Session, RM.Window.Layout,
-  RM.Keyboard.Window, RM.Settings.Runtime, RM.Keyboard.Settings,
-  RM.ControlsHelp.Content, RM.Settings.Callouts, RM.Settings.Devices,
-  System.Classes;
+  RM.Gamepad.TwoButtonPause, System.UITypes, RM.Input.Runtime, RM.Keyboard.Input,
+  RM.Session.Runtime, RM.Keyboard.Session, RM.Window.Layout, RM.Keyboard.Window,
+  RM.Settings.Runtime, RM.Keyboard.Settings, RM.ControlsHelp.Content,
+  RM.Settings.Callouts, RM.Settings.Devices, System.Classes;
 
 const
   PlatformIcon =
@@ -278,9 +277,9 @@ begin
   RegisterPlatformInputHandler('msx2', TKeyboardInputHandler);
   RegisterPlatformInputHandler('msx2plus', TKeyboardInputHandler);
   RegisterInput;
-  RegisterPlatformGamepads('msx1', TGamepadSC3000Standart, []);
-  RegisterPlatformGamepads('msx2', TGamepadSC3000Standart, []);
-  RegisterPlatformGamepads('msx2plus', TGamepadSC3000Standart, []);
+  RegisterPlatformGamepads('msx1', TGamepadTwoButtonPause, []);
+  RegisterPlatformGamepads('msx2', TGamepadTwoButtonPause, []);
+  RegisterPlatformGamepads('msx2plus', TGamepadTwoButtonPause, []);
   RegisterPlatformPresentation('msx1', 'msx1', PlatformIcon);
   RegisterPlatformPresentation('msx2', 'msx2', PlatformIcon);
   RegisterPlatformPresentation('msx2plus', 'msx2plus', PlatformIcon);

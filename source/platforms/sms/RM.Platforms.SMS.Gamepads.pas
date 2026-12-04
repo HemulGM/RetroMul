@@ -3,7 +3,7 @@
 interface
 
 uses
-  RM.Gamepad.Base, RM.Platforms.SG1000.Gamepads;
+  RM.Gamepad.Base, RM.Gamepad.TwoButtonPause;
 
 type
   TGamepadGameGearStandart = class(TPlatformGamepad)
@@ -12,7 +12,7 @@ type
   end;
 
 type
-  TGamepadSMSStandart = class(TGamepadSG1000Standart)
+  TGamepadSMSStandart = class(TGamepadTwoButtonPause)
   end;
 
 implementation

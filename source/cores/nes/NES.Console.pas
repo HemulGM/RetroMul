@@ -4,11 +4,11 @@ interface
 
 uses
   Core.Microphone, Core.Storage, System.SysUtils, System.Classes, NES.State,
-  NES.Types, NES.CPU, NES.PPU, NES.APU, NES.Bus, NES.Cartridge, NES.Controller,
-  Core.InputConfig, NES.FamicomKeyboardDevice, NES.FamicomDataRecorder,
-  NES.MiraclePianoDevice, NES.DiskSystem, NES.Options, NES.Mapper.Yuxing,
-  NES.Mapper.Xmas, NES.Mapper.ExtendedMemory, NES.Mapper.OneBus,
-  NES.Mapper.Um6578;
+  NES.Types, HW.MOS6502, NES.PPU, NES.APU, NES.Bus, NES.Cartridge,
+  NES.Controller, Core.InputConfig, NES.FamicomKeyboardDevice,
+  NES.FamicomDataRecorder, NES.MiraclePianoDevice, NES.DiskSystem, NES.Options,
+  NES.Mapper.Yuxing, NES.Mapper.Xmas, NES.Mapper.ExtendedMemory,
+  NES.Mapper.OneBus, NES.Mapper.Um6578;
 
 type
   TNesConsole = class
@@ -186,7 +186,7 @@ begin
       State.Field(FVt369ApuPhase, SizeOf(FVt369ApuPhase));
     end;
     State.Field(FDmcDmaCycles, SizeOf(FDmcDmaCycles));
-    FCpu.SerializeState(State);
+    FCpu.SerializeStateFields(State.Field, State.Loading, State.Version);
     FPpu.SerializeState(State);
     FApu.SerializeState(State);
     FBus.SerializeState(State);

@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, C64.CPU, HW.Sound.SID;
+  System.SysUtils, HW.MOS6510, HW.Sound.SID;
 
 type
   TC64AudioMachine = class

@@ -43,6 +43,7 @@
         <DCCReference Include="..\..\source\cores\flash\Flash.Audio.pas"/>
         <DCCReference Include="..\..\source\platforms\flash\Core.Platforms.Flash.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\flash\RM.Platforms.Flash.pas"/>
+        <DCCReference Include="..\..\source\platforms\flash\RM.Platforms.Flash.Gamepads.pas"/>
         <DCCReference Include="..\..\dependencies\Bluetooth\Core.Platforms.Bluetooth.pas"/>
         <DCCReference Include="..\..\dependencies\Bluetooth\Core.Platforms.Bluetooth.Windows.IO.pas"/>
         <DCCReference Include="..\..\dependencies\Bluetooth\Core.Platforms.Bluetooth.Windows.pas"/>
@@ -169,19 +170,19 @@
         <DCCReference Include="..\..\source\cores\system32\S32.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\system32\S32.Console.pas"/>
         <DCCReference Include="..\..\source\cores\system32\S32.RomSets.pas"/>
-        <DCCReference Include="..\..\source\cores\system32\S32.Sound.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.SegaArcade.pas"/>
         <DCCReference Include="..\..\source\cores\system32\S32.Video.pas"/>
         <DCCReference Include="..\..\source\platforms\system32\Core.Platforms.System32.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\system32\RM.Platforms.System32.Gamepads.pas"/>
         <DCCReference Include="..\..\source\platforms\system32\RM.Platforms.System32.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.SegaCrypto.pas"/>
-        <DCCReference Include="..\..\source\cores\sega-arcade\SegaArcade.RomSets.pas"/>
-        <DCCReference Include="..\..\source\cores\sega-arcade\SegaArcade.Cartridge.pas"/>
-        <DCCReference Include="..\..\source\cores\sega-arcade\SegaArcade.Video.pas"/>
-        <DCCReference Include="..\..\source\cores\sega-arcade\SegaArcade.Console.pas"/>
-        <DCCReference Include="..\..\source\platforms\sega-arcade\Core.Platforms.SegaArcade.Adapter.pas"/>
-        <DCCReference Include="..\..\source\platforms\sega-arcade\RM.Platforms.SegaArcade.Gamepads.pas"/>
-        <DCCReference Include="..\..\source\platforms\sega-arcade\RM.Platforms.SegaArcade.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega-arcade\HW.SegaArcade.RomSets.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega-arcade\HW.SegaArcade.Cartridge.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega-arcade\HW.SegaArcade.Video.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega-arcade\HW.SegaArcade.Console.pas"/>
+        <DCCReference Include="..\..\source\runtime\Core.Platforms.SegaArcade.Adapter.pas"/>
+        <DCCReference Include="..\..\apps\retromul\input\gamepads\RM.Platforms.SegaArcade.Gamepads.pas"/>
+        <DCCReference Include="..\..\apps\retromul\platform\RM.Platforms.SegaArcade.pas"/>
         <DCCReference Include="..\..\source\cores\system16\S16.Crypto.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.I8751.pas"/>
         <DCCReference Include="..\..\source\cores\system16\S16.I8751.pas"/>
@@ -236,6 +237,9 @@
         <DCCReference Include="..\..\source\platforms\ws\RM.Platforms.WS.Help.pas"/>
         <DCCReference Include="..\..\source\platforms\ws\RM.Platforms.WS.pas"/>
         <DCCReference Include="..\..\source\platforms\ws\RM.Platforms.WS.Settings.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.Arithmetic.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.RIOT.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.EEPROM24Cxx.pas"/>
         <DCCReference Include="..\..\source\hardware\HW.EEPROM93Cxx.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.W65C02.pas"/>
         <DCCReference Include="..\..\source\cores\lynx\Lynx.Cartridge.pas"/>
@@ -255,6 +259,7 @@
         <DCCReference Include="..\..\source\platforms\nds\RM.Platforms.NDS.Settings.pas"/>
         <DCCReference Include="..\..\source\platforms\nds\RM.Platforms.NDS.pas"/>
         <DCCReference Include="..\..\source\platforms\nds\RM.Platforms.NDS.Input.pas"/>
+        <DCCReference Include="..\..\source\platforms\nds\RM.Platforms.NDS.Gamepads.pas"/>
         <DCCReference Include="..\..\source\platforms\nds\Core.Platforms.NDS.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\nds\Core.Platforms.NDS.Display.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.Video.pas"/>
@@ -267,35 +272,33 @@
         <DCCReference Include="..\..\source\cores\at8\A8.POKEY.pas"/>
         <DCCReference Include="..\..\source\platforms\at8\Core.Platforms.Atari8.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\at8\RM.Platforms.Atari8.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.ANTIC.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.Arithmetic.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.ANTIC.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.Info.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.Types.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.Console.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.Controller.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.CPU.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.Sally.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.Emulation.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.Firmware.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.GTIA.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.POKEY.Engine.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.POKEY.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.POKEY.Types.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.Types.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.GTIA.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.POKEY.Engine.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.POKEY.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.POKEY.Types.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.Atari.Machine.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.Atari.Timing.pas"/>
         <DCCReference Include="..\..\source\platforms\at5200\Core.Platforms.Atari5200.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\at5200\RM.Platforms.Atari5200.Gamepads.pas"/>
         <DCCReference Include="..\..\source\platforms\at5200\RM.Platforms.Atari5200.Input.pas"/>
         <DCCReference Include="..\..\source\platforms\at5200\RM.Platforms.Atari5200.pas"/>
         <DCCReference Include="..\..\source\platforms\at5200\RM.Platforms.Atari5200.Settings.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Types.pas"/>
-        <DCCReference Include="..\..\source\cores\at2600\A2600.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.DPC.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Supercharger.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Controller.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Paddle.pas"/>
-        <DCCReference Include="..\..\source\cores\at2600\A2600.RIOT.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Palette.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.TIA.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.State.pas"/>
@@ -560,6 +563,9 @@
         <DCCReference Include="..\..\source\media\audio\codecs\mp3\Audio.MP3.Huffman.pas"/>
         <DCCReference Include="..\..\source\media\audio\codecs\mp3\Audio.MP3.ScaleFactors.pas"/>
         <DCCReference Include="..\..\source\media\audio\codecs\mp3\Audio.MP3.Layer3.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YamahaFM.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YM2612.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YM2151.pas"/>
         <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YM2203.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.PIC16C5x.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.SH2.pas"/>
@@ -571,6 +577,9 @@
         <DCCReference Include="..\..\source\hardware\cpu\HW.TLCS900H.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.M68k.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.Z80.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6502.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6507.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6510.pas"/>
         <DCCReference Include="..\..\source\platforms\cps\RM.Platforms.CPS.pas"/>
         <DCCReference Include="..\..\source\platforms\cps\Core.Platforms.CPS.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\cps\RM.Platforms.CPS.Gamepads.pas"/>
@@ -673,9 +682,9 @@
         <DCCReference Include="..\..\source\platforms\saturn\RM.Platforms.Saturn.Gamepads.pas"/>
         <DCCReference Include="..\..\source\platforms\sg1000\RM.Platforms.SG1000.Keyboard.pas"/>
         <DCCReference Include="..\..\source\platforms\sg1000\RM.Platforms.SG1000.pas"/>
-        <DCCReference Include="..\..\source\platforms\sg1000\RM.Platforms.SG1000.Settings.Base.pas"/>
+        <DCCReference Include="..\..\apps\retromul\settings\RM.Settings.Sega8.pas"/>
         <DCCReference Include="..\..\source\platforms\sg1000\RM.Platforms.SG1000.Settings.pas"/>
-        <DCCReference Include="..\..\source\platforms\sg1000\Core.Platforms.SG1000.Adapter.pas"/>
+        <DCCReference Include="..\..\source\runtime\Core.Platforms.Sega8.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\sg1000\RM.Platforms.SG1000.Gamepads.pas"/>
         <DCCReference Include="..\..\source\platforms\sms\RM.Platforms.SMS.Keyboard.pas"/>
         <DCCReference Include="..\..\source\platforms\sms\RM.Platforms.SMS.pas"/>
@@ -695,7 +704,6 @@
         <DCCReference Include="..\..\source\platforms\zx\Core.Platforms.ZX.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\zx\RM.Platforms.ZX.Gamepads.pas"/>
         <DCCReference Include="..\..\source\platforms\zx\RM.Platforms.ZX.Help.pas"/>
-        <DCCReference Include="..\..\source\platforms\sms\Core.Platforms.SMS.Adapter.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.Audio.MPT.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.AudioMachine.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.pas"/>
@@ -712,7 +720,6 @@
         <DCCReference Include="..\..\source\cores\cpc\CPC.Machine.pas"/>
         <DCCReference Include="..\..\source\platforms\cpc\Core.Platforms.CPC.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\cpc\RM.Platforms.CPC.pas"/>
-        <DCCReference Include="..\..\source\cores\c64\C64.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS.Crypto.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS.EEPROM.pas"/>
@@ -731,7 +738,7 @@
         <DCCReference Include="..\..\source\cores\cps\CPS1.Multigame.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS1.PIC.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS1.QSound.pas"/>
-        <DCCReference Include="..\..\source\cores\cps\CPS1.Sound.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YM2151OKI.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS2.Console.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS3.Console.pas"/>
         <DCCReference Include="..\..\source\cores\cps\CPS3.Flash.pas"/>
@@ -810,8 +817,7 @@
         <DCCReference Include="..\..\source\cores\md\MD.Mars.pas"/>
         <DCCReference Include="..\..\source\cores\md\MD.MegaCD.pas"/>
         <DCCReference Include="..\..\source\cores\md\MD.Sound.pas"/>
-        <DCCReference Include="..\..\source\cores\md\MD.VDP.pas"/>
-        <DCCReference Include="..\..\source\cores\md\MD.Arithmetic.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.Sega16VDP.pas"/>
         <DCCReference Include="..\..\source\cores\md\MD.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\md\MD.Console.pas"/>
         <DCCReference Include="..\..\source\cores\md\MD.EEPROM.pas"/>
@@ -822,11 +828,12 @@
         <DCCReference Include="..\..\source\cores\msx\MSX.MapperAnalysis.pas"/>
         <DCCReference Include="..\..\source\cores\msx\MSX.Peripherals.pas"/>
         <DCCReference Include="..\..\source\cores\msx\MSX.RTC.pas"/>
-        <DCCReference Include="..\..\source\cores\msx\MSX.VDP.AdjustTiming.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.V99xx.AdjustTiming.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.V99xx.pas"/>
         <DCCReference Include="..\..\source\cores\msx\MSX.VDP.pas"/>
-        <DCCReference Include="..\..\source\cores\msx\MSX.VDP.ShortTiming.pas"/>
-        <DCCReference Include="..\..\source\cores\msx\MSX.VDP.SpriteTiming.pas"/>
-        <DCCReference Include="..\..\source\cores\msx\MSX.VDP.Timing.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.V99xx.ShortTiming.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.V99xx.SpriteTiming.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.V99xx.Timing.pas"/>
         <DCCReference Include="..\..\source\cores\msx\MSX.AudioBoard.pas"/>
         <DCCReference Include="..\..\source\cores\msx\MSX.AudioMachine.pas"/>
         <DCCReference Include="..\..\source\cores\msx\MSX.Cartridge.pas"/>
@@ -855,7 +862,6 @@
         <DCCReference Include="..\..\source\cores\neogeo\NeoGeo.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\neogeo\NeoGeo.Console.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Controller.pas"/>
-        <DCCReference Include="..\..\source\cores\nes\NES.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Emulation.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.FamicomDataRecorder.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.FamicomKeyboardDevice.pas"/>
@@ -1044,18 +1050,19 @@
         <DCCReference Include="..\..\source\cores\saturn\Saturn.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\saturn\Saturn.CD.pas"/>
         <DCCReference Include="..\..\source\cores\saturn\Saturn.CDB.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.Cassette.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.Console.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.Disk.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.Emulation.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.FDC.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.SF7000.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.Sound.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.VDP.pas"/>
-        <DCCReference Include="..\..\source\cores\sg1000\SG1000.Cartridge.pas"/>
-        <DCCReference Include="..\..\source\cores\sms\SMS.Firmware.pas"/>
-        <DCCReference Include="..\..\source\cores\sms\SMS.VDP.pas"/>
-        <DCCReference Include="..\..\source\cores\sms\SMS.Cartridge.pas"/>
+        <DCCReference Include="..\..\source\media\common\Media.CRC32.pas"/>
+        <DCCReference Include="..\..\apps\retromul\input\gamepads\RM.Gamepad.TwoButtonPause.pas"/>
+        <DCCReference Include="..\..\source\media\tape\Media.Tape.PCM.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.Console.pas"/>
+        <DCCReference Include="..\..\source\media\floppy\Media.Floppy.DSK.pas"/>
+        <DCCReference Include="..\..\source\runtime\Core.Sega8.Emulation.pas"/>
+        <DCCReference Include="..\..\source\hardware\floppy\HW.Floppy.UPD765.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.SF7000.pas"/>
+        <DCCReference Include="..\..\source\hardware\video\HW.Video.TMS9918.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.SGCartridge.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.SMSFirmware.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.VDP.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.SMSCartridge.pas"/>
         <DCCReference Include="..\..\source\cores\snes\SNES.Emulation.pas"/>
         <DCCReference Include="..\..\source\cores\snes\SNES.GSU.pas"/>
         <DCCReference Include="..\..\source\cores\snes\SNES.NecDSP.pas"/>
@@ -1081,12 +1088,13 @@
         <DCCReference Include="..\..\source\cores\zx\ZX.PIT8253.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.SDCard.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.SID.pas"/>
-        <DCCReference Include="..\..\source\cores\zx\ZX.Tape.pas"/>
+        <DCCReference Include="..\..\source\media\tape\Media.Tape.TZX.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.Timex.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.TurboSoundFM.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.VS1011.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.AM29F040.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.AudioMachine.pas"/>
+        <DCCReference Include="..\..\source\hardware\floppy\HW.Floppy.WD17xx.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.BetaDisk.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.BlockImage.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.CMOS.pas"/>
@@ -1211,7 +1219,7 @@
         <DCCReference Include="..\..\source\media\image\Media.Image.JPEG.pas"/>
         <DCCReference Include="..\..\source\media\image\Media.Image.Types.pas"/>
         <None Include="..\..\source\cores\cps\CPS.RomData.inc"/>
-        <None Include="..\..\source\cores\sms\SMS.Region.inc"/>
+        <None Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc"/>
         <RcCompile Include="..\..\source\gpu\shaders\PSPGE.Pascal.rc"/>
         <None Include="..\..\source\gpu\shaders\PS2GSColorLoad2.pasm"/>
         <None Include="..\..\source\gpu\shaders\PS2GSDecodeImage.pasm"/>
@@ -2395,25 +2403,25 @@
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
-                <DeployFile LocalName="..\..\source\cores\sms\SMS.Region.inc" Configuration="Release" Class="ProjectFile">
+                <DeployFile LocalName="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Android">
                         <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
-                <DeployFile LocalName="..\..\source\cores\sms\SMS.Region.inc" Configuration="Release" Class="ProjectFile">
+                <DeployFile LocalName="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Android64">
                         <RemoteDir>.\assets\internal\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
-                <DeployFile LocalName="..\..\source\cores\sms\SMS.Region.inc" Configuration="Release" Class="ProjectFile">
+                <DeployFile LocalName="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
-                <DeployFile LocalName="..\..\source\cores\sms\SMS.Region.inc" Configuration="Release" Class="ProjectFile">
+                <DeployFile LocalName="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
@@ -4529,7 +4537,7 @@
         <ProjectFileVersion>12</ProjectFileVersion>
     </ProjectExtensions>
     <PropertyGroup>
-        <DCC_UnitSearchPath>..\..\source\media\audio\codecs\amr-nb;..\..\source\media\audio\codecs\amr-wb;..\..\source\media\audio\formats\amr;..\..\source\media\swf;..\..\source\vm\avm1;..\..\source\cores\flash;..\..\source\platforms\flash;..\..\source\media\archive;..\..\source\media\audio;..\..\source\media\audio\codecs\aac;..\..\source\media\audio\codecs\atrac3;..\..\source\media\audio\codecs\atrac3plus;..\..\source\media\audio\codecs\mp3;..\..\source\media\audio\common;..\..\source\media\audio\export;..\..\source\media\audio\formats\midi;..\..\source\media\audio\formats\wav;..\..\source\media\audio\music\containers;..\..\source\media\audio\music\dumps;..\..\source\media\audio\music\formats;..\..\source\media\audio\music\trackers;..\..\source\media\audio\music\trackers\amiga;..\..\source\media\audio\processing;..\..\source\media\audio\synthesis\soundfont;..\..\source\media\common;..\..\source\runtime\audio;..\..\source\media\image;..\..\source\vm\jvm;..\..\source\vm\java;..\..\source\cores\j2me;..\..\source\platforms\j2me;..\..\source\cores\system32;..\..\source\platforms\system32;..\..\source\cores\sega-arcade;..\..\source\platforms\sega-arcade;..\..\source\cores\system16;..\..\source\platforms\system16;..\..\source\cores\system18;..\..\source\platforms\system18;$(DCC_UnitSearchPath);..\..\dependencies\PasToSPIRV\source</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>..\..\source\media\audio\codecs\amr-nb;..\..\source\media\audio\codecs\amr-wb;..\..\source\media\audio\formats\amr;..\..\source\media\swf;..\..\source\vm\avm1;..\..\source\cores\flash;..\..\source\platforms\flash;..\..\source\media\archive;..\..\source\media\audio;..\..\source\media\audio\codecs\aac;..\..\source\media\audio\codecs\atrac3;..\..\source\media\audio\codecs\atrac3plus;..\..\source\media\audio\codecs\mp3;..\..\source\media\audio\common;..\..\source\media\audio\export;..\..\source\media\audio\formats\midi;..\..\source\media\audio\formats\wav;..\..\source\media\audio\music\containers;..\..\source\media\audio\music\dumps;..\..\source\media\audio\music\formats;..\..\source\media\audio\music\trackers;..\..\source\media\audio\music\trackers\amiga;..\..\source\media\audio\processing;..\..\source\media\audio\synthesis\soundfont;..\..\source\media\common;..\..\source\runtime\audio;..\..\source\media\image;..\..\source\vm\jvm;..\..\source\vm\java;..\..\source\cores\j2me;..\..\source\platforms\j2me;..\..\source\cores\system32;..\..\source\platforms\system32;..\..\source\hardware\sega-arcade;..\..\source\cores\system16;..\..\source\platforms\system16;..\..\source\cores\system18;..\..\source\platforms\system18;$(DCC_UnitSearchPath);..\..\dependencies\PasToSPIRV\source</DCC_UnitSearchPath>
         <BRCC_IncludePath>$(BRCC_IncludePath);..\..\source\gpu\shaders</BRCC_IncludePath>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Config)'=='Base' or '$(Base)'!=''">
@@ -4684,7 +4692,7 @@
         <Icon_MainIcon>$(BDS)\bin\delphi_PROJECTICON.ico</Icon_MainIcon>
         <Icns_MainIcns>$(BDS)\bin\delphi_PROJECTICNS.icns</Icns_MainIcns>
         <SanitizedProjectName>RetroMul</SanitizedProjectName>
-        <DCC_UnitSearchPath>..\..\source\achievements;..\..\dependencies\RetroAchievements;..\..\source\media\audio\codecs\amr-nb;..\..\source\media\audio\codecs\amr-wb;..\..\source\media\audio\formats\amr;..\..\source\media\audio\formats\midi;..\..\source\media\audio\formats\wav;..\..\source\media\audio\music\containers;..\..\source\media\audio\music\dumps;..\..\source\media\audio\music\formats;..\..\source\media\audio\processing;..\..\source\media\image;..\..\source\vm\jvm;..\..\source\vm\java;..\..\source\cores\j2me;..\..\source\platforms\j2me;..\..\source\cores\system32;..\..\source\platforms\system32;..\..\source\cores\sega-arcade;..\..\source\platforms\sega-arcade;..\..\source\cores\system16;..\..\source\platforms\system16;..\..\source\cores\system18;..\..\source\platforms\system18;..\..\source\cores\at7800;..\..\source\platforms\at7800;..\..\source\cores\jaguar;..\..\source\platforms\jaguar;..\..\source\platforms\at8;..\..\source\cores\at8;..\..\source\platforms\at5200;..\..\source\cores\at2600;..\..\source\platforms\at2600;ui;input;input\keyboard;input\gamepads;controllers;platform;settings;..\..\source\cores\at5200;..\..\source\cores\c64;..\..\source\cores\cps;..\..\source\cores\dc;..\..\source\cores\gamewatch;..\..\source\cores\gb;..\..\source\cores\gba;..\..\source\cores\gba\firmware;..\..\source\cores\gbc;..\..\source\cores\md;..\..\source\cores\md\firmware;..\..\source\cores\msx;..\..\source\cores\msx\firmware;..\..\source\cores\n64;..\..\source\cores\neogeo;..\..\source\cores\neogeo\firmware;..\..\source\cores\nes;..\..\source\cores\nes\mappers;..\..\source\cores\ngp;..\..\source\cores\ngp\firmware;..\..\source\cores\pce;..\..\source\cores\pce\firmware;..\..\source\cores\ps1;..\..\source\cores\ps1\firmware;..\..\source\cores\psp;..\..\source\cores\saturn;..\..\source\cores\saturn\firmware;..\..\source\cores\sg1000;..\..\source\cores\sms;..\..\source\cores\sms\firmware;..\..\source\cores\snes;..\..\source\cores\snes\firmware;..\..\source\cores\zx;..\..\source\cores\zx\firmware;..\..\source\platforms;.;..\..\source\platforms\cps;..\..\source\platforms\dc;..\..\source\platforms\gamewatch;..\..\source\platforms\gb;..\..\source\platforms\gba;..\..\source\platforms\gbc;..\..\source\platforms\md;..\..\source\platforms\msx;..\..\source\platforms\n64;..\..\source\platforms\neogeo;..\..\source\platforms\nes;..\..\source\platforms\ngp;..\..\source\platforms\pce;..\..\source\platforms\ps1;..\..\source\platforms\psp;..\..\source\platforms\saturn;..\..\source\platforms\sg1000;..\..\source\platforms\sms;..\..\source\platforms\snes;..\..\source\platforms\zx;..\..\dependencies\Delphi7z;..\..\dependencies\DelphiWinUI3\DelphiWindowStyle;..\..\dependencies\DelphiWinUI3\FMXWindowsDispatch;..\..\dependencies\DelphiWinUI3\FMXWindowsHint;..\..\dependencies\DelphiWinUI3\Sources;..\..\dependencies\DelphiWinUI3\WindowsNotificationManager;..\..\dependencies\FMXInput;..\..\dependencies\FMXVibration;..\..\dependencies\PCMAudio;..\..\source\hardware\audio;..\..\source\runtime\audio;..\..\source\media\audio\codecs\atrac3;..\..\source\media\audio\codecs\atrac3plus;..\..\source\media\audio\codecs\aac;..\..\source\media\audio\common;..\..\source\media\common;..\..\source\media\audio\codecs\mp3;..\..\source\hardware\cpu;..\..\source\hardware\jit;..\..\source\media\video\avc;..\..\source\media;..\..\source\media\cd;..\..\source\media\chd;..\..\source\media\archive;..\..\source\media\audio\synthesis\soundfont;..\..\source\media\audio\common;..\..\source\media\audio;..\..\source\media\audio\export;..\..\source\runtime\audio;..\..\source\media\audio\music\trackers;..\..\source\media\audio\music\trackers\amiga;..\..\source\runtime;..\..\source\ui\controls;..\..\source\ui\shaders;..\..\source\ui\svg;..\..\source\cores\colecovision;..\..\source\platforms\colecovision;..\..\source\cores\intellivision;..\..\source\platforms\intellivision;..\..\source\cores\nds;..\..\source\platforms\nds;..\..\source\cores\lynx;..\..\source\platforms\lynx;..\..\source\hardware;..\..\source\cores\ws;..\..\source\platforms\ws;..\..\source\gpu\vulkan;..\..\source\gpu\shaders;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>..\..\source\achievements;..\..\dependencies\RetroAchievements;..\..\source\media\audio\codecs\amr-nb;..\..\source\media\audio\codecs\amr-wb;..\..\source\media\audio\formats\amr;..\..\source\media\audio\formats\midi;..\..\source\media\audio\formats\wav;..\..\source\media\audio\music\containers;..\..\source\media\audio\music\dumps;..\..\source\media\audio\music\formats;..\..\source\media\audio\processing;..\..\source\media\image;..\..\source\vm\jvm;..\..\source\vm\java;..\..\source\cores\j2me;..\..\source\platforms\j2me;..\..\source\cores\system32;..\..\source\platforms\system32;..\..\source\hardware\sega-arcade;..\..\source\cores\system16;..\..\source\platforms\system16;..\..\source\cores\system18;..\..\source\platforms\system18;..\..\source\cores\at7800;..\..\source\platforms\at7800;..\..\source\cores\jaguar;..\..\source\platforms\jaguar;..\..\source\platforms\at8;..\..\source\cores\at8;..\..\source\platforms\at5200;..\..\source\cores\at2600;..\..\source\platforms\at2600;ui;input;input\keyboard;input\gamepads;controllers;platform;settings;..\..\source\cores\at5200;..\..\source\cores\c64;..\..\source\cores\cps;..\..\source\cores\dc;..\..\source\cores\gamewatch;..\..\source\cores\gb;..\..\source\cores\gba;..\..\source\cores\gba\firmware;..\..\source\cores\gbc;..\..\source\cores\md;..\..\source\cores\md\firmware;..\..\source\cores\msx;..\..\source\cores\msx\firmware;..\..\source\cores\n64;..\..\source\cores\neogeo;..\..\source\cores\neogeo\firmware;..\..\source\cores\nes;..\..\source\cores\nes\mappers;..\..\source\cores\ngp;..\..\source\cores\ngp\firmware;..\..\source\cores\pce;..\..\source\cores\pce\firmware;..\..\source\cores\ps1;..\..\source\cores\ps1\firmware;..\..\source\cores\psp;..\..\source\cores\saturn;..\..\source\cores\saturn\firmware;..\..\source\hardware\sega8;..\..\source\cores\snes;..\..\source\cores\snes\firmware;..\..\source\cores\zx;..\..\source\cores\zx\firmware;..\..\source\platforms;.;..\..\source\platforms\cps;..\..\source\platforms\dc;..\..\source\platforms\gamewatch;..\..\source\platforms\gb;..\..\source\platforms\gba;..\..\source\platforms\gbc;..\..\source\platforms\md;..\..\source\platforms\msx;..\..\source\platforms\n64;..\..\source\platforms\neogeo;..\..\source\platforms\nes;..\..\source\platforms\ngp;..\..\source\platforms\pce;..\..\source\platforms\ps1;..\..\source\platforms\psp;..\..\source\platforms\saturn;..\..\source\platforms\sg1000;..\..\source\platforms\sms;..\..\source\platforms\snes;..\..\source\platforms\zx;..\..\dependencies\Delphi7z;..\..\dependencies\DelphiWinUI3\DelphiWindowStyle;..\..\dependencies\DelphiWinUI3\FMXWindowsDispatch;..\..\dependencies\DelphiWinUI3\FMXWindowsHint;..\..\dependencies\DelphiWinUI3\Sources;..\..\dependencies\DelphiWinUI3\WindowsNotificationManager;..\..\dependencies\FMXInput;..\..\dependencies\FMXVibration;..\..\dependencies\PCMAudio;..\..\source\hardware\audio;..\..\source\runtime\audio;..\..\source\media\audio\codecs\atrac3;..\..\source\media\audio\codecs\atrac3plus;..\..\source\media\audio\codecs\aac;..\..\source\media\audio\common;..\..\source\media\common;..\..\source\media\audio\codecs\mp3;..\..\source\hardware\cpu;..\..\source\hardware\jit;..\..\source\media\video\avc;..\..\source\media;..\..\source\media\cd;..\..\source\media\chd;..\..\source\media\archive;..\..\source\media\audio\synthesis\soundfont;..\..\source\media\audio\common;..\..\source\media\audio;..\..\source\media\audio\export;..\..\source\runtime\audio;..\..\source\media\audio\music\trackers;..\..\source\media\audio\music\trackers\amiga;..\..\source\runtime;..\..\source\ui\controls;..\..\source\ui\shaders;..\..\source\ui\svg;..\..\source\cores\colecovision;..\..\source\platforms\colecovision;..\..\source\cores\intellivision;..\..\source\platforms\intellivision;..\..\source\cores\nds;..\..\source\platforms\nds;..\..\source\cores\lynx;..\..\source\platforms\lynx;..\..\source\hardware;..\..\source\cores\ws;..\..\source\platforms\ws;..\..\source\gpu\vulkan;..\..\source\gpu\shaders;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base_Android)'!=''">
         <DCC_UsePackage>fmx;DbxCommonDriver;bindengine;IndyIPCommon;emsclient;IndyProtocols;dbxcds;FmxTeeUI;FireDACSqliteDriver;DbxClientDriver;soapmidas;dbexpress;inet;FireDACDBXDriver;CustomIPTransport;IndySystem;FireDACCommon;emsserverresource;bindcompdbx;rtl;DBXSqliteDriver;DataSnapFireDAC;FireDAC;xmlrtl;dsnap;DataSnapNativeClient;emshosting;FireDACCommonDriver;IndyIPClient;emsedge;bindcompfmx;fmxFireDAC;FMXAudioHGM;DataSnapCommon;fmxase;dbrtl;DBXInterBaseDriver;bindcomp;VLCPlayer;inetstn;IndyCore;RESTBackendComponents;RESTComponents;IndyIPServer;dsnapxml;DataSnapClient;DataSnapProviderClient;emsclientfiredac;FireDACDSDriver;tethering;CloudService;FMXTee;soaprtl;soapserver;FireDACIBDriver;$(DCC_UsePackage)</DCC_UsePackage>

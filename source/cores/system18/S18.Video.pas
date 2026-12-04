@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, SegaArcade.Video, MD.VDP, Core.Snapshots;
+  System.SysUtils, System.UITypes, HW.SegaArcade.Video, HW.Video.Sega16VDP,
+  Core.Snapshots;
 
 type
   TS18Video = class(TSegaArcadeVideo)

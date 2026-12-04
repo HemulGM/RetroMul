@@ -27,7 +27,7 @@ uses
   RM.Platforms.NDS.Input, RM.Input, RM.Input.Runtime, RM.Session.Runtime,
   RM.Window.Layout, RM.Settings.Runtime, RM.ControlsHelp.Content,
   RM.Settings.Callouts, RM.Settings.Devices, RM.Gamepad.Factory,
-  RM.Platforms.SNES.Gamepads, RM.Platforms.Presentation, Core.Snapshots;
+  RM.Platforms.NDS.Gamepads, RM.Platforms.Presentation, Core.Snapshots;
 
 const
   PlatformIcon =
@@ -164,7 +164,7 @@ begin
     end;
   Definition.LoadGamepadPreset := LoadGamepadPreset;
   RegisterPlatformInput('nds', Definition);
-  RegisterPlatformGamepads('nds', TGamepadSNESStandart, []);
+  RegisterPlatformGamepads('nds', TGamepadNDSStandard, []);
   RegisterPlatformPresentation('nds', 'nds', PlatformIcon);
   FRegistered := True;
   RegisterPlatformAchievementMedia('nds', RAConsoleNintendoDS, TPlatformRegistry.Require('nds').Extensions);

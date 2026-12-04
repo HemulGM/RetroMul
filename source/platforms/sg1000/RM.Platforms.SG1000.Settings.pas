@@ -3,7 +3,7 @@
 interface
 
 uses
-  RM.Settings.Builder, RM.Settings.Platform, RM.Platforms.SG1000.Settings.Base;
+  RM.Settings.Builder, RM.Settings.Platform, RM.Settings.Sega8;
 
 type
   TSG1000Settings = class(TSega8BitSettings)

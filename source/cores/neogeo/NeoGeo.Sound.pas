@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, MD.Sound, HW.Sound.YM2149, NeoGeo.Cartridge,
-  Core.Snapshots;
+  System.SysUtils, System.Classes, HW.Sound.YamahaFM, HW.Sound.YM2612,
+  HW.Sound.YM2149, NeoGeo.Cartridge, Core.Snapshots;
 
 const
   NG_SAMPLE_RATE = 44100;

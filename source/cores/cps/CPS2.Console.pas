@@ -51,7 +51,8 @@ type
 implementation
 
 uses
-  CPS.RomSets, CPS.Crypto, HW.Z80, CPS.Video, CPS1.Sound, Core.Emulation.Types;
+  CPS.RomSets, CPS.Crypto, HW.Z80, CPS.Video, HW.Sound.YM2151OKI,
+  Core.Emulation.Types;
 
 function Fetch(User: Pointer; Address: Cardinal; HighByte, LowByte: Byte; Cycle: Cardinal; var Terminate: Byte): Cardinal;
 begin
@@ -99,7 +100,7 @@ begin
     end;
     FSound.Free;
     FSound := nil;
-    FSound := TCPS1Sound.Create(SampleROM, FZClock);
+    FSound := TYM2151OKISound.Create(SampleROM, FZClock);
     Video.ConfigureScrollOffset(-9);
     Video.ConfigureAddressMask($7FFFFF);
     FillChar(FEEPROM, SizeOf(FEEPROM), $FF);

@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.Classes, Core.Storage, Core.Emulation, Core.Platforms.SegaArcade.Adapter,
-  Core.Emulation.Types;
+  System.Classes, Core.Storage, Core.Emulation,
+  Core.Platforms.SegaArcade.Adapter, Core.Emulation.Types;
 
 type
   TS18CoreAdapter = class(TSegaArcadeCoreAdapter, IEmulationPointerInput, IEmulationMouseInput)
@@ -25,8 +25,7 @@ type
 implementation
 
 uses
-  System.Math, System.SysUtils, SegaArcade.Video, S18.Cartridge,
-  S18.Console;
+  System.Math, System.SysUtils, HW.SegaArcade.Video, S18.Cartridge, S18.Console;
 
 constructor TS18CoreAdapter.Create(Stream: TStream; const Storage: IStorage; const RomName: string);
 begin

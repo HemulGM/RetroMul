@@ -838,7 +838,7 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\cores\sms\SMS.Region.inc" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\assets\internal\</RemoteDir>
             <RemoteName>SMS.Region.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
@@ -1654,7 +1654,7 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\cores\sms\SMS.Region.inc" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\assets\internal\</RemoteDir>
             <RemoteName>SMS.Region.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
@@ -1994,7 +1994,7 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\cores\sms\SMS.Region.inc" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>SMS.Region.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
@@ -3239,7 +3239,7 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\cores\sms\SMS.Region.inc" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>SMS.Region.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>

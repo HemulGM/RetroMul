@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
-  Core.Input.Keyboard, HW.Z80, HW.Sound.YM2149, ZX.Tape, CPC.Disk;
+  Core.Input.Keyboard, HW.Z80, HW.Sound.YM2149, Media.Tape.TZX, CPC.Disk;
 
 const
   CPCWidth = 768;
@@ -56,7 +56,7 @@ type
     FCallbacks: TZ80ReadAndWriteCallbacks;
     FPSG: TYM2149F;
     FDisk: TCPCDisk;
-    FTape: TZXTape;
+    FTape: TTZXTape;
     FModel: TCPCModel;
     FMedia: TCPCMedia;
     FSystemROM, FDiskROM: TBytes;
@@ -196,7 +196,7 @@ begin
     FDisk := TCPCDisk.Create(nil, WriteProtected);
   if Media.Kind = TCPCMediaKind.Tape then
   begin
-    FTape := TZXTape.Create;
+    FTape := TTZXTape.Create;
     FTape.Load(Media.Data, True, True);
   end;
   BuildAutoCommand;

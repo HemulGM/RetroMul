@@ -34,7 +34,7 @@ type
 implementation
 
 uses
-  CPS1.Sound, HW.Z80, HW.M68k;
+  HW.Sound.YM2151OKI, HW.Z80, HW.M68k;
 
 constructor TCPSMSMConsole.Create(Cart: TCPSCartridge);
 begin
@@ -44,7 +44,7 @@ begin
   FSF := FMachine.StartsWith('sf2');
   FKnights := FMachine = 'knightsb';
   FSound.Free;
-  FSound := TCPS1Sound.Create(nil, 3750000);
+  FSound := TYM2151OKISound.Create(nil, 3750000);
   FMix := TCPSMSMSound.Create(1 + Ord(FKnights));
   FClock := 12000000;
   FZClock := 3750000;

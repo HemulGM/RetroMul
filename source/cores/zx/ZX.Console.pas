@@ -5,9 +5,9 @@ interface
 uses
   System.SysUtils, System.UITypes, HW.Z80, HW.Sound.YM2149, HW.Sound.SAA1099,
   ZX.SID, ZX.MoonSound, ZX.DMAUSC, ZX.NeoGS, ZX.GeneralSound, ZX.NextDAC,
-  ZX.TurboSoundFM, ZX.Timex, ZX.DivStorage, SG1000.FDC, SG1000.Disk, ZX.Tape,
-  ZX.BetaDisk, ZX.CMOS, Core.Emulation.Types, Core.AudioFilter, Core.Snapshots,
-  ZX.Machine;
+  ZX.TurboSoundFM, ZX.Timex, ZX.DivStorage, HW.Floppy.UPD765, Media.Floppy.DSK,
+  Media.Tape.TZX, ZX.BetaDisk, ZX.CMOS, Core.Emulation.Types, Core.AudioFilter,
+  Core.Snapshots, ZX.Machine;
 
 type
   TZXBusEvent = record
@@ -48,8 +48,8 @@ type
     FROM: array[0..39] of TBytes;
     F128, FPentagon, FTRDOSActive, FHasAY: Boolean;
     FBeta: TZXBetaDisk;
-    FPlus3FDC: TSGFDC;
-    FPlus3Disk: TSGDisk;
+    FPlus3FDC: TUPD765FDC;
+    FPlus3Disk: TDSKImage;
     FPlus3Paging: Byte;
     FDiv: TZXDivStorage;
     FTimexMemory: TZXTimexMemory;
@@ -119,7 +119,7 @@ type
     FAYSelect: Byte;
     FDAC: array[0..3] of Byte;
     FLevel2L, FLevel2R: Double;
-    FTape: TZXTape;
+    FTape: TTZXTape;
     FHasTape: Boolean;
     FTapePhase: Integer;
     FKeys: TZXHostKeys;
@@ -225,7 +225,7 @@ type
     property DMAUSC: TZXDMAUSC read FUSC;
     property DMAUSCBusHeld: Boolean read FUSCBusAck;
     property DivStorage: TZXDivStorage read FDiv;
-    property Plus3Disk: TSGDisk read FPlus3Disk;
+    property Plus3Disk: TDSKImage read FPlus3Disk;
     function BytePITOutput(Channel: Integer): Boolean;
     procedure RunFrame;
     function StepInstruction: Cardinal;
@@ -271,7 +271,7 @@ type
     property CPU: TZ80State read FCPU;
     property TStates: Integer read FTime;
     property TotalTStates: UInt64 read FAbsoluteTStates;
-    property Tape: TZXTape read FTape;
+    property Tape: TTZXTape read FTape;
     property Is128: Boolean read F128;
     property Pixels: TArray<TAlphaColor> read FPixels;
     property Samples: TArray<SmallInt> read FSamples;
@@ -282,7 +282,7 @@ type
 implementation
 
 uses
-  Core.EmbeddedFirmware, System.Classes, System.Math;
+  Core.EmbeddedFirmware, System.Classes, System.Math, HW.Floppy.WD17xx;
 
 {$R 'ZX.Firmware.res' 'ZX.Firmware.rc'}
 
@@ -389,9 +389,9 @@ begin
   FNextDAC := TZXNextDAC.Create;
   FTimexMemory := TZXTimexMemory.Create;
   FDiv := TZXDivStorage.Create;
-  FPlus3FDC := TSGFDC.Create(3546900);
+  FPlus3FDC := TUPD765FDC.Create(3546900);
   FPlus3FDC.TimedTransfers := True;
-  FTape := TZXTape.Create;
+  FTape := TTZXTape.Create;
   FBeta := TZXBetaDisk.Create;
   FCMOS := TZXCMOS.Create;
   SetLength(FPixels, 320 * 240);
@@ -843,7 +843,7 @@ begin
   // Reuse RetroMul's native DSK and 765 implementation. Only drive A is wired.
   if (Length(Data) < 256) or not ((Data[0] = Ord('M')) or (Data[0] = Ord('E'))) then
     raise EReadError.Create('Expected a standard or extended DSK image');
-  var Disk := TSGDisk.Create(Data, FOptions.DiskWriteProtected);
+  var Disk := TDSKImage.Create(Data, FOptions.DiskWriteProtected);
   FPlus3FDC.Mount(Disk);
   FPlus3Disk.Free;
   FPlus3Disk := Disk;
@@ -2366,7 +2366,7 @@ begin
     FPlus3FDC.Mount(nil);
     FreeAndNil(FPlus3Disk);
     if HasPlus3Disk then
-      FPlus3Disk := TSGDisk.Create;
+      FPlus3Disk := TDSKImage.Create;
   end;
   if HasPlus3Disk then
     FPlus3Disk.SerializeState(State);

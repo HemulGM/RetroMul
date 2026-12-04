@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, MD.EEPROM;
+  System.SysUtils, System.Classes, HW.EEPROM24Cxx;
 
 const
   MD_ROM_COPIER_HEADER_SIZE = 512;
@@ -42,7 +42,7 @@ type
     FTitle: string;
     FRegion: TMDRegion;
     FHeaderOffset: Integer;
-    FEEPROMConfig: TMDEEPROMConfig;
+    FEEPROMConfig: TEEPROM24CxxConfig;
     FJCart: Boolean;
     F32X: Boolean;
     function HeaderText(Offset, Count: Integer): string;
@@ -55,7 +55,7 @@ type
     property Data: TBytes read FData;
     property Title: string read FTitle;
     property Region: TMDRegion read FRegion;
-    property EEPROMConfig: TMDEEPROMConfig read FEEPROMConfig;
+    property EEPROMConfig: TEEPROM24CxxConfig read FEEPROMConfig;
     property JCart: Boolean read FJCart;
     property Is32X: Boolean read F32X;
   end;
@@ -63,7 +63,7 @@ type
 implementation
 
 uses
-  Core.Storage, MD.RomFormat;
+  MD.EEPROM, Core.Storage, MD.RomFormat;
 
 constructor TMDCartridge.Create(const FileName: string);
 begin
@@ -148,7 +148,7 @@ begin
     ((InitialSP = $444E4C44) or (InitialSP = $FFFFFFFC)));
   // SRAM-patched Mega Man / Wonder Boy dumps retain their product ID but
   // advertise a parallel RAM range instead of the original serial port.
-  if (FEEPROMConfig.Mode = TMDEEPROMMode.Address7) and
+  if (FEEPROMConfig.Mode = TEEPROM24CxxMode.Address7) and
     (FEEPROMConfig.SDAInMask = 1) and
     (ReadWord(Cardinal(FHeaderOffset + $B0)) = $5241) then
   begin
@@ -160,7 +160,7 @@ begin
       ((Pos('T-12046', HeaderText($180, 14)) > 0) or
       (Pos('T-12053', HeaderText($180, 14)) > 0) or
       (Pos('G-4060', HeaderText($180, 14)) > 0)) then
-      FEEPROMConfig := Default(TMDEEPROMConfig);
+      FEEPROMConfig := Default(TEEPROM24CxxConfig);
   end;
   FTitle := HeaderText(MD_ROM_OVERSEAS_TITLE_OFFSET, MD_ROM_TITLE_SIZE);
   if FTitle = '' then

@@ -3,18 +3,16 @@
 interface
 
 uses
-  System.SysUtils, A2600.CPU, A2600.RIOT, HW.Sound.TIA, A5200.POKEY,
-  A5200.Controller, A7800.Cartridge, A7800.MARIA, Core.Emulation.Types,
-  Core.Snapshots;
+  System.SysUtils, HW.MOS6502, HW.MOS6507, HW.RIOT, HW.Sound.TIA, HW.Sound.POKEY,
+  A7800.Cartridge, A7800.MARIA, Core.Emulation.Types, Core.Snapshots;
 
 type
   TA7800Console = class
   private
     FCPU: TCPU6507;
-    FRIOT: TA2600RIOT;
+    FRIOT: TRIOT;
     FTIA: TTIASound;
-    FPokey: TA5200POKEY;
-    FPokeyController: TA5200Controller;
+    FPokey: TPokeyChip;
     FCartridge: TA7800Cartridge;
     FMaria: TA7800Maria;
     FRAM: array[0..4095] of Byte;
@@ -29,6 +27,7 @@ type
     function GetRate: Double;
     function PortA: Byte;
     function PortB: Byte;
+    function PokeyPot(Index: Integer): Byte;
     procedure Tick(RunCPU: Boolean);
   public
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
@@ -50,16 +49,16 @@ type
 implementation
 
 uses
-  System.Classes, System.Math, NES.CPU;
+  System.Classes, System.Math;
 
 constructor TA7800Console.Create(const Image: TBytes);
 begin
   inherited Create;
   FCartridge := TA7800Cartridge.Create(Image);
-  FRIOT := TA2600RIOT.Create;
+  FRIOT := TRIOT.Create;
   FTIA := TTIASound.Create;
-  FPokeyController := TA5200Controller.Create;
-  FPokey := TA5200POKEY.Create;
+  FPokey := TPokeyChip.Create;
+  FPokey.ReadPot := PokeyPot;
   FMaria := TA7800Maria.Create(ReadBus, FCartridge.PAL);
   FCPU := TCPU6507.Create;
   FCPU.Connect(ReadBus, WriteBus);
@@ -71,11 +70,16 @@ begin
   FCPU.Free;
   FMaria.Free;
   FPokey.Free;
-  FPokeyController.Free;
   FTIA.Free;
   FRIOT.Free;
   FCartridge.Free;
   inherited;
+end;
+
+function TA7800Console.PokeyPot(Index: Integer): Byte;
+begin
+  // Preserve the POTGO latch value used for the cartridge POKEY.
+  Result := 114;
 end;
 
 procedure TA7800Console.Reset;
@@ -156,7 +160,7 @@ begin
   Result := $FF;
   var PokeyAddress := FCartridge.PokeyAddress;
   if (PokeyAddress <> 0) and (Address and $FFF0 = PokeyAddress) then
-    Exit(FPokey.Read(Address and 15, FPokeyController, 0, False));
+    Exit(FPokey.Read(Address and 15, 0, False));
   if Address >= $4000 then
     Exit(FCartridge.Read(Address));
   if (Address >= $1800) and (Address < $2800) then
@@ -211,7 +215,7 @@ begin
     FCPUClockCost := 6;
   if (FCartridge.PokeyAddress <> 0) and (Address and $FFF0 = FCartridge.PokeyAddress) then
   begin
-    FPokey.Write(Address and 15, Value, FPokeyController);
+    FPokey.Write(Address and 15, Value);
     Exit;
   end;
   if Address >= $4000 then
@@ -261,7 +265,7 @@ begin
   if FLineDebt = 4 then
   begin
     FLineDebt := 0;
-    FPokey.Clock(FPokeyController, 0);
+    FPokey.Clock(0);
   end;
   var Clock := 1789772.727272727;
   if FCartridge.PAL then

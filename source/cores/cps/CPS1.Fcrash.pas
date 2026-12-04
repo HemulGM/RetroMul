@@ -39,7 +39,7 @@ type
 implementation
 
 uses
-  HW.Z80, HW.M68k, CPS1.Sound;
+  HW.Z80, HW.M68k, HW.Sound.YM2151OKI;
 
 constructor TCPSFcrashConsole.Create(Cart: TCPSCartridge);
 begin
@@ -77,7 +77,7 @@ begin
     FZClock := 4000000;
     FZHoldInterrupt := True;
     FSound.Free;
-    FSound := TCPS1Sound.Create(Cart['oki'], 4000000);
+    FSound := TYM2151OKISound.Create(Cart['oki'], 4000000);
     Video.ConfigureBootleg($20, [$26, $30, $28, $32], 0, 8, 4, $5008, $8000, False, -$38);
   end;
   if (FMachine = 'kodb') or (FMachine = 'mtwinsb') or (FMachine = 'sf2m1') or (FMachine = 'varthb') or (FMachine = 'wofr1bl') then

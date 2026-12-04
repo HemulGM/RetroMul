@@ -16,7 +16,7 @@ uses
   Core.PlatformServices, RM.Input, RM.Input.Runtime, RM.Settings.Platform,
   RM.Window.Layout, RM.Session.Runtime, RM.Settings.Runtime,
   RM.Platforms.Presentation, RM.Gamepad.Factory, RM.Gamepad, RM.Settings.Catalog,
-  FMXInput, RM.Input.Gamepads, RM.Platforms.NES.Gamepads;
+  FMXInput, RM.Input.Gamepads, RM.Platforms.Flash.Gamepads;
 
 const
   PlatformIcon = '''
@@ -25,12 +25,27 @@ const
      ''';
 
 type
+  TFlashSettings = class(TSettingsPlatform)
+    function PortOptions(Port: Integer): TSettingsPortOptions; override;
+  end;
+
   TFlashInputHandler = class(TPlatformInputHandler)
     class function KeyPolicy(const Context: TInputRuntimeContext): TInputKeyPolicy; override;
+    class procedure CombineInput(const Context: TInputRuntimeContext; var Input: TEmulatorInput); override;
   end;
 
 var
   Registered: Boolean;
+
+function TFlashSettings.PortOptions(Port: Integer): TSettingsPortOptions;
+begin
+  Result := inherited;
+  Result.Caption := 'Gamepad layout';
+  Result.Description := 'On-screen buttons send keyboard input to the Flash game. PS1 L2 sends Q.';
+  Result.Labels := ['NES', 'SEGA · 3 buttons', 'SEGA · 6 buttons', 'PS1', 'None'];
+  Result.Values := [FlashPadNES, FlashPadSega3, FlashPadSega6, FlashPadPS1, 'none'];
+  Result.Default := FlashPadNES;
+end;
 
 procedure LoadGamepadPreset(Input: TInputManager; Port: Integer);
 begin
@@ -49,6 +64,15 @@ begin
   Result.ForwardWithManager := True;
   Result.ReserveCaptureShortcuts := True;
   Result.ControlKeys := [vkF7, vkF8, vkF9, vkF10];
+end;
+
+class procedure TFlashInputHandler.CombineInput(const Context: TInputRuntimeContext; var Input: TEmulatorInput);
+begin
+  var Pad := Context.Gamepad;
+  Input.Analog[0].LeftTrigger := 0;
+  if (Pad <> nil) and (Pad.DeviceId = FlashPadPS1) and
+    ((Pad.AuxiliaryButtons and (Cardinal(1) shl FlashPadL2Index)) <> 0) then
+    Input.Analog[0].LeftTrigger := High(Byte);
 end;
 
 function Recognize(Context: TCoreLoadContext): TCoreMatch;
@@ -73,23 +97,40 @@ begin
   Registration.Add(TCoreLoadStage.Image, 60, Recognize);
   RegisterEmulationCore(Registration);
   RegisterPlatformInputHandler('flash', TFlashInputHandler);
-  RegisterSettingsPlatform('flash', TSettingsPlatform,
+  RegisterSettingsPlatform('flash', TFlashSettings,
     'Open a local .swf file. ActionScript 1 and 2 use AVM1. ActionScript 3 uses the separate ' +
     'AVM2 implementation, whose support is limited. Compatibility depends on the Flash APIs ' +
     'and assets used by the game.');
   RegisterPlatformWindowLayout('flash', TPlatformWindowLayout);
   RegisterPlatformSessionHandler('flash', TPlatformSessionHandler);
   RegisterPlatformSettingsHandler('flash', TPlatformSettingsHandler);
-  var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
+  var NESButtons: TEmulatorButtons := [TEmulatorButton.Up, TEmulatorButton.Down,
       TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
-      TEmulatorButton.Select, TEmulatorButton.Start]);
+      TEmulatorButton.Select, TEmulatorButton.Start];
+  var Sega3Buttons := (NESButtons - [TEmulatorButton.Select]) + [TEmulatorButton.C];
+  var Sega6Buttons := Sega3Buttons + [TEmulatorButton.X, TEmulatorButton.Y,
+      TEmulatorButton.Z, TEmulatorButton.Mode];
+  var PS1Buttons := Sega6Buttons + [TEmulatorButton.Select];
+  var Definition := TPlatformInputDefinition.Create(NESButtons);
+  Definition.Devices := [
+      TInputDeviceVariant.Create(FlashPadSega3, Sega3Buttons),
+      TInputDeviceVariant.Create(FlashPadSega6, Sega6Buttons),
+      TInputDeviceVariant.Create(FlashPadPS1, PS1Buttons)];
   Definition.ButtonNames[TEmulatorButton.A] := 'Space';
   Definition.ButtonNames[TEmulatorButton.B] := 'X';
   Definition.ButtonNames[TEmulatorButton.Select] := 'Shift';
   Definition.ButtonNames[TEmulatorButton.Start] := 'Enter';
+  Definition.ButtonNames[TEmulatorButton.C] := 'Z';
+  Definition.ButtonNames[TEmulatorButton.X] := 'A';
+  Definition.ButtonNames[TEmulatorButton.Y] := 'S';
+  Definition.ButtonNames[TEmulatorButton.Z] := 'D';
+  Definition.ButtonNames[TEmulatorButton.Mode] := 'Esc';
   Definition.LoadGamepadPreset := LoadGamepadPreset;
   RegisterPlatformInput('flash', Definition);
-  RegisterPlatformGamepads('flash', TGamepadNESStandart, []);
+  RegisterPlatformGamepads('flash', TFlashNESGamepad, [
+      TGamepadDeviceVariant.Create(FlashPadSega3, TFlashSega3Gamepad),
+      TGamepadDeviceVariant.Create(FlashPadSega6, TFlashSega6Gamepad),
+      TGamepadDeviceVariant.Create(FlashPadPS1, TFlashPS1Gamepad)]);
   RegisterPlatformPresentation('flash', 'flash', PlatformIcon);
   var Services := Default(TPlatformServices);
   Services.TerminalInput :=

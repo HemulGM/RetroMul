@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, Core.Snapshots, MD.EEPROM, CV.SSTFlash;
+  System.SysUtils, System.Classes, Core.Snapshots, HW.EEPROM24Cxx, CV.SSTFlash;
 
 type
   // Ordinals are persisted in settings: append new boards.
@@ -18,7 +18,7 @@ type
     FOCMBanks: array[0..3] of Byte;
     FOCMCommand, FOCMState: Byte;
     FOCMReadClocks: Integer;
-    FEEPROM: TMDEEPROM;
+    FEEPROM: TSerialEEPROM24Cxx;
     FFlash: TCVSSTFlash;
     FFlashA16: Byte;
     FEEPROMPins: Byte;
@@ -47,7 +47,7 @@ type
 implementation
 
 uses
-  System.Math, SG1000.Cartridge;
+  System.Math, Media.CRC32;
 
 const
   OCMReadWindowClocks = 228 * 262 * 3;
@@ -66,7 +66,7 @@ end;
 class function TCVCartridge.DetectMapper(const Data: TBytes): TCVMapper;
 begin
   // Board identities independently listed by ColecoDS / Gearcoleco.
-  case SGCRC32(Data) of
+  case CRC32(Data) of
     $FEE15196, $1053F610:
       Exit(TCVMapper.SRAM2K);
     $DDDD1396, $9F74B0E9:
@@ -94,7 +94,7 @@ begin
   if (Length(Data) < 2) or (Length(Data) > $200000) then
     raise EReadError.Create('ColecoVision cartridge must contain 2 bytes to 2 MiB');
   FData := Copy(Data);
-  FCRC := SGCRC32(Data);
+  FCRC := CRC32(Data);
   FMapper := DetectMapper(Data);
   if MapperHint >= 0 then
   begin
@@ -143,8 +143,8 @@ begin
   if FMapper in [TCVMapper.Activision24C02, TCVMapper.Activision24C256,
       TCVMapper.Activision24C08] then
   begin
-    var Config := Default(TMDEEPROMConfig);
-    Config.Mode := TMDEEPROMMode.Address8;
+    var Config := Default(TEEPROM24CxxConfig);
+    Config.Mode := TEEPROM24CxxMode.Address8;
     Config.Size := 256;
     Config.PageSize := 8;
     if FMapper = TCVMapper.Activision24C08 then
@@ -154,7 +154,7 @@ begin
     end;
     if FMapper = TCVMapper.Activision24C256 then
     begin
-      Config.Mode := TMDEEPROMMode.Address16;
+      Config.Mode := TEEPROM24CxxMode.Address16;
       Config.Size := 32768;
       Config.PageSize := 64;
     end;
@@ -165,7 +165,7 @@ begin
     Config.SDAInMask := 1;
     Config.SDAOutMask := 1;
     Config.SCLMask := 2;
-    FEEPROM := TMDEEPROM.Create(Config);
+    FEEPROM := TSerialEEPROM24Cxx.Create(Config);
   end;
   Reset;
 end;

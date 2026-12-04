@@ -3,7 +3,7 @@
 interface
 
 uses
-  NES.Mapper, NES.State, NES.Types, MD.EEPROM, NES.Mapper.Yuxing,
+  NES.Mapper, NES.State, NES.Types, HW.EEPROM24Cxx, NES.Mapper.Yuxing,
   NES.Mapper.Mmc3, NES.Controller, HW.Sound.TSP50C04;
 
 type
@@ -29,7 +29,7 @@ type
     FInternalRam2: array[0..$7FF] of Byte;
     FBankOffset: array[0..7] of Integer;
     FBatteryRam: Boolean;
-    FEeprom: TMDEEPROM;
+    FEeprom: TSerialEEPROM24Cxx;
     FRegs: TRegisters;
     function OuterBank: Integer; inline;
     procedure UpdateBank(Slot, Outer: Integer); inline;
@@ -178,8 +178,8 @@ begin
   SetLength(FWorkRam, Integer(PrgRam));
   if PrgNvRam = $100 then
   begin
-    var Config := Default(TMDEEPROMConfig);
-    Config.Mode := TMDEEPROMMode.Address8;
+    var Config := Default(TEEPROM24CxxConfig);
+    Config.Mode := TEEPROM24CxxMode.Address8;
     Config.Size := $100;
     Config.PageSize := 8;
     Config.PageAlignment := 8;
@@ -189,7 +189,7 @@ begin
     Config.SDAInMask := 1;
     Config.SDAOutMask := 1;
     Config.SCLMask := 2;
-    FEeprom := TMDEEPROM.Create(Config);
+    FEeprom := TSerialEEPROM24Cxx.Create(Config);
   end;
 end;
 

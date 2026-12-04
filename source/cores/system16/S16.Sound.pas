@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, HW.Z80, CPS1.Sound, S16.UPD7751, Core.Snapshots;
+  System.SysUtils, HW.Z80, HW.Sound.YM2151OKI, S16.UPD7751, Core.Snapshots;
 
 type
   TS16Sound = class
@@ -14,7 +14,7 @@ type
     FBoard, FClock: Integer;
     FCPU: TZ80State;
     FBus: TZ80ReadAndWriteCallbacks;
-    FM: TCPS1Sound; // Existing native YM2151; no OKI ROM is attached.
+    FM: TYM2151OKISound; // Existing native YM2151; no OKI ROM is attached.
     FRAM: array[0..$7FF] of Byte;
     FRegs: array[0..255] of Byte;
     FAddress, FStatus, FControl, FCommand, FReply: Byte;
@@ -118,7 +118,7 @@ begin
   FClock := 5000000;
   if FA then
     FClock := 4000000;
-  FM := TCPS1Sound.Create(nil, 4000000);
+  FM := TYM2151OKISound.Create(nil, 4000000);
   FBus.UserData := Self;
   FBus.ReadCallback := ReadZ;
   FBus.WriteCallback := WriteZ;

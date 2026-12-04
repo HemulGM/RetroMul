@@ -3,10 +3,10 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, Core.Snapshots, ZX.BetaDisk;
+  System.SysUtils, System.Classes, Core.Snapshots, HW.Floppy.WD17xx;
 
 type
-  TMSXWD2793 = class(TZXBetaDisk)
+  TMSXWD2793 = class(TWD17xxFDC)
   private
     FDrive, FSide: Byte;
     FClockPhase: Integer;
@@ -196,12 +196,10 @@ begin
 end;
 
 function TMSXWD2793.ReadRegister(Index: Integer): Byte;
-const
-  Ports: array[0..3] of Byte = ($1F, $3F, $5F, $7F);
 begin
   case Index of
     0..3:
-      Result := ReadPort(Ports[Index]);
+      Result := ReadChipRegister(Index);
     4:
       Result := FSide;
     5:
@@ -224,14 +222,12 @@ begin
 end;
 
 procedure TMSXWD2793.WriteRegister(Index: Integer; Value: Byte);
-const
-  Ports: array[0..3] of Byte = ($1F, $3F, $5F, $7F);
 begin
   case Index of
     0..3:
       begin
         var OldTrack := FPhysicalTrack[Selected];
-        WritePort(Ports[Index], Value);
+        WriteChipRegister(Index, Value);
         if (Index = 0) and (Selected < 2) and (Disk(Selected) <> nil) and
           ((OldTrack <> FPhysicalTrack[Selected]) or (Value and $F0 = 0)) then
           FChanged[Selected] := False;

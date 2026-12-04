@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.SyncObjs, System.Generics.Collections,
-  Core.Storage, Core.Emulation, Core.Input.Touch, Flash.Player,
+  Core.Storage, Core.Emulation, Core.InputConfig, Core.Input.Touch, Flash.Player,
   PCM.Audio.Backend;
 
 type
@@ -34,7 +34,7 @@ type
 
   TFlashFrameObserver = reference to procedure(const Metrics: TFlashFrameMetrics);
 
-  TFlashCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationMouseInput, IEmulationPointerInput, IEmulationTouchInput, IEmulationAudioDiagnostics, IEmulationExternalLinks, IEmulationSnapshotLocation, IEmulationSnapshotOperation)
+  TFlashCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationMouseInput, IEmulationPointerInput, IEmulationTouchInput, IEmulationInputPorts, IEmulationAudioDiagnostics, IEmulationExternalLinks, IEmulationSnapshotLocation, IEmulationSnapshotOperation)
   private
     FData: TBytes;
     FStorage: IStorage;
@@ -104,6 +104,7 @@ type
     procedure ClearInput;
     procedure SetKeyState(Code: UInt32; Pressed: Boolean);
     procedure SetGamepadInput(const Input: TEmulatorInput);
+    procedure ApplyInputPorts(const Ports: TCoreInputPorts);
     function GetInputState: TEmulatorInput;
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
@@ -530,22 +531,36 @@ end;
 procedure TFlashCoreAdapter.SetGamepadInput(const Input: TEmulatorInput);
 const
   Codes: array[TEmulatorButton] of Integer = (38, 40, 37, 39, 32, 88, 16, 13, 90, 65, 83, 68, 27);
+  L2Key = Ord('Q');
+
+  procedure QueuePadKey(Code: Integer; Pressed: Boolean);
+  begin
+    var E := Default(TFlashInputEvent);
+    E.Kind := 2;
+    E.Code := Code;
+    E.Pressed := Pressed;
+    QueueLocked(E);
+  end;
+
 begin
   FLock.Acquire;
   try
     for var B := Low(TEmulatorButton) to High(TEmulatorButton) do
       if (B in Input.Buttons) <> (B in FInput.Buttons) then
-      begin
-        var E := Default(TFlashInputEvent);
-        E.Kind := 2;
-        E.Code := Codes[B];
-        E.Pressed := B in Input.Buttons;
-        QueueLocked(E);
-      end;
+        QueuePadKey(Codes[B], B in Input.Buttons);
+    var L2Pressed := Input.Analog[0].LeftTrigger >= 128;
+    if L2Pressed <> (FInput.Analog[0].LeftTrigger >= 128) then
+      QueuePadKey(L2Key, L2Pressed);
     FInput := Input;
   finally
     FLock.Release;
   end;
+end;
+
+procedure TFlashCoreAdapter.ApplyInputPorts(const Ports: TCoreInputPorts);
+begin
+  // Release the outgoing layout's pad keys before the frontend replaces it.
+  SetGamepadInput(Default(TEmulatorInput));
 end;
 
 function TFlashCoreAdapter.GetInputState: TEmulatorInput;

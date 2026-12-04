@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, C64.CPU, C64.Disk1541, C64.VIA6522, Core.Snapshots;
+  System.SysUtils, HW.MOS6510, C64.Disk1541, C64.VIA6522, Core.Snapshots;
 
 const
   Drive1541FirmwareName = 'dos1541ii-251968-03.bin';
@@ -48,7 +48,7 @@ type
 implementation
 
 uses
-  System.Classes, System.Math, NES.CPU;
+  System.Classes, System.Math, HW.MOS6502;
 
 const
   DriveClock = 1000000;

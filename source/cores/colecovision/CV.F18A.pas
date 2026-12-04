@@ -3,12 +3,12 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, SG1000.VDP, Core.Snapshots, CV.F18A.GPU;
+  System.SysUtils, System.UITypes, HW.Video.TMS9918, Core.Snapshots, CV.F18A.GPU;
 
 type
   // F18A v1.9 enhanced VDP. Register and bus contracts checked against the
   // manufacturer's BSD HDL: https://github.com/dnotq/f18a .
-  TCVF18A = class(TSGVDP)
+  TCVF18A = class(TTMS9918VDP)
   private
     type
       TPixel = record

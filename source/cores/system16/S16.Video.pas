@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, SegaArcade.Video;
+  System.SysUtils, HW.SegaArcade.Video;
 
 const
   S16_WIDTH = SEGA_ARCADE_WIDTH;

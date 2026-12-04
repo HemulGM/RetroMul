@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.Math, A5200.Arithmetic, A5200.ASAP.Types,
-  A5200.POKEY.Types;
+  System.SysUtils, System.Math, HW.Arithmetic, A5200.ASAP.Types,
+  HW.Sound.POKEY.Types;
 
 procedure ASAP_Call6502(ctx: TASAP; addr: Integer);
 
@@ -39,7 +39,7 @@ procedure ASAP_PokeHardware(ctx: TASAP; addr: Integer; data: Integer);
 implementation
 
 uses
-  A5200.ASAP.Info, A5200.ASAP.CPU, A5200.POKEY.Engine;
+  A5200.ASAP.Info, A5200.ASAP.CPU, HW.Sound.POKEY.Engine;
 
 procedure ASAP_Call6502(ctx: TASAP; addr: Integer);
 begin

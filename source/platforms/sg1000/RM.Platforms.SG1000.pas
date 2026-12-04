@@ -6,13 +6,6 @@ uses
   FMXInput, Core.Input.Keyboard, Core.EmulatorRegistry, RM.Input,
   System.SysUtils;
 
-const
-  ROM_SYSTEM_SG1000 = 'sg1000';
-  ROM_SYSTEM_SC3000 = 'sc3000';
-  ROM_SYSTEM_SF7000 = 'sf7000';
-  ROM_SYSTEM_OMV = 'omv';
-  ROM_EXTENSION_SC = '.sc';
-
 type
   TSG1000Platform = class
   strict private
@@ -38,8 +31,8 @@ implementation
 uses
   RA.Console, RM.Input.Gamepads, RM.Settings.Catalog,
   RM.Platforms.SG1000.Keyboard, Core.PlatformServices,
-  Core.Platforms.SG1000.Adapter, Core.Snapshots, System.StrUtils, Core.Emulation,
-  Core.Platforms, SG1000.Console, RM.Platforms.SG1000.Settings,
+  Core.Platforms.Sega8.Adapter, Core.Snapshots, System.StrUtils, Core.Emulation,
+  Core.Platforms, HW.Sega8.Console, RM.Platforms.SG1000.Settings,
   RM.Platforms.Presentation, RM.Gamepad.Factory, RM.Platforms.SG1000.Gamepads,
   System.UITypes, RM.Input.Runtime, RM.Keyboard.Input, RM.Session.Runtime,
   RM.Keyboard.Session, RM.Window.Layout, RM.Keyboard.Window, RM.Settings.Runtime,
@@ -48,7 +41,7 @@ uses
 
 const
   PlatformIconOMV =
-    'M85,50 L15,50 C12.2390003204346,50 10,52.2389984130859 10,55 L10,85 C10,87.7610015869141 12.2390003204346,90 1' +
+ 'M85,50 L15,50 C12.2390003204346,50 10,52.2389984130859 10,55 L10,85 C10,87.7610015869141 12.2390003204346,90 1' +
     '5,90 L85,90 C87.7610015869141,90 90,87.7610015869141 90,85 L90,55 C90,52.2389984130859 87.7610015869141,50 85,' +
     '50 Z M35,75 L30,75 L30,80 L25,80 L25,75 L20,75 L20,70 L25,70 L25,65 L30,65 L30,70 L35,70 L35,75 Z M60,80 C57.2' +
     '389984130859,80 55,77.7610015869141 55,75 C55,72.2389984130859 57.2389984130859,70 60,70 C62.7610015869141,70 ' +
@@ -152,11 +145,11 @@ begin
     function(const Data: TBytes; Input: TStream): IEmulationCore
     begin
       if SystemId = 'sf7000' then
-        Result := TSGCoreAdapter.Create(Input, Context.Storage, Context.RomName, True, Ord(TSGModel.SF7000))
+        Result := TSega8CoreAdapter.Create(Input, Context.Storage, Context.RomName, True, Ord(TSGModel.SF7000))
       else if SystemId = 'omv' then
-        Result := TSGCoreAdapter.Create(Input, Context.Storage, Context.RomName, False, Ord(TSGModel.Multivision))
+        Result := TSega8CoreAdapter.Create(Input, Context.Storage, Context.RomName, False, Ord(TSGModel.Multivision))
       else
-        Result := TSGCoreAdapter.Create(Input, Context.Storage, Context.RomName, SystemId = 'sc3000');
+        Result := TSega8CoreAdapter.Create(Input, Context.Storage, Context.RomName, SystemId = 'sc3000');
     end, True, SystemId, Encoding);
 end;
 

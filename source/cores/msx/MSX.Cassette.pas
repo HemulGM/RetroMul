@@ -3,12 +3,12 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, Core.Snapshots, SG1000.Cassette;
+  System.SysUtils, System.Classes, Core.Snapshots, Media.Tape.PCM;
 
 type
   TMSXCassette = class
   private
-    FWave: TSGCassette;
+    FWave: TPCMCassette;
     FData: TBytes;
     FCAS, FPlaying, FMotor, FSignal: Boolean;
     FBaud, FStage, FPosition, FLeaderEdges, FBit, FEdges: Integer;
@@ -42,7 +42,7 @@ const
 constructor TMSXCassette.Create;
 begin
   inherited;
-  FWave := TSGCassette.Create;
+  FWave := TPCMCassette.Create;
   FBaud := 1200;
 end;
 

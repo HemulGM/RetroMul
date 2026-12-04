@@ -4,9 +4,9 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Math, Core.Emulation.Types,
-  Core.Input.Keyboard, Core.Snapshots, HW.Z80, SG1000.VDP, SG1000.Sound,
-  HW.Sound.YM2149, CV.Cartridge, MSX.VDP, MSX.Machine, CV.Audio, CV.Controller,
-  CV.F18A;
+  Core.Input.Keyboard, Core.Snapshots, HW.Z80, HW.Video.TMS9918,
+  HW.Sound.SN76489, HW.Sound.YM2149, CV.Cartridge, HW.Video.V99xx, CV.Audio,
+  CV.Controller, CV.F18A;
 
 type
   TCVHostKeys = THostKeyboardKeys;
@@ -27,9 +27,9 @@ type
     FBIOS: TBytes;
     FRAM: array[0..$3FF] of Byte;
     FSGMRAM: array[0..$7FFF] of Byte;
-    FVDP: TSGVDP;
+    FVDP: TTMS9918VDP;
     FVideoChip: Integer;
-    FSound: TSGSound;
+    FSound: TSN76489;
     FAudio: TCVAudio;
     FAY: TYM2149F;
     FOptions: TCVOptions;
@@ -64,7 +64,7 @@ type
     procedure RunFrame;
     function ScreenWidth: Integer;
     procedure SerializeState(State: TStateArchive);
-    property VDP: TSGVDP read FVDP;
+    property VDP: TTMS9918VDP read FVDP;
     property Cartridge: TCVCartridge read FCartridge;
     property CPU: TZ80State read FCPU;
     property FrameNumber: UInt64 read FFrameNumber;
@@ -140,9 +140,9 @@ begin
   else
   begin
     FVideoChip := 0;
-    FVDP := TMSXVDP.Create(MSX1, PAL, True);
+    FVDP := TV99xxVDP.Create(VDPTMSCompatible, PAL, True);
   end;
-  FSound := TSGSound.Create;
+  FSound := TSN76489.Create(SN76489TI);
   FAudio := TCVAudio.Create;
   for var I := 0 to 1 do
     FSpinners[I] := TCVSpinner.Create;
@@ -470,7 +470,7 @@ begin
     if FVideoChip = 1 then
       TCVF18A(FVDP).Advance(Chunk)
     else
-      TMSXVDP(FVDP).Advance(Chunk);
+      TV99xxVDP(FVDP).Advance(Chunk);
     UpdateNMI;
     FCartridge.AdvanceClocks(Chunk);
     FSound.Advance(Chunk);

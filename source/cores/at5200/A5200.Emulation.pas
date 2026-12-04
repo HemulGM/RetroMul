@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, A5200.Console,
+  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, HW.Atari.Machine,
   A5200.Controller;
 
 type
@@ -55,7 +55,7 @@ implementation
 
 uses
   System.Diagnostics, System.Math, Core.SavePaths, Core.PerformanceHints,
-  PCM.Audio, A5200.Firmware;
+  PCM.Audio, A5200.Console, A5200.Firmware;
 
 function TA5200Worker.GetInputPorts: TCoreInputPorts;
 begin

@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.SysUtils, A5200.Console, A5200.Types, A5200.CPU, A5200.ANTIC,
-  A5200.GTIA, A8.Media, A8.POKEY, Core.Emulation.Types, Core.Snapshots,
+  System.SysUtils, HW.Atari.Machine, HW.Atari.Timing, HW.Sally, HW.Video.ANTIC,
+  HW.Video.GTIA, A8.Media, A8.POKEY, Core.Emulation.Types, Core.Snapshots,
   Core.InputConfig, Core.Storage;
 
 type
@@ -30,9 +30,9 @@ type
   TA8Machine = class(TAtariFrameMachine)
   private
     FOptions: TA8Options;
-    FCPU: TCPU5200;
-    FANTIC: TA5200ANTIC;
-    FGTIA: TA5200GTIA;
+    FCPU: TCPUSally;
+    FANTIC: TANTIC;
+    FGTIA: TGTIA;
     FPOKEY: TA8POKEY;
     FPots: TA8Pots;
     FPaddlePorts: array[0..3] of Boolean;
@@ -75,7 +75,7 @@ type
     procedure RunFrame; override;
     procedure SerializeState(State: TStateArchive); override;
     function GetRate: Double; override;
-    property CPU: TCPU5200 read FCPU;
+    property CPU: TCPUSally read FCPU;
   end;
 
 const
@@ -87,7 +87,7 @@ const
 implementation
 
 uses
-  System.Classes, System.UITypes, System.Math, A8.Firmware, NES.CPU;
+  System.Classes, System.UITypes, System.Math, A8.Firmware, HW.MOS6502;
 
 function TA8PIA.Pins(Inputs: Byte): Byte;
 begin
@@ -172,8 +172,8 @@ begin
   end
   else
   begin
-    FLines := 262;
-    FClock := A5200CPUClock;
+    FLines := AtariNTSCLinesPerFrame;
+    FClock := AtariNTSCCPUClock;
   end;
 
   FClockHz := Round(FClock);
@@ -196,13 +196,13 @@ begin
   if not (Options.Model = TA8Model.AtariXEGS) then
     FOptions.GameROM := nil;
   FillChar(FPots, SizeOf(FPots), 228);
-  FGTIA := TA5200GTIA.Create(Options.PAL);
+  FGTIA := TGTIA.Create(Options.PAL);
   FPOKEY := TA8POKEY.Create(not Options.PAL);
-  FANTIC := TA5200ANTIC.Create(VideoRead, FLines);
-  FCPU := TCPU5200.Create;
+  FANTIC := TANTIC.Create(VideoRead, FLines);
+  FCPU := TCPUSally.Create;
   FCPU.Connect(ReadMemory, WriteMemory);
-  FFrame.Width := A5200Width;
-  FFrame.Height := A5200Height;
+  FFrame.Width := AtariFrameWidth;
+  FFrame.Height := AtariFrameHeight;
   Reset;
 end;
 
@@ -243,7 +243,7 @@ begin
   FFrame.FrameNumber := 0;
   FFrame.FramesPerSecond := Rate;
   FFrame.Pixels := nil;
-  SetLength(FFrame.Pixels, A5200Width * A5200Height);
+  SetLength(FFrame.Pixels, AtariFrameWidth * AtariFrameHeight);
   for var I := 0 to High(FFrame.Pixels) do
     FFrame.Pixels[I] := $FF000000;
 end;
@@ -404,7 +404,7 @@ begin
                 Exit;
               end;
           end;
-          Exit(FGTIA.Read(Index, nil));
+          Exit(FGTIA.Read(Index));
         end;
       $D2:
         Exit(FPOKEY.ReadComputer(Address and 15));
@@ -705,7 +705,7 @@ end;
 
 function TA8Machine.GetRate: Double;
 begin
-  Result := FClock / (A5200CyclesPerLine * FLines);
+  Result := FClock / (ANTICCyclesPerLine * FLines);
 end;
 
 procedure TA8Machine.RunFrame;
@@ -753,7 +753,7 @@ begin
     for var Port := 0 to 3 do
       FGTIA.ReadTrigger(Port, Trigger(Port));
     FANTIC.BeginLine(Line, FGTIA);
-    for var Cycle := 0 to A5200CyclesPerLine - 1 do
+    for var Cycle := 0 to ANTICCyclesPerLine - 1 do
     begin
       var Halted := FANTIC.Halted(Cycle);
       if FANTIC.TakeNMI then

@@ -361,26 +361,26 @@
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
         <DCCReference Include="RetroTune.Formats.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.Arithmetic.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.Info.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.Types.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.POKEY.Engine.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.POKEY.pas"/>
-        <DCCReference Include="..\..\source\cores\at5200\A5200.POKEY.Types.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.POKEY.Engine.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.POKEY.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.POKEY.Types.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Types.pas"/>
-        <DCCReference Include="..\..\source\cores\at2600\A2600.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.DPC.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Supercharger.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Controller.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Paddle.pas"/>
-        <DCCReference Include="..\..\source\cores\at2600\A2600.RIOT.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Palette.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.TIA.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.State.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.Console.pas"/>
         <DCCReference Include="..\..\source\hardware\cpu\HW.ARM.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6502.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6507.pas"/>
+        <DCCReference Include="..\..\source\hardware\cpu\HW.MOS6510.pas"/>
         <DCCReference Include="..\..\source\cores\at2600\A2600.AudioMachine.pas"/>
         <DCCReference Include="..\..\source\hardware\audio\HW.Sound.TIA.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\trackers\amiga\Audio.Music.Tracker.Amiga.AHX.pas"/>
@@ -404,7 +404,6 @@
         <DCCReference Include="..\..\source\media\audio\music\formats\Audio.Music.DSF.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\containers\Audio.Music.TRDOS.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\trackers\Audio.Music.Tracker.TIATracker.pas"/>
-        <DCCReference Include="..\..\source\cores\c64\C64.CPU.pas"/>
         <DCCReference Include="..\..\source\hardware\audio\HW.Sound.SID.pas"/>
         <DCCReference Include="..\..\source\cores\c64\C64.AudioMachine.pas"/>
         <DCCReference Include="..\..\source\cores\zx\ZX.AudioMachine.pas"/>
@@ -449,6 +448,8 @@
         <DCCReference Include="..\..\source\media\audio\music\formats\Audio.Music.TurboFM.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\trackers\Audio.Music.Tracker.VortexText.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\containers\Audio.Music.Containers.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YamahaFM.pas"/>
+        <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YM2612.pas"/>
         <DCCReference Include="..\..\source\hardware\audio\HW.Sound.YM2203.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\trackers\Audio.Music.Tracker.Digital.Module.pas"/>
         <DCCReference Include="..\..\source\media\audio\music\formats\Audio.Music.Digital.pas"/>
@@ -477,6 +478,8 @@
         <DCCReference Include="ui\RetroTune.FormatsForm.pas"/>
         <DCCReference Include="..\..\source\cores\nes\NES.Audio.FDS.pas"/>
         <DCCReference Include="..\..\source\media\audio\processing\Audio.Spectrum.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.Arithmetic.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.RIOT.pas"/>
         <DCCReference Include="..\..\source\hardware\HW.EEPROM93Cxx.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>

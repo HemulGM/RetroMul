@@ -3,8 +3,8 @@
 interface
 
 uses
-  Audio.Types, System.SysUtils, Audio.Decoder, NES.CPU, NES.APU, NES.Types, NES.Mapper,
-  NES.Audio.FDS;
+  Audio.Types, System.SysUtils, Audio.Decoder, HW.MOS6502, NES.APU, NES.Types,
+  NES.Mapper, NES.Audio.FDS;
 
 type
   TNSFDecoder = class(TAudioMusicSource)

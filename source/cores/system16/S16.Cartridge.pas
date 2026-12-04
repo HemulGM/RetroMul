@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.Classes, Core.Storage, SegaArcade.Cartridge;
+  System.Classes, Core.Storage, HW.SegaArcade.Cartridge;
 
 type
   ES16Rom = ESegaArcadeRom;

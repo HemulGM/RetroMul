@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.Math, A5200.Arithmetic, A5200.ASAP.Types,
-  A5200.POKEY.Types;
+  System.SysUtils, System.Math, HW.Arithmetic, A5200.ASAP.Types,
+  HW.Sound.POKEY.Types;
 
 procedure Cpu6502_AddWithCarry(ctx: TCpu6502; data: Integer);
 

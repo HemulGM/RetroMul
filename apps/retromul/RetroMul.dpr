@@ -1018,7 +1018,7 @@ uses
   Media.Tape.PCM in '..\..\source\media\tape\Media.Tape.PCM.pas',
   HW.Sega8.Console in '..\..\source\hardware\sega8\HW.Sega8.Console.pas',
   Media.Floppy.DSK in '..\..\source\media\floppy\Media.Floppy.DSK.pas',
-  Core.Sega8.Emulation in '..\..\source\runtime\Core.Sega8.Emulation.pas',
+  Core.Sega8.Emulation in '..\..\source\hardware\sega8\Core.Sega8.Emulation.pas',
   HW.Floppy.UPD765 in '..\..\source\hardware\floppy\HW.Floppy.UPD765.pas',
   HW.Sega8.SF7000 in '..\..\source\hardware\sega8\HW.Sega8.SF7000.pas',
   HW.Video.TMS9918 in '..\..\source\hardware\video\HW.Video.TMS9918.pas',

@@ -10,6 +10,7 @@ type
 
 // HLSL main(SV_Position): SV_Target, shader model 4.0. Includes are disabled.
 function CompileBitmapShaderFile(const FileName: string): TBytes;
+
 // Native text (.glsl/.frag/.metal/.sksl), Windows HLSL, or a .shader.json bundle.
 function LoadBitmapShaderSources(const FileName: string): TArray<TContextShaderSource>;
 
@@ -17,10 +18,11 @@ implementation
 
 uses
   System.Classes, System.IOUtils, System.JSON, RM.BitmapShaderSources
-  {$IFDEF MSWINDOWS}, Winapi.Windows, Winapi.D3DCommon, Winapi.D3DCompiler{$ENDIF};
+  {$IFDEF MSWINDOWS}, Winapi.Windows, Winapi.D3DCommon, Winapi.D3DCompiler
+  {$ENDIF};
 
-function CompileBitmapShaderFile(const FileName: string): TBytes;
 {$IFDEF MSWINDOWS}
+function CompileBitmapShaderFile(const FileName: string): TBytes;
 var
   Source: TBytes;
   Name: UTF8String;
@@ -49,6 +51,8 @@ begin
   Move(Code.GetBufferPointer^, Result[0], Length(Result));
 end;
 {$ELSE}
+
+function CompileBitmapShaderFile(const FileName: string): TBytes;
 begin
   raise EBitmapShaderCompileError.Create('HLSL compilation requires Windows. Use GLSL, Metal, SkSL or a .shader.json bundle.');
 end;
@@ -127,3 +131,4 @@ begin
 end;
 
 end.
+

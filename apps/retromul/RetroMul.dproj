@@ -1065,7 +1065,7 @@
         <DCCReference Include="..\..\source\media\tape\Media.Tape.PCM.pas"/>
         <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.Console.pas"/>
         <DCCReference Include="..\..\source\media\floppy\Media.Floppy.DSK.pas"/>
-        <DCCReference Include="..\..\source\runtime\Core.Sega8.Emulation.pas"/>
+        <DCCReference Include="..\..\source\hardware\sega8\Core.Sega8.Emulation.pas"/>
         <DCCReference Include="..\..\source\hardware\floppy\HW.Floppy.UPD765.pas"/>
         <DCCReference Include="..\..\source\hardware\sega8\HW.Sega8.SF7000.pas"/>
         <DCCReference Include="..\..\source\hardware\video\HW.Video.TMS9918.pas"/>

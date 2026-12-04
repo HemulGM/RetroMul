@@ -116,7 +116,7 @@ end;
 
 class procedure TGBPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('gb', 'Game Boy', 'GB',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'gb', 'Game Boy', 'GB',
     'Nintendo', 'GB DMG MGB', 'gb', ['gb'],
     ['.gb', '.gbx'],
     'GameBoy', 'gb', 1);

@@ -243,6 +243,8 @@ const
 begin
   if SameText(SystemId, 'nes') and MatchText(ExtractFileExt(FileName), ['.fds', '.qd']) then
     Exit('106');
+  if SameText(SystemId, 'cpc') then
+    Exit('65');
   if SameText(SystemId, 'atari800') then
     Exit('43');
   // ScreenScraper catalogs these titles under SG-1000.

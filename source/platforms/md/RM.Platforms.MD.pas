@@ -167,15 +167,15 @@ end;
 
 class procedure TMDPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('md', 'MegaDrive', 'MegaDrive',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'md', 'MegaDrive', 'MegaDrive',
     'Sega', 'MD Genesis Sega CD Mega CD 32X', 'megadrive', ['megadrive'],
     ['.smd', '.bin', '.gen', '.md'],
     'MegaDrive', 'md', 4);
-  TPlatformRegistry.RegisterPlatform('segacd', 'Sega CD', 'Sega CD',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'segacd', 'Sega CD', 'Sega CD',
     'Sega', 'Mega CD CD32X 32X CD', 'segacd', ['segacd', 'megacd'],
     ['.cue', '.iso', '.chd', '.mds', '.nrg'],
     'MegaDrive', 'md', 4);
-  TPlatformRegistry.RegisterPlatform('sega32x', 'Sega 32X', 'Sega 32X',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'sega32x', 'Sega 32X', 'Sega 32X',
     'Sega', '32X Mars Super 32X', 'sega32x', ['sega32x', '32x'],
     ['.32x', '.bin', '.gen', '.md', '.smd'],
     'MegaDrive', 'md', 4);

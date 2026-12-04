@@ -67,7 +67,7 @@ class procedure TFlashPlatform.RegisterPlatform;
 begin
   if Registered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('flash', 'Adobe Flash (AS1/AS2)', 'Flash',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Software, 'flash', 'Adobe Flash (AS1/AS2)', 'Flash',
     'Adobe / Macromedia', 'Flash SWF ActionScript AVM1', 'flash', ['flash', 'swf'], ['.swf'], 'Flash', 'flash', 1);
   var Registration := TEmulationCoreRegistration.Create('FLASH', ['.swf']);
   Registration.Add(TCoreLoadStage.Image, 60, Recognize);

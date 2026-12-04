@@ -396,7 +396,7 @@ end;
 
 class procedure TBKPlatform.RegisterPlatform;
 begin
-  TPlatformRegistry.RegisterPlatform(BKPlatformId, 'Elektronika BK', 'BK', 'Elektronika',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, BKPlatformId, 'Elektronika BK', 'BK', 'Elektronika',
     'Elektronika BK БК БК-0010 БК-0011М', BKPlatformId,
     ['bk', 'bk0010', 'bk0011m', 'Электроника БК'], ['.bin', '.bk', '.bkd', '.img', '.dsk', '.cod', '.foc'], 'BK', BKPlatformId, 1);
   var Registration := TEmulationCoreRegistration.Create(BKCoreId, ['.bin', '.bk', '.bkd', '.img', '.dsk', '.cod', '.foc']);

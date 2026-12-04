@@ -289,7 +289,7 @@ class procedure TIntvPlatform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform(IntvPlatformId, 'Intellivision', 'Intellivision', 'Mattel',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, IntvPlatformId, 'Intellivision', 'Intellivision', 'Mattel',
     'Mattel Intellivision INTV', IntvPlatformId, ['intellivision', 'intv'],
     ['.int', '.itv', '.rom', '.bin', '.cc3', '.luigi', '.playcable', '.kiosk'], 'Intellivision', IntvPlatformId, 4);
   TPlatformRegistry.RegisterAlias('intv', IntvPlatformId);

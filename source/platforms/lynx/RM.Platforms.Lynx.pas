@@ -86,7 +86,7 @@ class procedure TLynxPlatform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('lynx', 'Lynx', 'Lynx', 'Atari',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'lynx', 'Lynx', 'Lynx', 'Atari',
     'Atari Lynx Handy portable', 'lynx', ['lynx', 'atarilynx'],
     ['.lnx', '.lyx', '.o', '.com', '.bll'], 'Lynx', 'lynx', 1);
   RegisterSnapshotPolicy('LYNX', TSnapshotPolicy.Create(1));

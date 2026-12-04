@@ -117,7 +117,7 @@ class procedure TSystem32Platform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('system32', 'Sega System 32', 'System 32',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, 'system32', 'Sega System 32', 'System 32',
     'Sega', 'Sega System32 System 32 V60 arcade', 'system32', ['system32', 'segas32'],
     [], 'System32', 'system32', 4);
   var Registration := TEmulationCoreRegistration.Create('System32', []);

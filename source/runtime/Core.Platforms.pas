@@ -6,9 +6,15 @@ uses
   Core.Emulation.Types, System.SysUtils, System.Generics.Collections;
 
 type
+  {$SCOPEDENUMS ON}
+  TPlatformKind = (HomeConsole, HandheldConsole, Computer, Arcade, Software);
+  {$SCOPEDENUMS OFF}
+
   // Stable system IDs and settings keys preserve existing collections and INI files.
+
   TPlatformInfo = record
     Id, CoreId, Name, ShortName, Manufacturer, SearchTerms, Folder: string;
+    Kind: TPlatformKind;
     ScanFolders, Extensions: TArray<string>;
     SharedRomFolder: string;
     SettingsProfile, SettingsCoreId: string;
@@ -30,7 +36,7 @@ type
     class constructor Create;
     class destructor Destroy;
     // Core modules supply native extensions; shared archive formats are added.
-    class procedure RegisterPlatform(const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string = ''); static;
+    class procedure RegisterPlatform(Kind: TPlatformKind; const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string = ''); static;
     class procedure RegisterAlias(const Alias, PlatformId: string); static;
     // Listeners run synchronously for subsequent registrations and aliases.
     class function AddRegistrationListener(const Listener: TPlatformRegistrationListener): Integer; static;
@@ -112,7 +118,7 @@ begin
   NotifyRegistered(Info);
 end;
 
-class procedure TPlatformRegistry.RegisterPlatform(const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string);
+class procedure TPlatformRegistry.RegisterPlatform(Kind: TPlatformKind; const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string);
 begin
   if (Id.Trim = '') or (Name = '') or
     (Manufacturer = '') or (Folder = '') or (Length(ScanFolders) = 0) or
@@ -134,6 +140,7 @@ begin
   Item.Name := Name;
   Item.ShortName := ShortName;
   Item.Manufacturer := Manufacturer;
+  Item.Kind := Kind;
   Item.SearchTerms := SearchTerms;
   Item.Folder := Folder;
   Item.SharedRomFolder := SharedRomFolder;

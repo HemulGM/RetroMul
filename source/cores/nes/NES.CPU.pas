@@ -668,6 +668,10 @@ begin
   var OldPc: UInt16;
   var NewPc: UInt16;
   Cycles := 2;
+  // In the bus sequencer the branch condition was sampled on the operand
+  // cycle. An external SO edge can change V before the dummy reads finish.
+  if FApplyLatchedReads then
+    Condition := FBusSequence.Count > 1;
   if not Condition then
     Exit;
 

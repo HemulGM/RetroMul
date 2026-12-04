@@ -330,11 +330,11 @@ end;
 
 class procedure TSMSPlatform.RegisterCore;
 begin
-  TPlatformRegistry.RegisterPlatform('sms', 'Master System', 'Master System',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'sms', 'Master System', 'Master System',
     'Sega', 'SMS Mark III', 'mastersystem', ['mastersystem', 'sms'],
     ['.sms'],
     'MasterSystem', 'sms', 2);
-  TPlatformRegistry.RegisterPlatform('gg', 'Game Gear', 'Game Gear',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'gg', 'Game Gear', 'Game Gear',
     'Sega', 'GG GameGear', 'gamegear', ['gamegear', 'gg'],
     ['.gg'],
     'GameGear', 'gg', 1);

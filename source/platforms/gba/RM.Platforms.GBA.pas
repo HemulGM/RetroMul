@@ -94,7 +94,7 @@ end;
 
 class procedure TGBAPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('gba', 'Game Boy Advance', 'GBA',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'gba', 'Game Boy Advance', 'GBA',
     'Nintendo', 'GBA AGB', 'gba', ['gba'],
     ['.gba'],
     'GBA', 'gba', 1);

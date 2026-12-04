@@ -101,11 +101,11 @@ end;
 
 class procedure TWSPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('ws', 'WonderSwan', 'WS',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'ws', 'WonderSwan', 'WS',
     'Bandai', 'WS Pocket monochrome', 'ws', ['ws', 'wonderswan', 'wswan'],
     ['.ws', '.wsc'],
     'WonderSwan', 'ws', 1);
-  TPlatformRegistry.RegisterPlatform('wsc', 'WonderSwan Color', 'WSC',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'wsc', 'WonderSwan Color', 'WSC',
     'Bandai', 'WSC Pocket Color', 'wsc', ['wsc', 'wonderswancolor', 'wswanc'],
     ['.ws', '.wsc'],
     'WonderSwan', 'wsc', 1);

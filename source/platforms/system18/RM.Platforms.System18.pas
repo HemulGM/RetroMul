@@ -55,7 +55,7 @@ class procedure TSystem18Platform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('system18', 'Sega System 18', 'System 18',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, 'system18', 'Sega System 18', 'System 18',
     'Sega', 'Sega System18 arcade', 'system18', ['system18', 'segas18'],
     [], 'System18', 'system18', 4);
   var Registration := TEmulationCoreRegistration.Create('System18', []);

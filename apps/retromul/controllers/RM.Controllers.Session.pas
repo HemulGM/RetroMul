@@ -26,6 +26,7 @@ type
     FCancelLoad: TProc;
     FAchievementConnection: IRAConnection;
     FAchievementCredentials: TRACredentials;
+    FAchievementDiscLocation: string;
     FAchievementGeneration: UInt64;
     FAchievementRichPresence, FAchievementNotifications, FAchievementRefreshPending: Boolean;
     FAchievementNoticeDuration: Integer;
@@ -163,6 +164,7 @@ begin
   Inc(FAchievementGeneration);
   FView.HideAchievementNotice;
   FAchievementCredentials := Default(TRACredentials);
+  FAchievementDiscLocation := '';
   if FAchievementConnection <> nil then
   begin
     var Core: IEmulationAchievements;
@@ -280,14 +282,6 @@ begin
     Exit;
   end;
   FAchievementRichPresence := Settings.RichPresence;
-  if SameText(FAchievementCredentials.UserName, Credentials.UserName) and
-    (FAchievementCredentials.Token = Credentials.Token) then
-  begin
-    if FAchievementConnection <> nil then
-      FAchievementConnection.SetShareRichPresence(FAchievementRichPresence);
-    Exit;
-  end;
-
   var Media := PlatformAchievementMedia(FState.Session.Emulation.SystemId);
   if Media = nil then
     Exit;
@@ -297,11 +291,24 @@ begin
   var Storage := FState.Session.Storage;
   var IsDisc := Media.IsDisc;
   var CurrentDisc: IEmulationAchievementDisc;
-  if IsDisc and Supports(FState.Session.Emulation, IEmulationAchievementDisc, CurrentDisc) then
+  var DiscLocation := '';
+  if Supports(FState.Session.Emulation, IEmulationAchievementDisc, CurrentDisc) then
   begin
-    Location := CurrentDisc.GetAchievementDiscLocation;
-    if Location = '' then
+    DiscLocation := CurrentDisc.GetAchievementDiscLocation;
+    Location := DiscLocation;
+    if DiscLocation = '' then
+    begin
+      DisconnectAchievements(True);
       Exit;
+    end;
+  end;
+  if SameText(FAchievementCredentials.UserName, Credentials.UserName) and
+    (FAchievementCredentials.Token = Credentials.Token) and
+    (FAchievementDiscLocation = DiscLocation) then
+  begin
+    if FAchievementConnection <> nil then
+      FAchievementConnection.SetShareRichPresence(FAchievementRichPresence);
+    Exit;
   end;
 
   var RestoreDiscProgress := (CurrentDisc <> nil) and SameText(FDiscProgressUser, Credentials.UserName);
@@ -311,6 +318,7 @@ begin
     DiscProgress := FDiscProgress;
   DisconnectAchievements(RestoreDiscProgress);
   FAchievementCredentials := Credentials;
+  FAchievementDiscLocation := DiscLocation;
   var ROM: TBytes;
   var ArcadeDigest := '';
   var HashFromFile := IsDisc;

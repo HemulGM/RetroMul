@@ -145,19 +145,9 @@ class procedure TPS2Platform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform(
-    'ps2',
-    'PlayStation 2',
-    'PS2',
-    'Sony',
-    'PS2 PlayStation 2',
-    'ps2',
-    ['ps2', 'playstation2'],
-    ['.iso', '.chd', '.cue', '.bin', '.mds', '.elf'],
-    'PS2',
-    'ps2',
-    2
-  );
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'ps2', 'PlayStation 2', 'PS2', 'Sony',
+    'PS2 PlayStation 2', 'ps2', ['ps2', 'playstation2'], ['.iso', '.chd', '.cue', '.bin', '.mds', '.elf'],
+    'PS2', 'ps2', 2);
   var Registration := TEmulationCoreRegistration.Create(ROM_CORE_ID_PS2, ['.elf']);
   // PS2 DVDs share the PLAYSTATION volume marker with PS1. Verify BOOT2
   // before disc-platform probes interpret the image as a CD.

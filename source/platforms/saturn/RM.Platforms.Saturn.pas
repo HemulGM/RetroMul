@@ -118,7 +118,7 @@ end;
 
 class procedure TSaturnPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('saturn', 'SEGA Saturn', 'Saturn',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'saturn', 'SEGA Saturn', 'Saturn',
     'Sega', 'Saturn SH2 CD', 'saturn', ['saturn'],
     ['.bin', '.rom', '.bios', '.cue', '.iso', '.chd', '.mds', '.nrg'],
     'Saturn', 'saturn', 2);

@@ -104,7 +104,14 @@ begin
       (V.ExpCounter > 30) or not (V.ExpPeriod in [1, 2, 4, 8, 16, 30]) then
       raise EReadError.Create('Invalid SID voice state');
   if Loading then
+  begin
     FModel := TSIDModel(Model);
+    // Older builds could advance an attack past the zero latch. Let any
+    // such saved nonzero envelope continue from its current level.
+    for var Voice := 0 to High(FVoices) do
+      if FVoices[Voice].Envelope <> 0 then
+        FVoices[Voice].HoldZero := False;
+  end;
 end;
 
 procedure TSID.Reset;
@@ -193,6 +200,13 @@ begin
     V.RateCounter := 1;
   if V.RateCounter = Rates[Rate] then
   begin
+    // Once the envelope reaches zero, both directions stop until a new
+    // GATE edge starts the attack. The rate counter keeps running.
+    if V.HoldZero then
+    begin
+      FVoices[Voice].RateCounter := 0;
+      Exit;
+    end;
     V.RateCounter := 0;
     if V.State = 0 then
     begin
@@ -207,7 +221,7 @@ begin
       if V.ExpCounter >= V.ExpPeriod then
       begin
         V.ExpCounter := 0;
-        if not V.HoldZero and ((V.State = 2) or (V.Envelope <> (FRegisters[Base + 6] shr 4) * 17)) then
+        if (V.State = 2) or (V.Envelope <> (FRegisters[Base + 6] shr 4) * 17) then
           V.Envelope := (V.Envelope + 255) and 255;
       end;
     end;

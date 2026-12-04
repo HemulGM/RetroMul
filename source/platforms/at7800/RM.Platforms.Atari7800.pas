@@ -115,7 +115,7 @@ class procedure TA7800Platform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('at7800', 'Atari 7800', '7800', 'Atari',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'at7800', 'Atari 7800', '7800', 'Atari',
     'Atari 7800 ProSystem', 'at7800', ['at7800', 'atari7800', 'a7800'],
     ['.a78', '.bin', '.rom'], 'Atari7800', 'at7800', 2);
   TPlatformRegistry.RegisterAlias('atari7800', 'at7800');

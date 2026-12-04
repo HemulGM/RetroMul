@@ -159,15 +159,15 @@ end;
 
 class procedure TMSXPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('msx1', 'MSX1', 'MSX1',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, 'msx1', 'MSX1', 'MSX1',
     'ASCII / Microsoft', 'MSX TMS9918 AY Z80', 'msx1', ['msx1', 'msx'],
     ['.rom', '.mx1', '.dsk', '.cas', '.wav'],
     'MSX', 'msx1', 2);
-  TPlatformRegistry.RegisterPlatform('msx2', 'MSX2', 'MSX2',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, 'msx2', 'MSX2', 'MSX2',
     'ASCII / Microsoft', 'MSX V9938', 'msx2', ['msx2'],
     ['.rom', '.mx2', '.dsk', '.cas', '.wav'],
     'MSX', 'msx2', 2);
-  TPlatformRegistry.RegisterPlatform('msx2plus', 'MSX2+', 'MSX2+',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, 'msx2plus', 'MSX2+', 'MSX2+',
     'ASCII / Microsoft', 'MSX2+ V9958 YJK MSX MUSIC', 'msx2plus', ['msx2plus', 'msx2+'],
     ['.rom', '.mx2', '.mxp', '.dsk', '.cas', '.wav'],
     'MSX', 'msx2plus', 2);

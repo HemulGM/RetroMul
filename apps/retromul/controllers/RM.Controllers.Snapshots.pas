@@ -50,7 +50,8 @@ implementation
 uses
   System.UITypes, System.IOUtils, System.Math, System.Generics.Collections,
   System.Generics.Defaults, FMX.Graphics, FMX.Dialogs, FMX.Menus, Core.Storage,
-  Core.SavePaths, FMX.Image, RM.Dialogs, RM.Styles, System.SyncObjs;
+  Core.Emulation.Types, Core.SavePaths, FMX.Image, RM.Dialogs, RM.Styles,
+  System.SyncObjs;
 
 type
   TSnapshotTask = class(TInterfacedObject, IEmulationSnapshotOperation)
@@ -285,6 +286,8 @@ begin
     begin
       FFinishedAutosaveCore := nil;
       FState.Session.EmulationFaulted := False;
+      if Supports(FState.Session.Emulation, IEmulationAchievementDisc) then
+        FView.RefreshAchievements(FView);
       if not Assigned(Completed) and not FView.UpdateFrame then
         FView.LoadSnapshotPreview(FSnapshotName);
     end

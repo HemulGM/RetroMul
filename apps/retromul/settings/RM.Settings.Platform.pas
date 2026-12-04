@@ -14,6 +14,11 @@ const
   SETTINGS_CATEGORY_CONTROLS = 3;
   SETTINGS_CATEGORY_PERIPHERALS = 4;
 
+const
+  LibraryPlatformGroupingKey = 'PlatformGrouping';
+  LibraryPlatformGroupingManufacturer = 'manufacturer';
+  LibraryPlatformGroupingType = 'type';
+
 type
   TSettingsPortOptions = record
     RowName, Caption, Description, Default: string;

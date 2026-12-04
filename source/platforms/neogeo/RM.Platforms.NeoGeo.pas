@@ -216,11 +216,11 @@ end;
 
 class procedure TNeoGeoPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('neogeo', 'Neo Geo', 'NG',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, 'neogeo', 'Neo Geo', 'NG',
     'SNK', 'NG NeoGeo MVS AES Advanced Entertainment System', 'neogeo', ['neogeo', 'neogeoaes', 'aes'],
     ['.neo'],
     'NeoGeo', 'neogeo', 2);
-  TPlatformRegistry.RegisterPlatform('neogeocd', 'Neo Geo CD', 'NG CD',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'neogeocd', 'Neo Geo CD', 'NG CD',
     'SNK', 'NG NeoGeo CD', 'neogeocd', ['neogeocd'],
     ['.cue', '.iso', '.chd', '.mds', '.nrg'],
     'NeoGeo', 'neogeocd', 2);

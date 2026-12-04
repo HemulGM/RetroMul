@@ -177,7 +177,7 @@ end;
 
 class procedure TA2600Platform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('at2600', 'Atari 2600', '2600',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'at2600', 'Atari 2600', '2600',
     'Atari', 'Atari VCS 2600', 'at2600', ['at2600', 'atari2600', 'a2600'],
     ['.a26', '.bin', '.rom'], '', 'at2600', 2);
   TPlatformRegistry.RegisterAlias('a2600', 'at2600');
@@ -254,7 +254,7 @@ class procedure TA2600Platform.RegisterSystemChanger;
 begin
   if FSystemChangerRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform(IntvSystemChangerId, 'Intellivision System Changer',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, IntvSystemChangerId, 'Intellivision System Changer',
     'System Changer', 'Mattel', 'Mattel Intellivision II System Changer 4610 Portofino Atari 2600',
     'systemchanger', ['systemchanger', 'intv-system-changer'],
     ['.systemchanger', '.a26', '.bin', '.rom'], '', IntvSystemChangerId, 2);

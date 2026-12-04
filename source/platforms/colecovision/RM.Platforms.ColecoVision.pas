@@ -115,7 +115,7 @@ class procedure TColecoVisionPlatform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('colecovision', 'ColecoVision', 'ColecoVision',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'colecovision', 'ColecoVision', 'ColecoVision',
     'Coleco', 'Coleco Vision CV Super Game Module MegaCart', 'colecovision',
     ['colecovision', 'coleco'], ['.col', '.cv', '.rom', '.bin'],
     'ColecoVision', 'colecovision', 2);

@@ -1,0 +1,221 @@
+﻿unit C64.CIA;
+
+interface
+
+type
+  TC64CIA = packed record
+  private
+    FRegs: array[0..15] of Byte;
+    FCounter, FLatch: array[0..1] of Word;
+    FTOD, FAlarm, FReadTOD: array[0..3] of Byte;
+    FDivider, FPending, FMask, FTimerPins: Byte;
+    FHalted, FLatched: Boolean;
+    function TickTimer(Index: Integer; Enabled: Boolean): Boolean;
+  public
+    procedure Reset;
+    procedure Clock;
+    procedure TODPulse;
+    procedure Flag;
+    function IRQ: Boolean;
+    function DrivenHigh(Port: Integer): Byte;
+    function Pins(Port: Integer): Byte;
+    function ReadRegister(Address, PortA, PortB: Byte): Byte;
+    procedure WriteRegister(Address, Value: Byte);
+  end;
+
+implementation
+
+procedure TC64CIA.Reset;
+begin
+  Self := Default(TC64CIA);
+  FCounter[0] := $FFFF;
+  FCounter[1] := $FFFF;
+  FLatch := FCounter;
+  FTOD[3] := 1;
+end;
+
+function TC64CIA.TickTimer(Index: Integer; Enabled: Boolean): Boolean;
+begin
+  var Control := FRegs[14 + Index];
+  var Pin := Byte($40 shl Index);
+  if Control and 4 = 0 then
+    FTimerPins := FTimerPins and not Pin;
+  Result := False;
+  if not Enabled or (Control and 1 = 0) then
+    Exit;
+  Result := FCounter[Index] = 0;
+  if not Result then
+  begin
+    Dec(FCounter[Index]);
+    Exit;
+  end;
+  FCounter[Index] := FLatch[Index];
+  FPending := FPending or (1 shl Index);
+  FTimerPins := FTimerPins xor Pin;
+  if Control and 8 <> 0 then
+    FRegs[14 + Index] := Control and $FE;
+end;
+
+procedure TC64CIA.Clock;
+begin
+  var UnderflowA := TickTimer(0, FRegs[14] and $20 = 0);
+  var ModeB := (FRegs[15] shr 5) and 3;
+  TickTimer(1, (ModeB = 0) or ((ModeB >= 2) and UnderflowA));
+end;
+
+procedure TC64CIA.TODPulse;
+const
+  Limits: array[0..2] of Byte = ($10, $60, $60);
+begin
+  if FHalted then
+    Exit;
+  Inc(FDivider);
+  if FDivider < 6 - Ord(FRegs[14] and $80 <> 0) then
+    Exit;
+  FDivider := 0;
+  for var Index := 0 to 3 do
+  begin
+    var Value := FTOD[Index] and $7F;
+    Inc(Value);
+    if Value and $F = $A then
+      Inc(Value, 6);
+    if Index = 3 then
+    begin
+      var HalfDay := FTOD[Index] and $80;
+      if Value = $12 then
+        HalfDay := HalfDay xor $80
+      else if Value >= $13 then
+        Value := 1;
+      FTOD[Index] := HalfDay or Value;
+      Break;
+    end;
+    if Value < Limits[Index] then
+    begin
+      FTOD[Index] := Value;
+      Break;
+    end;
+    FTOD[Index] := 0;
+  end;
+  var Matches := True;
+  for var Index := 0 to 3 do
+    Matches := Matches and (FTOD[Index] = FAlarm[Index]);
+  if Matches then
+    FPending := FPending or 4;
+end;
+
+procedure TC64CIA.Flag;
+begin
+  FPending := FPending or $10;
+end;
+
+function TC64CIA.IRQ: Boolean;
+begin
+  Result := FPending and FMask <> 0;
+end;
+
+function TC64CIA.DrivenHigh(Port: Integer): Byte;
+begin
+  Result := FRegs[Port] and FRegs[Port + 2];
+end;
+
+function TC64CIA.Pins(Port: Integer): Byte;
+begin
+  Result := FRegs[Port] or not FRegs[Port + 2];
+  if Port = 1 then
+    for var Index := 0 to 1 do
+      if FRegs[14 + Index] and 2 <> 0 then
+      begin
+        var Pin := Byte($40 shl Index);
+        Result := (Result and not Pin) or (FTimerPins and Pin);
+      end;
+end;
+
+function TC64CIA.ReadRegister(Address, PortA, PortB: Byte): Byte;
+begin
+  case Address of
+    0:
+      Result := PortA;
+    1:
+      Result := PortB;
+    4, 6:
+      Result := Byte(FCounter[(Address - 4) div 2]);
+    5, 7:
+      Result := FCounter[(Address - 4) div 2] shr 8;
+    8..11:
+      begin
+        if (Address = 11) and not FLatched then
+        begin
+          FReadTOD := FTOD;
+          FLatched := True;
+        end;
+        if FLatched then
+          Result := FReadTOD[Address - 8]
+        else
+          Result := FTOD[Address - 8];
+        if Address = 8 then
+          FLatched := False;
+      end;
+    13:
+      begin
+        Result := FPending or (Ord(IRQ) shl 7);
+        FPending := 0;
+      end;
+  else
+    Result := FRegs[Address];
+  end;
+end;
+
+procedure TC64CIA.WriteRegister(Address, Value: Byte);
+const
+  TODMasks: array[0..3] of Byte = ($0F, $7F, $7F, $9F);
+begin
+  case Address of
+    4..7:
+      begin
+        var Index := (Address - 4) div 2;
+        if Address and 1 = 0 then
+          FLatch[Index] := (FLatch[Index] and $FF00) or Value
+        else
+        begin
+          FLatch[Index] := (FLatch[Index] and $FF) or (Word(Value) shl 8);
+          if FRegs[14 + Index] and 1 = 0 then
+            FCounter[Index] := FLatch[Index];
+        end;
+      end;
+    8..11:
+      begin
+        Value := Value and TODMasks[Address - 8];
+        if FRegs[15] and $80 <> 0 then
+          FAlarm[Address - 8] := Value
+        else
+        begin
+          FTOD[Address - 8] := Value;
+          if Address = 11 then
+            FHalted := True
+          else if Address = 8 then
+          begin
+            FHalted := False;
+            FDivider := 0;
+          end;
+        end;
+      end;
+    13:
+      if Value and $80 <> 0 then
+        FMask := FMask or (Value and $1F)
+      else
+        FMask := FMask and not Value;
+    14, 15:
+      begin
+        if Value and $10 <> 0 then
+          FCounter[Address - 14] := FLatch[Address - 14];
+        if (Value and 1 <> 0) and (FRegs[Address] and 1 = 0) then
+          FTimerPins := FTimerPins or ($40 shl (Address - 14));
+        FRegs[Address] := Value and $EF;
+      end;
+  else
+    FRegs[Address] := Value;
+  end;
+end;
+
+end.
+

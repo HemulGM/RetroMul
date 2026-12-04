@@ -287,15 +287,15 @@ end;
 
 class procedure TPCEPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('pce', 'PC Engine / TurboGrafx-16', 'PCE',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'pce', 'PC Engine / TurboGrafx-16', 'PCE',
     'NEC', 'PCE CoreGrafx Shuttle GT LT TurboExpress', 'pcengine', ['pcengine', 'pce'],
     ['.pce'],
     'PCE', 'pce', 5);
-  TPlatformRegistry.RegisterPlatform('sgx', 'SuperGrafx', 'SuperGrafx',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'sgx', 'SuperGrafx', 'SuperGrafx',
     'NEC', 'SGX', 'sgx', ['sgx', 'supergrafx', 'pcengine', 'pce'],
     ['.sgx', '.pce'],
     'PCE', 'sgx', 5);
-  TPlatformRegistry.RegisterPlatform('pcecd', 'PC Engine CD', 'PCE CD',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'pcecd', 'PC Engine CD', 'PCE CD',
     'NEC', 'CD-ROM2 Super CD-ROM2 Duo TurboDuo Arcade Card', 'pcenginecd', ['pcenginecd', 'pcecd'],
     ['.cue', '.iso', '.chd', '.mds', '.nrg'],
     'PCE', 'pcecd', 5);

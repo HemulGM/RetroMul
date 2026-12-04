@@ -383,7 +383,7 @@ class procedure TA8Platform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform(Atari8SystemId, 'Atari 400/800/XL/XE', 'Atari 8-bit',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, Atari8SystemId, 'Atari 400/800/XL/XE', 'Atari 8-bit',
     'Atari', 'Atari 400 800 600XL 800XL 1200XL 65XE 130XE 800XE XEGS', 'atari800',
     ScanFolders, MediaExtensions, '', Atari8SystemId, 4);
   TPlatformRegistry.RegisterAlias('atari8', Atari8SystemId);

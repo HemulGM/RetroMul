@@ -5,7 +5,7 @@ interface
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Variants,
   System.Generics.Collections, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
-  FMX.Dialogs, Core.Storage;
+  FMX.Dialogs, Core.Storage, Core.Platforms;
 
 const
   ThemeAccentColor = $FFAC99F0;
@@ -45,6 +45,8 @@ type
     property SelectedLanguage: string read FSelectedLanguage;
   end;
 
+function PlatformKindCaption(Kind: TPlatformKind; Plural: Boolean = False): string;
+
 var
   FormStyles: TFormStyles;
 
@@ -54,6 +56,19 @@ uses
   System.TypInfo, FMX.Edit, FMX.ListBox, RM.Gamepad.Base, RM.Keyboard;
 
 {$R *.fmx}
+
+function PlatformKindCaption(Kind: TPlatformKind; Plural: Boolean): string;
+const
+  SingularNames: array[TPlatformKind] of string =
+    ('Home console', 'Handheld console', 'Computer', 'Arcade system', 'Software platform');
+  PluralNames: array[TPlatformKind] of string =
+    ('Home consoles', 'Handheld consoles', 'Computers', 'Arcade systems', 'Software platforms');
+begin
+  if Plural then
+    Result := PluralNames[Kind]
+  else
+    Result := SingularNames[Kind];
+end;
 
 function NormalizeLanguage(const Language: string): string;
 begin
@@ -264,8 +279,30 @@ begin
 end;
 
 procedure TFormStyles.Loaded;
+
+  procedure AddTranslation(const Key, Russian, Portuguese: string);
+  begin
+    Lang.Original.Add(Key);
+    Lang.LangStr['ru'].Values[Key] := Russian;
+    Lang.LangStr['pt'].Values[Key] := Portuguese;
+  end;
+
 begin
   inherited;
+  AddTranslation('Platform grouping', 'Группировка платформ', 'Agrupamento de plataformas');
+  AddTranslation('Group platforms in the library sidebar.', 'Группировать платформы в левом меню библиотеки.', 'Agrupar plataformas na barra lateral da biblioteca.');
+  AddTranslation('By manufacturer', 'По производителю', 'Por fabricante');
+  AddTranslation('By type', 'По типу', 'Por tipo');
+  AddTranslation('Home console', 'Домашняя консоль', 'Console de mesa');
+  AddTranslation('Home consoles', 'Домашние консоли', 'Consoles de mesa');
+  AddTranslation('Handheld console', 'Портативная консоль', 'Console portátil');
+  AddTranslation('Handheld consoles', 'Портативные консоли', 'Consoles portáteis');
+  AddTranslation('Computer', 'Компьютер', 'Computador');
+  AddTranslation('Computers', 'Компьютеры', 'Computadores');
+  AddTranslation('Arcade system', 'Аркадная система', 'Sistema de arcade');
+  AddTranslation('Arcade systems', 'Аркадные системы', 'Sistemas de arcade');
+  AddTranslation('Software platform', 'Программная платформа', 'Plataforma de software');
+  AddTranslation('Software platforms', 'Программные платформы', 'Plataformas de software');
   Lang.Original.Add('Pause on startup');
   Lang.Original.Add(PauseOnStartupDescription);
   Lang.Original.Add('Hard reset');

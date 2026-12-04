@@ -133,7 +133,7 @@ end;
 
 class procedure TA5200Platform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('at5200', 'Atari 5200', '5200',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'at5200', 'Atari 5200', '5200',
     'Atari', 'Atari SuperSystem 5200', 'at5200', ['at5200', 'atari5200', 'a5200'],
     ['.a52', '.car', '.bin', '.rom'], '', 'at5200', 4);
   TPlatformRegistry.RegisterAlias('a5200', 'at5200');

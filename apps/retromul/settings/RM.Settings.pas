@@ -1065,6 +1065,9 @@ begin
     begin
       Heading('GroupGamelibrary', 'Game library');
       Combo('RowLibraryview', 'Library view', 'Cover grid or compact list.', 'Library', 'View', ['Covers', 'List'], ['grid', 'list'], 'grid');
+      Combo('RowPlatformGrouping', 'Platform grouping', 'Group platforms in the library sidebar.',
+        'Library', LibraryPlatformGroupingKey, ['By manufacturer', 'By type'],
+        [LibraryPlatformGroupingManufacturer, LibraryPlatformGroupingType], LibraryPlatformGroupingManufacturer);
       Combo('RowCardsize', 'Card size', 'The number of covers per row adapts to the window.', 'Library', 'CardWidth', ['Compact', 'Normal', 'Large'], ['140', '170', '220'], '170');
       Check('RowShowplatformoncards', 'Show platform on cards', 'Console name below each game cover.', 'Library', 'ShowPlatform', True);
       Check('RowLetternavigation', 'Letter navigation', 'Filter ROMs by their first letter using the column on the left.', 'Library', 'ShowLetters', False);
@@ -1080,7 +1083,8 @@ begin
         'Detect automatically', DetectRomFoldersClick);
       for var Item in TPlatformRegistry.All do
         PathEdit('RowRomFolder' + Item.Folder.Substring(0, 1).ToUpper + Item.Folder.Substring(1),
-          Item.Name.Replace(' (experimental)', ''), 'ROM folder', 'RomFolders', Item.Id, '', True);
+          Item.Name.Replace(' (experimental)', ''),
+          Translate('ROM folder') + ' · ' + Translate(PlatformKindCaption(Item.Kind)), 'RomFolders', Item.Id, '', True);
     end
     else if FCategory = SETTINGS_CATEGORY_SCRAPING then
       BuildScrapingSettings

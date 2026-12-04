@@ -230,19 +230,19 @@ end;
 
 class procedure TSG1000Platform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('sg1000', 'SG-1000', 'SG-1000',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'sg1000', 'SG-1000', 'SG-1000',
     'Sega', 'SG1000 SG-1000 II SK-1100', 'sg1000', ['sg1000'],
     ['.sg', '.sms'],
     'SG1000', 'sg1000', 2);
-  TPlatformRegistry.RegisterPlatform('sc3000', 'SC-3000', 'SC-3000',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, 'sc3000', 'SC-3000', 'SC-3000',
     'Sega', 'SC3000 SC-3000H', 'sc3000', ['sc3000', 'sg1000'],
     ['.sc'],
     'SC3000', 'sc3000', 2, 'sg1000');
-  TPlatformRegistry.RegisterPlatform('sf7000', 'SF-7000', 'SF-7000',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, 'sf7000', 'SF-7000', 'SF-7000',
     'Sega', 'SF7000 floppy', 'sf7000', ['sf7000', 'sg1000'],
     ['.sf7', '.sf', '.dsk'],
     'SF7000', 'sf7000', 2, 'sg1000');
-  TPlatformRegistry.RegisterPlatform('omv', 'Multivision', 'Multivision',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'omv', 'Multivision', 'Multivision',
     'Tsukuda Original', 'OMV Othello Multivision', 'omv', ['omv', 'multivision', 'sg1000'],
     ['.mv'],
     'Multivision', 'omv', 2, 'sg1000');

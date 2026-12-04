@@ -117,7 +117,7 @@ end;
 
 class procedure TPSPPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('psp', 'PlayStation Portable (experimental)', 'PSP',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'psp', 'PlayStation Portable (experimental)', 'PSP',
     'Sony', 'PSP PlayStation Portable Allegrex homebrew', 'psp', ['psp'],
     ['.iso', '.cso', '.pbp', '.elf', '.prx'],
     '', 'psp', 1);

@@ -454,7 +454,7 @@ type
     FNavIcons: array[0..2] of TPath;
     FCards: TList<TLibraryCard>;
     FListMode, FBuilding, FArranging, FLayouting, FShowPlatform, FShowLetters: Boolean;
-    FShowHiddenGames: Boolean;
+    FShowHiddenGames, FSidebarGroupByKind: Boolean;
     FInspectorOpen, FArrangingInspector: Boolean;
     FInspectorLayoutWidth: Single;
     FCardWidth: Integer;
@@ -523,6 +523,8 @@ type
     procedure OpenClick(Sender: TObject);
     procedure SettingsClick(Sender: TObject);
     procedure FilterClick(Sender: TObject);
+    procedure BuildSidebarPlatforms(GroupByKind: Boolean);
+    procedure UpdateSidebarPlatforms;
     procedure UpdateConfiguredPlatforms;
     procedure UpdatePlatformCombo;
     procedure PlatformChange(Sender: TObject);
@@ -588,8 +590,12 @@ uses
   System.Character, System.Generics.Defaults, FMX.Graphics, FMX.BehaviorManager,
   Core.GameList, FMX.Image, FMX.TextLayout, Core.Platforms, Core.SavePaths,
   Core.CD.Physical, RM.Icons, RM.SearchEdit, RM.Styles, RM.Controls.Lifetime,
-  RM.Dialogs, System.JSON, System.SyncObjs, Core.Emulation.Types,
-  Core.PlatformServices, RA.Connection, RA.Hash, RA.Http, RA.Info, RA.Protocol;
+  RM.Dialogs, RM.Settings.Platform, System.JSON, System.SyncObjs,
+  Core.Emulation.Types, Core.PlatformServices, RA.Connection, RA.Hash, RA.Http,
+  RA.Info, RA.Protocol;
+
+const
+  SidebarPlatformHeadingHeight: Single = 46;
 
 {$IFDEF ISMOBILE}
 type
@@ -748,6 +754,14 @@ begin
   Result.HitTest := False;
 end;
 
+function PlatformComponentSuffix(const Id: string): string;
+begin
+  Result := '';
+  for var Part in Id.Split(['-', '_']) do
+    if Part <> '' then
+      Result := Result + Part.Substring(0, 1).ToUpper + Part.Substring(1);
+end;
+
 function ActionButton(Owner: TComponent; Parent: TFmxObject; const Text: string; Click: TNotifyEvent): TButton;
 begin
   Result := TButton.Create(Owner);
@@ -858,64 +872,13 @@ begin
   FSidebarPlatformButtons.Add(ButtonSidebarAll);
   RectangleSidebarAllSelection.Stroke.Color := ThemeAccentTextColor;
   FSidebarPlatformBorders.Add(RectangleSidebarAllSelection);
-  var Brand := '';
-  var Group: TLayout := nil;
-  var Order := 0;
   for var platform in TPlatformRegistry.All do
   begin
-    var ComponentSuffix := '';
-    for var Part in platform.Id.Split(['-', '_']) do
-      if Part <> '' then
-        ComponentSuffix := ComponentSuffix + Part.Substring(0, 1).ToUpper + Part.Substring(1);
     var Filter := ActionButton(Self, LayoutFilterRow0, platform.ShortName, FilterClick);
-    Filter.Name := 'ButtonFilter' + ComponentSuffix;
+    Filter.Name := 'ButtonFilter' + PlatformComponentSuffix(platform.Id);
     Filter.TagString := platform.Id;
     Filter.Height := 31;
     FPlatformButtons.Add(Filter);
-
-    if Brand <> platform.Manufacturer then
-    begin
-      Brand := platform.Manufacturer;
-      Group := TLayout.Create(Self);
-      Group.Parent := VertScrollBoxPlatforms;
-      Group.Name := 'PlatformGroup' + IntToStr(Order);
-      Group.Position.Y := Order * 1000;
-      Group.Align := TAlignLayout.Top;
-      Group.Height := 46;
-      Group.Width := VertScrollBoxPlatforms.Width;
-      var Heading := TextLabel(Self, Group, Brand, 12);
-      Heading.Name := 'PlatformManufacturer' + IntToStr(Order);
-      Heading.Align := TAlignLayout.Top;
-      Heading.Height := 30;
-      Heading.Margins.Rect := RectF(12, 12, 0, 4);
-      Heading.Position.Y := 0;
-      Heading.TextSettings.FontColor := ThemeSecondaryTextColor;
-      Inc(Order);
-    end;
-    var Button := ActionButton(Self, Group, platform.Name, FilterClick);
-    Button.Name := 'ButtonSidebar' + ComponentSuffix;
-    Button.TagString := platform.Id;
-    FSidebarPlatformButtons.Add(Button);
-    Button.Position.Y := Group.Height;
-    Button.Align := TAlignLayout.Top;
-    Group.Height := Group.Height + Button.Height;
-    Inc(Order);
-    Button.StyleLookup := 'buttonstyle_subtle';
-    Button.TextSettings.HorzAlign := TTextAlign.Leading;
-    Button.StylesData['text.Margins.Left'] := 48;
-    CreatePlatformIcon(Button, platform.Id);
-    var Border := TRectangle.Create(Button);
-    Border.TagString := platform.Id;
-    FSidebarPlatformBorders.Add(Border);
-    Border.Parent := Button;
-    Border.Align := TAlignLayout.Contents;
-    Border.Fill.Kind := TBrushKind.None;
-    Border.Stroke.Color := ThemeAccentTextColor;
-    Border.Stroke.Thickness := 2;
-    Border.XRadius := 6;
-    Border.YRadius := 6;
-    Border.HitTest := False;
-    Border.Visible := False;
   end;
 
   for var Button in TArray<TButton>.Create(ButtonOpenRom, ButtonSettings, ButtonHelp) do
@@ -1416,6 +1379,7 @@ end;
 
 procedure TLibraryView.ApplyPreferences;
 begin
+  var GroupByKind: Boolean;
   var Ini := FStorage.ReadConfig(FStorage.ConfigFile('config'));
   try
     FScanAchievementROMs := Ini.ReadBool(RAAchievementsSection, RAScanLibraryROMsKey, RAScanLibraryROMsDefault);
@@ -1425,12 +1389,16 @@ begin
     FShowPlatform := Ini.ReadBool('Library', 'ShowPlatform', True);
     FShowLetters := Ini.ReadBool('Library', 'ShowLetters', False);
     FShowHiddenGames := Ini.ReadBool('Library', 'ShowHiddenGames', False);
+    GroupByKind := SameText(Ini.ReadString('Library', LibraryPlatformGroupingKey,
+        LibraryPlatformGroupingManufacturer), LibraryPlatformGroupingType);
     if not FShowLetters then
       FLetterFilter := '';
     FCardWidth := EnsureRange(Ini.ReadInteger('Library', 'CardWidth', 170), 140, 240);
   finally
     Ini.Free;
   end;
+  if (FSidebarPlatformButtons.Count = 1) or (GroupByKind <> FSidebarGroupByKind) then
+    BuildSidebarPlatforms(GroupByKind);
   ApplyScrapingPreferences;
   UpdateViewIcons;
   ButtonGamepadView.Hint := Translate('Gamepad');
@@ -3952,6 +3920,92 @@ begin
     FOnSettings(Sender);
 end;
 
+procedure TLibraryView.BuildSidebarPlatforms(GroupByKind: Boolean);
+begin
+  var Platforms := TPlatformRegistry.All;
+  if GroupByKind then
+    TArray.Sort<TPlatformInfo>(Platforms, TComparer<TPlatformInfo>.Construct(
+      function(const A, B: TPlatformInfo): Integer
+      begin
+        Result := Ord(A.Kind) - Ord(B.Kind);
+        if Result = 0 then
+          Result := CompareText(A.Name, B.Name);
+        if Result = 0 then
+          Result := CompareText(A.Id, B.Id);
+      end));
+
+  FSidebarGroupByKind := GroupByKind;
+  VertScrollBoxPlatforms.BeginUpdate;
+  try
+    FSidebarPlatformButtons.Count := 1;
+    FSidebarPlatformBorders.Count := 1;
+    var Content := VertScrollBoxPlatforms.Content;
+    if Content <> nil then
+      for var I := Content.ChildrenCount - 1 downto 0 do
+        if Content.Children[I] is TLayout then
+          RetireControl(TLayout(Content.Children[I]));
+
+    var GroupCaption := '';
+    var Group: TLayout := nil;
+    var GroupTop: Single := ButtonSidebarAll.Height;
+    for var platform in Platforms do
+    begin
+      var Caption := platform.Manufacturer;
+      if GroupByKind then
+        Caption := PlatformKindCaption(platform.Kind, True);
+      var ComponentSuffix := PlatformComponentSuffix(platform.Id);
+      if Caption <> GroupCaption then
+      begin
+        if Group <> nil then
+          GroupTop := GroupTop + Group.Height;
+        GroupCaption := Caption;
+        Group := TLayout.Create(Self);
+        Group.Name := 'LayoutPlatformGroup' + ComponentSuffix;
+        Group.Position.Y := GroupTop;
+        Group.Align := TAlignLayout.Top;
+        Group.Height := SidebarPlatformHeadingHeight;
+        Group.Width := VertScrollBoxPlatforms.Width;
+        Group.Parent := VertScrollBoxPlatforms;
+
+        var Heading := TextLabel(Self, Group, Translate(Caption), 12);
+        Heading.Name := 'LabelPlatformGroup' + ComponentSuffix;
+        Heading.Align := TAlignLayout.Top;
+        Heading.Height := 30;
+        Heading.Margins.Rect := RectF(12, 12, 0, 4);
+        Heading.TextSettings.FontColor := ThemeSecondaryTextColor;
+      end;
+
+      var Button := ActionButton(Self, Group, platform.Name, FilterClick);
+      Button.Name := 'ButtonSidebar' + ComponentSuffix;
+      Button.TagString := platform.Id;
+      FSidebarPlatformButtons.Add(Button);
+      Button.Position.Y := Group.Height;
+      Button.Align := TAlignLayout.Top;
+      Group.Height := Group.Height + Button.Height;
+      Button.StyleLookup := 'buttonstyle_subtle';
+      Button.TextSettings.HorzAlign := TTextAlign.Leading;
+      Button.StylesData['text.Margins.Left'] := 48;
+      CreatePlatformIcon(Button, platform.Id);
+
+      var Border := TRectangle.Create(Button);
+      Border.TagString := platform.Id;
+      FSidebarPlatformBorders.Add(Border);
+      Border.Parent := Button;
+      Border.Align := TAlignLayout.Contents;
+      Border.Fill.Kind := TBrushKind.None;
+      Border.Stroke.Color := ThemeAccentTextColor;
+      Border.Stroke.Thickness := 2;
+      Border.XRadius := 6;
+      Border.YRadius := 6;
+      Border.HitTest := False;
+      Border.Visible := FSystemFilter = platform.Id;
+    end;
+    UpdateSidebarPlatforms;
+  finally
+    VertScrollBoxPlatforms.EndUpdate;
+  end;
+end;
+
 procedure TLibraryView.UpdateConfiguredPlatforms;
 begin
   FPadSystemSignature := '';
@@ -3966,17 +4020,25 @@ begin
 
   for var Button in FPlatformButtons do
     Button.Visible := (Button.TagString = '') or FConfiguredPlatforms.Contains(Button.TagString);
-  if (VertScrollBoxPlatforms.Content = nil) or (VertScrollBoxPlatforms.Content.ChildrenCount = 0) then
+  UpdateSidebarPlatforms;
+end;
+
+procedure TLibraryView.UpdateSidebarPlatforms;
+begin
+  var Content := VertScrollBoxPlatforms.Content;
+  if Content = nil then
     Exit;
-  for var Child in VertScrollBoxPlatforms.Content.Children do
-    if Child is TLayout then
+  for var I := 0 to Content.ChildrenCount - 1 do
+    if Content.Children[I] is TLayout then
     begin
-      var Group := TLayout(Child);
-      var Height: Single := 46; // Manufacturer heading and its margins.
+      var Group := TLayout(Content.Children[I]);
+      var Height := SidebarPlatformHeadingHeight;
       var HasPlatforms := False;
       Group.BeginUpdate;
       try
-        for var Control in Group.Controls do
+        for var J := 0 to Group.ControlsCount - 1 do
+        begin
+          var Control := Group.Controls[J];
           if Control is TButton then
           begin
             Control.Visible := FConfiguredPlatforms.Contains(Control.TagString);
@@ -3987,6 +4049,7 @@ begin
               HasPlatforms := True;
             end;
           end;
+        end;
         Group.Height := Height;
         Group.Visible := HasPlatforms;
       finally

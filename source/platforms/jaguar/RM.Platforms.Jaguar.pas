@@ -162,12 +162,12 @@ class procedure TJaguarPlatform.RegisterPlatform;
 begin
   if FRegistered then
     Exit;
-  TPlatformRegistry.RegisterPlatform('jaguar', 'Atari Jaguar', 'Jaguar', 'Atari',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'jaguar', 'Atari Jaguar', 'Jaguar', 'Atari',
     'Atari Jaguar', 'jaguar', ['jaguar', 'atarijaguar', 'jag'],
     ['.j64', '.bin', '.rom'], 'Jaguar', 'jaguar', 2);
   TPlatformRegistry.RegisterAlias('atarijaguar', 'jaguar');
   TPlatformRegistry.RegisterAlias('jag', 'jaguar');
-  TPlatformRegistry.RegisterPlatform('jaguarcd', 'Atari Jaguar CD', 'Jaguar CD', 'Atari',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'jaguarcd', 'Atari Jaguar CD', 'Jaguar CD', 'Atari',
     'Atari Jaguar CD', 'jaguarcd', ['jaguarcd', 'jaguar-cd', 'atarijaguarcd'],
     ['.m3u', '.cue', '.chd', '.cdi', '.mds', '.nrg', '.ccd'], 'Jaguar', 'jaguar', 2);
   RegisterSnapshotPolicy('JAGUAR', TSnapshotPolicy.Create(2));

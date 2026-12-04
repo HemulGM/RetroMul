@@ -127,7 +127,7 @@ end;
 
 class procedure TGWPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('gw', 'Game N'' Watch', 'G&&W',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'gw', 'Game N'' Watch', 'G&&W',
     'Nintendo', 'GW MGW LCD Micro Vs', 'gw', ['gw'],
     ['.gw', '.mgw'], '', 'gw', 2);
 end;

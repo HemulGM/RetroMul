@@ -118,7 +118,7 @@ end;
 
 class procedure TZXPlatform.RegisterPlatforms;
 begin
-  TPlatformRegistry.RegisterPlatform('zx', 'ZX Spectrum', 'ZX',
+  TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, 'zx', 'ZX Spectrum', 'ZX',
     'Sinclair', 'ZX Spectrum 48K 128K +2 Pentagon 128K TR-DOS', 'zxspectrum', ['zxspectrum', 'zx', 'spectrum'],
     ['.sna', '.z80', '.tap', '.tzx', '.trd', '.scl', '.dsk', '.mmc', '.ide', '.dck', '.pro', '.kdi'],
     'ZXSpectrum', 'zx', 2);

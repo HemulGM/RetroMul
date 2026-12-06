@@ -19,6 +19,7 @@ type
     class procedure RegisterServices; static;
     class procedure RegisterRuntimeServices; static;
     class procedure LoadLegacyKeys(var Keys: TPlatformInputKeyMap); static;
+    class procedure LoadSF7000LegacyKeys(var Keys: TPlatformInputKeyMap); static;
     class procedure RegisterInput; static;
     class procedure RegisterClient; static;
     class procedure LoadGamepadPreset(Input: TInputManager; Port: Integer); static;
@@ -37,7 +38,7 @@ uses
   System.UITypes, RM.Input.Runtime, RM.Keyboard.Input, RM.Session.Runtime,
   RM.Keyboard.Session, RM.Window.Layout, RM.Keyboard.Window, RM.Settings.Runtime,
   RM.Keyboard.Settings, RM.ControlsHelp.Content, RM.Settings.Callouts,
-  RM.Settings.Devices, System.Classes;
+  RM.Settings.Devices, System.Classes, System.IniFiles;
 
 const
   PlatformIconOMV =
@@ -310,6 +311,21 @@ begin
   Keys[1, TEmulatorButton.Start] := vkNumpad0;
 end;
 
+class procedure TSG1000Platform.LoadSF7000LegacyKeys(var Keys: TPlatformInputKeyMap);
+begin
+  LoadLegacyKeys(Keys);
+  // Return is a matrix key on the SF-7000. F10 is the separate HOLD input.
+  Keys[0, TEmulatorButton.Start] := vkF10;
+end;
+
+procedure FilterSF7000Binding(const Binding: TInputBinding; Ini: TCustomIniFile; var Policy: TInputBindingPolicy);
+begin
+  if (Binding.Action = PadAction(0, TEmulatorButton.Start)) and
+    (Binding.DeviceId = SystemKeyboardId) and (Binding.Kind = TInputElementKind.Key) and
+    (Binding.Code = HostKeyToHid(vkReturn)) and Ini.ReadBool('Ports', 'KeyboardEnabled', True) then
+    Policy.Enabled := False;
+end;
+
 class procedure TSG1000Platform.RegisterInput;
 begin
   var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left,
@@ -324,8 +340,10 @@ begin
   Definition.LegacyButtons := [];
   RegisterPlatformInput('sc3000', Definition);
   Definition.LegacyButtons := Definition.Buttons;
-  RegisterPlatformInput('sf7000', Definition);
   RegisterPlatformInput('omv', Definition);
+  Definition.LoadLegacyKeys := LoadSF7000LegacyKeys;
+  Definition.FilterBinding := FilterSF7000Binding;
+  RegisterPlatformInput('sf7000', Definition);
 end;
 
 class procedure TSG1000Platform.RegisterClient;

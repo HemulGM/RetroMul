@@ -804,8 +804,9 @@ begin
     // Depth's bank permutation (PSPDepthOffset) stays within an aligned block:
     // 2 KB untranslated, else of 16 times the translation width.
     var Block: Cardinal := $800;
-    if S.ZPermutation > 0 then
-      Block := Cardinal(1) shl Min(S.ZPermutation + 4, 21);
+    var Shift := S.ZPermutation and PSPDepthShiftMask;
+    if Shift > 0 then
+      Block := Cardinal(1) shl Min(Shift + 4, 21);
     Dep.Lo := (S.ZAddr + (Cardinal(Y1) * S.ZStride + Cardinal(X1)) * 2) and not (Block - 1);
     Dep.Hi := (S.ZAddr + (Cardinal(Y2) * S.ZStride + Cardinal(X2) + 1) * 2 + Block - 1) and not (Block - 1);
     if (Cardinal(X2) >= S.ZStride) or (Dep.Hi > PSPVRAMSize) then

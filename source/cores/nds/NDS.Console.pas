@@ -78,6 +78,9 @@ type
     FTouchX, FTouchY: Integer;
     FPen: Boolean;
     FSPIPosition, FSPIAddress, FSPICommand, FTSCValue: Integer;
+    FWifiIO: array[0..$7FF] of Word;
+    FWifiRAM: array[0..$FFF] of Word;
+    FWifiBaseband: array[0..$68] of Byte;
     FPowerRegisters: array[0..7] of Byte;
     FMicrophoneSamples: array[0..MIC_FRAME_CAPACITY - 1] of SmallInt;
     FMicrophoneCount: Integer;
@@ -124,6 +127,10 @@ type
     procedure StartCard(CPU: Integer);
     function ReadCard: Cardinal;
     procedure TransferSPI(Value: Byte);
+    procedure InitializeWifiCalibration;
+    procedure ResetWifi;
+    function ReadWifi(Address: Cardinal): Word;
+    procedure WriteWifi(Address: Cardinal; Value: Word);
     function ReadMicrophoneADC: Integer;
     procedure DisplayFIFO(Sender: TObject);
     procedure TriggerDMA(CPU, Timing: Integer);
@@ -367,8 +374,7 @@ begin
   FFirmware[$21] := $7F; // user data at 0x3FE00
   FFirmware[$36] := $02;
   FFirmware[$3B] := 1;
-  FFirmware[$3C] := $FE;
-  FFirmware[$3D] := $3F;
+  InitializeWifiCalibration;
   for var Page := 0 to 1 do
   begin
     var P := $3FE00 + Page * $100;
@@ -536,6 +542,8 @@ begin
   FFirmwareWriting := False;
   FillChar(FPowerRegisters, SizeOf(FPowerRegisters), 0);
   FPowerRegisters[0] := $0D;
+  ResetWifi;
+  FIO[1, $304] := 1;
   Cartridge.ResetSPI;
   Video.Reset;
   Sound.Reset;
@@ -809,6 +817,15 @@ begin
       FBusBudget := 0;
   end;
   var Aligned := Address and not Cardinal(Size - 1);
+  if (CPU = 1) and (Aligned and $FF800000 = $04800000) then
+  begin
+    Result := ReadWifi(Aligned and not Cardinal(1));
+    if Size = 1 then
+      Exit(Byte(Result shr ((Aligned and 1) * 8)));
+    if Size = 4 then
+      Result := Result or (Cardinal(ReadWifi(Aligned + 2)) shl 16);
+    Exit;
+  end;
   if Aligned = $04100000 then
     Exit(ReceiveFIFO(CPU));
   if Aligned = $04100010 then
@@ -855,6 +872,14 @@ begin
       FBusBudget := 0;
   end;
   Address := Address and not Cardinal(Size - 1);
+  if (CPU = 1) and (Address and $FF800000 = $04800000) then
+  begin
+    if Size >= 2 then
+      WriteWifi(Address, Word(Value));
+    if Size = 4 then
+      WriteWifi(Address + 2, Word(Value shr 16));
+    Exit;
+  end;
   if (Size = 1) and (((Address shr 24) in [5, 7]) or ((CPU = 0) and (Address shr 24 = 6))) then
     Exit;
   if (CPU = 0) and (Address = $04000068) then
@@ -1329,6 +1354,101 @@ begin
     var Gain := 1 shl (FPowerRegisters[3] and 3);
     Result := EnsureRange(($8000 + Integer(FMicrophoneSamples[Index]) * Gain) div 16, 0, $FFF);
   end;
+end;
+
+procedure TNDSConsole.InitializeWifiCalibration;
+const
+  ConfigStart = $2C;
+  ConfigSize = $138;
+begin
+  // Synthetic calibration for the original DS type-2 radio. There are no
+  // saved access points or host network connections.
+  FFirmware[$2C] := Byte(ConfigSize and $FF);
+  FFirmware[$2D] := Byte(ConfigSize shr 8);
+  FFirmware[$2F] := 3;
+  FFirmware[$3C] := $FE;
+  FFirmware[$3D] := $3F;
+  FFirmware[$3E] := $FF;
+  FFirmware[$3F] := $FF;
+  FFirmware[$40] := 2;
+  FFirmware[$41] := $18;
+  FFirmware[$42] := 12;
+  FFirmware[$43] := 1;
+  var CRC: Word := 0;
+  for var I := ConfigStart to ConfigStart + ConfigSize - 1 do
+  begin
+    CRC := CRC xor FFirmware[I];
+    for var Bit := 0 to 7 do
+      if CRC and 1 <> 0 then
+        CRC := (CRC shr 1) xor $A001
+      else
+        CRC := CRC shr 1;
+  end;
+  FFirmware[$2A] := Byte(CRC);
+  FFirmware[$2B] := Byte(CRC shr 8);
+end;
+
+procedure TNDSConsole.ResetWifi;
+begin
+  FillChar(FWifiIO, SizeOf(FWifiIO), 0);
+  FillChar(FWifiRAM, SizeOf(FWifiRAM), 0);
+  FillChar(FWifiBaseband, SizeOf(FWifiBaseband), 0);
+  FWifiIO[$3C shr 1] := $0200;
+end;
+
+function TNDSConsole.ReadWifi(Address: Cardinal): Word;
+begin
+  if FIO[1, $304] and 2 = 0 then
+    Exit(0);
+  var Offset := Address and $7FFE;
+  if Offset and $6000 = $4000 then
+    Exit(FWifiRAM[(Offset and $1FFF) shr 1]);
+  if Offset and $6000 <> 0 then
+    Exit(0);
+  Offset := Offset and $FFE;
+  case Offset of
+    $000:
+      Result := $1440; // Original DS MAC.
+      $15E, $180:
+      Result := 0; // Baseband and RF transfers complete immediately.
+  else
+    Result := FWifiIO[Offset shr 1];
+  end;
+end;
+
+procedure TNDSConsole.WriteWifi(Address: Cardinal; Value: Word);
+begin
+  if FIO[1, $304] and 2 = 0 then
+    Exit;
+  var Offset := Address and $7FFE;
+  if Offset and $6000 = $4000 then
+  begin
+    FWifiRAM[(Offset and $1FFF) shr 1] := Value;
+    Exit;
+  end;
+  if Offset and $6000 <> 0 then
+    Exit;
+  Offset := Offset and $FFE;
+  case Offset of
+    $000, $15C, $15E, $180:
+      Exit;
+    $010:
+      Value := FWifiIO[$010 shr 1] and not Value;
+    $03C:
+      Value := (FWifiIO[$03C shr 1] and $0300) or (Value and 3);
+    $158:
+      begin
+        var Index := Value and $FF;
+        if Index <= High(FWifiBaseband) then
+          case Value shr 12 of
+            5:
+              FWifiBaseband[Index] := Byte(FWifiIO[$15A shr 1]);
+            6:
+              FWifiIO[$15C shr 1] := FWifiBaseband[Index];
+          end;
+      end;
+  end;
+  FWifiIO[Offset shr 1] := Value;
 end;
 
 procedure TNDSConsole.TransferSPI(Value: Byte);
@@ -2396,9 +2516,9 @@ begin
     FlushTimers(0);
     FlushTimers(1);
   end;
-  var Version: Cardinal := 2;
+  var Version: Cardinal := 3;
   State.Field(Version, SizeOf(Version));
-  if not (Version in [1, 2]) then
+  if not (Version in [1, 2, 3]) then
     raise EReadError.Create('Unsupported NDS snapshot layout');
 
   State.Field(FMain, SizeOf(FMain));
@@ -2477,6 +2597,18 @@ begin
   Video.SerializeState(State, Version);
   Sound.SerializeState(State);
   RTC.SerializeState(State);
+  if Version >= 3 then
+  begin
+    State.Field(FWifiIO, SizeOf(FWifiIO));
+    State.Field(FWifiRAM, SizeOf(FWifiRAM));
+    State.Field(FWifiBaseband, SizeOf(FWifiBaseband));
+  end
+  else if State.Loading then
+  begin
+    ResetWifi;
+    if (FFirmware[$2C] = 0) and (FFirmware[$2D] = 0) then
+      InitializeWifiCalibration;
+  end;
   if State.Loading then
   begin
     RefreshEventMasks(0);

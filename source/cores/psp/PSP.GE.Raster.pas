@@ -35,7 +35,7 @@ type
     VRAM: PByte;
     FBAddr, FBStride, FBFormat: Cardinal;
     ZAddr, ZStride: Cardinal;
-    ZPermutation: Integer;
+    ZPermutation: Integer; // EDRAM translation shift, with PSPDepthColor16 for 16-bit color.
     ScissorX1, ScissorY1, ScissorX2, ScissorY2: Integer;
     // Rows this pass may touch (a band for a render thread).
     BandY1, BandY2: Integer;

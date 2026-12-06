@@ -2484,7 +2484,7 @@ begin
       if J = 3 then
         T := G.Rows[6 + R, 3];
       FGeomClip[R, J] := Sum24(Term24(T24(G.Rows[6 + R, 0] * G.ViewWorld[0, J])), Term24(T24(G.Rows[6 + R, 1] *
-        G.ViewWorld[1, J])), Term24(T24(G.Rows[6 + R, 2] * G.ViewWorld[2, J])), Term24(T));
+              G.ViewWorld[1, J])), Term24(T24(G.Rows[6 + R, 2] * G.ViewWorld[2, J])), Term24(T));
     end;
   FGeomClipSmall := RowsSmall(@FGeomClip[0], 4);
   FGeomClipValid := True;
@@ -2769,6 +2769,9 @@ begin
   S.ZAddr := C[GE_ZBUFPTR] and $1FFFF0;
   S.ZStride := C[GE_ZBUFWIDTH] and $7FC;
   S.ZPermutation := FMemory.VRAMShift;
+  // Only 8888 framebuffers rotate the depth address bits before the bank XOR.
+  if S.FBFormat <> 3 then
+    S.ZPermutation := S.ZPermutation or PSPDepthColor16;
   // REGION bounds drawing independently of the scissor. In particular, an
   // oversized scissor must not let depth writes escape into adjacent vertices.
   S.ScissorX1 := Max(C[GE_SCISSOR1] and $3FF, C[GE_REGION1] and $3FF);
@@ -2989,8 +2992,8 @@ begin
   else
     FWorkers.Triangle(FRaster, A, B, C);
   Inc(FPrimCost, 100 + FillCost(Min(Abs(Int64(B.X - A.X) * (C.Y - A.Y) - Int64(B.Y - A.Y) * (C.X - A.X)) div 512,
-    ScissoredArea(Min(A.X, Min(B.X, C.X)), Min(A.Y, Min(B.Y, C.Y)), Max(A.X, Max(B.X, C.X)),
-    Max(A.Y, Max(B.Y, C.Y))))));
+        ScissoredArea(Min(A.X, Min(B.X, C.X)), Min(A.Y, Min(B.Y, C.Y)), Max(A.X, Max(B.X, C.X)),
+          Max(A.Y, Max(B.Y, C.Y))))));
 end;
 
 type
@@ -3183,7 +3186,7 @@ begin
   else
     FWorkers.Sprite(FRaster, A.V, B.V);
   Inc(FPrimCost, 100 + FillCost(ScissoredArea(Min(A.V.X, B.V.X), Min(A.V.Y, B.V.Y), Max(A.V.X, B.V.X),
-    Max(A.V.Y, B.V.Y))));
+        Max(A.V.Y, B.V.Y))));
 end;
 
 procedure TPSPGEEngine.AddVertex(const A: TGEAsmVertex);
@@ -3809,7 +3812,7 @@ begin
               // then the difference. Neither v-first nor u-first
               // interpolation of an already formed difference is the same.
               DV[X] := Add24(PatchCurve(VHi[0, X], VHi[1, X], VHi[2, X], VHi[3, X], SU),
-                -PatchCurve(VLo[0, X], VLo[1, X], VLo[2, X], VLo[3, X], SU));
+                  -PatchCurve(VLo[0, X], VLo[1, X], VLo[2, X], VLo[3, X], SU));
             end
             else
               Pt.F[X] := PatchCurve(PCol[0].F[X], PCol[1].F[X], PCol[2].F[X], PCol[3].F[X], SU);

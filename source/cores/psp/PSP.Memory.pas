@@ -138,12 +138,25 @@ type
   end;
 
 // Depth's linear CPU view (mirror 3) to physical EDRAM bytes.
-function PSPDepthOffset(i: Cardinal; Shift: Integer): Cardinal; inline;
+const
+  PSPDepthColor16 = $20;
+  PSPDepthShiftMask = $1F;
+
+function PSPDepthOffset(i: Cardinal; Mode: Integer): Cardinal; inline;
 
 implementation
 
-function PSPDepthOffset(i: Cardinal; Shift: Integer): Cardinal;
+function PSPDepthOffset(i: Cardinal; Mode: Integer): Cardinal;
 begin
+  var Shift := Mode and PSPDepthShiftMask;
+  if Mode and PSPDepthColor16 <> 0 then
+  begin
+    if Shift = 0 then
+      i := i xor $600
+    else
+      i := i xor ((Cardinal(1) shl (Shift + 3)) or $40);
+    Exit(i and (PSPVRAMSize - 1));
+  end;
   if Shift = 0 then
   begin
     if (i and $600 = 0) or (i and $600 = $600) then
@@ -259,10 +272,8 @@ begin
     Exit;
   if (Address and $400000) <> 0 then
     Result := PSPDepthOffset(Result, FVRAMShift)
-  else if FVRAMShift = 0 then
-    Result := Result xor $600
   else
-    Result := Result xor ((Cardinal(1) shl (FVRAMShift + 3)) or $40);
+    Result := PSPDepthOffset(Result, FVRAMShift or PSPDepthColor16);
 end;
 
 function TPSPMemory.MirrorPtr(Address: Cardinal): PByte;

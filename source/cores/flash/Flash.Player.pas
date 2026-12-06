@@ -5106,6 +5106,9 @@ begin
   begin
     S := VM.CoerceString(Arg(1));
     EventName := VM.CoerceString(Arg(0));
+    // Standalone player commands cannot change the RetroMul window.
+    if StartsText('FSCommand:', EventName) then
+      Exit;
     NewDepth := 0;
     if Length(Args) > 2 then
       NewDepth := AVMToInt32(VM.CoerceNumber(Arg(2)));

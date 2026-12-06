@@ -95,15 +95,16 @@ end;
 
 procedure TLynxWorker.Configure(const Input: TEmulatorInput; Paused, AudioEnabled: Boolean; Volume: Single; Rotation: Integer);
 begin
+  Rotation := EnsureRange(Rotation, -1, 2);
   var Wake: Boolean;
   FLock.Acquire;
   try
-    Wake := FPause <> Paused;
+    Wake := (FPause <> Paused) or (FRotation <> Rotation);
     FInput := Input;
     FPause := Paused;
     FAudioEnabled := AudioEnabled;
     FVolume := EnsureRange(Volume, 0.0, 1.0);
-    FRotation := EnsureRange(Rotation, -1, 2);
+    FRotation := Rotation;
   finally
     FLock.Release;
   end;
@@ -283,6 +284,11 @@ begin
 
         if Paused then
         begin
+          if Console.Rotation <> Rotation then
+          begin
+            Console.Rotation := Rotation;
+            Publish(Console);
+          end;
           Hints.Pause;
           if Audio <> nil then
             Audio.Clear;

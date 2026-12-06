@@ -60,7 +60,7 @@ type
   end;
 
 // All dialogs are asynchronous and belong to the host form. Call on the UI thread.
-procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDialogKind = TRetroDialogKind.Error);
+procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDialogKind = TRetroDialogKind.Error; const AlternativeText: string = ''; const OnAlternative: TProc = nil);
 
 // Core messages remain language-neutral on the worker. Translate their
 // parameters on the UI thread, preserving filenames and side letters.
@@ -300,11 +300,11 @@ begin
   Result := Text;
 end;
 
-procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDialogKind);
+procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDialogKind; const AlternativeText: string; const OnAlternative: TProc);
 begin
   var Host := FindHost(OwnerForm(Owner), True);
   if Host <> nil then
-    Host.Enqueue(Owner, TranslateCoreMessage(Text), Kind, nil);
+    Host.Enqueue(Owner, TranslateCoreMessage(Text), Kind, nil, '', '', AlternativeText, OnAlternative);
 end;
 
 procedure ShowRetroConfirmation(Owner: TComponent; const Text: string; const OnResult: TProc<Boolean>; const AcceptText, CancelText: string; HighPriority: Boolean);
@@ -897,7 +897,8 @@ begin
     var ActionHeight: Single := 42;
     if FCustomActions then
       ActionHeight := 56;
-    var Stacked := ButtonAlternative.Visible and (W < 480) and not LayoutHiddenGames.Visible;
+    var TwoActions := ButtonAlternative.Visible and not ButtonCancel.Visible;
+    var Stacked := ButtonAlternative.Visible and not TwoActions and (W < 480) and not LayoutHiddenGames.Visible;
     if Stacked then
       ActionHeight := 160;
     var HeaderHeight: Single := 44;
@@ -935,6 +936,8 @@ begin
             ButtonWidth := Max(1, (W - Padding * 2 - 12) / 2)
         else
           ButtonWidth := Min(ButtonWidth, (W - Padding * 2 - 12) / 2);
+      if TwoActions then
+        ButtonWidth := Max(1, Min(ButtonWidth, (W - Padding * 2 - 12) / 2));
       var Actions := TControl(ButtonAccept.Parent);
       Actions.BeginUpdate;
       try
@@ -944,6 +947,8 @@ begin
         ButtonAccept.Width := ButtonWidth;
         ButtonCancel.Width := ButtonWidth;
         var Buttons: TArray<TButton> := [ButtonAccept, ButtonAlternative, ButtonCancel];
+        if TwoActions then
+          Buttons := [ButtonAlternative, ButtonAccept];
         for var I := 0 to High(Buttons) do
         begin
           var Button := Buttons[I];
@@ -967,7 +972,8 @@ begin
             Button.Height := ActionHeight;
             // Right-aligned controls are ordered from cancel back to accept.
             // Reserve space after the left/middle actions, never at the outer edge.
-            if (Button <> ButtonCancel) and ButtonCancel.Visible then
+            if ((Button <> ButtonCancel) and ButtonCancel.Visible) or
+              (TwoActions and (Button = ButtonAlternative)) then
               Button.Margins.Right := 12
             else
               Button.Margins.Right := 0;
@@ -1167,11 +1173,13 @@ procedure TRetroDialogHost.Enqueue(Requester: TComponent; const Text: string; Ki
 begin
   if not Assigned(OnResult) and not Assigned(OnPlatform) then
   begin
-    if (FActive <> nil) and (FActive.Text = Text) and (FActive.Kind = Kind) then
+    if (FActive <> nil) and (FActive.Text = Text) and (FActive.Kind = Kind) and
+      (FActive.AlternativeText = AlternativeText) then
       Exit;
 
     for var Queued in FQueue do
-      if (Queued.Text = Text) and (Queued.Kind = Kind) then
+      if (Queued.Text = Text) and (Queued.Kind = Kind) and
+        (Queued.AlternativeText = AlternativeText) then
         Exit;
   end;
 

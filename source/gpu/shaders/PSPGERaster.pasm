@@ -216,10 +216,17 @@ begin
   Result := if V < 0 then 0 else if V > 255 then 255 else V;
 end;
 
-function DepthOffset(I: Cardinal; Shift: Integer): Cardinal;
+function DepthOffset(I: Cardinal; Mode: Integer): Cardinal;
 var
   Bank, Mask, Bits: Cardinal;
+  Shift: Integer;
 begin
+  Shift := Mode and $1F;
+  if Mode and $20 <> 0 then
+  begin
+    I := I xor (if Shift = 0 then Cardinal($600) else (Cardinal(1) shl (Shift + 3)) or $40);
+    Exit(I and VramMask);
+  end;
   if Shift = 0 then
   begin
     Bank := I and $600;

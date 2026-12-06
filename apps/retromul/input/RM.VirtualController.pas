@@ -241,6 +241,9 @@ implementation
 uses
   System.SysUtils, System.Math;
 
+const
+  VirtualControlBackground: TAlphaColor = $FF484848;
+
 constructor TVirtualElement.Create(const AId, ACaption: string; ASide: TVirtualSide; const ABounds: TRectF; PartCount: Integer);
 begin
   inherited Create;
@@ -405,12 +408,13 @@ procedure TVirtualStick.Paint(Canvas: TCanvas; const Bounds: TRectF; Alpha: Sing
 begin
   Canvas.Stroke.Color := TAlphaColors.White;
   Canvas.Stroke.Thickness := 1.5;
-  Canvas.Fill.Color := TAlphaColors.White;
-  Canvas.FillEllipse(Bounds, Alpha * 0.08);
+  Canvas.Fill.Color := VirtualControlBackground;
+  Canvas.FillEllipse(Bounds, Alpha);
   Canvas.DrawEllipse(Bounds, Alpha);
   var Center := Bounds.CenterPoint + PointF(AxisX * Bounds.Width * 0.28, AxisY * Bounds.Height * 0.28);
   var Radius := Min(Bounds.Width, Bounds.Height) * 0.2;
   var Knob := RectF(Center.X - Radius, Center.Y - Radius, Center.X + Radius, Center.Y + Radius);
+  Canvas.Fill.Color := TAlphaColors.White;
   Canvas.FillEllipse(Knob, Alpha * 0.3);
   Canvas.DrawEllipse(Knob, Alpha);
 end;
@@ -485,10 +489,12 @@ end;
 
 procedure TVirtualKey.Paint(Canvas: TCanvas; const Bounds: TRectF; Alpha: Single);
 begin
-  Canvas.Fill.Color := TAlphaColors.White;
   Canvas.Stroke.Color := TAlphaColors.White;
   Canvas.Stroke.Thickness := 1.5;
-  Canvas.FillRect(Bounds, 8, 8, AllCorners, Alpha * (0.16 + 0.54 * VisualValue));
+  Canvas.Fill.Color := VirtualControlBackground;
+  Canvas.FillRect(Bounds, 8, 8, AllCorners, Alpha);
+  Canvas.Fill.Color := TAlphaColors.White;
+  Canvas.FillRect(Bounds, 8, 8, AllCorners, Alpha * 0.54 * VisualValue);
   Canvas.DrawRect(Bounds, 8, 8, AllCorners, Alpha);
   DrawContent(Canvas, Bounds, Alpha);
 end;
@@ -514,10 +520,12 @@ end;
 
 procedure TVirtualButton.Paint(Canvas: TCanvas; const Bounds: TRectF; Alpha: Single);
 begin
-  Canvas.Fill.Color := TAlphaColors.White;
   Canvas.Stroke.Color := TAlphaColors.White;
   Canvas.Stroke.Thickness := 1.5;
-  Canvas.FillEllipse(Bounds, Alpha * (0.16 + 0.54 * VisualValue));
+  Canvas.Fill.Color := VirtualControlBackground;
+  Canvas.FillEllipse(Bounds, Alpha);
+  Canvas.Fill.Color := TAlphaColors.White;
+  Canvas.FillEllipse(Bounds, Alpha * 0.54 * VisualValue);
   Canvas.DrawEllipse(Bounds, Alpha);
   DrawContent(Canvas, Bounds, Alpha);
 end;
@@ -589,8 +597,10 @@ begin
       Continue;
 
     var R := Controller.PartBounds(Self, i);
+    Canvas.Fill.Color := VirtualControlBackground;
+    Canvas.FillRect(R, 4, 4, AllCorners, Alpha);
     Canvas.Fill.Color := TAlphaColors.White;
-    Canvas.FillRect(R, 4, 4, AllCorners, Alpha * (0.16 + 0.54 * VisualValue(i)));
+    Canvas.FillRect(R, 4, 4, AllCorners, Alpha * 0.54 * VisualValue(i));
     Canvas.DrawRect(R, 4, 4, AllCorners, Alpha);
     DrawIcon(Canvas, R, FDirectionPaths[i], Alpha);
   end;
@@ -600,13 +610,14 @@ procedure TVirtualSwitch.Paint(Canvas: TCanvas; const Bounds: TRectF; Alpha: Sin
 begin
   Canvas.Stroke.Color := TAlphaColors.White;
   Canvas.Stroke.Thickness := 1.5;
-  Canvas.Fill.Color := TAlphaColors.White;
-  Canvas.FillRect(Bounds, Bounds.Height / 2, Bounds.Height / 2, AllCorners, Alpha * 0.12);
+  Canvas.Fill.Color := VirtualControlBackground;
+  Canvas.FillRect(Bounds, Bounds.Height / 2, Bounds.Height / 2, AllCorners, Alpha);
   Canvas.DrawRect(Bounds, Bounds.Height / 2, Bounds.Height / 2, AllCorners, Alpha);
   var D := Min(Bounds.Height - 8, Bounds.Width / 3);
   var R := RectF(Bounds.Left + 4, Bounds.CenterPoint.Y - D / 2, Bounds.Left + 4 + D, Bounds.CenterPoint.Y + D / 2);
   if VisualValue > 0 then
     R.Offset(Bounds.Width - D - 8, 0);
+  Canvas.Fill.Color := TAlphaColors.White;
   Canvas.FillEllipse(R, Alpha * 0.8);
   DrawContent(Canvas, Bounds, Alpha);
 end;
@@ -620,10 +631,11 @@ procedure TVirtualTrigger.Paint(Canvas: TCanvas; const Bounds: TRectF; Alpha: Si
 begin
   Canvas.Stroke.Color := TAlphaColors.White;
   Canvas.Stroke.Thickness := 1.5;
-  Canvas.Fill.Color := TAlphaColors.White;
-  Canvas.FillRect(Bounds, 8, 8, AllCorners, Alpha * 0.12);
+  Canvas.Fill.Color := VirtualControlBackground;
+  Canvas.FillRect(Bounds, 8, 8, AllCorners, Alpha);
   var R := Bounds;
   R.Top := R.Bottom - R.Height * VisualValue;
+  Canvas.Fill.Color := TAlphaColors.White;
   Canvas.FillRect(R, 6, 6, AllCorners, Alpha * 0.6);
   Canvas.DrawRect(Bounds, 8, 8, AllCorners, Alpha);
   DrawContent(Canvas, Bounds, Alpha);

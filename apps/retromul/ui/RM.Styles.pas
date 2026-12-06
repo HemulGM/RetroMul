@@ -290,6 +290,7 @@ procedure TFormStyles.Loaded;
 begin
   inherited;
 
+  AddTranslation('End emulation', 'Завершить', 'Encerrar emulação');
   AddTranslation('GameCube video standard', 'Видеостандарт GameCube', 'Padrão de vídeo do GameCube');
   AddTranslation('Choose the default video standard used at startup. Reopen the image to apply.', 'Выберите исходный видеостандарт. Чтобы применить настройку, откройте образ заново.', 'Escolha o padrão de vídeo inicial. Reabra a imagem para aplicar.');
   AddTranslation('GameCube graphics acceleration (Vulkan)', 'Ускорение графики GameCube (Vulkan)', 'Aceleração gráfica do GameCube (Vulkan)');

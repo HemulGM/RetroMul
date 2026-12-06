@@ -627,8 +627,9 @@ end;
 // EDRAM permutations of a translation (PSPDepthOffset, the odd mirrors) move
 // bytes only within aligned blocks: 2 KB untranslated, else 16 times the
 // translation width (as PSP.GE.Workers takes them).
-function PermutationBlock(Shift: Integer): Int64; inline;
+function PermutationBlock(Mode: Integer): Int64; inline;
 begin
+  var Shift := Mode and PSPDepthShiftMask;
   if Shift = 0 then
     Result := $800
   else

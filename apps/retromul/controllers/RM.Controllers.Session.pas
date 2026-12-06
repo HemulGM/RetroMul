@@ -586,7 +586,18 @@ begin
     var MessageText := E.Message;
     if MessageText.Trim = '' then
       MessageText := E.ClassName;
-    ShowRetroMessage(FView, MessageText);
+    if FState.Session.EmulationFaulted and (FState.Session.Emulation <> nil) then
+    begin
+      var Generation := FLoadGeneration;
+      ShowRetroMessage(FView, MessageText, TRetroDialogKind.Error, 'End emulation',
+        procedure
+        begin
+          if (Generation = FLoadGeneration) and FState.Session.EmulationFaulted then
+            FView.Stop;
+        end);
+    end
+    else
+      ShowRetroMessage(FView, MessageText);
   end;
 end;
 

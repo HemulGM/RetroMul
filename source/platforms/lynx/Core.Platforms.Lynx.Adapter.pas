@@ -25,7 +25,7 @@ type
     property Keys: TLynxKeyMap read FKeys;
   end;
 
-  TLynxCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IEmulationAchievements)
+  TLynxCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationGameActions, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IEmulationAchievements)
   private
     FBIOS, FIdentity: TBytes;
     FCartridgeROM: TBytes;
@@ -42,6 +42,8 @@ type
     function AchievementROM: TBytes;
     procedure SetAchievementObserver(const Observer: IEmulationAchievementObserver);
     procedure ApplyLiveSettings;
+    function GetGameActions: TArray<TEmulationGameAction>;
+    procedure ExecuteGameAction(const Id: string);
     constructor Create(Stream: TStream; const Storage: IStorage; const RomName: string);
     destructor Destroy; override;
     function GetSystemId: string;
@@ -77,10 +79,48 @@ uses
 
 const
   KeyNames: array[TEmulatorButton] of string = ('Up', 'Down', 'Left', 'Right', 'A', 'B', 'Select', 'Start', 'C', 'X', 'Y', 'Z', 'Mode');
+  RotationIds: array[-1..2] of string = ('automatic', 'landscape', 'rotate-left', 'rotate-right');
+  RotationCaptions: array[-1..2] of string = ('Automatic', 'Landscape', 'Rotate left', 'Rotate right');
 
 procedure TLynxCoreAdapter.ApplyLiveSettings;
 begin
   ApplySettings;
+end;
+
+function TLynxCoreAdapter.GetGameActions: TArray<TEmulationGameAction>;
+begin
+  SetLength(Result, Length(RotationIds));
+  for var Rotation := Low(RotationIds) to High(RotationIds) do
+  begin
+    var Index := Rotation - Low(RotationIds);
+    Result[Index].Id := RotationIds[Rotation];
+    Result[Index].Caption := RotationCaptions[Rotation];
+    Result[Index].GroupCaption := 'Screen orientation';
+    Result[Index].Enabled := True;
+    Result[Index].Checked := Rotation = FConfigObject.Rotation;
+  end;
+end;
+
+procedure TLynxCoreAdapter.ExecuteGameAction(const Id: string);
+begin
+  for var Rotation := Low(RotationIds) to High(RotationIds) do
+    if Id = RotationIds[Rotation] then
+    begin
+      if Rotation = FConfigObject.Rotation then
+        Exit;
+
+      var Ini := FStorage.ReadConfig(FConfig.FileName);
+      try
+        Ini.WriteInteger('Video', 'Rotation', Rotation);
+        FStorage.WriteConfig(Ini);
+      finally
+        Ini.Free;
+      end;
+      FConfigObject.FRotation := Rotation;
+      ApplyLiveSettings;
+      Exit;
+    end;
+  raise EArgumentException.Create('Unknown Atari Lynx game action');
 end;
 
 constructor TLynxConfig.Create(const FileName: string; const Storage: IStorage);

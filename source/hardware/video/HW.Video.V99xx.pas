@@ -287,6 +287,14 @@ begin
     Adjust := (FR[18] and 15) or ((FR[25] and 8) shl 1);
     Exit;
   end;
+  if Time >= L.Start then
+  begin
+    Base := L.Start;
+    Serial := L.Serial;
+    Clocks := L.Clocks;
+    Adjust := L.Adjust;
+    Exit;
+  end;
   for var I := 0 to FLineTimingCount - 1 do
   begin
     L := FLineTiming[(FLineTimingHead - I + Length(FLineTiming)) mod Length(FLineTiming)];
@@ -2080,15 +2088,22 @@ begin
   end;
   if FSpriteCollisionDirty then
     BuildSpriteCollision;
-  while X < 256 do
+  var WordIndex := X shr 5;
+  var Candidates := FSpriteCollision[WordIndex] and ($FFFFFFFF shl (X and 31));
+  while Candidates = 0 do
   begin
-    if FSpriteCollision[X shr 5] and (Cardinal(1) shl (X and 31)) <> 0 then
-    begin
-      FNextSpritePixel := LineBaseAt(FVideoClock) + Start + X * 4;
+    Inc(WordIndex);
+    if WordIndex > High(FSpriteCollision) then
       Exit;
-    end;
-    Inc(X);
+    Candidates := FSpriteCollision[WordIndex];
   end;
+  X := WordIndex shl 5;
+  while Candidates and 1 = 0 do
+  begin
+    Inc(X);
+    Candidates := Candidates shr 1;
+  end;
+  FNextSpritePixel := FVideoClock - Dot + Start + X * 4;
 end;
 
 procedure TV99xxVDP.BuildSpriteCollision;
@@ -3875,7 +3890,12 @@ begin
     end;
   end;
   FVideoClock := Target;
-  FHorizontalCycles := LineTickAt(Target) div 6;
+  var LineBase, LineSerial: Int64;
+  var LineClocks: Integer;
+  var Adjust: Byte;
+  LocateLine(Target, LineBase, LineSerial, LineClocks, Adjust);
+  var LineTick := Integer(Target - LineBase);
+  FHorizontalCycles := LineTick div 6;
   FS[2] := FS[2] and $DF;
   var Right := 1282 - HorizontalAdjust * 4;
   var Blank := 312;
@@ -3885,9 +3905,9 @@ begin
     Blank := 404;
   end;
   // Shortening consumes trailing blank clocks; the left counter phase stays fixed.
-  Dec(Blank, 1368 - LineClocksAt(Target));
+  Dec(Blank, 1368 - LineClocks);
   // HR has its own counter phase; it does not equal the visible RGB interval.
-  if (LineTickAt(Target) + LineClocksAt(Target) - Right) mod LineClocksAt(Target) < Blank then
+  if (LineTick + LineClocks - Right) mod LineClocks < Blank then
     FS[2] := FS[2] or $20;
 end;
 

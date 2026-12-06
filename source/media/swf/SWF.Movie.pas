@@ -1777,6 +1777,16 @@ begin
     Morph.EndPathBounds := Morph.EndBounds;
   end;
   Boundary := R.U32;
+  // Some SWF 4 exports contain padded, empty morph definitions with no offset.
+  if (Boundary = 0) and (Version = 4) and
+    (C.Bounds.Left = 0) and (C.Bounds.Right = 0) and (C.Bounds.Top = 0) and
+    (C.Bounds.Bottom = 0) and (Morph.EndBounds.Rect.Left = 0) and
+    (Morph.EndBounds.Rect.Right = 0) and (Morph.EndBounds.Rect.Top = 0) and
+    (Morph.EndBounds.Rect.Bottom = 0) and (R.Remaining >= 6) then
+  begin
+    if (R.U32 = 0) and (R.U16 = 0) then
+      Exit;
+  end;
   if (Boundary = 0) or (Boundary >= Cardinal(R.Remaining)) then
     raise ESWFError.Create('Invalid SWF morph end offset');
 

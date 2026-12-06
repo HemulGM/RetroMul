@@ -250,9 +250,23 @@ begin
     Exit(False);
   if Media.ConsoleId = RAConsolePSP then
     Exit(HashPSPMedia(Storage, Location, Digest));
+  var Services := PlatformServices(SystemId);
+  var HashMedia := Services.HashAchievementMedia;
+  if Assigned(HashMedia) then
+  begin
+    var Image := Storage.OpenRead(Location);
+    try
+      var Name := Storage.Describe(Location).Name;
+      if not Media.AcceptsROM(Name, Image) then
+        Exit(False);
+      Exit(HashMedia(Image, Name, Digest));
+    finally
+      Image.Free;
+    end;
+  end;
   if Media.IsDisc then
     Exit(HashDiscMedia(Storage, SystemId, Location, Media.ConsoleId, Digest));
-  var PrepareArcade := PlatformServices(SystemId).PrepareArcadeAchievements;
+  var PrepareArcade := Services.PrepareArcadeAchievements;
   if (Media.ConsoleId = RAConsoleArcade) and Assigned(PrepareArcade) then
   begin
     var Companions: TArray<string>;
@@ -328,7 +342,8 @@ function CachedRAFileHash(const Storage: IStorage; Cache: TMemIniFile; const Sys
       Exit;
     var Sources := Companions;
     var CompoundDisc := False;
-    if Media.IsDisc and (Media.ConsoleId <> RAConsolePSP) then
+    if Media.IsDisc and (Media.ConsoleId <> RAConsolePSP) and
+      not Assigned(PlatformServices(SystemId).HashAchievementMedia) then
     begin
       var DiscLocation := FirstAchievementDisc(Storage, SystemId, Location);
       if DiscLocation <> Location then

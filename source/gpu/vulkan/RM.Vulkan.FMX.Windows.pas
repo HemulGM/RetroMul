@@ -6,7 +6,8 @@ interface
 
 uses
   System.SysUtils, System.Rtti, System.Messaging, Winapi.Windows, Winapi.D3D10,
-  Winapi.DXGI, Winapi.D2D1, FMX.Graphics, RM.Vulkan.Bindings, RM.Vulkan.Device;
+  Winapi.DXGI, Winapi.D2D1, FMX.Graphics, RM.Vulkan.Bindings, RM.Vulkan.Device,
+  RM.Vulkan.Loader, RM.Vulkan.Compute;
 
 type
   // The Windows SDK interface is absent from Delphi's public D2D headers.
@@ -21,6 +22,13 @@ type
   private
     FBitmap: TBitmap; // Borrowed; the caller keeps it alive.
     FDevice: TVulkanDevice;
+    FCompute: TVulkanCompute;
+    FCopyCommands: TVulkanCommands;
+    FAPI: TVulkanAPI;
+    FNativeDevice: VkDevice;
+    FPhysicalDevice: VkPhysicalDevice;
+    FComputeImageReady: Boolean;
+    FBitmapIdentity: THandle;
     FD3DDevice: ID3D10Device;
     FMultithread: IVulkanD2DMultithread;
     FSharedTexture, FBitmapTexture: ID3D10Texture2D;
@@ -34,11 +42,16 @@ type
     FExternalQueueFamily: Cardinal;
     FContextLostSubscription: Integer;
     FValid: Boolean;
+    procedure CopyToBitmap;
     procedure ContextLost(const Sender: TObject; const Message: TMessage);
     procedure ImportTexture(SharedHandle: THandle);
     function BitmapTexture: ID3D10Texture2D;
   public
-    constructor Create(Bitmap: TBitmap; Width, Height: Integer);
+    class function Direct2DAdapterLUID: UInt64; static;
+    constructor Create(Bitmap: TBitmap; Width, Height: Integer; Compute: TVulkanCompute = nil);
+    // Call on the UI thread after submitting the producer writes to the same compute queue.
+    // The device and source buffer must outlive the copy. Serialize access to the queue and pool.
+    procedure CopyFromComputeBuffer(Source: TVulkanBuffer);
     destructor Destroy; override;
     // UI thread only. The command buffer must acquire ownership from EXTERNAL,
     // render, and release it back in GENERAL. One synchronous frame in flight.
@@ -57,8 +70,7 @@ type
 implementation
 
 uses
-  System.TypInfo, Winapi.DXGIFormat, FMX.Types, FMX.Canvas.D2D, FMX.Types3D,
-  RM.Vulkan.Loader;
+  System.TypInfo, Winapi.DXGIFormat, FMX.Types, FMX.Canvas.D2D, FMX.Types3D;
 
 procedure CheckDirect3D(ResultCode: HResult; const Operation: string);
 begin
@@ -87,21 +99,28 @@ begin
   Result := CreateQuery(Pointer(Device), @Description, @Query);
 end;
 
-constructor TVulkanFMXTexture.Create(Bitmap: TBitmap; Width, Height: Integer);
+class function TVulkanFMXTexture.Direct2DAdapterLUID: UInt64;
+begin
+  if not TCanvasManager.DefaultCanvas.InheritsFrom(TCustomCanvasD2D) then
+    raise EVulkanError.Create('The active FMX canvas does not use native Direct2D.');
+  var DXGIDevice := TCustomCanvasD2D.SharedDevice as IDXGIDevice;
+  var Adapter: IDXGIAdapter;
+  var AdapterDesc: TDXGIAdapterDesc;
+  CheckDirect3D(DXGIDevice.GetAdapter(Adapter), 'DXGI GetAdapter');
+  CheckDirect3D(Adapter.GetDesc(AdapterDesc), 'DXGI adapter GetDesc');
+  Move(AdapterDesc.AdapterLuid, Result, SizeOf(Result));
+end;
+
+constructor TVulkanFMXTexture.Create(Bitmap: TBitmap; Width, Height: Integer; Compute: TVulkanCompute);
 var
-  DXGIDevice: IDXGIDevice;
-  Adapter: IDXGIAdapter;
-  AdapterDesc: TDXGIAdapterDesc;
   TextureDesc: TD3D10_Texture2DDesc;
   Resource: IDXGIResource;
   SharedHandle: THandle;
-  LUID: UInt64;
 begin
   inherited Create;
   if (Bitmap = nil) or (Width <= 0) or (Height <= 0) then
     raise EArgumentException.Create('A bitmap and positive texture dimensions are required.');
-  if not TCanvasManager.DefaultCanvas.InheritsFrom(TCustomCanvasD2D) then
-    raise EVulkanError.Create('This Windows demo requires the native FMX Direct2D canvas. Skia is not used.');
+  var LUID := Direct2DAdapterLUID;
   FBitmap := Bitmap;
   FWidth := Width;
   FHeight := Height;
@@ -111,12 +130,26 @@ begin
   FBitmap.SetSize(Width, Height);
   FD3DDevice := TCustomCanvasD2D.SharedDevice;
   FMultithread := TCustomCanvasD2D.SharedFactory as IVulkanD2DMultithread;
-  DXGIDevice := FD3DDevice as IDXGIDevice;
-  CheckDirect3D(DXGIDevice.GetAdapter(Adapter), 'DXGI GetAdapter');
-  CheckDirect3D(Adapter.GetDesc(AdapterDesc), 'DXGI adapter GetDesc');
-  Move(AdapterDesc.AdapterLuid, LUID, SizeOf(LUID));
-  FDevice := TVulkanDevice.Create(LUID);
+  if Compute = nil then
+  begin
+    FDevice := TVulkanDevice.Create(LUID);
+    FAPI := FDevice.API;
+    FNativeDevice := FDevice.Handle;
+    FPhysicalDevice := FDevice.PhysicalDevice;
+  end
+  else
+  begin
+    if not Compute.Win32Interop or (Compute.AdapterLUID <> LUID) then
+      raise EVulkanError.Create('The Vulkan compute device must match the FMX Direct3D adapter.');
+    FCompute := Compute;
+    FAPI := Compute.API;
+    FNativeDevice := Compute.Device;
+    FPhysicalDevice := Compute.PhysicalDevice;
+    // FMX can release the bridge independently of the emulation thread's command pool.
+    FCopyCommands := Compute.CreateCommands(0, True);
+  end;
   FBitmapTexture := BitmapTexture;
+  FBitmapIdentity := FBitmap.Handle;
 
   TextureDesc := Default(TD3D10_Texture2DDesc);
   TextureDesc.Width := Width;
@@ -199,12 +232,14 @@ begin
   FormatInfo.&type := VK_IMAGE_TYPE_2D;
   FormatInfo.tiling := VK_IMAGE_TILING_OPTIMAL;
   FormatInfo.usage := VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_SAMPLED_BIT;
+  if FCompute <> nil then
+    FormatInfo.usage := FormatInfo.usage or VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   ExternalProperties := Default(VkExternalImageFormatProperties);
   ExternalProperties.sType := VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
   FormatProperties := Default(VkImageFormatProperties2);
   FormatProperties.sType := VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
   FormatProperties.pNext := @ExternalProperties;
-  CheckVulkan(FDevice.API.vkGetPhysicalDeviceImageFormatProperties2(FDevice.PhysicalDevice,
+  CheckVulkan(FAPI.vkGetPhysicalDeviceImageFormatProperties2(FPhysicalDevice,
       @FormatInfo, @FormatProperties), 'Check BGRA8 DXGI texture import');
   if ExternalProperties.externalMemoryProperties.externalMemoryFeatures and VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT = 0 then
     raise EVulkanError.Create('The Vulkan driver cannot import a BGRA8 Direct3D shared texture.');
@@ -230,11 +265,11 @@ begin
   ImageInfo.usage := FormatInfo.usage;
   ImageInfo.sharingMode := VK_SHARING_MODE_EXCLUSIVE;
   ImageInfo.initialLayout := VK_IMAGE_LAYOUT_UNDEFINED;
-  CheckVulkan(FDevice.API.vkCreateImage(FDevice.Handle, @ImageInfo, nil, @FImage), 'vkCreateImage (shared BGRA8)');
-  FDevice.API.vkGetImageMemoryRequirements(FDevice.Handle, FImage, @Requirements);
+  CheckVulkan(FAPI.vkCreateImage(FNativeDevice, @ImageInfo, nil, @FImage), 'vkCreateImage (shared BGRA8)');
+  FAPI.vkGetImageMemoryRequirements(FNativeDevice, FImage, @Requirements);
   HandleProperties := Default(VkMemoryWin32HandlePropertiesKHR);
   HandleProperties.sType := VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
-  CheckVulkan(FDevice.API.vkGetMemoryWin32HandlePropertiesKHR(FDevice.Handle,
+  CheckVulkan(FAPI.vkGetMemoryWin32HandlePropertiesKHR(FNativeDevice,
       ExternalInfo.handleType, SharedHandle, @HandleProperties), 'vkGetMemoryWin32HandlePropertiesKHR');
   Dedicated := Default(VkMemoryDedicatedAllocateInfo);
   Dedicated.sType := VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
@@ -248,9 +283,18 @@ begin
   AllocateInfo.sType := VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
   AllocateInfo.pNext := @ImportInfo;
   AllocateInfo.allocationSize := Requirements.size;
-  AllocateInfo.memoryTypeIndex := FDevice.MemoryType(Requirements.memoryTypeBits and HandleProperties.memoryTypeBits);
-  CheckVulkan(FDevice.API.vkAllocateMemory(FDevice.Handle, @AllocateInfo, nil, @FMemory), 'vkAllocateMemory (DXGI import)');
-  CheckVulkan(FDevice.API.vkBindImageMemory(FDevice.Handle, FImage, FMemory, 0), 'vkBindImageMemory');
+  var Compatible := Requirements.memoryTypeBits and HandleProperties.memoryTypeBits;
+  if FCompute = nil then
+    AllocateInfo.memoryTypeIndex := FDevice.MemoryType(Compatible)
+  else
+  begin
+    var MemoryType := FCompute.FindMemory(Compatible, 0, [VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT]);
+    if MemoryType < 0 then
+      raise EVulkanError.Create('No compatible Vulkan memory type for the shared Direct3D texture.');
+    AllocateInfo.memoryTypeIndex := MemoryType;
+  end;
+  CheckVulkan(FAPI.vkAllocateMemory(FNativeDevice, @AllocateInfo, nil, @FMemory), 'vkAllocateMemory (DXGI import)');
+  CheckVulkan(FAPI.vkBindImageMemory(FNativeDevice, FImage, FMemory, 0), 'vkBindImageMemory');
   ViewInfo := Default(VkImageViewCreateInfo);
   ViewInfo.sType := VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   ViewInfo.image := FImage;
@@ -259,7 +303,7 @@ begin
   ViewInfo.subresourceRange.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
   ViewInfo.subresourceRange.levelCount := 1;
   ViewInfo.subresourceRange.layerCount := 1;
-  CheckVulkan(FDevice.API.vkCreateImageView(FDevice.Handle, @ViewInfo, nil, @FView), 'vkCreateImageView');
+  CheckVulkan(FAPI.vkCreateImageView(FNativeDevice, @ViewInfo, nil, @FView), 'vkCreateImageView');
 end;
 
 procedure TVulkanFMXTexture.ContextLost(const Sender: TObject; const Message: TMessage);
@@ -273,7 +317,7 @@ procedure TVulkanFMXTexture.CheckContext;
 begin
   if not FValid then
     raise EVulkanError.Create('The FMX Direct3D context was recreated. Recreate the Vulkan bitmap bridge.');
-  if (FBitmap.Width <> FWidth) or (FBitmap.Height <> FHeight) or
+  if (FBitmap.Width <> FWidth) or (FBitmap.Height <> FHeight) or (FBitmap.Handle <> FBitmapIdentity) or
     (TCustomCanvasD2D.SharedDevice <> FD3DDevice) then
     raise EVulkanError.Create('The destination bitmap or FMX device changed. Recreate the Vulkan bitmap bridge.');
 end;
@@ -281,11 +325,10 @@ end;
 procedure TVulkanFMXTexture.SubmitAndCopy(CommandBuffer: VkCommandBuffer; Fence: VkFence);
 var
   Submit: VkSubmitInfo;
-  ResultCode: HResult;
-  Complete: BOOL;
-  Deadline: UInt64;
 begin
   CheckContext;
+  if FDevice = nil then
+    raise EVulkanError.Create('Use the compute buffer copy for this bridge.');
   Submit := Default(VkSubmitInfo);
   Submit.sType := VK_STRUCTURE_TYPE_SUBMIT_INFO;
   Submit.commandBufferCount := 1;
@@ -293,7 +336,69 @@ begin
   CheckVulkan(FDevice.API.vkResetFences(FDevice.Handle, 1, @Fence), 'vkResetFences');
   CheckVulkan(FDevice.API.vkQueueSubmit(FDevice.Queue, 1, @Submit, Fence), 'vkQueueSubmit');
   CheckVulkan(FDevice.API.vkWaitForFences(FDevice.Handle, 1, @Fence, 1, UInt64(5000000000)), 'vkWaitForFences');
+  CopyToBitmap;
+end;
 
+procedure TVulkanFMXTexture.CopyFromComputeBuffer(Source: TVulkanBuffer);
+begin
+  CheckContext;
+  if (FCompute = nil) or (Source = nil) or (Source.Owner <> FCompute) or
+    (Source.Usage and VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0) or
+    (Source.Size < UInt64(FWidth) * UInt64(FHeight) * 4) then
+    raise EArgumentException.Create('A complete BGRA frame on the bridge compute device is required.');
+
+  FCopyCommands.Start;
+  FCopyCommands.Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT or VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_ACCESS_SHADER_WRITE_BIT or VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  var Barrier := Default(VkImageMemoryBarrier);
+  Barrier.sType := VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  if FComputeImageReady then
+    Barrier.oldLayout := VK_IMAGE_LAYOUT_GENERAL
+  else
+    Barrier.oldLayout := VK_IMAGE_LAYOUT_UNDEFINED;
+  Barrier.newLayout := VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  Barrier.srcQueueFamilyIndex := FExternalQueueFamily;
+  Barrier.dstQueueFamilyIndex := FCompute.QueueFamily;
+  Barrier.dstAccessMask := VK_ACCESS_TRANSFER_WRITE_BIT;
+  Barrier.image := FImage;
+  Barrier.subresourceRange.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+  Barrier.subresourceRange.levelCount := 1;
+  Barrier.subresourceRange.layerCount := 1;
+  FAPI.vkCmdPipelineBarrier(FCopyCommands.Handle, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, @Barrier);
+  var Copy := Default(VkBufferImageCopy);
+  Copy.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+  Copy.imageSubresource.layerCount := 1;
+  Copy.imageExtent.width := FWidth;
+  Copy.imageExtent.height := FHeight;
+  Copy.imageExtent.depth := 1;
+  FAPI.vkCmdCopyBufferToImage(FCopyCommands.Handle, Source.Handle, FImage,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, @Copy);
+  Barrier.oldLayout := VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  Barrier.newLayout := VK_IMAGE_LAYOUT_GENERAL;
+  Barrier.srcQueueFamilyIndex := FCompute.QueueFamily;
+  Barrier.dstQueueFamilyIndex := FExternalQueueFamily;
+  Barrier.srcAccessMask := VK_ACCESS_TRANSFER_WRITE_BIT;
+  Barrier.dstAccessMask := 0;
+  FAPI.vkCmdPipelineBarrier(FCopyCommands.Handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nil, 0, nil, 1, @Barrier);
+  try
+    FCopyCommands.Run;
+    FComputeImageReady := True;
+    CopyToBitmap;
+  except
+    FValid := False;
+    raise;
+  end;
+end;
+
+procedure TVulkanFMXTexture.CopyToBitmap;
+var
+  ResultCode: HResult;
+  Complete: BOOL;
+  Deadline: UInt64;
+begin
   FMultithread.Enter;
   try
     FD3DDevice.CopyResource(FBitmapTexture, FSharedTexture);
@@ -323,16 +428,17 @@ destructor TVulkanFMXTexture.Destroy;
 begin
   if FContextLostSubscription <> 0 then
     TMessageManager.DefaultManager.Unsubscribe(TContextLostMessage, FContextLostSubscription);
-  if FDevice <> nil then
+  FCopyCommands.Free;
+  if FNativeDevice <> nil then
   begin
-    if Assigned(FDevice.API.vkDeviceWaitIdle) then
-      FDevice.API.vkDeviceWaitIdle(FDevice.Handle);
+    if (FDevice <> nil) and Assigned(FAPI.vkDeviceWaitIdle) then
+      FAPI.vkDeviceWaitIdle(FNativeDevice);
     if FView <> 0 then
-      FDevice.API.vkDestroyImageView(FDevice.Handle, FView, nil);
+      FAPI.vkDestroyImageView(FNativeDevice, FView, nil);
     if FImage <> 0 then
-      FDevice.API.vkDestroyImage(FDevice.Handle, FImage, nil);
+      FAPI.vkDestroyImage(FNativeDevice, FImage, nil);
     if FMemory <> 0 then
-      FDevice.API.vkFreeMemory(FDevice.Handle, FMemory, nil);
+      FAPI.vkFreeMemory(FNativeDevice, FMemory, nil);
   end;
   FDevice.Free;
   // The KMT import borrows the Direct3D allocation until vkFreeMemory.

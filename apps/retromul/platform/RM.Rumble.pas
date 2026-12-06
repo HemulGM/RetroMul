@@ -3,7 +3,7 @@
 interface
 
 uses
-  FMXInput;
+  Core.Emulation.Types, FMXInput;
 
 type
   // Allows lifecycle and pacing to be verified without vibrating real hardware.
@@ -30,12 +30,33 @@ type
     procedure Reset;
   end;
 
+  TRumbleDeviceIds = array[0..EmulatorMaxPlayers - 1] of string;
+
+  TRumbleRouter = class
+  private
+    type
+      TRoutedDevice = record
+        Id: string;
+        Player: TRumblePlayer;
+      end;
+  private
+    FInput: TInputManager;
+    FNative: TRumblePlayer;
+    FDevices: array[0..EmulatorMaxPlayers - 1] of TRoutedDevice;
+  public
+    constructor Create(Input: TInputManager; const Native: IRumbleDevice = nil);
+    destructor Destroy; override;
+    procedure Update(const Levels: TEmulationRumbleLevels; const DeviceIds: TRumbleDeviceIds; Tick: UInt64);
+    procedure Stop;
+    procedure Reset;
+  end;
+
 function CreateGamepadRumbleDevice(Input: TInputManager; const DeviceId: string): IRumbleDevice;
 
 implementation
 
 uses
-  System.SysUtils, FMX.Vibrate;
+  System.SysUtils, System.Math, FMX.Vibrate;
 
 type
   TGamepadRumbleDevice = class(TInterfacedObject, IRumbleDevice)
@@ -189,6 +210,91 @@ begin
   // Never leave an indefinite effect behind if rendering stalls or exits.
   FActive := FDevice.Pulse(40, Level);
   FFailed := not FActive;
+end;
+
+constructor TRumbleRouter.Create(Input: TInputManager; const Native: IRumbleDevice);
+begin
+  inherited Create;
+  FInput := Input;
+  FNative := TRumblePlayer.Create(Native);
+end;
+
+destructor TRumbleRouter.Destroy;
+begin
+  if FNative <> nil then
+    Stop;
+  FNative.Free;
+  inherited;
+end;
+
+procedure TRumbleRouter.Stop;
+begin
+  FNative.Stop;
+  for var Index := Low(FDevices) to High(FDevices) do
+  begin
+    FreeAndNil(FDevices[Index].Player);
+    FDevices[Index].Id := '';
+  end;
+end;
+
+procedure TRumbleRouter.Reset;
+begin
+  Stop;
+  FNative.Reset;
+end;
+
+procedure TRumbleRouter.Update(const Levels: TEmulationRumbleLevels; const DeviceIds: TRumbleDeviceIds; Tick: UInt64);
+begin
+  // Only the primary port can fall back to the device's built-in vibrator.
+  if DeviceIds[0] = '' then
+    FNative.Update(Levels[0], Tick)
+  else
+    FNative.Stop;
+
+  var Pending := Default(TEmulationRumbleLevels);
+  for var Port := Low(Levels) to High(Levels) do
+    if (Levels[Port] <> 0) and (DeviceIds[Port] <> '') then
+    begin
+      var Target := Port;
+      for var Earlier := Low(Levels) to Port - 1 do
+        if (Pending[Earlier] <> 0) and (DeviceIds[Earlier] = DeviceIds[Port]) then
+        begin
+          Target := Earlier;
+          Break;
+        end;
+      Pending[Target] := Max(Pending[Target], Levels[Port]);
+    end;
+
+  // Keep the pulse state with the physical device as assignments change.
+  for var Index := Low(FDevices) to High(FDevices) do
+    if FDevices[Index].Player <> nil then
+    begin
+      var Target := Low(Pending);
+      while (Target <= High(Pending)) and ((Pending[Target] = 0) or
+        (DeviceIds[Target] <> FDevices[Index].Id)) do
+        Inc(Target);
+      if Target <= High(Pending) then
+      begin
+        FDevices[Index].Player.Update(Pending[Target], Tick);
+        Pending[Target] := 0;
+      end
+      else
+      begin
+        FreeAndNil(FDevices[Index].Player);
+        FDevices[Index].Id := '';
+      end;
+    end;
+
+  var Available := Low(FDevices);
+  for var Port := Low(Pending) to High(Pending) do
+    if Pending[Port] <> 0 then
+    begin
+      while FDevices[Available].Player <> nil do
+        Inc(Available);
+      FDevices[Available].Id := DeviceIds[Port];
+      FDevices[Available].Player := TRumblePlayer.Create(CreateGamepadRumbleDevice(FInput, DeviceIds[Port]));
+      FDevices[Available].Player.Update(Pending[Port], Tick);
+    end;
 end;
 
 end.

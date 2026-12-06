@@ -80,6 +80,7 @@ const
   VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO = 38;
   VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO = 37;
   VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16;
+  VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO = 17;
   VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30;
   VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18;
   VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO = 19;
@@ -941,6 +942,16 @@ type
 
   VkPipelineCache = UInt64;
 
+  PVkPipelineCacheCreateInfo = ^VkPipelineCacheCreateInfo;
+
+  VkPipelineCacheCreateInfo = record
+    sType: VkStructureType;
+    pNext: Pointer;
+    flags: VkFlags;
+    initialDataSize: NativeUInt;
+    pInitialData: Pointer;
+  end;
+
   VkPipelineCreateFlags = VkFlags;
 
   VkPipelineShaderStageCreateFlags = VkFlags;
@@ -1485,6 +1496,7 @@ type
 const
   VK_NOT_READY = 1;
   VK_INCOMPLETE = 5;
+  VK_PIPELINE_CACHE_HEADER_VERSION_ONE = 1;
   VK_ERROR_OUT_OF_HOST_MEMORY = -1;
   VK_ERROR_OUT_OF_DEVICE_MEMORY = -2;
   VK_ERROR_INITIALIZATION_FAILED = -3;
@@ -1492,8 +1504,8 @@ const
   VK_ERROR_LAYER_NOT_PRESENT = -6;
   VK_ERROR_EXTENSION_NOT_PRESENT = -7;
   VK_ERROR_FEATURE_NOT_PRESENT = -8;
-  VK_API_VERSION_1_2 = (1 shl 22) or (2 shl 12);
-  VK_API_VERSION_1_3 = (1 shl 22) or (3 shl 12);
+  VK_API_VERSION_1_2 = ( 1 shl 22) or (2 shl 12);
+  VK_API_VERSION_1_3 = ( 1 shl 22) or (3 shl 12);
   VK_WHOLE_SIZE = UInt64($FFFFFFFFFFFFFFFF);
   VK_PHYSICAL_DEVICE_TYPE_OTHER = 0;
   VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1;
@@ -1879,6 +1891,13 @@ type
 
   PFN_vkUpdateDescriptorSets = procedure(device: VkDevice; descriptorWriteCount: Cardinal; pDescriptorWrites: PVkWriteDescriptorSet; descriptorCopyCount: Cardinal; pDescriptorCopies: Pointer); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
 
+  PFN_vkCreatePipelineCache = function(device: VkDevice; pCreateInfo: PVkPipelineCacheCreateInfo; pAllocator: Pointer; pCache: PUInt64): VkResult; {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
+  PFN_vkGetPipelineCacheData = function(device: VkDevice; pipelineCache: VkPipelineCache; pDataSize: PNativeUInt; pData: Pointer): VkResult; {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
+  PFN_vkDestroyPipelineCache = procedure(device: VkDevice; pipelineCache: VkPipelineCache; pAllocator: Pointer);
+    {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCreateComputePipelines = function(device: VkDevice; pipelineCache: VkPipelineCache; createInfoCount: Cardinal; pCreateInfos: PVkComputePipelineCreateInfo; pAllocator: Pointer; pPipelines: PVkPipeline): VkResult; {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
 
   PFN_vkCmdBindDescriptorSets = procedure(commandBuffer: VkCommandBuffer; pipelineBindPoint: VkPipelineBindPoint; layout: VkPipelineLayout; firstSet: Cardinal; descriptorSetCount: Cardinal; pDescriptorSets: PVkDescriptorSet; dynamicOffsetCount: Cardinal; pDynamicOffsets: PCardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
@@ -2013,11 +2032,17 @@ const
 
 type
   VkFilter = Integer;
+
   VkSamplerMipmapMode = Integer;
+
   VkSamplerAddressMode = Integer;
+
   VkBorderColor = Integer;
+
   VkSampler = UInt64;
+
   PVkSampler = ^VkSampler;
+
   PVkDeviceSize = ^VkDeviceSize;
 
   VkSamplerCreateInfo = record
@@ -2040,6 +2065,7 @@ type
     borderColor: VkBorderColor;
     unnormalizedCoordinates: VkBool32;
   end;
+
   PVkSamplerCreateInfo = ^VkSamplerCreateInfo;
 
   VkDescriptorImageInfo = record
@@ -2069,6 +2095,7 @@ type
     imageOffset: VkOffset3D;
     imageExtent: VkExtent3D;
   end;
+
   PVkBufferImageCopy = ^VkBufferImageCopy;
 
   VkImageBlit = record
@@ -2077,6 +2104,7 @@ type
     dstSubresource: VkImageSubresourceLayers;
     dstOffsets: array[0..1] of VkOffset3D;
   end;
+
   PVkImageBlit = ^VkImageBlit;
 
   VkImageCopy = record
@@ -2086,6 +2114,7 @@ type
     dstOffset: VkOffset3D;
     extent: VkExtent3D;
   end;
+
   PVkImageCopy = ^VkImageCopy;
 
   // clearValue holds a VkClearDepthStencilValue (depth, stencil) in its first
@@ -2095,6 +2124,7 @@ type
     colorAttachment: Cardinal;
     clearValue: VkClearValue;
   end;
+
   PVkClearAttachment = ^VkClearAttachment;
 
   VkClearRect = record
@@ -2102,6 +2132,7 @@ type
     baseArrayLayer: Cardinal;
     layerCount: Cardinal;
   end;
+
   PVkClearRect = ^VkClearRect;
 
   VkFormatProperties = record
@@ -2109,6 +2140,7 @@ type
     optimalTilingFeatures: VkFormatFeatureFlags;
     bufferFeatures: VkFormatFeatureFlags;
   end;
+
   PVkFormatProperties = ^VkFormatProperties;
 
   VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT = record
@@ -2120,17 +2152,29 @@ type
   end;
 
   PFN_vkCreateSampler = function(device: VkDevice; pCreateInfo: PVkSamplerCreateInfo; pAllocator: Pointer; pSampler: PVkSampler): VkResult; {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkDestroySampler = procedure(device: VkDevice; sampler: VkSampler; pAllocator: Pointer); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdBindVertexBuffers = procedure(commandBuffer: VkCommandBuffer; firstBinding: Cardinal; bindingCount: Cardinal; pBuffers: PVkBuffer; pOffsets: PVkDeviceSize); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdCopyBufferToImage = procedure(commandBuffer: VkCommandBuffer; srcBuffer: VkBuffer; dstImage: VkImage; dstImageLayout: VkImageLayout; regionCount: Cardinal; pRegions: PVkBufferImageCopy); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdCopyImageToBuffer = procedure(commandBuffer: VkCommandBuffer; srcImage: VkImage; srcImageLayout: VkImageLayout; dstBuffer: VkBuffer; regionCount: Cardinal; pRegions: PVkBufferImageCopy); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdBlitImage = procedure(commandBuffer: VkCommandBuffer; srcImage: VkImage; srcImageLayout: VkImageLayout; dstImage: VkImage; dstImageLayout: VkImageLayout; regionCount: Cardinal; pRegions: PVkImageBlit; filter: VkFilter); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdCopyImage = procedure(commandBuffer: VkCommandBuffer; srcImage: VkImage; srcImageLayout: VkImageLayout; dstImage: VkImage; dstImageLayout: VkImageLayout; regionCount: Cardinal; pRegions: PVkImageCopy); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdSetBlendConstants = procedure(commandBuffer: VkCommandBuffer; blendConstants: PSingle); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdSetStencilReference = procedure(commandBuffer: VkCommandBuffer; faceMask: VkFlags; reference: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdSetStencilCompareMask = procedure(commandBuffer: VkCommandBuffer; faceMask: VkFlags; compareMask: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdSetStencilWriteMask = procedure(commandBuffer: VkCommandBuffer; faceMask: VkFlags; writeMask: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCmdClearAttachments = procedure(commandBuffer: VkCommandBuffer; attachmentCount: Cardinal; pAttachments: PVkClearAttachment; rectCount: Cardinal; pRects: PVkClearRect); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkGetPhysicalDeviceFormatProperties = procedure(physicalDevice: VkPhysicalDevice; format: VkFormat; pFormatProperties: PVkFormatProperties); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
 
 implementation

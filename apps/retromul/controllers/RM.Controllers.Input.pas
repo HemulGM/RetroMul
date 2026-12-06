@@ -185,30 +185,28 @@ begin
   if FState.Input.Rumble = nil then
     Exit;
 
-  var Level: Byte := 0;
-  var Rumble: IEmulationRumbleOutput;
+  var Levels := Default(TEmulationRumbleLevels);
   if not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) and not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
     not FState.Browser.ViewingLibrary and (FState.Settings.View = nil) and (FState.Help.View = nil) and
     not RetroDialogVisible(FView) and FView.HostInputHasFocus and
     {$IFDEF ISMOBILE}not FState.Mobile.InBackground and {$ENDIF}
-    not FState.Session.Emulation.IsPaused and Supports(FState.Session.Emulation, IEmulationRumbleOutput, Rumble) and
-    Rumble.HasRumble then
-    Level := Rumble.RumbleLevel;
-
-  // No device search is needed for a silent, paused or absent core.
-  if Level <> 0 then
+    not FState.Session.Emulation.IsPaused then
   begin
-    if FState.Input.Manager <> nil then
+    var PortOutput: IEmulationRumblePorts;
+    if Supports(FState.Session.Emulation, IEmulationRumblePorts, PortOutput) then
+      PortOutput.ReadRumbleLevels(Levels)
+    else
     begin
-      var DeviceId := RumbleDeviceId(FState.Input.Manager, 0);
-      if DeviceId <> FState.Input.RumbleDeviceId then
-      begin
-        FState.Input.RumbleDeviceId := DeviceId;
-        FState.Input.Rumble.SetDevice(CreateGamepadRumbleDevice(FState.Input.Manager, DeviceId));
-      end;
+      var Rumble: IEmulationRumbleOutput;
+      if Supports(FState.Session.Emulation, IEmulationRumbleOutput, Rumble) and Rumble.HasRumble then
+        Levels[0] := Rumble.RumbleLevel;
     end;
   end;
-  FState.Input.Rumble.Update(Level, TThread.GetTickCount64);
+  var DeviceIds := Default(TRumbleDeviceIds);
+  for var Port := Low(Levels) to High(Levels) do
+    if Levels[Port] <> 0 then
+      DeviceIds[Port] := RumbleDeviceId(FState.Input.Manager, Port);
+  FState.Input.Rumble.Update(Levels, DeviceIds, TThread.GetTickCount64);
 end;
 
 procedure TInputController.SyncMotionSensor;

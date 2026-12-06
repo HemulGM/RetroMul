@@ -22,6 +22,9 @@ type
     FCount, FOKIOutput: Integer;
     FBankStart, FBankSize, FBankOffset: Integer;
     FMasterClock: Integer;
+    FOKIBankBase: Integer;
+    FOKINMKMode: Byte;
+    FOKINMKBanks: array[0..3] of Byte;
     function SampleByte(Address: Integer): Byte;
     procedure OKITick;
   public
@@ -34,6 +37,9 @@ type
     procedure WriteYM(Address, Value: Byte);
     procedure CSM;
     procedure WriteOKI(Value: Byte);
+    procedure SetOKIROM(const ROM: TBytes);
+    procedure SetOKIRegister(RegisterID, Value: Byte);
+    function ClockOKI: Integer;
     function OKIStatus: Byte;
     procedure SetPin7(Value: Boolean);
     procedure SetSampleBank(Start, Size, Offset: Integer);
@@ -71,6 +77,9 @@ begin
   FOutputPhase := 0;
   FOKIPhase := 0;
   FOKIOutput := 0;
+  FOKIBankBase := 0;
+  FOKINMKMode := 0;
+  FillChar(FOKINMKBanks, SizeOf(FOKINMKBanks), 0);
   BeginFrame;
 end;
 
@@ -111,8 +120,44 @@ begin
   FBankOffset := Offset;
 end;
 
+procedure TYM2151OKISound.SetOKIROM(const ROM: TBytes);
+begin
+  FROM := ROM;
+end;
+
+procedure TYM2151OKISound.SetOKIRegister(RegisterID, Value: Byte);
+begin
+  case RegisterID of
+    0:
+      WriteOKI(Value);
+    $0C:
+      SetPin7(Value <> 0);
+    $0E:
+      FOKINMKMode := Value;
+    $0F:
+      FOKIBankBase := Integer(Value) shl 18;
+    $10..$13:
+      FOKINMKBanks[RegisterID and 3] := Value;
+  end;
+end;
+
+function TYM2151OKISound.ClockOKI: Integer;
+begin
+  OKITick;
+  Result := FOKIOutput;
+end;
+
 function TYM2151OKISound.SampleByte(Address: Integer): Byte;
 begin
+  if FOKINMKMode <> 0 then
+  begin
+    var Bank := (Address shr 16) and 3;
+    if (Address < $400) and ((FOKINMKMode and $80) <> 0) then
+      Bank := Address shr 8;
+    Address := (Integer(FOKINMKBanks[Bank]) shl 16) or (Address and $FFFF);
+  end
+  else
+    Inc(Address, FOKIBankBase);
   if (FBankSize <> 0) and (Address >= FBankStart) and (Address < FBankStart + FBankSize) then
     Address := FBankOffset + Address - FBankStart;
   if (Address < 0) or (Address >= Length(FROM)) then

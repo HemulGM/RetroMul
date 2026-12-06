@@ -12,7 +12,8 @@ function OpenSCL(const Data: TBytes; const Resolver: IAudioResolver): IAudioSour
 implementation
 
 uses
-  System.Math, System.Generics.Collections, Audio.Binary;
+  System.Math, System.Generics.Collections, System.UITypes, Audio.Binary,
+  Core.Emulation.Types, ZX.Console, ZX.Machine;
 
 type
   TDiskSong = record
@@ -26,9 +27,15 @@ type
     FResolver: IAudioResolver;
     FSongs: TArray<TDiskSong>;
     FBase: IAudioSource;
+    FDiskData: TBytes;
+    FPrograms: TArray<string>;
+    FConsole: TZXConsole;
+    FDiskFrame, FDiskPosition: Integer;
     FInfo: TAudioInfo;
+    procedure RunProgram(const Name: string);
   public
     constructor Create(const Data: TBytes; SCL: Boolean; const Resolver: IAudioResolver);
+    destructor Destroy; override;
     function GetInfo: TAudioInfo; override;
     procedure SelectTrack(Index: Integer); override;
     function Render(var Samples: array of SmallInt; Frames: Integer): Integer; override;
@@ -184,6 +191,7 @@ constructor TTRDOSDecoder.Create(const Data: TBytes; SCL: Boolean; const Resolve
 var
   Entries, Cursor, EntrySize, Directory, Skipped: Integer;
   Songs: TList<TDiskSong>;
+  Programs: TArray<string>;
 begin
   inherited Create;
   FResolver := Resolver;
@@ -275,10 +283,36 @@ begin
         Songs.Add(Song);
       end
       else
+      begin
         Inc(Skipped);
+        // Some demos use a BASIC loader with machine code in subsequent sectors.
+        if not SCL and (Data[Entry + 8] = Ord('B')) and (Size >= FileLength + 512) then
+        begin
+          var Name := TextField(Data, Entry, 8);
+          var Valid := (Name <> '') and not SameText(Name, 'boot');
+          for var C in Name do
+            Valid := Valid and CharInSet(C, ['A'..'Z', 'a'..'z', '0'..'9']);
+          if Valid then
+            Programs := Programs + [Name];
+        end;
+      end;
     end;
     if Songs.Count = 0 then
-      raise EArgumentException.Create('No supported music found in TR-DOS image');
+    begin
+      if Length(Programs) = 0 then
+        raise EArgumentException.Create('No supported music found in TR-DOS image');
+      FDiskData := Data;
+      FPrograms := Programs;
+      FInfo.TrackCount := Length(Programs);
+      FInfo.TrackNames := Copy(Programs);
+      FInfo.SampleRate := 44100;
+      FInfo.Channels := 2;
+      FInfo.Details := 'TR-DOS BASIC loader / Pentagon 128 / AY and SAA1099';
+      SetLength(FInfo.TrackDurations, FInfo.TrackCount);
+      for var I := 0 to FInfo.TrackCount - 1 do
+        FInfo.TrackDurations[I] := -1;
+      Exit;
+    end;
     FSongs := Songs.ToArray;
     FInfo.TrackCount := Length(FSongs);
     FInfo.SampleRate := 44100;
@@ -302,6 +336,85 @@ begin
   end;
 end;
 
+destructor TTRDOSDecoder.Destroy;
+begin
+  FConsole.Free;
+  inherited;
+end;
+
+procedure TTRDOSDecoder.RunProgram(const Name: string);
+
+  procedure RunFrames(Count: Integer; Key: Byte = 0; Modifier: Byte = 0);
+  begin
+    var Keys := Default(TZXHostKeys);
+    if Key <> 0 then
+      Keys[Key] := True;
+    if Modifier <> 0 then
+      Keys[Modifier] := True;
+    FConsole.SetInput(Default(TEmulatorInput), Keys);
+    for var Frame := 1 to Count do
+      FConsole.RunFrame;
+  end;
+
+  procedure Press(Key: Byte; Modifier: Byte = 0);
+  begin
+    RunFrames(5, Key, Modifier);
+    RunFrames(8);
+  end;
+
+begin
+  FreeAndNil(FConsole);
+  FConsole := TZXConsole.Create;
+  var Machine := TZXMachineConfig.ForModel(zmPentagon128);
+  Machine.SAA1099 := True;
+  FConsole.Load(FDiskData, 'music.trd', Machine);
+  var Options := TZXRuntimeOptions.Defaults;
+  Options.AutoLoad := False;
+  Options.DiskWriteProtected := True;
+  FConsole.ApplyOptions(Options);
+
+  RunFrames(420);
+  Press(vk7, vkShift); // Wrap from Tape Loader to TR-DOS.
+  Press(vkReturn);
+  RunFrames(170);
+  Press(vkR); // RUN keyword.
+  Press(vkP, vkControl);
+  for var C in Name do
+  begin
+    var Modifier: Byte := 0;
+    if CharInSet(C, ['A'..'Z']) then
+      Modifier := vkShift;
+    Press(Ord(UpCase(C)), Modifier);
+  end;
+  Press(vkP, vkControl);
+  Press(vkReturn);
+
+  // Let the disk loader finish, then retain the first frame with program audio.
+  var Active := 0;
+  for var Frame := 1 to 1800 do
+  begin
+    FConsole.RunFrame;
+    if FConsole.CPU.ProgramCounter < $4000 then
+      Continue;
+    var PCM := FConsole.Samples;
+    var Peak := 0;
+    for var I := 0 to FConsole.SampleFrames * 2 - 1 do
+      Peak := Max(Peak, Abs(Integer(PCM[I])));
+    if Peak > 48 then
+      Inc(Active)
+    else
+      Active := 0;
+    if Active = 2 then
+    begin
+      FDiskFrame := FConsole.SampleFrames;
+      FDiskPosition := 0;
+      Exit;
+    end;
+  end;
+  FreeAndNil(FConsole);
+  raise EArgumentException.CreateFmt('TR-DOS program %s did not start audio', [Name]);
+end;
+
 function TTRDOSDecoder.GetInfo: TAudioInfo;
 begin
   Result := FInfo;
@@ -309,6 +422,13 @@ end;
 
 procedure TTRDOSDecoder.SelectTrack(Index: Integer);
 begin
+  if Length(FPrograms) <> 0 then
+  begin
+    if (Index < 0) or (Index >= Length(FPrograms)) then
+      raise EArgumentOutOfRangeException.Create('TR-DOS program');
+    RunProgram(FPrograms[Index]);
+    Exit;
+  end;
   if (Index < 0) or (Index >= Length(FSongs)) then
     raise EArgumentOutOfRangeException.Create('TR-DOS music file');
   FBase := FResolver.OpenData(FSongs[Index].Data, FSongs[Index].Extension);
@@ -317,7 +437,26 @@ end;
 
 function TTRDOSDecoder.Render(var Samples: array of SmallInt; Frames: Integer): Integer;
 begin
-  Result := FBase.Render(Samples, Frames);
+  if Length(FPrograms) = 0 then
+    Exit(FBase.Render(Samples, Frames));
+  ValidateRender(Length(Samples), Frames, 2);
+  if FConsole = nil then
+    raise EInvalidOpException.Create('Select a TR-DOS program before rendering');
+  Result := 0;
+  while Result < Frames do
+  begin
+    if FDiskPosition >= FDiskFrame then
+    begin
+      FConsole.RunFrame;
+      FDiskFrame := FConsole.SampleFrames;
+      FDiskPosition := 0;
+    end;
+    var Count := Min(FDiskFrame - FDiskPosition, Frames - Result);
+    var PCM := FConsole.Samples;
+    Move(PCM[FDiskPosition * 2], Samples[Result * 2], Count * 4);
+    Inc(Result, Count);
+    Inc(FDiskPosition, Count);
+  end;
 end;
 
 function OpenTRD(const Data: TBytes; const Resolver: IAudioResolver): IAudioSource;

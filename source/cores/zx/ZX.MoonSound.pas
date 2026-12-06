@@ -36,7 +36,7 @@ type
 implementation
 
 uses
-  System.Classes, Core.EmbeddedFirmware;
+  System.Classes;
 
 function ReadPCM(Context: Pointer; Address: Cardinal; MemoryMode: Boolean): Byte;
 begin
@@ -51,17 +51,7 @@ end;
 constructor TZXMoonSound.Create;
 begin
   inherited;
-  var S := OpenEmbeddedFirmware(HInstance, 'RA1F437E73C44A821');
-  var D: TBytes;
-  try
-    if S.Size <> $200000 then
-      raise EReadError.Create('Invalid MoonSound wavetable ROM size');
-    SetLength(D, S.Size);
-    S.ReadBuffer(D[0], Length(D));
-  finally
-    S.Free;
-  end;
-  FFlash := TZXAM29F040.Create(D);
+  FFlash := TZXAM29F040.Create(TOPL4.LoadWaveROM);
   SetLength(FRAM, $100000);
   FChip := TOPL4.Create(Self, ReadPCM, WritePCM);
   Reset(3500000);

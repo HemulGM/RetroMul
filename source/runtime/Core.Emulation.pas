@@ -51,6 +51,10 @@ type
 
   IEmulationRumbleOutput = Core.Emulation.Types.IEmulationRumbleOutput;
 
+  TEmulationRumbleLevels = Core.Emulation.Types.TEmulationRumbleLevels;
+
+  IEmulationRumblePorts = Core.Emulation.Types.IEmulationRumblePorts;
+
   IEmulationDiscControl = Core.Emulation.Types.IEmulationDiscControl;
 
   IEmulationSnapshotLocation = Core.Emulation.Types.IEmulationSnapshotLocation;

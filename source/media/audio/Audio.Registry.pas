@@ -154,7 +154,13 @@ end;
 
 function TAudioRegistry.Open(const Path: string): IAudioSource;
 begin
-  Result := OpenData(ReadData(Path), ExtractFileExt(Path));
+  var Data := ReadData(Path);
+  var Extension := ExtractFileExt(Path);
+  if not SupportsFormat(Extension) and SupportsFormat('.vgm') and
+    (Length(Data) >= 4) and (Data[0] = Ord('V')) and (Data[1] = Ord('g')) and
+    (Data[2] = Ord('m')) and (Data[3] = Ord(' ')) then
+    Extension := '.vgm';
+  Result := OpenData(Data, Extension);
 end;
 
 function TAudioRegistry.OpenData(const Data: TBytes; const Extension: string): IAudioSource;

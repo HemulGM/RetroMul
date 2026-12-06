@@ -439,7 +439,7 @@ begin
   ImageCanvas.Bitmap.SetSize(256, 240);
   ImageCanvas.Bitmap.Clear(TAlphaColors.Black);
   TMainControllers(FControllers).Input.InitializePeripherals;
-  State.Input.Rumble := TRumblePlayer.Create;
+  State.Input.Rumble := TRumbleRouter.Create(State.Input.Manager);
   {$IF not Defined(LINUX)}
   State.Input.MotionSensor := TMotionSensor.Create(Self);
   State.Input.MotionSensor.OnSensorChoosing := ChooseMotionSensor;

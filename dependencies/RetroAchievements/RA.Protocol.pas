@@ -1240,7 +1240,7 @@ begin
   Result := ReadDecimalPrefix(Text, High(Int64));
   {$ELSE}
   Result := ReadDecimalPrefix(Text, High(Integer));
-  {$IFEND}
+  {$ENDIF}
 end;
 
 function ReadLeaderboardEntryCount(RankInfo: TJSONObject): Cardinal;

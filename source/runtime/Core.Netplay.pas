@@ -63,8 +63,13 @@ const
   InputPacket = 2;
   PollMs = 100;
   TimeoutMs = 5000;
+  {$IF Defined(LINUX) or Defined(ANDROID)}
+  // MSG_NOSIGNAL in the Linux and Android socket ABI.
+  SendNoSignal = $4000;
+  {$ENDIF}
 
 {$IFDEF MSWINDOWS}
+
 type
   TNetplayClientSocket = class(System.Net.Socket.TSocket)
   protected
@@ -256,9 +261,9 @@ begin
   while Offset < Length(Packet) do
   begin
     CheckCancelled;
-    {$IF Declared(MSG_NOSIGNAL)}
+    {$IF Defined(LINUX) or Defined(ANDROID)}
     var Sent := Posix.SysSocket.send(FSocket.Handle, Packet[Offset],
-      Length(Packet) - Offset, MSG_NOSIGNAL);
+      Length(Packet) - Offset, SendNoSignal);
     {$ELSE}
     var Sent := FSocket.Send(Packet, Offset, Length(Packet) - Offset, []);
     {$ENDIF}

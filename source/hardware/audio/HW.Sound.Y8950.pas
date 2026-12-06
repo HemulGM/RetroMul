@@ -37,6 +37,7 @@ type
     destructor Destroy; override;
     procedure Reset;
     procedure SetMusicKey(Note: Integer; Pressed: Boolean);
+    procedure LoadSampleRAM(const Data: TBytes);
     procedure AdvanceClocks(Cycles: Integer);
     procedure WritePort(Port, Value: Byte);
     function ReadPort(Port: Byte): Byte;
@@ -103,6 +104,15 @@ begin
   FAnalogInput := 0;
   FGPIOInput := 0;
   FillChar(FKeys, SizeOf(FKeys), 0);
+end;
+
+procedure TY8950.LoadSampleRAM(const Data: TBytes);
+begin
+  if Length(Data) > Length(FRAM) then
+    raise EArgumentException.Create('Y8950 data exceeds sample RAM');
+  FillChar(FRAM[0], Length(FRAM), $FF);
+  if Length(Data) > 0 then
+    Move(Data[0], FRAM[0], Length(Data));
 end;
 
 procedure TY8950.SetMusicKey(Note: Integer; Pressed: Boolean);

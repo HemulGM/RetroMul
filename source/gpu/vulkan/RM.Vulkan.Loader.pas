@@ -98,6 +98,9 @@ type
     vkFreeDescriptorSets: PFN_vkFreeDescriptorSets;
     vkUpdateDescriptorSets: PFN_vkUpdateDescriptorSets;
     vkCreateComputePipelines: PFN_vkCreateComputePipelines;
+    vkCreatePipelineCache: PFN_vkCreatePipelineCache;
+    vkGetPipelineCacheData: PFN_vkGetPipelineCacheData;
+    vkDestroyPipelineCache: PFN_vkDestroyPipelineCache;
     vkCmdBindDescriptorSets: PFN_vkCmdBindDescriptorSets;
     vkCmdDispatch: PFN_vkCmdDispatch;
     vkCmdDispatchIndirect: PFN_vkCmdDispatchIndirect;
@@ -286,6 +289,9 @@ begin
   vkFreeDescriptorSets := PFN_vkFreeDescriptorSets(DeviceProc(Device, 'vkFreeDescriptorSets'));
   vkUpdateDescriptorSets := PFN_vkUpdateDescriptorSets(DeviceProc(Device, 'vkUpdateDescriptorSets'));
   vkCreateComputePipelines := PFN_vkCreateComputePipelines(DeviceProc(Device, 'vkCreateComputePipelines'));
+  vkCreatePipelineCache := PFN_vkCreatePipelineCache(DeviceProc(Device, 'vkCreatePipelineCache'));
+  vkGetPipelineCacheData := PFN_vkGetPipelineCacheData(DeviceProc(Device, 'vkGetPipelineCacheData'));
+  vkDestroyPipelineCache := PFN_vkDestroyPipelineCache(DeviceProc(Device, 'vkDestroyPipelineCache'));
   vkCmdBindDescriptorSets := PFN_vkCmdBindDescriptorSets(DeviceProc(Device, 'vkCmdBindDescriptorSets'));
   vkCmdDispatch := PFN_vkCmdDispatch(DeviceProc(Device, 'vkCmdDispatch'));
   vkCmdDispatchIndirect := PFN_vkCmdDispatchIndirect(DeviceProc(Device, 'vkCmdDispatchIndirect'));

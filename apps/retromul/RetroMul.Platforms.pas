@@ -16,9 +16,10 @@ uses
   RM.Platforms.PS2, RM.Platforms.PSP, RM.Platforms.Saturn, RM.Platforms.SG1000,
   RM.Platforms.SMS, RM.Platforms.SNES, RM.Platforms.ZX,
   RM.Platforms.ColecoVision, RM.Platforms.Intellivision, RM.Platforms.BK,
-  RM.Platforms.C64, RM.Platforms.CPC;
+  RM.Platforms.C64, RM.Platforms.CPC, RM.Platforms.GameCube;
 
 initialization
+  RegisterGameCubePlatform;
   TFlashPlatform.RegisterPlatform;
   TJ2MEPlatform.RegisterPlatform;
   TSystem32Platform.RegisterPlatform;

@@ -20,12 +20,13 @@ uses
   Audio.Music.Atari, Audio.Music.AY, Audio.Music.AYDumps, Audio.Music.Containers,
   Audio.Music.Digital, Audio.Music.DSF, Audio.Music.Furnace, Audio.Music.GBS,
   Audio.Music.GYM, Audio.Music.HES, Audio.Music.KSS, Audio.Format.MIDI,
-  Audio.Music.NSF, Audio.Music.NSFe, Audio.Music.OPLDumps,
-  Audio.Music.ProTracker, Audio.Music.PT3, Audio.Music.SAA, Audio.Music.SID,
-  Audio.Music.SPC, Audio.Music.TIA, Audio.Music.TRDOS, Audio.Music.TurboFM,
-  Audio.Music.VGM, Audio.Music.XGM, Audio.Music.XM, Audio.Music.ZXTrackers,
-  Audio.MP3.Source, Audio.Format.AMR, Audio.Format.ADTS, Audio.Format.ATRAC,
-  Audio.Format.FLAC, J2ME.IMelody, J2ME.SMAF;
+  Audio.Music.MoonBlaster, Audio.Music.MoonBlasterWave, Audio.Music.NSF,
+  Audio.Music.NSFe, Audio.Music.OPLDumps, Audio.Music.ProTracker,
+  Audio.Music.PT3, Audio.Music.SAA, Audio.Music.SID, Audio.Music.SPC,
+  Audio.Music.TIA, Audio.Music.TRDOS, Audio.Music.TurboFM, Audio.Music.VGM,
+  Audio.Music.XGM, Audio.Music.XM, Audio.Music.ZXTrackers, Audio.MP3.Source,
+  Audio.Format.AMR, Audio.Format.ADTS, Audio.Format.ATRAC, Audio.Format.FLAC,
+  J2ME.IMelody, J2ME.SMAF;
 
 function OpenIMelodyFile(const Data: TBytes): IAudioSource;
 var
@@ -107,6 +108,12 @@ begin
   Result.RegisterFormat('.tfe', 'TFM Music Maker 1.3+', Audio.Music.TurboFM.OpenTFE);
   Result.RegisterFormat('.tfc', 'TurboFM Compiled', Audio.Music.TurboFM.OpenTFC);
   Result.RegisterFormat('.tfd', 'TurboFM Dump', Audio.Music.TurboFM.OpenTFD);
+  Result.RegisterFormat('.mbm', 'MoonBlaster 1.4', OpenMBM);
+  Result.RegisterDataLoader('.mbm', ResolveMBM);
+  Result.RegisterFormat('.mwm', 'MoonBlaster Wave', OpenMWM);
+  Result.RegisterDataLoader('.mwm', ResolveMWM);
+  Result.RegisterFormat('.mfm', 'MoonBlaster FM', OpenMFM);
+  Result.RegisterDataLoader('.mfm', ResolveMFM);
   Result.RegisterFormat('.vgm', 'Video Game Music', Audio.Music.VGM.CreateVGM);
   Result.RegisterFormat('.vgz', 'Compressed Video Game Music', Audio.Music.VGM.CreateVGM);
   Result.RegisterFormat('.wav', 'Wave audio (PCM / Float / ADPCM / ATRAC)', OpenWaveAudio);

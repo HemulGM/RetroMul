@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, Core.Emulation.Types, Core.Storage;
+  System.Classes, System.SysUtils, Core.Emulation.Types, Core.Storage;
 
 type
   TLibraryFeature = (Playlists, CueTracks, GdiTracks);
@@ -19,6 +19,8 @@ type
 
   TPrepareArcadeAchievements = reference to procedure(const Storage: IStorage; const Location: string; out Companions: TArray<string>; out ResolveSet: TFunc<string>);
 
+  THashAchievementMedia = reference to function(const Input: TStream; const FileName: string; out Digest: string): Boolean;
+
   TPlatformDocumentSelection = record
     Title, FileFilter: string;
     AllowedExtensions: TArray<string>;
@@ -31,6 +33,7 @@ type
     UnprefixedSaveIdentity: Boolean;
     TerminalInput: TTerminalInputProvider;
     AchievementMedia: IEmulationAchievementMedia;
+    HashAchievementMedia: THashAchievementMedia;
     PrepareArcadeAchievements: TPrepareArcadeAchievements;
     DocumentSelection: TPlatformDocumentSelection;
   end;
@@ -51,7 +54,7 @@ implementation
 
 uses
   System.Generics.Collections, System.Generics.Defaults, System.StrUtils,
-  System.Classes, Core.Platforms;
+  Core.Platforms;
 
 type
   TRegisteredAchievementMedia = class(TInterfacedObject, IEmulationAchievementMedia)

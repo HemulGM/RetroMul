@@ -5,6 +5,9 @@ interface
 uses
   System.SysUtils, HW.Sound.OPL3, Core.Snapshots;
 
+const
+  OPL4ClocksPerSample = 768;
+
 type
   TOPL4Read = function(Context: Pointer; Address: Cardinal; MemoryMode: Boolean): Byte;
 
@@ -43,6 +46,7 @@ type
     function Fetch(const V: TOPL4Voice; Position: Word): Integer;
     procedure LoadHeader(Index: Integer);
   public
+    class function LoadWaveROM: TBytes; static;
     constructor Create(Context: Pointer; ReadMemory: TOPL4Read; WriteMemory: TOPL4Write);
     destructor Destroy; override;
     procedure Reset;
@@ -60,7 +64,9 @@ type
 implementation
 
 uses
-  System.Classes, System.Math;
+  System.Classes, System.Math, Core.EmbeddedFirmware;
+
+{$R 'HW.Sound.OPL4.Waves.res' 'HW.Sound.OPL4.Waves.rc'}
 
 const
   LfoSteps: array[0..7] of Integer = (1, 12, 19, 25, 31, 35, 37, 42);
@@ -98,6 +104,18 @@ begin
   // 6 dB halves the signal; intermediate ladder steps interpolate linearly.
   var Gain: Integer := (32768 * (128 - (Attenuation and 63))) shr (7 + (Attenuation shr 6));
   Result := Floor(Int64(Sample) * Gain / 32768);
+end;
+
+class function TOPL4.LoadWaveROM: TBytes;
+begin
+  var Stream := OpenEmbeddedFirmware(HInstance, 'RA1F437E73C44A821');
+  try
+    if Stream.Size <> $200000 then
+      raise EReadError.Create('Invalid YRW801 wavetable ROM size');
+    Result := Stream.Bytes;
+  finally
+    Stream.Free;
+  end;
 end;
 
 constructor TOPL4.Create(Context: Pointer; ReadMemory: TOPL4Read; WriteMemory: TOPL4Write);

@@ -290,6 +290,65 @@ procedure TFormStyles.Loaded;
 begin
   inherited;
 
+  AddTranslation('GameCube video standard', 'Видеостандарт GameCube', 'Padrão de vídeo do GameCube');
+  AddTranslation('Choose the default video standard used at startup. Reopen the image to apply.', 'Выберите исходный видеостандарт. Чтобы применить настройку, откройте образ заново.', 'Escolha o padrão de vídeo inicial. Reabra a imagem para aplicar.');
+  AddTranslation('GameCube graphics acceleration (Vulkan)', 'Ускорение графики GameCube (Vulkan)', 'Aceleração gráfica do GameCube (Vulkan)');
+  AddTranslation('Use Vulkan to decode large CMPR, I4, I8, IA8, RGB565 and RGB5A3 textures and accelerate supported GX draws. Reopen the image to apply.', 'Vulkan ускоряет декодирование крупных текстур CMPR, I4, I8, IA8, RGB565 и RGB5A3, а также поддерживаемую отрисовку GX. Чтобы применить настройку, откройте образ заново.', 'Usa o Vulkan para decodificar texturas grandes CMPR, I4, I8, IA8, RGB565 e RGB5A3, além de acelerar operações de desenho GX compatíveis. Reabra a imagem para aplicar.');
+  AddTranslation('GameCube CPU recompiler (experimental)', 'Рекомпилятор ЦП GameCube (экспериментальный)', 'Recompilador de CPU do GameCube (experimental)');
+  AddTranslation('Compile frequently executed GameCube CPU instructions. Performance varies by game. Reopen the image to apply.', 'Компилирует часто выполняемые инструкции ЦП GameCube. Производительность зависит от игры. Чтобы применить настройку, откройте образ заново.', 'Compila as instruções mais executadas da CPU do GameCube. O desempenho varia de acordo com o jogo. Reabra a imagem para aplicar.');
+  AddTranslation('Memory card A', 'Карта памяти A', 'Cartão de memória A');
+  AddTranslation('Memory card B', 'Карта памяти B', 'Cartão de memória B');
+  AddTranslation('Steering left', 'Руль влево', 'Virar à esquerda');
+  AddTranslation('Steering right', 'Руль вправо', 'Virar à direita');
+  AddTranslation('Logitech Speed Force steering wheel', 'Руль Logitech Speed Force', 'Volante Logitech Speed Force');
+  AddTranslation('DK Bongos', 'Барабаны DK Bongos', 'Tambores DK Bongos');
+  AddTranslation('GameCube dance mat', 'Танцевальный коврик GameCube', 'Tapete de dança do GameCube');
+  AddTranslation('GameCube ASCII keyboard', 'Клавиатура GameCube ASCII', 'Teclado ASCII do GameCube');
+  AddTranslation('Nintendo WaveBird', 'Беспроводной геймпад Nintendo WaveBird', 'Controle sem fio Nintendo WaveBird');
+  AddTranslation('WaveBird receiver only', 'Только приёмник WaveBird', 'Somente receptor WaveBird');
+  AddTranslation('Use the physical or on-screen keyboard. Press Ctrl+F1 for controls help.',
+    'Используйте обычную или экранную клавиатуру. Ctrl+F1 открывает справку по управлению.',
+    'Use o teclado físico ou na tela. Pressione Ctrl+F1 para ver a ajuda dos controles.');
+  AddTranslation('Left bongo (upper, Y)', 'Левый барабан (верх, Y)', 'Tambor esquerdo (superior, Y)');
+  AddTranslation('Left bongo (lower, B)', 'Левый барабан (низ, B)', 'Tambor esquerdo (inferior, B)');
+  AddTranslation('Right bongo (upper, X)', 'Правый барабан (верх, X)', 'Tambor direito (superior, X)');
+  AddTranslation('Right bongo (lower, A)', 'Правый барабан (низ, A)', 'Tambor direito (inferior, A)');
+  AddTranslation('Clap (R)', 'Хлопок (R)', 'Palma (R)');
+  AddTranslation('Accelerator (left stick)', 'Газ (левый стик)', 'Acelerador (analógico esquerdo)');
+  AddTranslation('Brake (left stick)', 'Тормоз (левый стик)', 'Freio (analógico esquerdo)');
+  AddTranslation('Brake (right stick)', 'Тормоз (правый стик)', 'Freio (analógico direito)');
+  AddTranslation('Accelerator (right stick)', 'Газ (правый стик)', 'Acelerador (analógico direito)');
+  AddTranslation('GameCube microphone', 'Микрофон GameCube', 'Microfone do GameCube');
+  AddTranslation('GameCube microphone button', 'Кнопка микрофона GameCube', 'Botão do microfone do GameCube');
+  AddTranslation('Use a memory card slot for voice input. Reopen the image to apply.',
+    'Использовать слот карты памяти для микрофона. Чтобы применить настройку, откройте образ заново.',
+    'Use um slot de cartão de memória para entrada de voz. Reabra a imagem para aplicar.');
+  AddTranslation('GameCube controller rumble', 'Вибрация геймпадов GameCube', 'Vibração dos controles de GameCube');
+  AddTranslation('Vibrate the gamepad assigned to each GameCube port when requested by the game.', 'Включать вибрацию геймпада, назначенного порту GameCube, по команде игры.', 'Vibra o controle associado a cada porta do GameCube quando o jogo solicitar.');
+  AddTranslation('Connect a virtual memory card. Reopen the image to apply.', 'Подключить виртуальную карту памяти. Чтобы применить настройку, откройте образ заново.', 'Conecte um cartão de memória virtual. Reabra a imagem para aplicar.');
+  AddTranslation('Invalid GameCube memory card size.', 'Недопустимый размер карты памяти GameCube.', 'Tamanho inválido do cartão de memória de GameCube.');
+  AddTranslation('Experimental GameCube emulation. Game compatibility is limited.', 'Экспериментальная эмуляция GameCube. Совместимость с играми ограничена.', 'Emulação experimental de GameCube. A compatibilidade com jogos é limitada.');
+  AddTranslation('GameCube emulation stopped. Details: %s', 'Эмуляция GameCube остановлена. Подробности: %s', 'A emulação do GameCube parou. Detalhes: %s');
+  AddTranslation('Open a GameCube ISO, GCM or GCZ file directly.', 'Откройте файл GameCube в формате ISO, GCM или GCZ напрямую.', 'Abra diretamente um arquivo ISO, GCM ou GCZ do GameCube.');
+  AddTranslation('Invalid GameCube GCZ image.', 'Недопустимый образ GameCube в формате GCZ.', 'Imagem GCZ do GameCube inválida.');
+  AddTranslation('GameCube snapshot has no booted game.', 'В снимке GameCube нет запущенной игры.', 'O estado do GameCube não contém um jogo iniciado.');
+  AddTranslation('Invalid GameCube video snapshot state.', 'Неверное состояние видеовыхода в снимке GameCube.', 'Estado de vídeo inválido no salvamento do GameCube.');
+  AddTranslation('Invalid GameCube drive snapshot state.', 'Неверное состояние дисковода в снимке GameCube.', 'Estado da unidade de disco inválido no salvamento do GameCube.');
+  AddTranslation('Invalid GameCube GX snapshot state.', 'Неверное состояние графического процессора в снимке GameCube.', 'Estado do processador gráfico inválido no salvamento do GameCube.');
+  AddTranslation('Invalid GameCube DSP snapshot state.', 'Неверное состояние звукового процессора в снимке GameCube.', 'Estado do processador de áudio inválido no salvamento do GameCube.');
+  AddTranslation('Invalid GameCube JAudio snapshot state.', 'Неверное состояние JAudio в снимке GameCube.', 'Estado do JAudio inválido no salvamento do GameCube.');
+  AddTranslation('Invalid GameCube disc header', 'Неверный заголовок диска GameCube', 'Cabeçalho do disco de GameCube inválido');
+  AddTranslation('Invalid GameCube disc layout', 'Неверная структура диска GameCube', 'Estrutura do disco de GameCube inválida');
+  AddTranslation('GameCube disc read exceeds image bounds', 'Чтение диска GameCube выходит за пределы образа', 'A leitura do disco de GameCube ultrapassa o tamanho da imagem');
+  AddTranslation('Invalid GameCube apploader', 'Неверный загрузчик GameCube', 'Carregador do GameCube inválido');
+  AddTranslation('Invalid GameCube apploader function address', 'Неверный адрес функции загрузчика GameCube', 'Endereço de função do carregador do GameCube inválido');
+  AddTranslation('GameCube apploader did not return', 'Загрузчик GameCube не завершил вызов', 'O carregador do GameCube não concluiu a chamada');
+  AddTranslation('Too many GameCube apploader transfers', 'Превышено число запросов чтения от загрузчика GameCube', 'O carregador do GameCube excedeu o limite de leituras');
+  AddTranslation('Invalid GameCube executable entry point', 'Неверная точка входа исполняемого файла GameCube', 'Ponto de entrada do executável de GameCube inválido');
+  AddTranslation('C Stick ↑', 'Стик C ↑', 'Analógico C ↑');
+  AddTranslation('C Stick ↓', 'Стик C ↓', 'Analógico C ↓');
+  AddTranslation('C Stick ←', 'Стик C ←', 'Analógico C ←');
+  AddTranslation('C Stick →', 'Стик C →', 'Analógico C →');
   AddTranslation('Platform grouping', 'Группировка платформ', 'Agrupamento de plataformas');
   AddTranslation('Group platforms in the library sidebar.', 'Группировать платформы в левом меню библиотеки.', 'Agrupar plataformas na barra lateral da biblioteca.');
   AddTranslation('By manufacturer', 'По производителю', 'Por fabricante');

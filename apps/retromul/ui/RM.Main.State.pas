@@ -101,8 +101,7 @@ type
     DispatchingInput, SuppressInputUntilRelease, PollingFailed: Boolean;
     HostStartDown: Boolean;
     Gamepad: TScreenGamepad;
-    Rumble: TRumblePlayer;
-    RumbleDeviceId: string;
+    Rumble: TRumbleRouter;
     GamepadInput: TEmulatorInput;
     KeysDown: array[0..2048] of Boolean;
     {$IF not Defined(LINUX)}

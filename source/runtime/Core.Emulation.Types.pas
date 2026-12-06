@@ -184,6 +184,14 @@ type
     property RumbleLevel: Byte read GetRumbleLevel;
   end;
 
+  TEmulationRumbleLevels = array[0..EmulatorMaxPlayers - 1] of Byte;
+
+  // Read and consume all ports together. The frontend routes each level to its host device.
+  IEmulationRumblePorts = interface
+    ['{398B017E-7E70-427B-8832-5B0AE3F848C1}']
+    procedure ReadRumbleLevels(out Levels: TEmulationRumbleLevels);
+  end;
+
   // Frontend-thread API. Media changes are applied synchronously by the worker.
   IEmulationDiscControl = interface
     ['{3DC6D68E-C452-4CB1-862F-8FDDC606A9C1}']

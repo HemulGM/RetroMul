@@ -28,6 +28,7 @@ The table lists registered systems. Supported files and ROM sets can also be loa
 | Game & Watch | `.gw`, `.mgw`, `.zip` |
 | Game Boy Advance | `.gba` |
 | Nintendo 64 (experimental) | `.z64`, `.n64`, `.v64` |
+| Nintendo GameCube (experimental) | Disc images in `.iso`, `.gcm` and `.gcz` formats |
 | PlayStation 2 (experimental) | `.iso`, `.mds`/`.mdf`, DVD `.chd`, `.elf` |
 | Nintendo DS | `.nds` |
 | Adobe Flash (experimental) | `.swf` |

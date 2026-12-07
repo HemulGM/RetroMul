@@ -109,7 +109,7 @@ implementation
 
 const
   MaxABCEntries = 65535;
-  MaxABCBytes = 16 * 1024 * 1024;
+  MaxABCBytes = 24 * 1024 * 1024;
   MaxABCString = 1024 * 1024;
 
 procedure TABCReader.Need(Count: Integer);
@@ -146,8 +146,8 @@ begin
   for I := 0 to 4 do
   begin
     Part := U8;
-    if (I = 4) and (Part > $0F) then
-      raise EAVM2Error.Create('Invalid ABC encoded U32');
+    if I = 4 then
+      Exit(Result or (Cardinal(Part and $0F) shl 28)); // Only the low 32 bits are significant.
     Result := Result or (Cardinal(Part and $7F) shl (I * 7));
     if Part and $80 = 0 then
       Exit;
@@ -209,7 +209,7 @@ begin
   Result := FReader.U30;
   if Result = 0 then
     Result := 1;
-  if (Result > MaxABCEntries + 1) or (Result - 1 > FReader.Remaining div MinBytes) then
+  if (Result > 4 * (MaxABCEntries + 1)) or (Result - 1 > FReader.Remaining div MinBytes) then
     raise EAVM2Error.Create('Excessive ABC constant pool size');
 end;
 

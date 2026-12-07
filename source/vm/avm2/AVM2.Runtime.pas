@@ -11,7 +11,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, Xml.XMLIntf,
-  Media.Image.PixelBuffer, SWF.Reader, AVM2.ABC
+  Media.Image.PixelBuffer, SWF.Reader, SWF.Movie, AVM2.ABC
   {$IFDEF AVM2_WIN64_JIT}, HW.JIT{$ENDIF}, SWF.State;
 
 type
@@ -78,14 +78,16 @@ type
   TAVM2ClockReader = function: Double of object;
 
   TAVM2BitmapMethod = (abDraw, abCopyPixels, abFillRect, abGetPixel, abGetPixel32, abSetPixel,
-    abSetPixel32, abClone, abDispose, abLock, abUnlock, abColorBounds);
+    abSetPixel32, abClone, abDispose, abLock, abUnlock, abColorBounds, abCopyChannel, abColorTransform, abFloodFill, abApplyFilter, abSetPixels);
 
   TAVM2MathMethod = (amAbs, amAcos, amAsin, amAtan, amAtan2, amCeil, amCos, amExp, amFloor,
     amLog, amMax, amMin, amPow, amRandom, amRound, amSin, amSqrt, amTan);
 
-  TAVM2DateMethod = (admGetTime, admSetTime, admToString, admValueOf);
+  TAVM2DateMethod = (admGetTime, admSetTime, admToString, admValueOf,
+    admGetFullYear, admGetMonth, admGetDate, admGetDay, admGetHours, admGetMinutes,
+    admGetSeconds, admGetMilliseconds, admGetTimezoneOffset);
 
-  TAVM2TextMethod = (atfSetFormat, atfAppendText, atfSetSelection);
+  TAVM2TextMethod = (atfSetFormat, atfAppendText, atfSetSelection, atfReplaceText);
 
   TAVM2StyleMethod = (atsClear, atsSetStyle, atsGetStyle);
 
@@ -116,6 +118,8 @@ type
     adDrawCircle, adDrawEllipse, adDrawRoundRect, adBeginBitmapFill, adLineStyle, adLocalToGlobal, adGlobalToLocal,
     adHitTestPoint, adHitTestObject, adGetBounds, adGetRect, adGetChildByName);
 
+  TAVM2TriangleCulling = (tcNone, tcPositive, tcNegative);
+
   TAVM2FrameLabel = record
     Name: string;
     Frame: Integer;
@@ -145,6 +149,8 @@ type
   TAVM2MatrixMethod = (amClone, amConcat, amIdentity, amInvert, amRotate, amScale,
     amTranslate, amTransformPoint, amDeltaTransformPoint, amCreateBox, amCreateGradientBox,
     amCopyFrom, amSetTo, amCopyRowFrom, amCopyRowTo, amCopyColumnFrom, amCopyColumnTo, amText);
+
+  TAVM2Matrix3DValues = array[0..15] of Double;
 
   TAVM2Matrix = record
     case Integer of
@@ -225,6 +231,13 @@ type
     Once: Boolean;
   end;
 
+  TAVM2Scene = record
+    Name: string;
+    FrameCount: Integer;
+    Current: Boolean;
+    Labels: TArray<TAVM2FrameLabel>;
+  end;
+
   TAVM2LoadedMovie = record
     Width, Height, Version: Integer;
     FrameRate: Double;
@@ -233,35 +246,55 @@ type
   TAVM2DisplayHost = class abstract
     function CreateStage: TObject; virtual; abstract;
     function EmbeddedBytes(const ClassName: string; out Data: TBytes): Boolean; virtual;
+    function EmbeddedFontName(const ClassName: string): string; virtual;
+    function EmbeddedFontHasGlyphs(const ClassName, Text: string): Boolean; virtual;
     function MovieBytes: TBytes; virtual;
-    function LoadTimeline(const Data: TBytes; out Info: TAVM2LoadedMovie): TObject; virtual;
+    procedure ReadLazyDefinitions(const Register: TProc<Integer, TBytes>); virtual;
+    procedure ReadLoadedDefinitions(Content: TObject; const Register: TProc<TBytes>); virtual;
+    function DefinitionAlias(const Name: string): string; virtual;
+    function EmbeddedTextProperty(const Owner, Member, Asset: string; out Text: string): Boolean; virtual;
+    function LoadTimeline(const Data: TBytes; const Origin: string; out Info: TAVM2LoadedMovie): TObject; virtual;
     procedure StopTimeline(Display: TObject); virtual;
-    function SoundLength(const ClassName: string): Double; virtual;
-    function StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer): Boolean; virtual;
+    function SoundLength(const ClassName: string; Content: TObject): Double; virtual;
+    function StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer; Content: TObject): Boolean; virtual;
     procedure StopSound(Channel: TAVM2Object); virtual;
+    procedure StopAllSounds; virtual;
+    procedure StepFrame(Display: TObject; Delta: Integer); virtual;
+    procedure LocalPointer(Display: TObject; out X, Y: Double); virtual;
+    procedure StartDrag(Display: TObject; LockCenter: Boolean; const Bounds: TArray<Double>); virtual;
+    procedure StopDrag(Display: TObject); virtual;
+    procedure ReleaseDisplay(Instance: TAVM2Object); virtual;
     function EmbeddedBitmap(const ClassName: string): IImagePixelBuffer; virtual;
     procedure AttachBitmap(Display: TObject; const Buffer: IImagePixelBuffer; Smooth: Boolean); virtual;
     procedure BeginBitmapFill(Display: TObject; const Buffer: IImagePixelBuffer; const Matrix: TAVM2Matrix; RepeatFill, Smoothing: Boolean); virtual;
     procedure DrawBitmap(const Target: IImagePixelBuffer; Source: TAVM2Object; const Options: TAVM2BitmapDraw); virtual;
+    procedure ApplyBitmapFilter(const Target, Source: IImagePixelBuffer; const Rect: TSWFRect; X, Y: Integer; const Filter: TSWFFilter); virtual;
     function GetColorTransform(Display: TObject): TSWFColorTransform; virtual;
     procedure SetColorTransform(Display: TObject; const Value: TSWFColorTransform); virtual;
     function GetFilters(Display: TObject): TSWFFilters; virtual;
     procedure SetFilters(Display: TObject; const Filters: TSWFFilters); virtual;
+    procedure BeginGradientFill(Display: TObject; const Fill: TSWFFill); virtual;
     procedure SetMask(Display, Mask: TObject); virtual;
     procedure InitializeText(Display: TObject); virtual;
     function GetTextProperty(Display: TObject; const Name: string; out Value: TAVM2Value): Boolean; virtual;
+    function CharacterBounds(Display: TObject; Index: Integer; out Rect: TAVM2Rectangle): Boolean; virtual;
+    function TextMetrics(Display: TObject): TAVM2Rectangle; virtual;
     function SetTextProperty(Display: TObject; const Name: string; const Value: TAVM2Value): Boolean; virtual;
+    procedure ReplaceText(Display: TObject; First, Last: Integer; const Text: string); virtual;
+    function ReadTextFormat(Display: TObject; First, Last: Integer): TArray<TAVM2Value>; virtual;
     procedure SetTextFormat(Display: TObject; Format: TAVM2Object; First, Last: Integer); virtual;
-    function CreateDisplay(Document: Boolean; const Classes: TArray<string>; out Name: string): TObject; virtual; abstract;
+    function CreateDisplay(Document: Boolean; const Classes: TArray<string>; Content: TObject; out Name: string): TObject; virtual; abstract;
     procedure Place(Child, Parent: TObject; Position: Integer); virtual; abstract;
     procedure RequestFrameScript(Display: TObject; Frame: Integer); virtual; abstract;
     procedure SetPlaying(Display: TObject; Playing: Boolean); virtual; abstract;
     function GotoFrame(Display: TObject; const Target, Scene: string; HasScene, Playing: Boolean): Boolean; virtual; abstract;
     function TimelineFrame(Display: TObject; Total: Boolean): Integer; virtual; abstract;
     function TimelineLabels(Display: TObject): TArray<TAVM2FrameLabel>; virtual;
+    function TimelineScenes(Display: TObject): TArray<TAVM2Scene>; virtual;
     procedure SetProperty(Display: TObject; const Name: string; Value: Double); virtual; abstract;
     procedure SetStageQuality(const Value: string); virtual;
     procedure Draw(Display: TObject; Command: TAVM2DisplayMethod; const Args: TArray<Double>); virtual; abstract;
+    procedure DrawTriangles(Display: TObject; const Vertices, Texture: TArray<Double>; const Indices: TArray<Integer>; Culling: TAVM2TriangleCulling); virtual;
     procedure TransformPoint(Display: TObject; ToGlobal: Boolean; var X, Y: Double); virtual; abstract;
     function GetScrollRect(Display: TObject; out Rect: TAVM2Rectangle): Boolean; virtual; abstract;
     procedure SetScrollRect(Display: TObject; Enabled: Boolean; const Rect: TAVM2Rectangle); virtual; abstract;
@@ -271,6 +304,7 @@ type
     function HitTestObject(Display, Other: TObject): Boolean; virtual; abstract;
     function GetBounds(Display, Target: TObject; IgnoreStrokes, PixelBounds: Boolean): TAVM2Rectangle; virtual; abstract;
     function DisplayChildren(Display: TObject): TArray<TAVM2TimelineChild>; virtual; abstract;
+    function ButtonStateDisplay(Display: TObject; State: Integer; out ClassName: string): TObject; virtual;
   end;
 
   TAVM2ConnectionMessage = record
@@ -481,6 +515,7 @@ type
     StaticNames: TArray<TArray<string>>;
     PublicIndexSets: TBytes; // Lazily records which sets contain the public namespace.
     ResolvedTypes: TArray<TAVM2ResolvedType>;
+    PrimitiveParameterTypes: TArray<TAVM2TypeKind>;
     FieldBindings: TArray<TAVM2FieldBinding>;
     CapturedBindings: TArray<TAVM2CapturedBinding>;
     PropertyHints: TArray<Integer>; // Validated against the property key after any layout change.
@@ -523,6 +558,8 @@ type
       TExecutionScratch = record
         Stack, Locals, Scopes: TArray<TAVM2Value>;
         Numeric: array[0..31] of TNumericRegister;
+        MethodModule: TAVM2Module;
+        MethodIndex: Integer;
       end;
 
       TAVM2Relation = (arUnordered, arLess, arEqual, arGreater);
@@ -542,7 +579,8 @@ type
     FGotoAndPlay, FGotoAndStop: TAVM2Object;
     FByteArrayClass, FDictionaryClass, FNamespaceClass: TAVM2Object;
     FByteArrayMethods: array[TAVM2ByteMethod] of TAVM2Object;
-    FByteArrayCapacity: Integer;
+    FByteArrayCapacity, FSessionObjectLimit: Integer;
+    FFrameWorkLimit, FByteArraySizeLimit, FByteArrayTotalLimit: Integer;
     FArrayClass, FArrayPrototype: TAVM2Object;
     FFunctionClass, FFunctionPrototype: TAVM2Object;
     FObjectClass, FObjectPrototype: TAVM2Object;
@@ -594,7 +632,8 @@ type
     FMatrixClass, FTransformClass, FVector3DClass: TAVM2Object;
     FTimers: TList<TAVM2TimedCall>;
     FTimerSerial: Integer;
-    FMilliseconds: Int64;
+    FMilliseconds, FScriptFrameTime, FLastScriptClock: Int64;
+    FScriptClockReads: Cardinal;
     FNewHostObjects: Integer;
     FCollectionWork, FDeadHostObjects: TArray<TAVM2Object>;
     FDeadHostCount: Integer;
@@ -602,15 +641,19 @@ type
     FOnReclaim: TAVM2ReclaimObserver;
     FFrameEventTargets: array[TAVM2FrameEvent] of TList<TAVM2Object>;
     FDisplayObjects: TDictionary<TObject, TAVM2Object>;
-    FWork, FDepth: Integer;
+    FWork, FTimelineWork, FDepth: Integer;
+    FConstructingTimeline: Boolean;
     FIndexedNames: array[0..511] of TAVM2IndexedNames;
     procedure RegisterStateObjects(S: TFlashState; List: TObjectList<TAVM2Object>; Managed: Boolean);
     procedure TransferStateObject(S: TFlashState; O: TAVM2Object);
+    function FrameLabelsArray(const Labels: TArray<TAVM2FrameLabel>): TAVM2Object;
     function FrameLabelProperty(Display: TObject; const Name: string): TAVM2Value;
+    function SceneProperty(Display: TObject; OnlyCurrent: Boolean): TAVM2Value;
     procedure InstallBitmapClasses;
     function NewFilter(const Data: TSWFFilter): TAVM2Object;
     function ReadFilter(Obj: TAVM2Object): TSWFFilter;
     function DisplayFilters(Obj: TAVM2Object): TAVM2Value;
+    function DisplayDimension(Obj: TAVM2Object; IsWidth: Boolean): TAVM2Value;
     procedure WriteDisplayFilters(Obj: TAVM2Object; const Value: TAVM2Value);
     procedure InitBitmapData(Obj: TAVM2Object; const Args: TArray<TAVM2Value>);
     function BitmapCall(Method: TAVM2BitmapMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
@@ -620,20 +663,30 @@ type
     procedure InstallSystemClasses;
     function TransformURI(const Input: string; Decode, Component: Boolean): string;
     function LoaderBytes: TAVM2Value;
+    function ParseJSON(const Text: string): TAVM2Value;
+    function StringifyJSON(const Value: TAVM2Value): TAVM2Value;
+    function DescribeType(const Value: TAVM2Value): TAVM2Value;
+    function DescribeTypeJSON(const Value: TAVM2Value; Flags: Cardinal): TAVM2Value;
     function DateCall(Method: TAVM2DateMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure InstallTextClasses(InteractiveObject: TAVM2Object);
     function TextCall(Method: TAVM2TextMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure InstallStyleSheet(EventDispatcher: TAVM2Object);
     function StyleCall(Method: TAVM2StyleMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure InstallSound(EventDispatcher: TAVM2Object);
+    function AssetDisplay(ClassObject: TAVM2Object): TObject;
     function SoundCall(Method: TAVM2SoundMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure DeliverSoundComplete;
+    function ReadSampleData(Channel: TAVM2Object; Frames: Integer): TArray<SmallInt>;
     function ProxyMethod(Receiver: TAVM2Object; const Name: string): TAVM2Object;
     procedure InstallXMLClasses;
     function IsXML(Obj: TAVM2Object): Boolean; inline;
+    function HasXMLProperty(Obj: TAVM2Object; const Key: string): Boolean;
+    function XMLHasSimpleContent(Obj: TAVM2Object): Boolean;
+    function ScriptEqual(const Left, Right: TAVM2Value; strict: Boolean): Boolean;
     procedure ParseXML(Obj: TAVM2Object; const Args: TArray<TAVM2Value>);
     function XMLValue(const Document: IXMLDocument; const Nodes: TArray<IXMLNode>; IsList: Boolean): TAVM2Value;
     function XMLProperty(Obj: TAVM2Object; const Key: string): TAVM2Value;
+    function XMLDescendants(Obj: TAVM2Object; const Keys: TArray<string>): TAVM2Value;
     function XMLCall(Method: TAVM2XMLMethod; Obj: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure InstallSharedObject(EventDispatcher: TAVM2Object);
     function EncodeSharedObject(Data: TAVM2Object): TBytes;
@@ -645,6 +698,7 @@ type
     procedure InstallURLClasses(EventDispatcher: TAVM2Object);
     function URLCall(Method: TAVM2URLMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure DecodeVariables(Receiver: TAVM2Object; const Text: string);
+    procedure DeliverDocumentLoad;
     procedure DeliverURLLoads;
     procedure UnloadContent(Loader, Info: TAVM2Object; Stop: Boolean);
     procedure DeliverTimelineLoad(const Load: TAVM2URLLoad; Info: TAVM2Object);
@@ -664,6 +718,9 @@ type
     function MatrixCall(Method: TAVM2MatrixMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     function NewMatrix(const Matrix: TAVM2Matrix): TAVM2Value;
     procedure ApplyDisplayMatrix(Obj: TAVM2Object; const Matrix: TAVM2Matrix);
+    function ReadMatrix3D(Obj: TAVM2Object): TAVM2Matrix3DValues;
+    procedure WriteMatrix3D(Obj: TAVM2Object; const Data: TAVM2Matrix3DValues);
+    function Matrix3DCall(Method: Integer; Obj: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     function AddTimer(Owner, Callback: TAVM2Object; Delay: Double; Once: Boolean; const Args: TArray<TAVM2Value>): Integer;
     function FindTimer(Id: Integer): Integer;
     procedure RemoveTimer(Id: Integer);
@@ -687,12 +744,24 @@ type
     function ArrayCall(Command: TAVM2ArrayMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     function SortCollection(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>; ByFields: Boolean): TAVM2Value;
     procedure InstallByteArrayClasses(ObjectClass, ErrorClass: TAVM2Object);
+    procedure InstallStartupAPIs;
+    function ReadAMF3(Data: TAVM2ByteArray): TAVM2Value;
+    procedure WriteAMF3(Data: TAVM2ByteArray; const Value: TAVM2Value);
+    function MovieURL(const Location: string): string;
+    procedure DrawTriangles(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>);
+    procedure DrawGradient(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>);
+    procedure InitLegacyXML(Node: TAVM2Object; Kind: Integer; const Text: string);
+    procedure ParseLegacyXML(Node: TAVM2Object; const Text: string);
+    procedure AppendLegacyXML(Parent, Child: TAVM2Object);
+    procedure RemoveLegacyXML(Node: TAVM2Object);
+    function DomainMemoryAt(Address, Width: Integer): TAVM2ByteArray;
     function GetByteArrayProperty(Data: TAVM2ByteArray; const Name: string; out Value: TAVM2Value): Boolean;
     function SetByteArrayProperty(Data: TAVM2ByteArray; const Name: string; const Value: TAVM2Value): Boolean;
     procedure ResizeByteArray(Data: TAVM2ByteArray; Size: Cardinal);
     procedure TransformByteArray(Data: TAVM2ByteArray; Command: TAVM2ByteMethod; const Args: TArray<TAVM2Value>);
     function ByteArrayCall(Command: TAVM2ByteMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure InstallEventConstants;
+    function CaptureStackTrace: string;
     procedure RaiseScriptError(const ClassName: string; Code: Integer; const Detail: string);
     function ResolveType(Module: TAVM2Module; Index: Integer; out ClassObject: TAVM2Object; out QualifiedName: string; Depth: Integer = 0): TAVM2TypeKind;
     function ResolveTypeClass(Module: TAVM2Module; Index, Depth: Integer): TAVM2Object;
@@ -731,11 +800,13 @@ type
     procedure BindDisplay(Instance: TAVM2Object; Kind: TAVM2DisplayKind; Document: Boolean; Existing: TObject = nil);
     procedure SyncDisplayChildren(Parent: TAVM2Object; Depth: Integer);
     procedure ConstructTimelineChildren(Parent: TAVM2Object);
-    function LinkedClass(const Name: string): TAVM2Object;
+    function LinkedClass(const Name: string; Scope: TAVM2Object = nil): TAVM2Object;
     procedure RebuildTimelineBindings(Parent: TAVM2Object; ClearRemovedSlots: Boolean = True);
+    function ObjectsUnderPoint(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     function DisplayCall(Command: TAVM2DisplayMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
     procedure SetProperty(Receiver: TAVM2Object; const Keys: TArray<string>; const Value: TAVM2Value; UseAccessor: Boolean = True);
     function SuperMember(Base, Receiver: TAVM2Object; const Names: TArray<string>; Kind: Integer): TAVM2Value;
+    function StaticMethod(Module: TAVM2Module; Receiver: TAVM2Object; MethodIndex: Integer): TAVM2Object;
     function QualifiedClassName(Obj: TAVM2Object): string;
     function NewObject(Kind: TAVM2ObjectKind; HostManaged: Boolean = False): TAVM2Object;
     function BindNativeMethod(Receiver, Method: TAVM2Object): TAVM2Value;
@@ -760,7 +831,8 @@ type
     procedure ShareInstanceSlots(ClassObject, Instance: TAVM2Object);
     procedure AddTraits(Target: TAVM2Object; Module: TAVM2Module; const Traits: TArray<TABCTrait>; Activation: Boolean = False);
     procedure Initialize(Script: TAVM2Object);
-    function Find(Module: TAVM2Module; Index: Integer; Script: TAVM2Object; const Scope, Outer: TArray<TAVM2Value>; ScopeCount: Integer; Op: Byte; out FoundValue: PAVM2Value): TAVM2Object;
+    function FindDefinition(const Name: string; Script: TAVM2Object; out Definition: TAVM2Object): Boolean;
+    function Find(Module: TAVM2Module; Index: Integer; Script: TAVM2Object; const Candidates: TArray<string>; const Scope, Outer: TArray<TAVM2Value>; ScopeCount: Integer; Op: Byte; out FoundValue: PAVM2Value): TAVM2Object;
     function PropertyValue(Receiver: TAVM2Object; const Names: TArray<string>): TAVM2Value;
     function NewClass(Module: TAVM2Module; Index: Integer; Base, Script: TAVM2Object; const Outer: TArray<TAVM2Value>): TAVM2Object;
     procedure ConstructInto(ClassObject, Instance: TAVM2Object; const Args: TArray<TAVM2Value>);
@@ -801,11 +873,13 @@ type
   public
     procedure RegisterState(S: TFlashState);
     procedure TransferState(S: TFlashState);
+    procedure RestoreDeadZed2Camera;
     constructor Create(const Trace: TProc<string>; Display: TAVM2DisplayHost = nil; SWFVersion: Integer = 13);
     destructor Destroy; override;
+    procedure ChargeBitmapWork(Count: Integer);
     procedure BeginFrame(Milliseconds: Int64 = -1);
     procedure RunTimers(Milliseconds: Int64);
-    procedure LoadABC(TagId: Integer; const Data: TBytes; Lazy: Boolean);
+    procedure LoadABC(TagId: Integer; const Data: TBytes; Lazy: Boolean; Domain: TAVM2Object = nil; Content: TAVM2Object = nil);
     procedure CreateDocument(const Name: string);
     procedure RunFrameScript(Handle: TObject; Frame: Integer);
     procedure SyncTimelineDisplay(Handle: TObject);
@@ -818,23 +892,30 @@ type
     procedure SetMovieInfo(const URL: string; SourceBytes, Width, Height: Integer; FrameRate: Double);
     procedure BroadcastFrameEvent(Phase: TAVM2FrameEvent);
     property MouseVisible: Boolean read FMouseVisible;
+    procedure AudioGains(out Left, Right: Double);
     // Observers run at the end of a collection on the VM's owning thread.
+    procedure StreamSound(Frames: Integer; const Accept: TProc<TAVM2Object, TArray<SmallInt>>);
+    property SessionObjectLimit: Integer read FSessionObjectLimit write FSessionObjectLimit;
+    property FrameWorkLimit: Integer read FFrameWorkLimit write FFrameWorkLimit;
+    property SessionByteArraySizeLimit: Integer read FByteArraySizeLimit write FByteArraySizeLimit;
+    property SessionByteArrayTotalLimit: Integer read FByteArrayTotalLimit write FByteArrayTotalLimit;
     property OnCollection: TAVM2CollectionObserver read FOnCollection write FOnCollection;
     property OnReclaim: TAVM2ReclaimObserver read FOnReclaim write FOnReclaim;
     procedure Keyboard(Code, CharCode: Integer; Pressed, Ctrl, Alt, Shift: Boolean);
     function DisplayObjectAt(Handle: TObject): TAVM2Object;
-    procedure Mouse(Target: TAVM2Object; const Name: string; StageX, StageY, LocalX, LocalY: Double; ButtonDown, Ctrl, Alt, Shift: Boolean);
+    function HasDisplayHandle(Handle: TObject): Boolean;
+    function MouseTarget(Receiver: TAVM2Object): TAVM2Object;
+    procedure Mouse(Target: TAVM2Object; const Name: string; StageX, StageY, LocalX, LocalY: Double; ButtonDown, Ctrl, Alt, Shift: Boolean; Related: TAVM2Object = nil);
   end;
 
 implementation
 
 uses
   System.RTLConsts, System.Diagnostics, System.Classes, System.Character,
-  {$IFDEF AVM2_BOX2D_AOT}System.Hash, {$ENDIF}
-  System.Math, System.RegularExpressionsAPI, System.StrUtils, System.ZLib,
-  System.NetEncoding, System.Variants, System.DateUtils, Xml.XMLDoc, Xml.xmldom,
-  Xml.OmniXMLDom, AVM1.TextFormat, AVM1.Coercion, AVM1.Strings,
-  AVM1.Trigonometry, Z7.Archive.Lzma;
+  System.Hash, System.Math, System.RegularExpressionsAPI, System.StrUtils,
+  System.ZLib, System.NetEncoding, System.Variants, System.DateUtils,
+  System.JSON, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom, AVM1.TextFormat,
+  AVM1.Coercion, AVM1.Strings, AVM1.Trigonometry, Z7.Archive.Lzma;
 
 type
   TByteCodecResult = (bcOK, bcInvalid, bcLimit);
@@ -847,6 +928,8 @@ type
 
 const
   WorkLimit = 40000000;
+  ScriptClockReadsPerMillisecond = 64;
+  TimelineConstructionWorkLimit = 2 * WorkLimit;
   DirectSlotLimit = 4096;
   FieldBindingCacheSize = 2048;
   SlotReadable = 1;
@@ -863,12 +946,17 @@ const
   NeedsArguments = $01;
   NeedsActivation = $02;
   NeedsRest = $04;
+  PrimitiveParameterValueKinds: array[atString..atUInt] of TAVM2ValueKind = (a2String, a2Boolean, a2Number, a2Int, a2UInt);
   BuiltinTypeNames: array[atObject..atVoid] of string =
     ('Object', 'String', 'Boolean', 'Number', 'int', 'uint', 'Function', 'void');
-  TextLimit = 1024 * 1024;
+  TextLimit = 4 * 1024 * 1024;
   ErrorTextDepthLimit = 8;
   FrameEventNames: array[TAVM2FrameEvent] of string = ('enterFrame', 'frameConstructed', 'exitFrame');
+  {$IFDEF CPU64BITS}
+  ObjectLimit = 131072;
+  {$ELSE}
   ObjectLimit = 65536;
+  {$ENDIF}
   TemporaryObjectLimit = 524288;
   HostReclaimQueueLimit = 16384;
   HostReclaimSliceSize = 2048;
@@ -910,6 +998,9 @@ const
   EscapeMethod = -699;
   UnescapeMethod = -700;
   DateMethodBase = -672;
+  DateNames: array[TAVM2DateMethod] of string = ('getTime', 'setTime', 'toString', 'valueOf',
+    'getFullYear', 'getMonth', 'getDate', 'getDay', 'getHours', 'getMinutes',
+    'getSeconds', 'getMilliseconds', 'getTimezoneOffset');
   TextMethodBase = -656;
   StyleMethodBase = -640;
   SoundMethodBase = -624;
@@ -947,6 +1038,102 @@ const
     'setInterval', 'setTimeout', 'clearInterval', 'clearTimeout', 'clone', 'toString', 'updateAfterEvent');
   DefinitionByNameMethod = -237;
   SecurityLoadPolicyFileMethod = -240;
+  SecurityAllowDomainMethod = -241;
+  ByteArrayReadObjectMethod = -242;
+  ByteArrayWriteObjectMethod = -239;
+  RegisterClassAliasMethod = -238;
+  ContextMenuHideMethod = -243;
+  FontRegisterMethod = -244;
+  FontHasGlyphsMethod = -200;
+  GameInputGetDeviceMethod = -199;
+  SamplerGetSizeMethod = -198;
+  XMLSettingsMethod = -197;
+  XMLDefaultSettingsMethod = -196;
+  XMLSetSettingsMethod = -195;
+  XMLNodeKindMethod = -194;
+  XMLNamespaceMethod = -193;
+  XMLLocalNameMethod = -192;
+  TextCharBoundsMethod = -191;
+  TextGetFormatMethod = -190;
+  RemoveChildrenMethod = -189;
+  DescribeTypeJSONMethod = -188;
+  BitmapApplyFilterMethod = -187;
+  BitmapSetPixelsMethod = -186;
+  DescribeHideNamespaceMethods = 1;
+  DescribeIncludeBases = 2;
+  DescribeIncludeInterfaces = 4;
+  DescribeIncludeVariables = 8;
+  DescribeIncludeAccessors = 16;
+  DescribeIncludeMethods = 32;
+  DescribeIncludeMetadata = 64;
+  DescribeIncludeConstructor = 128;
+  DescribeIncludeTraits = 256;
+  DescribeUseInstanceTraits = 512;
+  DescribeHideObject = 1024;
+  DescribeFlash10Flags = 1535;
+  DescribeFlagNames: array[0..11] of string = ('HIDE_NSURI_METHODS', 'INCLUDE_BASES',
+    'INCLUDE_INTERFACES', 'INCLUDE_VARIABLES', 'INCLUDE_ACCESSORS', 'INCLUDE_METHODS',
+    'INCLUDE_METADATA', 'INCLUDE_CONSTRUCTOR', 'INCLUDE_TRAITS', 'USE_ITRAITS',
+    'HIDE_OBJECT', 'FLASH10_FLAGS');
+  DescribeFlagValues: array[0..11] of Cardinal = (DescribeHideNamespaceMethods, DescribeIncludeBases,
+    DescribeIncludeInterfaces, DescribeIncludeVariables, DescribeIncludeAccessors,
+    DescribeIncludeMethods, DescribeIncludeMetadata, DescribeIncludeConstructor,
+    DescribeIncludeTraits, DescribeUseInstanceTraits, DescribeHideObject, DescribeFlash10Flags);
+  ButtonStateNames: array[0..3] of string = ('upState', 'overState', 'downState', 'hitTestState');
+  XMLSettingNames: array[0..4] of string =
+    ('ignoreComments', 'ignoreProcessingInstructions', 'ignoreWhitespace', 'prettyPrinting', 'prettyIndent');
+  FontEnumerateMethod = -245;
+  DomainGetMethod = -246;
+  DomainHasMethod = -247;
+  ExternalAddCallbackMethod = -248;
+  GraphicsTrianglesMethod = -182;
+  GetObjectsUnderPointMethod = -183;
+  SpriteStartDragMethod = -184;
+  SpriteStopDragMethod = -185;
+  MovieClipNextFrameMethod = -249;
+  MovieClipPrevFrameMethod = -250;
+  SoundMixerStopAllMethod = -251;
+  GraphicsGradientMethod = -252;
+  LegacyXMLParseMethod = -253;
+  LegacyXMLAppendMethod = -254;
+  LegacyXMLRemoveMethod = -255;
+  XMLSocketConnectMethod = -232;
+  XMLSocketCloseMethod = -233;
+  XMLSocketSendMethod = -234;
+  XMLSocketErrorMethod = -235;
+  SharedObjectCloseMethod = -228;
+  StageInvalidateMethod = -229;
+  ErrorStackTraceMethod = -231;
+  TextRendererSetTableMethod = -230;
+  JSONParseMethod = -227;
+  JSONStringifyMethod = -205;
+  NamespaceToStringMethod = -204;
+  BitmapCopyChannelMethod = -203;
+  BitmapColorTransformMethod = -202;
+  BitmapFloodFillMethod = -201;
+  QNameToStringMethod = -226;
+  DescribeTypeMethod = -218;
+  Matrix3DIdentityMethod = -217;
+  Matrix3DCloneMethod = -216;
+  Matrix3DAppendMethod = -215;
+  Matrix3DPrependMethod = -214;
+  Matrix3DAppendTranslationMethod = -213;
+  Matrix3DPrependTranslationMethod = -212;
+  Matrix3DAppendScaleMethod = -211;
+  Matrix3DPrependScaleMethod = -210;
+  Matrix3DAppendRotationMethod = -209;
+  Matrix3DPrependRotationMethod = -208;
+  Matrix3DTransformVectorMethod = -207;
+  Matrix3DDeltaTransformVectorMethod = -206;
+  IdentityMatrix3D: TAVM2Matrix3DValues = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  CurrencyFormatMethod = -225;
+  CurrencySetMethod = -224;
+  CurrencySafeSymbolMethod = -223;
+  FormatNumberMethod = -220;
+  FormatIntMethod = -221;
+  FormatUintMethod = -222;
+  ContextMenuFlags: array[0..7] of string =
+    ('forwardAndBack', 'loop', 'play', 'print', 'quality', 'rewind', 'save', 'zoom');
   PrimitiveMethodBase = -256;
   RegExpMethodBase = -320;
   ObjectMethodBase = -336;
@@ -967,7 +1154,11 @@ const
   EventMethodBase = -64;
   ByteArrayMethodBase = -96;
   ArrayMethodBase = -128;
+  {$IFDEF CPU64BITS}
+  ArrayElementLimit = 1048576;
+  {$ELSE}
   ArrayElementLimit = 262144;
+  {$ENDIF}
   ArrayJoinLimit = 65536;
   ArrayTextDepthLimit = 32;
   SortCaseInsensitive = 1;
@@ -978,7 +1169,9 @@ const
   ArrayMethods: array[TAVM2ArrayMethod] of string =
     ('push', 'pop', 'join', 'toString', 'shift', 'unshift', 'reverse', 'slice', 'splice', 'indexOf', 'lastIndexOf',
     'forEach', 'map', 'filter', 'every', 'some', 'sort', 'sortOn', 'concat');
-  ByteArraySizeLimit = 16 * 1024 * 1024;
+  DomainMemoryMinimum = 1024;
+  DomainMemoryWidths: array[0..4] of Integer = (1, 2, 4, 4, 8);
+  ByteArraySizeLimit = 32 * 1024 * 1024;
   ByteArrayTotalLimit = 64 * 1024 * 1024;
   ByteArrayMethods: array[TAVM2ByteMethod] of string =
     ('clear', 'readByte', 'readUnsignedByte', 'readBoolean', 'readShort',
@@ -989,6 +1182,7 @@ const
   EventMethods: array[TAVM2EventMethod] of string =
     ('addEventListener', 'removeEventListener', 'hasEventListener', 'willTrigger', 'dispatchEvent',
     'stopPropagation', 'stopImmediatePropagation', 'preventDefault', 'isDefaultPrevented', 'toString');
+  DisplacementModes: array[TSWFDisplacementMode] of string = ('wrap', 'clamp', 'ignore', 'color');
   DisplayProperties: array[0..7] of string =
     ('x', 'y', 'scaleX', 'scaleY', 'rotation', 'alpha', 'visible', 'name');
   DisplayMethods: array[TAVM2DisplayMethod] of string =
@@ -1246,6 +1440,59 @@ begin
   inherited;
 end;
 
+procedure InstallStrikeForceHeroes2OfflineGameVars(ABC: TABCFile; const Data: TBytes);
+const
+  ReleaseSize = 955819;
+  ReleaseSHA256 = 'c212babce21bb2a2059e67b433a08084cf6c4edc9d0082458a207b406176331b';
+  GameVarsLoad = 417;
+begin
+  if Length(Data) <> ReleaseSize then
+    Exit;
+  var Identity := THashSHA2.Create;
+  Identity.Update(Data);
+  if not SameText(Identity.HashAsString, ReleaseSHA256) then
+    Exit;
+  // This release omits Playtomic initialization but calls GameVars.Load.
+  // Feed its own LoadComplete handler the same failure as PRequest's I/O error path.
+  ABC.Bodies[ABC.Methods[GameVarsLoad].Body].Code := TBytes.Create(
+      $D0, $30,             // getlocal0, pushscope
+      $60, $CB, $1D,        // getlex GameVars.LoadComplete
+      $20, $D1, $20, $20,   // null receiver, callback, null POST data, null XML
+      $5D, $2A,             // findpropstrict Response
+      $24, $00, $24, $01,   // failed status and error code
+      $4A, $2A, $02,        // constructprop Response, 2 arguments
+      $41, $04, $29, $47);  // call LoadComplete, discard result, return
+end;
+
+procedure InstallCrazyTopyMapCompatibility(ABC: TABCFile; const Data: TBytes);
+const
+  ReleaseSize = 1770638;
+  ReleaseSHA256 = 'ca88afd8f80a26fb6e9d7d7ca3567e10e6a78516abe25cf9ad31565c8dc6c8f1';
+  InitMap = 1623;
+begin
+  if Length(Data) <> ReleaseSize then
+    Exit;
+  var Identity := THashSHA2.Create;
+  Identity.Update(Data);
+  if not SameText(Identity.HashAsString, ReleaseSHA256) then
+    Exit;
+
+  var Index := ABC.Methods[InitMap].Body;
+  var Code := ABC.Bodies[Index].Code;
+  // This map removes a placeholder from VisiMap. Check numChildren before
+  // removing it so the same setup works when the placeholder is absent.
+  var Jump := TBytes.Create($10, $53, $02, $00, $02, $02, $02, $02, $02, $02, $02, $02);
+  Move(Jump[0], Code[363], Length(Jump));
+  var Guard := TBytes.Create(
+    $60, $CC, $01, $66, $A7, $12, $2A, // load movi.VisiMap and duplicate
+    $66, $B7, $05, $12, $0A, $00, $00, // skip removeChildAt if empty
+    $24, $00, $4F, $BB, $17, $01,       // removeChildAt(0)
+    $10, $9D, $FD, $FF,                // return to the original code
+    $29, $10, $98, $FD, $FF);           // discard the clip and return
+  ABC.Bodies[Index].Code := Code + Guard;
+  Inc(ABC.Bodies[Index].StackLimit);
+end;
+
 constructor TAVM2Module.Create(const Data: TBytes; AId: Integer);
 {$IFDEF AVM2_BOX2D_AOT}
 const
@@ -1262,6 +1509,8 @@ begin
   Id := AId;
   ABCData := Data;
   ABC := TABCFile.Create(Data);
+  InstallStrikeForceHeroes2OfflineGameVars(ABC, Data);
+  InstallCrazyTopyMapCompatibility(ABC, Data);
   {$IFDEF AVM2_BOX2D_AOT}
   // The compiled entry points refer to the exact ABC tables and bytecode.
   if (Length(Data) = 859484) and (GetEnvironmentVariable('RETROMUL_BOX2D_AOT') <> '0') then
@@ -1284,6 +1533,19 @@ begin
   SetLength(Scripts, Length(ABC.Scripts));
   SetLength(Classes, Length(ABC.Classes));
   SetLength(NamespaceObjects, Length(ABC.Namespaces));
+  SetLength(PrimitiveParameterTypes, Length(ABC.Multinames));
+  for var I := 1 to High(ABC.Multinames) do
+  begin
+    var Name := ABC.Multinames[I];
+    if (Name.Kind = 7) and (Name.NamespaceIndex <> 0) and
+      (ABC.Namespaces[Name.NamespaceIndex].Kind in [$08, $16]) and
+      (ABC.Strings[ABC.Namespaces[Name.NamespaceIndex].Name] = '') then
+    begin
+      var Kind := IndexStr(ABC.Strings[Name.Name], BuiltinTypeNames) + Ord(Low(BuiltinTypeNames));
+      if (Kind >= Ord(atString)) and (Kind <= Ord(atUInt)) then
+        PrimitiveParameterTypes[I] := TAVM2TypeKind(Kind);
+    end;
+  end;
   SetLength(Boundaries, Length(ABC.Bodies));
   {$IFNDEF AVM2_NO_NUMERIC_IR}
   SetLength(NumericMethods, Length(ABC.Bodies));
@@ -1303,6 +1565,53 @@ begin
   {$ENDIF}
   ABC.Free;
   inherited;
+end;
+
+function CompatibleUTF8(const Bytes: TBytes; Start, Count: Integer): string;
+begin
+  try
+    Exit(TEncoding.UTF8.GetString(Bytes, Start, Count));
+  except
+    on E: EEncodingError do
+    begin
+      // AVM2's non-strict decoder retains malformed bytes as individual characters.
+      var Limit := Start + Count;
+      var Builder := TStringBuilder.Create;
+      try
+        var Position := Start;
+        var Run := Position;
+        while Position < Limit do
+        begin
+          var Lead := Bytes[Position];
+          var Size := 1;
+          case Lead of
+            $C2..$DF:
+              Size := 2;
+            $E0..$EF:
+              Size := 3;
+            $F0..$F4:
+              Size := 4;
+          end;
+          if (Lead < $80) or ((Size > 1) and (Position <= Limit - Size) and
+            TEncoding.UTF8.IsBufferValid(@Bytes[Position], Size)) then
+            Inc(Position, Size)
+          else
+          begin
+            if Position > Run then
+              Builder.Append(TEncoding.UTF8.GetString(Bytes, Run, Position - Run));
+            Builder.Append(Char(Lead));
+            Inc(Position);
+            Run := Position;
+          end;
+        end;
+        if Position > Run then
+          Builder.Append(TEncoding.UTF8.GetString(Bytes, Run, Position - Run));
+        Result := Builder.ToString;
+      finally
+        Builder.Free;
+      end;
+    end;
+  end;
 end;
 
 function ByteArrayText(Data: TAVM2ByteArray): string;
@@ -1331,7 +1640,10 @@ begin
   end;
   if Size - Start > 4 * TextLimit then
     raise EAVM2Error.Create('AVM2 string size limit');
-  Result := Encoding.GetString(Data.Buffer, Start, Size - Start);
+  if (Encoding = TEncoding.UTF8) and (Start = 0) then
+    Result := CompatibleUTF8(Data.Buffer, Start, Size - Start)
+  else
+    Result := Encoding.GetString(Data.Buffer, Start, Size - Start);
   if Length(Result) > TextLimit then
     raise EAVM2Error.Create('AVM2 string size limit');
 end;
@@ -1706,12 +2018,46 @@ begin
   Result := False;
 end;
 
+function TAVM2DisplayHost.EmbeddedFontName(const ClassName: string): string;
+begin
+  Result := '';
+end;
+
+function TAVM2DisplayHost.TimelineScenes(Display: TObject): TArray<TAVM2Scene>;
+begin
+  Result := nil;
+end;
+
 function TAVM2DisplayHost.MovieBytes: TBytes;
 begin
   Result := nil;
 end;
 
-function TAVM2DisplayHost.LoadTimeline(const Data: TBytes; out Info: TAVM2LoadedMovie): TObject;
+function TAVM2DisplayHost.EmbeddedFontHasGlyphs(const ClassName, Text: string): Boolean;
+begin
+  Result := False;
+end;
+
+function TAVM2DisplayHost.EmbeddedTextProperty(const Owner, Member, Asset: string; out Text: string): Boolean;
+begin
+  Text := '';
+  Result := False;
+end;
+
+function TAVM2DisplayHost.DefinitionAlias(const Name: string): string;
+begin
+  Result := '';
+end;
+
+procedure TAVM2DisplayHost.ReadLoadedDefinitions(Content: TObject; const Register: TProc<TBytes>);
+begin
+end;
+
+procedure TAVM2DisplayHost.ReadLazyDefinitions(const Register: TProc<Integer, TBytes>);
+begin
+end;
+
+function TAVM2DisplayHost.LoadTimeline(const Data: TBytes; const Origin: string; out Info: TAVM2LoadedMovie): TObject;
 begin
   Info := Default(TAVM2LoadedMovie);
   Result := nil;
@@ -1721,17 +2067,48 @@ procedure TAVM2DisplayHost.StopTimeline(Display: TObject);
 begin
 end;
 
-function TAVM2DisplayHost.SoundLength(const ClassName: string): Double;
+function TAVM2DisplayHost.SoundLength(const ClassName: string; Content: TObject): Double;
 begin
   Result := 0;
 end;
 
-function TAVM2DisplayHost.StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer): Boolean;
+function TAVM2DisplayHost.StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer; Content: TObject): Boolean;
 begin
   Result := False;
 end;
 
 procedure TAVM2DisplayHost.StopSound(Channel: TAVM2Object);
+begin
+end;
+
+procedure TAVM2DisplayHost.StopAllSounds;
+begin
+end;
+
+procedure TAVM2DisplayHost.StepFrame(Display: TObject; Delta: Integer);
+begin
+  GotoFrame(Display, IntToStr(Max(1, TimelineFrame(Display, False) + Delta)), '', False, False);
+end;
+
+procedure TAVM2DisplayHost.LocalPointer(Display: TObject; out X, Y: Double);
+begin
+  X := 0;
+  Y := 0;
+end;
+
+procedure TAVM2DisplayHost.StartDrag(Display: TObject; LockCenter: Boolean; const Bounds: TArray<Double>);
+begin
+end;
+
+procedure TAVM2DisplayHost.StopDrag(Display: TObject);
+begin
+end;
+
+procedure TAVM2DisplayHost.ReleaseDisplay(Instance: TAVM2Object);
+begin
+end;
+
+procedure TAVM2DisplayHost.DrawTriangles(Display: TObject; const Vertices, Texture: TArray<Double>; const Indices: TArray<Integer>; Culling: TAVM2TriangleCulling);
 begin
 end;
 
@@ -1745,6 +2122,10 @@ begin
 end;
 
 procedure TAVM2DisplayHost.BeginBitmapFill(Display: TObject; const Buffer: IImagePixelBuffer; const Matrix: TAVM2Matrix; RepeatFill, Smoothing: Boolean);
+begin
+end;
+
+procedure TAVM2DisplayHost.ApplyBitmapFilter(const Target, Source: IImagePixelBuffer; const Rect: TSWFRect; X, Y: Integer; const Filter: TSWFFilter);
 begin
 end;
 
@@ -1770,6 +2151,10 @@ procedure TAVM2DisplayHost.SetFilters(Display: TObject; const Filters: TSWFFilte
 begin
 end;
 
+procedure TAVM2DisplayHost.BeginGradientFill(Display: TObject; const Fill: TSWFFill);
+begin
+end;
+
 procedure TAVM2DisplayHost.SetMask(Display, Mask: TObject);
 begin
 end;
@@ -1778,14 +2163,40 @@ procedure TAVM2DisplayHost.InitializeText(Display: TObject);
 begin
 end;
 
+function TAVM2DisplayHost.ButtonStateDisplay(Display: TObject; State: Integer; out ClassName: string): TObject;
+begin
+  ClassName := '';
+  Result := nil;
+end;
+
+function TAVM2DisplayHost.TextMetrics(Display: TObject): TAVM2Rectangle;
+begin
+  Result := Default(TAVM2Rectangle);
+end;
+
+function TAVM2DisplayHost.CharacterBounds(Display: TObject; Index: Integer; out Rect: TAVM2Rectangle): Boolean;
+begin
+  Rect := Default(TAVM2Rectangle);
+  Result := False;
+end;
+
 function TAVM2DisplayHost.GetTextProperty(Display: TObject; const Name: string; out Value: TAVM2Value): Boolean;
 begin
   Result := False;
 end;
 
+procedure TAVM2DisplayHost.ReplaceText(Display: TObject; First, Last: Integer; const Text: string);
+begin
+end;
+
 function TAVM2DisplayHost.SetTextProperty(Display: TObject; const Name: string; const Value: TAVM2Value): Boolean;
 begin
   Result := False;
+end;
+
+function TAVM2DisplayHost.ReadTextFormat(Display: TObject; First, Last: Integer): TArray<TAVM2Value>;
+begin
+  Result := nil;
 end;
 
 procedure TAVM2DisplayHost.SetTextFormat(Display: TObject; Format: TAVM2Object; First, Last: Integer);
@@ -1821,6 +2232,10 @@ begin
   FSWFVersion := SWFVersion;
   FRandomState := $12345678;
   FDisplay := Display;
+  FSessionObjectLimit := ObjectLimit;
+  FFrameWorkLimit := WorkLimit;
+  FByteArraySizeLimit := ByteArraySizeLimit;
+  FByteArrayTotalLimit := ByteArrayTotalLimit;
   FTrace := Trace;
   FNumericIRBudget := 16 * 1024 * 1024;
   {$IFDEF AVM2_WIN64_JIT}
@@ -2093,6 +2508,8 @@ begin
   FStage.ClassObject := Native;
   FStage.Parent := ClassPrototype(Native);
   FStage.DisplayChildren := TList<TAVM2Object>.Create;
+  FStage.Props.Add(#0 + 'mouseEnabled', TAVM2Value.Num(1, a2Boolean));
+  FStage.Props.Add(#0 + 'mouseChildren', TAVM2Value.Num(1, a2Boolean));
   FStage.Props.Add(#0 + 'numChildren', TAVM2Value.Num(0, a2Int));
   FStage.Props.Add(#0 + 'root', TAVM2Value.Ref(FStage));
   FStage.Props.Add(#0 + 'quality', TAVM2Value.Str('high'));
@@ -2150,6 +2567,440 @@ begin
   Base := NewObject(a2Function);
   Base.Index := SecurityLoadPolicyFileMethod;
   Native.Props.Add(#0 + 'loadPolicyFile', TAVM2Value.Ref(Base));
+  InstallStartupAPIs;
+end;
+
+procedure TAVM2Runtime.InstallStartupAPIs;
+
+  procedure AddMethod(Owner: TAVM2Object; const Name: string; Index: Integer);
+  begin
+    if Owner.Props.ContainsKey(#0 + Name) then
+      Exit;
+    var Method := NewObject(a2Function);
+    Method.Index := Index;
+    Method.NeedsMethodReceiver := (Index = ByteArrayReadObjectMethod) or
+      (Index = ByteArrayWriteObjectMethod) or
+      (Index = ContextMenuHideMethod) or (Index = DomainGetMethod) or (Index = DomainHasMethod) or
+      ((Index <= XMLLocalNameMethod) and (Index >= XMLSettingsMethod)) or
+      (Index = MovieClipNextFrameMethod) or (Index = MovieClipPrevFrameMethod) or
+      (Index = SpriteStartDragMethod) or (Index = SpriteStopDragMethod) or
+      (Index = GetObjectsUnderPointMethod) or (Index = GraphicsTrianglesMethod) or
+      (Index = GraphicsGradientMethod) or (Index = LegacyXMLParseMethod) or
+      (Index = LegacyXMLAppendMethod) or (Index = LegacyXMLRemoveMethod) or
+      ((Index <= XMLSocketConnectMethod) and (Index >= XMLSocketSendMethod)) or
+      (Index = SharedObjectCloseMethod) or (Index = StageInvalidateMethod) or
+      (Index = RemoveChildrenMethod) or (Index = BitmapApplyFilterMethod) or (Index = BitmapSetPixelsMethod) or
+      (Index = ErrorStackTraceMethod) or (Index = TextCharBoundsMethod) or (Index = TextGetFormatMethod) or
+      ((Index >= BitmapCopyChannelMethod) and (Index <= BitmapFloodFillMethod)) or
+      ((Index >= Matrix3DIdentityMethod) and (Index <= Matrix3DDeltaTransformVectorMethod)) or
+      ((Index <= CurrencySafeSymbolMethod) and (Index >= CurrencyFormatMethod)) or
+      ((Index <= DateMethodBase) and (Index >= DateMethodBase - Ord(High(TAVM2DateMethod)))) or
+      ((Index <= FormatNumberMethod) and (Index >= FormatUintMethod));
+    Owner.Props.Add(#0 + Name, TAVM2Value.Ref(Method));
+    if (Index <= XMLLocalNameMethod) and (Index >= XMLSettingsMethod) then
+      Owner.Props.Add(BuiltinNamespace + Name, TAVM2Value.Ref(Method));
+  end;
+
+  procedure AddEnum(const PackageName, Name: string; const Names, Values: array of string);
+  begin
+    if FNative.Props.ContainsKey(PackageName + #0 + Name) then
+      Exit;
+    var EnumClass := NewObject(a2Class);
+    EnumClass.DisplayName := PackageName + '.' + Name;
+    EnumClass.Parent := FObjectClass;
+    for var I := 0 to High(Names) do
+      EnumClass.Props.Add(#0 + Names[I], TAVM2Value.Str(Values[I]));
+    FNative.Props.Add(PackageName + #0 + Name, TAVM2Value.Ref(EnumClass));
+  end;
+
+  function NativeClass(const PackageName, Name: string; Parent: TAVM2Object): TAVM2Object;
+  begin
+    var Key := PackageName + #0 + Name;
+    var Existing: TAVM2Value;
+    if FNative.Props.TryGetValue(Key, Existing) then
+      Exit(Existing.Obj);
+    Result := NewObject(a2Class);
+    Result.DisplayName := PackageName + '.' + Name;
+    Result.Parent := Parent;
+    Result.CanDispatch := Parent.CanDispatch;
+    FNative.Props.Add(Key, TAVM2Value.Ref(Result));
+  end;
+
+begin
+  var Security := FNative.Props['flash.system' + #0 + 'Security'].Obj;
+  AddMethod(Security, 'allowDomain', SecurityAllowDomainMethod);
+  AddMethod(Security, 'allowInsecureDomain', SecurityAllowDomainMethod);
+  AddMethod(FStage, 'invalidate', StageInvalidateMethod);
+  AddMethod(ClassPrototype(FNative.Props['flash.display' + #0 + 'DisplayObjectContainer'].Obj),
+    'removeChildren', RemoveChildrenMethod);
+  var JSONClass := NativeClass('', 'JSON', FObjectClass);
+  AddMethod(JSONClass, 'parse', JSONParseMethod);
+  AddMethod(JSONClass, 'stringify', JSONStringifyMethod);
+  var NamespacePrototype := ClassPrototype(FNamespaceClass);
+  AddMethod(NamespacePrototype, 'toString', NamespaceToStringMethod);
+  NamespacePrototype.Props.AddOrSetValue(BuiltinNamespace + 'toString',
+    NamespacePrototype.Props[#0 + 'toString']);
+  AddEnum('flash.text.engine', 'RenderingMode', ['CFF', 'NORMAL'], ['cff', 'normal']);
+  AddEnum('flash.text.engine', 'DigitCase', ['DEFAULT', 'LINING', 'OLD_STYLE'], ['default', 'lining', 'oldStyle']);
+  AddEnum('flash.text.engine', 'DigitWidth', ['DEFAULT', 'PROPORTIONAL', 'TABULAR'], ['default', 'proportional', 'tabular']);
+  AddEnum('flash.text.engine', 'FontLookup', ['DEVICE', 'EMBEDDED_CFF'], ['device', 'embeddedCFF']);
+  AddEnum('flash.text.engine', 'TypographicCase',
+    ['DEFAULT', 'CAPS', 'SMALL_CAPS', 'ALL_SMALL_CAPS', 'LOWERCASE', 'UPPERCASE', 'CAPS_AND_SMALL_CAPS'],
+    ['default', 'caps', 'smallCaps', 'allSmallCaps', 'lowercase', 'uppercase', 'capsAndSmallCaps']);
+  var QNamePrototype := ClassPrototype(FQNameClass);
+  AddMethod(QNamePrototype, 'toString', QNameToStringMethod);
+  QNamePrototype.Props.AddOrSetValue(BuiltinNamespace + 'toString',
+    QNamePrototype.Props[#0 + 'toString']);
+  if not FNative.Props.ContainsKey('flash.utils' + #0 + 'describeType') then
+  begin
+    var Describe := NewObject(a2Function);
+    Describe.Index := DescribeTypeMethod;
+    FNative.Props.Add('flash.utils' + #0 + 'describeType', TAVM2Value.Ref(Describe));
+  end;
+  var AVMPlus := 'avmplus' + #0;
+  if not FNative.Props.ContainsKey(AVMPlus + 'describeTypeJSON') then
+  begin
+    for var I := Low(DescribeFlagNames) to High(DescribeFlagNames) do
+      FNative.Props.Add(AVMPlus + DescribeFlagNames[I], TAVM2Value.Num(DescribeFlagValues[I], a2UInt));
+    var Describe := NewObject(a2Function);
+    Describe.Index := DescribeTypeJSONMethod;
+    FNative.Props.Add(AVMPlus + 'describeTypeJSON', TAVM2Value.Ref(Describe));
+    FNative.Props.Add('#23:' + AVMPlus + 'describeTypeJSON', TAVM2Value.Ref(Describe));
+    FNative.Props.Add(AVMPlus + 'getQualifiedClassName', FNative.Props['flash.utils' + #0 + 'getQualifiedClassName']);
+    FNative.Props.Add(AVMPlus + 'getQualifiedSuperclassName',
+      FNative.Props['flash.utils' + #0 + 'getQualifiedSuperclassName']);
+  end;
+  AddEnum('flash.text.engine', 'LigatureLevel', ['MINIMUM', 'COMMON', 'UNCOMMON', 'EXOTIC'],
+    ['minimum', 'common', 'uncommon', 'exotic']);
+  var BitmapDataPrototype := ClassPrototype(FBitmapDataClass);
+  AddMethod(BitmapDataPrototype, 'copyChannel', BitmapCopyChannelMethod);
+  AddMethod(BitmapDataPrototype, 'colorTransform', BitmapColorTransformMethod);
+  AddMethod(BitmapDataPrototype, 'floodFill', BitmapFloodFillMethod);
+  AddMethod(BitmapDataPrototype, 'applyFilter', BitmapApplyFilterMethod);
+  AddMethod(BitmapDataPrototype, 'setPixels', BitmapSetPixelsMethod);
+  var Channels := NativeClass('flash.display', 'BitmapDataChannel', FObjectClass);
+  if not Channels.Props.ContainsKey(#0 + 'RED') then
+  begin
+    Channels.Props.Add(#0 + 'RED', TAVM2Value.Num(1, a2UInt));
+    Channels.Props.Add(#0 + 'GREEN', TAVM2Value.Num(2, a2UInt));
+    Channels.Props.Add(#0 + 'BLUE', TAVM2Value.Num(4, a2UInt));
+    Channels.Props.Add(#0 + 'ALPHA', TAVM2Value.Num(8, a2UInt));
+  end;
+  var NetStatus := NativeClass('flash.events', 'NetStatusEvent', FEnterFrameClass);
+  NetStatus.EventKind := aeEvent;
+  if not NetStatus.Props.ContainsKey(#0 + 'NET_STATUS') then
+    NetStatus.Props.Add(#0 + 'NET_STATUS', TAVM2Value.Str('netStatus'));
+  AddEnum('flash.text.engine', 'Kerning', ['AUTO', 'ON', 'OFF'], ['auto', 'on', 'off']);
+  AddEnum('flash.text.engine', 'FontPosture', ['NORMAL', 'ITALIC'], ['normal', 'italic']);
+  AddEnum('flash.text.engine', 'FontWeight', ['NORMAL', 'BOLD'], ['normal', 'bold']);
+  AddEnum('flash.text.engine', 'TextRotation', ['AUTO', 'ROTATE_0', 'ROTATE_90', 'ROTATE_180', 'ROTATE_270'],
+    ['auto', 'rotate0', 'rotate90', 'rotate180', 'rotate270']);
+  AddMethod(ClassPrototype(FNative.Props[#0 + 'Error'].Obj), 'getStackTrace', ErrorStackTraceMethod);
+  for var Method := admGetFullYear to High(TAVM2DateMethod) do
+  begin
+    var Prototype := ClassPrototype(FDateClass);
+    AddMethod(Prototype, DateNames[Method], DateMethodBase - Ord(Method));
+    if not Prototype.Props.ContainsKey(BuiltinNamespace + DateNames[Method]) then
+      Prototype.Props.Add(BuiltinNamespace + DateNames[Method], Prototype.Props[#0 + DateNames[Method]]);
+  end;
+  AddEnum('flash.text.engine', 'TextBaseline',
+    ['ROMAN', 'ASCENT', 'DESCENT', 'IDEOGRAPHIC_TOP', 'IDEOGRAPHIC_CENTER', 'IDEOGRAPHIC_BOTTOM', 'USE_DOMINANT_BASELINE'],
+    ['roman', 'ascent', 'descent', 'ideographicTop', 'ideographicCenter', 'ideographicBottom', 'useDominantBaseline']);
+  if not FEnterFrameClass.Props.ContainsKey(#0 + 'RENDER') then
+    FEnterFrameClass.Props.Add(#0 + 'RENDER', TAVM2Value.Str('render'));
+  AddMethod(ClassPrototype(FSharedObjectClass), 'close', SharedObjectCloseMethod);
+
+  var Formatter := NativeClass('flash.globalization', 'NumberFormatter', FObjectClass);
+  AddMethod(ClassPrototype(Formatter), 'formatNumber', FormatNumberMethod);
+  AddMethod(ClassPrototype(Formatter), 'formatInt', FormatIntMethod);
+  AddMethod(ClassPrototype(Formatter), 'formatUint', FormatUintMethod);
+  var CurrencyFormatter := NativeClass('flash.globalization', 'CurrencyFormatter', FObjectClass);
+  var CurrencyPrototype := ClassPrototype(CurrencyFormatter);
+  AddMethod(CurrencyPrototype, 'format', CurrencyFormatMethod);
+  AddMethod(CurrencyPrototype, 'setCurrency', CurrencySetMethod);
+  AddMethod(CurrencyPrototype, 'formattingWithCurrencySymbolIsSafe', CurrencySafeSymbolMethod);
+
+  var DataEvent := NativeClass('flash.events', 'DataEvent',
+    FNative.Props['flash.events' + #0 + 'TextEvent'].Obj);
+  DataEvent.EventKind := aeText;
+  if not DataEvent.Props.ContainsKey(#0 + 'DATA') then
+  begin
+    DataEvent.Props.Add(#0 + 'DATA', TAVM2Value.Str('data'));
+    DataEvent.Props.Add(#0 + 'UPLOAD_COMPLETE_DATA', TAVM2Value.Str('uploadCompleteData'));
+  end;
+
+  AddMethod(FNative.Props['flash.external' + #0 + 'ExternalInterface'].Obj,
+    'addCallback', ExternalAddCallbackMethod);
+
+  AddEnum('flash.events', 'TouchEvent',
+    ['TOUCH_BEGIN', 'TOUCH_MOVE', 'TOUCH_END', 'TOUCH_TAP', 'TOUCH_OVER', 'TOUCH_OUT', 'TOUCH_ROLL_OVER', 'TOUCH_ROLL_OUT'],
+    ['touchBegin', 'touchMove', 'touchEnd', 'touchTap', 'touchOver', 'touchOut', 'touchRollOver', 'touchRollOut']);
+  var TouchEvent := FNative.Props['flash.events' + #0 + 'TouchEvent'].Obj;
+  TouchEvent.Parent := FEnterFrameClass;
+  TouchEvent.EventKind := aeEvent;
+  var SampleDataEvent := NativeClass('flash.events', 'SampleDataEvent', FEnterFrameClass);
+  SampleDataEvent.EventKind := aeEvent;
+  if not SampleDataEvent.Props.ContainsKey(#0 + 'SAMPLE_DATA') then
+    SampleDataEvent.Props.Add(#0 + 'SAMPLE_DATA', TAVM2Value.Str('sampleData'));
+
+  var Dispatcher := FNative.Props['flash.events' + #0 + 'EventDispatcher'].Obj;
+  var Menu := NativeClass('flash.ui', 'ContextMenu', Dispatcher);
+  AddMethod(ClassPrototype(Menu), 'hideBuiltInItems', ContextMenuHideMethod);
+  NativeClass('flash.ui', 'ContextMenuBuiltInItems', FObjectClass);
+  NativeClass('flash.ui', 'ContextMenuItem', Dispatcher);
+  var MenuEvent := NativeClass('flash.events', 'ContextMenuEvent', FEnterFrameClass);
+  MenuEvent.EventKind := aeEvent;
+  if not MenuEvent.Props.ContainsKey(#0 + 'MENU_SELECT') then
+    MenuEvent.Props.Add(#0 + 'MENU_SELECT', TAVM2Value.Str('menuSelect'));
+  if not MenuEvent.Props.ContainsKey(#0 + 'MENU_ITEM_SELECT') then
+    MenuEvent.Props.Add(#0 + 'MENU_ITEM_SELECT', TAVM2Value.Str('menuItemSelect'));
+
+  var Encoding := NativeClass('flash.net', 'ObjectEncoding', FObjectClass);
+  if not Encoding.Props.ContainsKey(#0 + 'AMF3') then
+  begin
+    Encoding.Props.Add(#0 + 'AMF0', TAVM2Value.Num(0, a2UInt));
+    Encoding.Props.Add(#0 + 'AMF3', TAVM2Value.Num(3, a2UInt));
+    Encoding.Props.Add(#0 + 'DEFAULT', TAVM2Value.Num(3, a2UInt));
+  end;
+
+  var Font := NativeClass('flash.text', 'Font', FObjectClass);
+  AddMethod(Font, 'registerFont', FontRegisterMethod);
+  AddMethod(ClassPrototype(Font), 'hasGlyphs', FontHasGlyphsMethod);
+  AddMethod(ClassPrototype(FTextFieldClass), 'getCharBoundaries', TextCharBoundsMethod);
+  AddMethod(ClassPrototype(FTextFieldClass), 'getTextFormat', TextGetFormatMethod);
+  AddMethod(ClassPrototype(FTextFieldClass), 'replaceText', TextMethodBase - Ord(atfReplaceText));
+  AddMethod(Font, 'enumerateFonts', FontEnumerateMethod);
+  AddEnum('flash.text', 'FontStyle', ['REGULAR', 'BOLD', 'ITALIC', 'BOLD_ITALIC'],
+    ['regular', 'bold', 'italic', 'boldItalic']);
+  AddEnum('flash.text', 'TextColorType', ['DARK_COLOR', 'LIGHT_COLOR'], ['dark', 'light']);
+  NativeClass('flash.text', 'CSMSettings', FObjectClass);
+  var TextRenderer := NativeClass('flash.text', 'TextRenderer', FObjectClass);
+  AddMethod(TextRenderer, 'setAdvancedAntiAliasingTable', TextRendererSetTableMethod);
+
+  var Domain := NativeClass('flash.system', 'ApplicationDomain', FObjectClass);
+  AddMethod(ClassPrototype(Domain), 'getDefinition', DomainGetMethod);
+  AddMethod(ClassPrototype(Domain), 'hasDefinition', DomainHasMethod);
+  if not Domain.Props.ContainsKey(#0 + 'MIN_DOMAIN_MEMORY_LENGTH') then
+    Domain.Props.Add(#0 + 'MIN_DOMAIN_MEMORY_LENGTH', TAVM2Value.Num(DomainMemoryMinimum, a2UInt));
+  if not ClassPrototype(Domain).Props.ContainsKey(#0 + 'domainMemory') then
+    ClassPrototype(Domain).Props.Add(#0 + 'domainMemory', TAVM2Value.Ref(nil));
+  if not Domain.Props.ContainsKey(#0 + 'currentDomain') then
+    Domain.Props.Add(#0 + 'currentDomain', TAVM2Value.Ref(Construct(Domain, nil)));
+  if not FLoaderInfo.Props.ContainsKey(#0 + 'applicationDomain') then
+    FLoaderInfo.Props.Add(#0 + 'applicationDomain', Domain.Props[#0 + 'currentDomain']);
+
+  var ByteArrayPrototype := ClassPrototype(FByteArrayClass);
+  AddMethod(ByteArrayPrototype, 'readObject', ByteArrayReadObjectMethod);
+  AddMethod(ByteArrayPrototype, 'writeObject', ByteArrayWriteObjectMethod);
+  var URLStream := NativeClass('flash.net', 'URLStream', FURLLoaderClass);
+  URLStream.CanDispatch := True;
+  var StreamPrototype := ClassPrototype(URLStream);
+  for var Command := abReadByte to abReadUTFBytes do
+    if not StreamPrototype.Props.ContainsKey(#0 + ByteArrayMethods[Command]) then
+      StreamPrototype.Props.Add(#0 + ByteArrayMethods[Command], TAVM2Value.Ref(FByteArrayMethods[Command]));
+  if not StreamPrototype.Props.ContainsKey(#0 + 'readBytes') then
+  begin
+    StreamPrototype.Props.Add(#0 + 'readBytes', TAVM2Value.Ref(FByteArrayMethods[abReadBytes]));
+    StreamPrototype.Props.Add(#0 + 'readObject', ByteArrayPrototype.Props[#0 + 'readObject']);
+    StreamPrototype.Props.Add(#0 + 'objectEncoding', TAVM2Value.Num(3, a2UInt));
+  end;
+  if not FNative.Props.ContainsKey('flash.net' + #0 + 'registerClassAlias') then
+  begin
+    var RegisterAlias := NewObject(a2Function);
+    RegisterAlias.Index := RegisterClassAliasMethod;
+    FNative.Props.Add('flash.net' + #0 + 'registerClassAlias', TAVM2Value.Ref(RegisterAlias));
+  end;
+  if not ByteArrayPrototype.Props.ContainsKey(#0 + 'objectEncoding') then
+    ByteArrayPrototype.Props.Add(#0 + 'objectEncoding', TAVM2Value.Num(3, a2UInt));
+
+  AddEnum('flash.display', 'PixelSnapping', ['ALWAYS', 'AUTO', 'NEVER'], ['always', 'auto', 'never']);
+  AddEnum('flash.display', 'CapsStyle', ['NONE', 'ROUND', 'SQUARE'], ['none', 'round', 'square']);
+  AddEnum('flash.display', 'JointStyle', ['BEVEL', 'MITER', 'ROUND'], ['bevel', 'miter', 'round']);
+  AddEnum('flash.display', 'GradientType', ['LINEAR', 'RADIAL'], ['linear', 'radial']);
+  AddEnum('flash.display', 'SpreadMethod', ['PAD', 'REFLECT', 'REPEAT'], ['pad', 'reflect', 'repeat']);
+  AddEnum('flash.display', 'InterpolationMethod', ['RGB', 'LINEAR_RGB'], ['rgb', 'linearRGB']);
+  AddEnum('flash.display', 'LineScaleMode', ['HORIZONTAL', 'NONE', 'NORMAL', 'VERTICAL'],
+    ['horizontal', 'none', 'normal', 'vertical']);
+  AddEnum('flash.display', 'BlendMode',
+    ['ADD', 'ALPHA', 'DARKEN', 'DIFFERENCE', 'ERASE', 'HARDLIGHT', 'INVERT', 'LAYER', 'LIGHTEN',
+      'MULTIPLY', 'NORMAL', 'OVERLAY', 'SCREEN', 'SHADER', 'SUBTRACT'],
+    ['add', 'alpha', 'darken', 'difference', 'erase', 'hardlight', 'invert', 'layer', 'lighten',
+      'multiply', 'normal', 'overlay', 'screen', 'shader', 'subtract']);
+
+  var Quality := NativeClass('flash.filters', 'BitmapFilterQuality', FObjectClass);
+  if not Quality.Props.ContainsKey(#0 + 'LOW') then
+  begin
+    Quality.Props.Add(#0 + 'LOW', TAVM2Value.Num(1, a2Int));
+    Quality.Props.Add(#0 + 'MEDIUM', TAVM2Value.Num(2, a2Int));
+    Quality.Props.Add(#0 + 'HIGH', TAVM2Value.Num(3, a2Int));
+  end;
+  NativeClass('flash.filters', 'ColorMatrixFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'DropShadowFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'BlurFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'ConvolutionFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'DisplacementMapFilter', FBitmapFilterClass);
+  AddEnum('flash.filters', 'DisplacementMapFilterMode', ['WRAP', 'CLAMP', 'IGNORE', 'COLOR'],
+    ['wrap', 'clamp', 'ignore', 'color']);
+  NativeClass('flash.filters', 'BevelFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'GradientGlowFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'GradientBevelFilter', FBitmapFilterClass);
+  NativeClass('flash.filters', 'ShaderFilter', FBitmapFilterClass);
+  var GameInput := NativeClass('flash.ui', 'GameInput', Dispatcher);
+  GameInput.Props.AddOrSetValue(#0 + 'isSupported', TAVM2Value.Num(0, a2Boolean));
+  GameInput.Props.AddOrSetValue(#0 + 'numDevices', TAVM2Value.Num(0, a2Int));
+  AddMethod(GameInput, 'getDeviceAt', GameInputGetDeviceMethod);
+  var GameInputEvent := NativeClass('flash.events', 'GameInputEvent', FEnterFrameClass);
+  GameInputEvent.EventKind := aeEvent;
+  GameInputEvent.Props.AddOrSetValue(#0 + 'DEVICE_ADDED', TAVM2Value.Str('deviceAdded'));
+  GameInputEvent.Props.AddOrSetValue(#0 + 'DEVICE_REMOVED', TAVM2Value.Str('deviceRemoved'));
+  GameInputEvent.Props.AddOrSetValue(#0 + 'DEVICE_UNUSABLE', TAVM2Value.Str('deviceUnusable'));
+  NativeClass('flash.ui', 'GameInputDevice', FObjectClass);
+  if not FNative.Props.ContainsKey('flash.sampler' + #0 + 'getSize') then
+  begin
+    var GetSize := NewObject(a2Function);
+    GetSize.Index := SamplerGetSizeMethod;
+    FNative.Props.Add('flash.sampler' + #0 + 'getSize', TAVM2Value.Ref(GetSize));
+  end;
+  AddEnum('flash.text.engine', 'JustificationStyle',
+    ['PRIORITIZE_LEAST_ADJUSTMENT', 'PUSH_IN_KINSOKU', 'PUSH_OUT_ONLY'],
+    ['prioritizeLeastAdjustment', 'pushInKinsoku', 'pushOutOnly']);
+  AddEnum('flash.text.engine', 'TabAlignment', ['CENTER', 'DECIMAL', 'END', 'START'],
+    ['center', 'decimal', 'end', 'start']);
+  AddMethod(FXMLClass, 'settings', XMLSettingsMethod);
+  AddMethod(FXMLClass, 'defaultSettings', XMLDefaultSettingsMethod);
+  AddMethod(FXMLClass, 'setSettings', XMLSetSettingsMethod);
+  AddMethod(ClassPrototype(FXMLClass), 'nodeKind', XMLNodeKindMethod);
+  AddMethod(ClassPrototype(FXMLListClass), 'nodeKind', XMLNodeKindMethod);
+  AddMethod(ClassPrototype(FXMLClass), 'namespace', XMLNamespaceMethod);
+  AddMethod(ClassPrototype(FXMLListClass), 'namespace', XMLNamespaceMethod);
+  AddMethod(ClassPrototype(FXMLClass), 'localName', XMLLocalNameMethod);
+  AddMethod(ClassPrototype(FXMLListClass), 'localName', XMLLocalNameMethod);
+  for var Setting in XMLSettingNames do
+    if not FXMLClass.Props.ContainsKey(#0 + Setting) then
+      if Setting = 'prettyIndent' then
+        FXMLClass.Props.Add(#0 + Setting, TAVM2Value.Num(2, a2Int))
+      else
+        FXMLClass.Props.Add(#0 + Setting, TAVM2Value.Num(1, a2Boolean));
+  AddEnum('flash.text.engine', 'LineJustification', ['ALL_BUT_LAST', 'ALL_BUT_MANDATORY_BREAK', 'ALL_INCLUDING_LAST', 'UNJUSTIFIED'],
+    ['allButLast', 'allButMandatoryBreak', 'allIncludingLast', 'unjustified']);
+  AddEnum('flash.text.engine', 'TextLineValidity', ['INVALID', 'POSSIBLY_INVALID', 'STATIC', 'VALID'],
+    ['invalid', 'possiblyInvalid', 'static', 'valid']);
+  AddEnum('flash.text.engine', 'TextLineCreationResult', ['COMPLETE', 'EMERGENCY', 'INSUFFICIENT_WIDTH', 'SUCCESS'],
+    ['complete', 'emergency', 'insufficientWidth', 'success']);
+  var TextJustifier := NativeClass('flash.text.engine', 'TextJustifier', FObjectClass);
+  NativeClass('flash.text.engine', 'EastAsianJustifier', TextJustifier);
+  NativeClass('flash.text.engine', 'SpaceJustifier', TextJustifier);
+  NativeClass('flash.text.engine', 'FontDescription', FObjectClass);
+  NativeClass('flash.text.engine', 'FontMetrics', FObjectClass);
+  NativeClass('flash.text.engine', 'ElementFormat', FObjectClass);
+  NativeClass('flash.text.engine', 'TabStop', FObjectClass);
+  var ContentElement := NativeClass('flash.text.engine', 'ContentElement', FObjectClass);
+  ContentElement.Props.AddOrSetValue(#0 + 'GRAPHIC_ELEMENT', TAVM2Value.Num($FDEF, a2UInt));
+  NativeClass('flash.text.engine', 'GraphicElement', ContentElement);
+  NativeClass('flash.text.engine', 'GroupElement', ContentElement);
+  NativeClass('flash.text.engine', 'TextElement', ContentElement);
+  NativeClass('flash.text.engine', 'TextBlock', FObjectClass);
+  NativeClass('flash.text.engine', 'TextLine', FNative.Props['flash.display' + #0 + 'DisplayObjectContainer'].Obj);
+  NativeClass('flash.display', 'Scene', FObjectClass);
+  NativeClass('flash.net', 'URLRequestHeader', FObjectClass);
+  AddEnum('flash.text.engine', 'CFFHinting', ['NONE', 'HORIZONTAL_STEM'], ['none', 'horizontalStem']);
+  AddEnum('flash.filters', 'BitmapFilterType', ['INNER', 'OUTER', 'FULL'], ['inner', 'outer', 'full']);
+  NativeClass('flash.geom', 'PerspectiveProjection', FObjectClass);
+  var Matrix3D := ClassPrototype(NativeClass('flash.geom', 'Matrix3D', FObjectClass));
+  AddMethod(Matrix3D, 'identity', Matrix3DIdentityMethod);
+  AddMethod(Matrix3D, 'clone', Matrix3DCloneMethod);
+  AddMethod(Matrix3D, 'append', Matrix3DAppendMethod);
+  AddMethod(Matrix3D, 'prepend', Matrix3DPrependMethod);
+  AddMethod(Matrix3D, 'appendTranslation', Matrix3DAppendTranslationMethod);
+  AddMethod(Matrix3D, 'prependTranslation', Matrix3DPrependTranslationMethod);
+  AddMethod(Matrix3D, 'appendScale', Matrix3DAppendScaleMethod);
+  AddMethod(Matrix3D, 'prependScale', Matrix3DPrependScaleMethod);
+  AddMethod(Matrix3D, 'appendRotation', Matrix3DAppendRotationMethod);
+  AddMethod(Matrix3D, 'prependRotation', Matrix3DPrependRotationMethod);
+  AddMethod(Matrix3D, 'transformVector', Matrix3DTransformVectorMethod);
+  AddMethod(Matrix3D, 'deltaTransformVector', Matrix3DDeltaTransformVectorMethod);
+  var Graphics := NativeClass('flash.display', 'Graphics', FObjectClass);
+  AddMethod(ClassPrototype(Graphics), 'beginGradientFill', GraphicsGradientMethod);
+  AddMethod(ClassPrototype(Graphics), 'drawTriangles', GraphicsTrianglesMethod);
+  AddEnum('flash.display', 'TriangleCulling', ['NONE', 'POSITIVE', 'NEGATIVE'], ['none', 'positive', 'negative']);
+  AddEnum('flash.text.engine', 'BreakOpportunity', ['ALL', 'ANY', 'AUTO', 'NONE'],
+    ['all', 'any', 'auto', 'none']);
+  AddEnum('flash.text.engine', 'DigitCase', ['DEFAULT', 'LINING', 'OLD_STYLE'],
+    ['default', 'lining', 'oldStyle']);
+  AddEnum('flash.text.engine', 'DigitWidth', ['DEFAULT', 'PROPORTIONAL', 'TABULAR'],
+    ['default', 'proportional', 'tabular']);
+
+  var XMLNode := NativeClass('flash.xml', 'XMLNode', FObjectClass);
+  var XMLDocument := NativeClass('flash.xml', 'XMLDocument', XMLNode);
+  AddMethod(ClassPrototype(XMLNode), 'appendChild', LegacyXMLAppendMethod);
+  AddMethod(ClassPrototype(XMLNode), 'removeNode', LegacyXMLRemoveMethod);
+  AddMethod(ClassPrototype(XMLDocument), 'parseXML', LegacyXMLParseMethod);
+  var XMLSocket := NativeClass('flash.net', 'XMLSocket', Dispatcher);
+  AddMethod(ClassPrototype(XMLSocket), 'connect', XMLSocketConnectMethod);
+  AddMethod(ClassPrototype(XMLSocket), 'close', XMLSocketCloseMethod);
+  AddMethod(ClassPrototype(XMLSocket), 'send', XMLSocketSendMethod);
+  if not ClassPrototype(XMLSocket).Props.ContainsKey(#0 + 'connected') then
+    ClassPrototype(XMLSocket).Props.Add(#0 + 'connected', TAVM2Value.Num(0, a2Boolean));
+
+  var Multitouch := NativeClass('flash.ui', 'Multitouch', FObjectClass);
+  if not Multitouch.Props.ContainsKey(#0 + 'inputMode') then
+  begin
+    Multitouch.Props.Add(#0 + 'inputMode', TAVM2Value.Str('none'));
+    Multitouch.Props.Add(#0 + 'supportsTouchEvents', TAVM2Value.Num(0, a2Boolean));
+    Multitouch.Props.Add(#0 + 'supportsGestureEvents', TAVM2Value.Num(0, a2Boolean));
+    Multitouch.Props.Add(#0 + 'maxTouchPoints', TAVM2Value.Num(0, a2Int));
+    Multitouch.Props.Add(#0 + 'supportedGestures', TAVM2Value.Ref(nil));
+  end;
+  AddEnum('flash.ui', 'MultitouchInputMode', ['NONE', 'TOUCH_POINT', 'GESTURE'],
+    ['none', 'touchPoint', 'gesture']);
+
+  var MovieClip := FNative.Props['flash.display' + #0 + 'MovieClip'].Obj;
+  AddMethod(ClassPrototype(MovieClip), 'nextFrame', MovieClipNextFrameMethod);
+  AddMethod(ClassPrototype(MovieClip), 'prevFrame', MovieClipPrevFrameMethod);
+  var Sprite := FNative.Props['flash.display' + #0 + 'Sprite'].Obj;
+  AddMethod(ClassPrototype(Sprite), 'startDrag', SpriteStartDragMethod);
+  AddMethod(ClassPrototype(Sprite), 'stopDrag', SpriteStopDragMethod);
+  var Container := FNative.Props['flash.display' + #0 + 'DisplayObjectContainer'].Obj;
+  AddMethod(ClassPrototype(Container), 'getObjectsUnderPoint', GetObjectsUnderPointMethod);
+
+  var Mixer := NativeClass('flash.media', 'SoundMixer', FObjectClass);
+  AddMethod(Mixer, 'stopAll', SoundMixerStopAllMethod);
+  if not Mixer.Props.ContainsKey(#0 + 'soundTransform') then
+    Mixer.Props.Add(#0 + 'soundTransform', TAVM2Value.Ref(Construct(FSoundTransformClass, nil)));
+
+  var SecurityDomain := NativeClass('flash.system', 'SecurityDomain', FObjectClass);
+  if not SecurityDomain.Props.ContainsKey(#0 + 'currentDomain') then
+    SecurityDomain.Props.Add(#0 + 'currentDomain', TAVM2Value.Ref(Construct(SecurityDomain, nil)));
+
+  var AsyncError := NativeClass('flash.events', 'AsyncErrorEvent',
+    FNative.Props['flash.events' + #0 + 'ErrorEvent'].Obj);
+  AsyncError.EventKind := aeError;
+  if not AsyncError.Props.ContainsKey(#0 + 'ASYNC_ERROR') then
+    AsyncError.Props.Add(#0 + 'ASYNC_ERROR', TAVM2Value.Str('asyncError'));
+  var HTTPStatus := NativeClass('flash.events', 'HTTPStatusEvent', FEnterFrameClass);
+  HTTPStatus.EventKind := aeEvent;
+  if not HTTPStatus.Props.ContainsKey(#0 + 'HTTP_STATUS') then
+  begin
+    HTTPStatus.Props.Add(#0 + 'HTTP_STATUS', TAVM2Value.Str('httpStatus'));
+    HTTPStatus.Props.Add(#0 + 'HTTP_RESPONSE_STATUS', TAVM2Value.Str('httpResponseStatus'));
+  end;
+
+  AddEnum('flash.display', 'StageAlign',
+    ['TOP', 'BOTTOM', 'LEFT', 'RIGHT', 'TOP_LEFT', 'TOP_RIGHT', 'BOTTOM_LEFT', 'BOTTOM_RIGHT'],
+    ['T', 'B', 'L', 'R', 'TL', 'TR', 'BL', 'BR']);
+  AddEnum('flash.display', 'StageScaleMode',
+    ['EXACT_FIT', 'NO_BORDER', 'NO_SCALE', 'SHOW_ALL'],
+    ['exactFit', 'noBorder', 'noScale', 'showAll']);
+  AddEnum('flash.display', 'StageDisplayState',
+    ['NORMAL', 'FULL_SCREEN', 'FULL_SCREEN_INTERACTIVE'],
+    ['normal', 'fullScreen', 'fullScreenInteractive']);
+
+  if not FStage.Props.ContainsKey(#0 + 'align') then
+    FStage.Props.Add(#0 + 'align', TAVM2Value.Str(''));
+  if not FStage.Props.ContainsKey(#0 + 'scaleMode') then
+    FStage.Props.Add(#0 + 'scaleMode', TAVM2Value.Str('showAll'));
+  if not FStage.Props.ContainsKey(#0 + 'displayState') then
+    FStage.Props.Add(#0 + 'displayState', TAVM2Value.Str('normal'));
 end;
 
 destructor TAVM2Runtime.Destroy;
@@ -2178,14 +3029,24 @@ begin
   inherited;
 end;
 
+procedure TAVM2Runtime.ChargeBitmapWork(Count: Integer);
+begin
+  Dec(FWork, Count);
+  if FWork < 0 then
+    raise EAVM2Error.Create('AVM2 BitmapData work limit');
+end;
+
 procedure TAVM2Runtime.BeginFrame(Milliseconds: Int64);
 begin
   {$IFDEF AVM2_WIN64_JIT}
   FNumericCompiles := 0;
   {$ENDIF}
-  FWork := WorkLimit;
+  FWork := FFrameWorkLimit;
+  FTimelineWork := TimelineConstructionWorkLimit;
   if Milliseconds >= 0 then
     FMilliseconds := Milliseconds;
+  FScriptFrameTime := Max(FMilliseconds, FLastScriptClock);
+  FScriptClockReads := 0;
   if FDepth = 0 then
   begin
     if FNewHostObjects >= Max(128, FHostObjects.Count div 4) then
@@ -2673,6 +3534,162 @@ begin
   Obj.Props[#0 + 'rotation'] := TAVM2Value.Num(Rotation);
 end;
 
+function TAVM2Runtime.ReadMatrix3D(Obj: TAVM2Object): TAVM2Matrix3DValues;
+begin
+  var Data := Obj.Props[#1 + 'matrix3DData'].Obj.VectorData;
+  for var I := 0 to High(Result) do
+    Result[I] := Data[I].Number;
+end;
+
+procedure TAVM2Runtime.WriteMatrix3D(Obj: TAVM2Object; const Data: TAVM2Matrix3DValues);
+begin
+  var Value: TAVM2Value;
+  if not Obj.Props.TryGetValue(#1 + 'matrix3DData', Value) then
+  begin
+    Value := TAVM2Value.Ref(Construct(VectorType(FPrimitiveClasses[atNumber]), [TAVM2Value.Num(16, a2UInt)]));
+    Obj.Props.Add(#1 + 'matrix3DData', Value);
+  end;
+  for var I := 0 to High(Data) do
+    Value.Obj.VectorData[I] := TAVM2Value.Num(Data[I]);
+end;
+
+function TAVM2Runtime.Matrix3DCall(Method: Integer; Obj: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
+var
+  Current, Other, Product, Left, Right: TAVM2Matrix3DValues;
+  X, Y, Z: Double;
+  Prepend: Boolean;
+  MatrixClass: TAVM2Object;
+begin
+  Result := Default(TAVM2Value);
+  MatrixClass := FNative.Props['flash.geom' + #0 + 'Matrix3D'].Obj;
+  if (Obj = nil) or not ClassHasType(Obj.ClassObject, MatrixClass) then
+    RaiseScriptError('TypeError', 1004, 'Incompatible Matrix3D receiver.');
+  if Method = Matrix3DIdentityMethod then
+  begin
+    WriteMatrix3D(Obj, IdentityMatrix3D);
+    Exit;
+  end;
+  Current := ReadMatrix3D(Obj);
+  if Method = Matrix3DCloneMethod then
+  begin
+    var Clone := Construct(MatrixClass, nil);
+    WriteMatrix3D(Clone, Current);
+    Exit(TAVM2Value.Ref(Clone));
+  end;
+  if (Method = Matrix3DTransformVectorMethod) or (Method = Matrix3DDeltaTransformVectorMethod) then
+  begin
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'A Vector3D is required.');
+    var Vector := CoerceValue(Args[0], atClass, FVector3DClass, 'flash.geom.Vector3D').Obj;
+    if Vector = nil then
+      RaiseScriptError('TypeError', 2007, 'Vector3D must be non-null.');
+    X := Vector.Props[#0 + 'x'].Number;
+    Y := Vector.Props[#0 + 'y'].Number;
+    Z := Vector.Props[#0 + 'z'].Number;
+    var W := Ord(Method = Matrix3DTransformVectorMethod);
+    Exit(TAVM2Value.Ref(Construct(FVector3DClass,
+          [TAVM2Value.Num(Current[0] * X + Current[4] * Y + Current[8] * Z + Current[12] * W),
+            TAVM2Value.Num(Current[1] * X + Current[5] * Y + Current[9] * Z + Current[13] * W),
+            TAVM2Value.Num(Current[2] * X + Current[6] * Y + Current[10] * Z + Current[14] * W),
+            TAVM2Value.Num(Current[3] * X + Current[7] * Y + Current[11] * Z + Current[15] * W)])));
+  end;
+  Other := IdentityMatrix3D;
+  case Method of
+    Matrix3DAppendMethod, Matrix3DPrependMethod:
+      begin
+        if Length(Args) <> 1 then
+          RaiseScriptError('ArgumentError', 1063, 'A Matrix3D is required.');
+        var Matrix := CoerceValue(Args[0], atClass, MatrixClass, 'flash.geom.Matrix3D').Obj;
+        if Matrix = nil then
+          RaiseScriptError('TypeError', 2007, 'Matrix3D must be non-null.');
+        Other := ReadMatrix3D(Matrix);
+      end;
+    Matrix3DAppendTranslationMethod, Matrix3DPrependTranslationMethod, Matrix3DAppendScaleMethod, Matrix3DPrependScaleMethod:
+      begin
+        if Length(Args) <> 3 then
+          RaiseScriptError('ArgumentError', 1063, 'Three components are required.');
+        X := CoerceNumber(Args[0]);
+        Y := CoerceNumber(Args[1]);
+        Z := CoerceNumber(Args[2]);
+        if (Method = Matrix3DAppendScaleMethod) or (Method = Matrix3DPrependScaleMethod) then
+        begin
+          Other[0] := X;
+          Other[5] := Y;
+          Other[10] := Z;
+        end
+        else
+        begin
+          Other[12] := X;
+          Other[13] := Y;
+          Other[14] := Z;
+        end;
+      end;
+  else
+    begin
+      if (Length(Args) < 2) or (Length(Args) > 3) then
+        RaiseScriptError('ArgumentError', 1063, 'Rotation requires degrees and an axis.');
+      var Axis := CoerceValue(Args[1], atClass, FVector3DClass, 'flash.geom.Vector3D').Obj;
+      if Axis = nil then
+        RaiseScriptError('TypeError', 2007, 'Rotation axis must be non-null.');
+      X := Axis.Props[#0 + 'x'].Number;
+      Y := Axis.Props[#0 + 'y'].Number;
+      Z := Axis.Props[#0 + 'z'].Number;
+      var Magnitude := Sqrt(Sqr(X) + Sqr(Y) + Sqr(Z));
+      if Magnitude = 0 then
+        Exit;
+      X := X / Magnitude;
+      Y := Y / Magnitude;
+      Z := Z / Magnitude;
+      var Angle := DegToRad(CoerceNumber(Args[0]));
+      var Sine := Sin(Angle);
+      var Cosine := Cos(Angle);
+      var Delta := 1 - Cosine;
+      Other[0] := Cosine + X * X * Delta;
+      Other[4] := X * Y * Delta - Z * Sine;
+      Other[8] := X * Z * Delta + Y * Sine;
+      Other[1] := Y * X * Delta + Z * Sine;
+      Other[5] := Cosine + Y * Y * Delta;
+      Other[9] := Y * Z * Delta - X * Sine;
+      Other[2] := Z * X * Delta - Y * Sine;
+      Other[6] := Z * Y * Delta + X * Sine;
+      Other[10] := Cosine + Z * Z * Delta;
+      if Length(Args) = 3 then
+      begin
+        var Pivot := CoerceValue(Args[2], atClass, FVector3DClass, 'flash.geom.Vector3D').Obj;
+        if Pivot <> nil then
+        begin
+          X := Pivot.Props[#0 + 'x'].Number;
+          Y := Pivot.Props[#0 + 'y'].Number;
+          Z := Pivot.Props[#0 + 'z'].Number;
+          Other[12] := X - (Other[0] * X + Other[4] * Y + Other[8] * Z);
+          Other[13] := Y - (Other[1] * X + Other[5] * Y + Other[9] * Z);
+          Other[14] := Z - (Other[2] * X + Other[6] * Y + Other[10] * Z);
+        end;
+      end;
+    end;
+  end;
+  Prepend := (Method = Matrix3DPrependMethod) or (Method = Matrix3DPrependScaleMethod) or
+    (Method = Matrix3DPrependTranslationMethod) or (Method = Matrix3DPrependRotationMethod);
+  if Prepend then
+  begin
+    Left := Current;
+    Right := Other;
+  end
+  else
+  begin
+    Left := Other;
+    Right := Current;
+  end;
+  for var Col := 0 to 3 do
+    for var Row := 0 to 3 do
+    begin
+      Product[Col * 4 + Row] := 0;
+      for var K := 0 to 3 do
+        Product[Col * 4 + Row] := Product[Col * 4 + Row] + Left[K * 4 + Row] * Right[Col * 4 + K];
+    end;
+  WriteMatrix3D(Obj, Product);
+end;
+
 function TAVM2Runtime.MatrixCall(Method: TAVM2MatrixMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
 const
   Required: array[TAVM2MatrixMethod] of Integer = (0, 1, 0, 0, 1, 2, 2, 1, 1, 2, 2, 1, 6, 2, 2, 2, 2, 0);
@@ -2876,22 +3893,48 @@ begin
     Result := PropertyValue(Receiver, ['http://www.adobe.com/2006/actionscript/flash/proxy' + #0 + Name]).Obj;
 end;
 
+function TAVM2Runtime.FrameLabelsArray(const Labels: TArray<TAVM2FrameLabel>): TAVM2Object;
+begin
+  var Values: TArray<TAVM2Value>;
+  SetLength(Values, Length(Labels));
+  for var I := 0 to High(Labels) do
+    Values[I] := TAVM2Value.Ref(Construct(FFrameLabelClass,
+          [TAVM2Value.Str(Labels[I].Name), TAVM2Value.Num(Labels[I].Frame, a2Int)]));
+  Result := Construct(FArrayClass, Values);
+end;
+
+function TAVM2Runtime.SceneProperty(Display: TObject; OnlyCurrent: Boolean): TAVM2Value;
+begin
+  var Scenes := FDisplay.TimelineScenes(Display);
+  var SceneClass := FNative.Props['flash.display' + #0 + 'Scene'].Obj;
+  var Values: TArray<TAVM2Value>;
+  if not OnlyCurrent then
+    SetLength(Values, Length(Scenes));
+  for var I := 0 to High(Scenes) do
+  begin
+    if OnlyCurrent and not Scenes[I].Current then
+      Continue;
+    var Scene := TAVM2Value.Ref(Construct(SceneClass, [TAVM2Value.Str(Scenes[I].Name),
+          TAVM2Value.Ref(FrameLabelsArray(Scenes[I].Labels)), TAVM2Value.Num(Scenes[I].FrameCount, a2Int)]));
+    if OnlyCurrent then
+      Exit(Scene);
+    Values[I] := Scene;
+  end;
+  if OnlyCurrent then
+    Result := TAVM2Value.Ref(nil)
+  else
+    Result := TAVM2Value.Ref(Construct(FArrayClass, Values));
+end;
+
 function TAVM2Runtime.FrameLabelProperty(Display: TObject; const Name: string): TAVM2Value;
 var
   Labels: TArray<TAVM2FrameLabel>;
   Item: TAVM2FrameLabel;
-  Values: TArray<TAVM2Value>;
-  I, Frame, LastLabel: Integer;
+  Frame, LastLabel: Integer;
 begin
   Labels := FDisplay.TimelineLabels(Display);
   if Name = #0 + 'currentLabels' then
-  begin
-    SetLength(Values, Length(Labels));
-    for I := 0 to High(Labels) do
-      Values[I] := TAVM2Value.Ref(Construct(FFrameLabelClass,
-            [TAVM2Value.Str(Labels[I].Name), TAVM2Value.Num(Labels[I].Frame, a2Int)]));
-    Exit(TAVM2Value.Ref(Construct(FArrayClass, Values)));
-  end;
+    Exit(TAVM2Value.Ref(FrameLabelsArray(Labels)));
   Result := TAVM2Value.Ref(nil);
   Frame := FDisplay.TimelineFrame(Display, False);
   LastLabel := 0;
@@ -2907,13 +3950,17 @@ end;
 
 procedure TAVM2Runtime.InstallBitmapClasses;
 const
-  Names: array[TAVM2BitmapMethod] of string = ('draw', 'copyPixels', 'fillRect', 'getPixel', 'getPixel32',
+  Names: array[abDraw..abColorBounds] of string = ('draw', 'copyPixels', 'fillRect', 'getPixel', 'getPixel32',
     'setPixel', 'setPixel32', 'clone', 'dispose', 'lock', 'unlock', 'getColorBoundsRect');
 var
   Method: TAVM2BitmapMethod;
   Native: TAVM2Object;
 begin
+  {$IFDEF CPU64BITS}
+  FBitmapPool := CreateImagePixelPool(192 * 1024 * 1024);
+  {$ELSE}
   FBitmapPool := CreateImagePixelPool(128 * 1024 * 1024);
+  {$ENDIF}
   FBitmapClass := NewObject(a2Class);
   FBitmapClass.DisplayName := 'flash.display.Bitmap';
   FBitmapClass.Parent := FNative.Props['flash.display' + #0 + 'DisplayObject'].Obj;
@@ -2925,7 +3972,7 @@ begin
   FBitmapDataClass.DisplayName := 'flash.display.BitmapData';
   FBitmapDataClass.Parent := FObjectClass;
   FNative.Props.Add('flash.display' + #0 + 'BitmapData', TAVM2Value.Ref(FBitmapDataClass));
-  for Method := Low(TAVM2BitmapMethod) to High(TAVM2BitmapMethod) do
+  for Method := abDraw to abColorBounds do
   begin
     Native := NewObject(a2Function);
     Native.Index := BitmapMethodBase - Ord(Method);
@@ -2950,8 +3997,26 @@ function TAVM2Runtime.NewFilter(const Data: TSWFFilter): TAVM2Object;
 begin
   Result := NewObject(a2PlainObject, True);
   Result.ClassObject := FBitmapFilterClass;
-  if Data.Kind = sfGlow then
-    Result.ClassObject := FGlowFilterClass;
+  case Data.Kind of
+    sfGlow:
+      Result.ClassObject := FGlowFilterClass;
+    sfDisplacementMap:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'DisplacementMapFilter'].Obj;
+    sfConvolution:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'ConvolutionFilter'].Obj;
+    sfColorMatrix:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'ColorMatrixFilter'].Obj;
+    sfDropShadow:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'DropShadowFilter'].Obj;
+    sfBlur:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'BlurFilter'].Obj;
+    sfBevel:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'BevelFilter'].Obj;
+    sfGradientGlow:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'GradientGlowFilter'].Obj;
+    sfGradientBevel:
+      Result.ClassObject := FNative.Props['flash.filters' + #0 + 'GradientBevelFilter'].Obj;
+  end;
   Result.Parent := ClassPrototype(Result.ClassObject);
   Result.DisplayName := Result.ClassObject.DisplayName;
   New(Result.FilterData);
@@ -2966,6 +4031,70 @@ begin
     Result.Props.Add(#0 + 'quality', TAVM2Value.Num(Data.Passes, a2Int));
     Result.Props.Add(#0 + 'inner', TAVM2Value.Num(Ord(Data.Inner), a2Boolean));
     Result.Props.Add(#0 + 'knockout', TAVM2Value.Num(Ord(Data.Knockout), a2Boolean));
+  end;
+  case Data.Kind of
+    sfDisplacementMap:
+      begin
+        var Bitmap: TAVM2Object := nil;
+        if Data.MapBitmap <> nil then
+        begin
+          Bitmap := NewObject(a2PlainObject, True);
+          Bitmap.ClassObject := FBitmapDataClass;
+          Bitmap.Parent := ClassPrototype(FBitmapDataClass);
+          Bitmap.BitmapData := Data.MapBitmap;
+        end;
+        Result.Props.Add(#0 + 'mapBitmap', TAVM2Value.Ref(Bitmap));
+        Result.Props.Add(#0 + 'mapPoint',
+          TAVM2Value.Ref(Construct(FPointClass, [TAVM2Value.Num(Data.MapX), TAVM2Value.Num(Data.MapY)])));
+        Result.Props.Add(#0 + 'componentX', TAVM2Value.Num(Data.ComponentX, a2UInt));
+        Result.Props.Add(#0 + 'componentY', TAVM2Value.Num(Data.ComponentY, a2UInt));
+        Result.Props.Add(#0 + 'scaleX', TAVM2Value.Num(Data.MapScaleX));
+        Result.Props.Add(#0 + 'scaleY', TAVM2Value.Num(Data.MapScaleY));
+        Result.Props.Add(#0 + 'mode', TAVM2Value.Str(DisplacementModes[Data.MapMode]));
+        Result.Props.Add(#0 + 'color', TAVM2Value.Num(Data.Color and $FFFFFF, a2UInt));
+        Result.Props.Add(#0 + 'alpha', TAVM2Value.Num((Data.Color shr 24) / 255));
+      end;
+    sfConvolution:
+      begin
+        var Values: TArray<TAVM2Value>;
+        SetLength(Values, Length(Data.Kernel));
+        for var I := 0 to High(Values) do
+          Values[I] := TAVM2Value.Num(Data.Kernel[I]);
+        Result.Props.Add(#0 + 'matrixX', TAVM2Value.Num(Data.MatrixX));
+        Result.Props.Add(#0 + 'matrixY', TAVM2Value.Num(Data.MatrixY));
+        Result.Props.Add(#0 + 'matrix', TAVM2Value.Ref(Construct(FArrayClass, Values)));
+        Result.Props.Add(#0 + 'divisor', TAVM2Value.Num(Data.Divisor));
+        Result.Props.Add(#0 + 'bias', TAVM2Value.Num(Data.Bias));
+        Result.Props.Add(#0 + 'preserveAlpha', TAVM2Value.Num(Ord(Data.PreserveAlpha), a2Boolean));
+        Result.Props.Add(#0 + 'clamp', TAVM2Value.Num(Ord(Data.ClampEdges), a2Boolean));
+        Result.Props.Add(#0 + 'color', TAVM2Value.Num(Data.Color and $FFFFFF, a2UInt));
+        Result.Props.Add(#0 + 'alpha', TAVM2Value.Num((Data.Color shr 24) / 255));
+      end;
+    sfColorMatrix:
+      begin
+        var Values: TArray<TAVM2Value>;
+        SetLength(Values, Length(Data.Matrix));
+        for var I := 0 to High(Values) do
+          Values[I] := TAVM2Value.Num(Data.Matrix[I]);
+        Result.Props.Add(#0 + 'matrix', TAVM2Value.Ref(Construct(FArrayClass, Values)));
+      end;
+    sfDropShadow, sfBlur:
+      begin
+        Result.Props.Add(#0 + 'blurX', TAVM2Value.Num(Data.BlurX));
+        Result.Props.Add(#0 + 'blurY', TAVM2Value.Num(Data.BlurY));
+        Result.Props.Add(#0 + 'quality', TAVM2Value.Num(Data.Passes, a2Int));
+        if Data.Kind = sfDropShadow then
+        begin
+          Result.Props.Add(#0 + 'distance', TAVM2Value.Num(Data.Distance));
+          Result.Props.Add(#0 + 'angle', TAVM2Value.Num(RadToDeg(Data.Angle)));
+          Result.Props.Add(#0 + 'color', TAVM2Value.Num(Data.Color and $FFFFFF, a2UInt));
+          Result.Props.Add(#0 + 'alpha', TAVM2Value.Num((Data.Color shr 24) / 255));
+          Result.Props.Add(#0 + 'strength', TAVM2Value.Num(Data.Strength));
+          Result.Props.Add(#0 + 'inner', TAVM2Value.Num(Ord(Data.Inner), a2Boolean));
+          Result.Props.Add(#0 + 'knockout', TAVM2Value.Num(Ord(Data.Knockout), a2Boolean));
+          Result.Props.Add(#0 + 'hideObject', TAVM2Value.Num(Ord(not Data.CompositeSource and not Data.Knockout), a2Boolean));
+        end;
+      end;
   end;
 end;
 
@@ -2986,9 +4115,144 @@ begin
   Result := Default(TSWFFilter);
   if Obj.FilterData <> nil then
     Result := Obj.FilterData^;
-  if Obj.ClassObject <> FGlowFilterClass then
+  if Obj.ClassObject.DisplayName = 'flash.filters.DisplacementMapFilter' then
+  begin
+    Result.Kind := sfDisplacementMap;
+    var Data: TAVM2Value;
+    Result.MapBitmap := nil;
+    if Obj.Props.TryGetValue(#0 + 'mapBitmap', Data) and (Data.Obj <> nil) then
+      Result.MapBitmap := Data.Obj.BitmapData;
+    Result.MapX := 0;
+    Result.MapY := 0;
+    if Obj.Props.TryGetValue(#0 + 'mapPoint', Data) and (Data.Obj <> nil) then
+    begin
+      Result.MapX := Integer(IntBits(CoerceNumber(Data.Obj.Props[#0 + 'x'])));
+      Result.MapY := Integer(IntBits(CoerceNumber(Data.Obj.Props[#0 + 'y'])));
+    end;
+    Result.ComponentX := Integer(IntBits(Number('componentX', 0)));
+    Result.ComponentY := Integer(IntBits(Number('componentY', 0)));
+    Result.MapScaleX := SWFFloat32(Number('scaleX', 0));
+    Result.MapScaleY := SWFFloat32(Number('scaleY', 0));
+    if Obj.Props.TryGetValue(#0 + 'mode', Data) then
+    begin
+      var Mode := IndexStr(CoerceText(Data), DisplacementModes);
+      if Mode >= 0 then
+        Result.MapMode := TSWFDisplacementMode(Mode);
+    end;
+    Result.Color := (IntBits(Number('color', 0)) and $FFFFFF) or
+      (Cardinal(Round(EnsureRange(Number('alpha', 0), 0.0, 1.0) * 255)) shl 24);
     Exit;
-  Result.Kind := sfGlow;
+  end;
+  if Obj.ClassObject.DisplayName = 'flash.filters.ConvolutionFilter' then
+  begin
+    Result.Kind := sfConvolution;
+    Result.MatrixX := Trunc(EnsureRange(Number('matrixX', 0), 0.0, 15.0));
+    Result.MatrixY := Trunc(EnsureRange(Number('matrixY', 0), 0.0, 15.0));
+    Result.Divisor := SWFFloat32(Number('divisor', 1));
+    Result.Bias := SWFFloat32(Number('bias', 0));
+    Result.PreserveAlpha := Truth(Obj.Props[#0 + 'preserveAlpha']);
+    Result.ClampEdges := Truth(Obj.Props[#0 + 'clamp']);
+    Result.Color := (Cardinal(IntBits(CoerceNumber(Obj.Props[#0 + 'color']))) and $FFFFFF) or
+      (Cardinal(Round(EnsureRange(Number('alpha', 0), 0.0, 1.0) * 255)) shl 24);
+    var Matrix := Obj.Props[#0 + 'matrix'].Obj;
+    SetLength(Result.Kernel, Integer(Result.MatrixX) * Result.MatrixY);
+    for var I := 0 to High(Result.Kernel) do
+    begin
+      var Cell: TAVM2Value;
+      if (Matrix <> nil) and TryArrayElement(Matrix.ArrayData, I, Cell) then
+        Result.Kernel[I] := SWFFloat32(CoerceNumber(Cell))
+      else
+        Result.Kernel[I] := 0;
+    end;
+    Exit;
+  end;
+  if Obj.ClassObject.DisplayName = 'flash.filters.ColorMatrixFilter' then
+  begin
+    Result.Kind := sfColorMatrix;
+    var Matrix := Obj.Props[#0 + 'matrix'].Obj;
+    for var I := 0 to High(Result.Matrix) do
+    begin
+      var Cell: TAVM2Value;
+      if (Matrix <> nil) and (Matrix.ArrayData <> nil) and TryArrayElement(Matrix.ArrayData, I, Cell) then
+        Result.Matrix[I] := SWFFloat32(CoerceNumber(Cell))
+      else
+        Result.Matrix[I] := Ord(I mod 6 = 0);
+    end;
+    Exit;
+  end;
+  if MatchStr(Obj.ClassObject.DisplayName, ['flash.filters.BevelFilter', 'flash.filters.GradientGlowFilter',
+      'flash.filters.GradientBevelFilter']) then
+  begin
+    if not Obj.Props.ContainsKey(#0 + 'type') then
+      Exit; // A filter read back from the timeline already carries its native settings.
+    var Placement := CoerceText(Obj.Props[#0 + 'type']);
+    Result.Inner := Placement = 'inner';
+    Result.OnTop := Placement = 'full';
+    Result.Knockout := Truth(Obj.Props[#0 + 'knockout']);
+    Result.CompositeSource := not Result.Knockout;
+    Result.Distance := EnsureRange(Number('distance', 4), -255.0, 255.0);
+    Result.Angle := DegToRad(Number('angle', 45));
+    if IsInfinite(Result.Angle) then
+      Result.Angle := 0;
+    Result.BlurX := EnsureRange(Number('blurX', 4), 0.0, 255.0);
+    Result.BlurY := EnsureRange(Number('blurY', 4), 0.0, 255.0);
+    Result.Strength := EnsureRange(Number('strength', 1), 0.0, 255.0);
+    Result.Passes := Trunc(EnsureRange(Number('quality', 1), 0.0, 15.0));
+    if Obj.ClassObject.DisplayName = 'flash.filters.BevelFilter' then
+    begin
+      Result.Kind := sfBevel;
+      Result.Color := (IntBits(Number('shadowColor', 0)) and $FFFFFF) or
+        (Cardinal(Round(EnsureRange(Number('shadowAlpha', 1), 0.0, 1.0) * 255)) shl 24);
+      Result.HighlightColor := (IntBits(Number('highlightColor', $FFFFFF)) and $FFFFFF) or
+        (Cardinal(Round(EnsureRange(Number('highlightAlpha', 1), 0.0, 1.0) * 255)) shl 24);
+      Exit;
+    end;
+    Result.Kind := sfGradientGlow;
+    if Obj.ClassObject.DisplayName = 'flash.filters.GradientBevelFilter' then
+      Result.Kind := sfGradientBevel;
+    var Colors := Obj.Props[#0 + 'colors'].Obj;
+    var Alphas := Obj.Props[#0 + 'alphas'].Obj;
+    var Ratios := Obj.Props[#0 + 'ratios'].Obj;
+    if (Colors = nil) or (Alphas = nil) or (Ratios = nil) then
+      Exit;
+    if (Colors.ArrayData = nil) or (Alphas.ArrayData = nil) or (Ratios.ArrayData = nil) then
+      RaiseScriptError('ArgumentError', 2004, 'Invalid gradient filter table.');
+    Result.GradientCount := Min(15, Min(Colors.ArrayData.ArrayLength,
+        Min(Alphas.ArrayData.ArrayLength, Ratios.ArrayData.ArrayLength)));
+    SetLength(Result.GradientStops, Result.GradientCount);
+    for var I := 0 to High(Result.GradientStops) do
+    begin
+      var V: TAVM2Value;
+      TryArrayElement(Colors.ArrayData, I, V);
+      Result.GradientStops[I].Color := IntBits(AsNumber(V)) and $FFFFFF;
+      if TryArrayElement(Alphas.ArrayData, I, V) and not IsNan(AsNumber(V)) then
+        Result.GradientStops[I].Color := Result.GradientStops[I].Color or
+          (Cardinal(Round(EnsureRange(AsNumber(V), 0.0, 1.0) * 255)) shl 24);
+      TryArrayElement(Ratios.ArrayData, I, V);
+      Result.GradientStops[I].Ratio := Byte(IntBits(AsNumber(V)) and $FF);
+    end;
+    Exit;
+  end;
+  if Obj.ClassObject.DisplayName = 'flash.filters.BlurFilter' then
+  begin
+    Result.Kind := sfBlur;
+    Result.BlurX := EnsureRange(Number('blurX', 4), 0.0, 255.0);
+    Result.BlurY := EnsureRange(Number('blurY', 4), 0.0, 255.0);
+    Result.Passes := Trunc(EnsureRange(Number('quality', 1), 0.0, 15.0));
+    Exit;
+  end;
+  if Obj.ClassObject.DisplayName = 'flash.filters.DropShadowFilter' then
+  begin
+    Result.Kind := sfDropShadow;
+    Result.Distance := EnsureRange(Number('distance', 4), -255.0, 255.0);
+    Result.Angle := DegToRad(Number('angle', 45));
+    if IsInfinite(Result.Angle) then
+      Result.Angle := 0;
+  end
+  else if Obj.ClassObject = FGlowFilterClass then
+    Result.Kind := sfGlow
+  else
+    Exit;
   Result.Color := (IntBits(Number('color', $FF0000)) and $FFFFFF) or
     (Cardinal(Round(EnsureRange(Number('alpha', 1), 0.0, 1.0) * 255)) shl 24);
   Result.BlurX := EnsureRange(Number('blurX', 6), 0.0, 255.0);
@@ -2997,7 +4261,8 @@ begin
   Result.Passes := Trunc(EnsureRange(Number('quality', 1), 0.0, 15.0));
   Result.Inner := Truth(Obj.Props[#0 + 'inner']);
   Result.Knockout := Truth(Obj.Props[#0 + 'knockout']);
-  Result.CompositeSource := not Result.Knockout;
+  Result.CompositeSource := not Result.Knockout and
+    ((Result.Kind <> sfDropShadow) or not Truth(Obj.Props[#0 + 'hideObject']));
 end;
 
 function TAVM2Runtime.DisplayFilters(Obj: TAVM2Object): TAVM2Value;
@@ -3027,13 +4292,24 @@ begin
     if ArrayObject.ArrayData.ArrayLength > 32 then
       RaiseScriptError('RangeError', 2006, 'Display filter count limit.');
     SetLength(Filters, ArrayObject.ArrayData.ArrayLength);
+    var Next := 0;
     for I := 0 to High(Filters) do
     begin
       if not TryArrayElement(ArrayObject.ArrayData, I, Data) or (Data.Obj = nil) or
         not ClassHasType(Data.Obj.ClassObject, FBitmapFilterClass) then
         RaiseScriptError('ArgumentError', 2005, 'Invalid display filter.');
-      Filters[I] := ReadFilter(Data.Obj);
+      if Data.Obj.ClassObject.DisplayName = 'flash.filters.ShaderFilter' then
+      begin
+        if Data.Obj.Props[#0 + 'shader'].Obj <> nil then
+          RaiseScriptError('ArgumentError', 2004, 'Pixel Bender shader rendering is unavailable.');
+      end
+      else
+      begin
+        Filters[Next] := ReadFilter(Data.Obj);
+        Inc(Next);
+      end;
     end;
+    SetLength(Filters, Next);
   end;
   if (FDisplay <> nil) and (Obj.DisplayData <> nil) then
     FDisplay.SetFilters(Obj.DisplayData, Filters);
@@ -3079,7 +4355,7 @@ end;
 
 function TAVM2Runtime.BitmapCall(Method: TAVM2BitmapMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
 const
-  Required: array[TAVM2BitmapMethod] of Integer = (1, 3, 2, 2, 2, 3, 3, 0, 0, 0, 0, 2);
+  Required: array[TAVM2BitmapMethod] of Integer = (1, 3, 2, 2, 2, 3, 3, 0, 0, 0, 0, 2, 5, 2, 3, 4, 2);
 var
   Target, Source, Mask: IImagePixelBuffer;
   SourceObject, Point, Transform, Clone: TAVM2Object;
@@ -3098,9 +4374,7 @@ var
 
   procedure Charge(Pixels: Int64);
   begin
-    Dec(FWork, (Pixels + 31) div 32);
-    if FWork < 0 then
-      raise EAVM2Error.Create('AVM2 BitmapData work limit');
+    ChargeBitmapWork((Pixels + 31) div 32);
   end;
 
   function RectArg(Arg: Integer): TAVM2Rectangle;
@@ -3111,6 +4385,70 @@ var
   function PointCoord(const Name: string): Integer;
   begin
     Result := Integer(IntBits(Point.Props[#0 + Name].Number));
+  end;
+
+  function ChannelShift(Arg: Integer): Integer;
+  begin
+    case IntArg(Arg) of
+      1:
+        Result := 16;
+      2:
+        Result := 8;
+      4:
+        Result := 0;
+      8:
+        Result := 24;
+    else
+      RaiseScriptError('ArgumentError', 2004, 'Invalid BitmapData channel.');
+      Result := 0;
+    end;
+  end;
+
+  procedure FloodFill(SeedX, SeedY: Integer; FillColor: Cardinal);
+  begin
+    var Width := Target.Width;
+    var Height := Target.Height;
+    if (SeedX < 0) or (SeedY < 0) or (SeedX >= Width) or (SeedY >= Height) then
+      Exit;
+    var OldColor := Target.PixelPremultiplied(SeedX, SeedY);
+    if OldColor = FillColor then
+      Exit;
+    Charge(Int64(Width) * Height);
+    var Stack := TStack<Integer>.Create;
+    try
+      Stack.Push(SeedY * Width + SeedX);
+      while Stack.Count <> 0 do
+      begin
+        var At := Stack.Pop;
+        var Row := At div Width;
+        var First := At mod Width;
+        if Target.PixelPremultiplied(First, Row) <> OldColor then
+          Continue;
+        var Last := First;
+        while (First > 0) and (Target.PixelPremultiplied(First - 1, Row) = OldColor) do
+          Dec(First);
+        while (Last + 1 < Width) and (Target.PixelPremultiplied(Last + 1, Row) = OldColor) do
+          Inc(Last);
+        for var Col := First to Last do
+          Target.SetPixelPremultiplied(Col, Row, FillColor);
+        for var Offset := -1 to 1 do
+          if (Offset <> 0) and (Row + Offset >= 0) and (Row + Offset < Height) then
+          begin
+            var InRun := False;
+            for var Col := First to Last do
+              if Target.PixelPremultiplied(Col, Row + Offset) = OldColor then
+              begin
+                if not InRun then
+                  Stack.Push((Row + Offset) * Width + Col);
+                InRun := True;
+              end
+              else
+                InRun := False;
+          end;
+      end;
+    finally
+      Stack.Free;
+    end;
   end;
 
   function ColorMasked(const Value: Cardinal; AtX, AtY: Integer): Cardinal;
@@ -3191,6 +4529,48 @@ begin
         end;
         Result := NewRectangle(Rect);
       end;
+    abFloodFill:
+      FloodFill(IntArg(0), IntArg(1), PremultiplyBitmapColor(IntBits(CoerceNumber(Args[2])), Target.Transparent));
+    abColorTransform:
+      begin
+        Rect := RectArg(0);
+        Transform := CoerceValue(Args[1], atClass, FColorTransformClass, 'flash.geom.ColorTransform').Obj;
+        if Transform = nil then
+          RaiseScriptError('TypeError', 2007, 'ColorTransform must be non-null.');
+        X := Integer(IntBits(Rect.X));
+        Y := Integer(IntBits(Rect.Y));
+        R := Min(Int64(Target.Width), Int64(X) + Integer(IntBits(Rect.Width)));
+        B := Min(Int64(Target.Height), Int64(Y) + Integer(IntBits(Rect.Height)));
+        X := Max(0, X);
+        Y := Max(0, Y);
+        if (X >= R) or (Y >= B) then
+          Exit;
+        Charge((R - X) * (B - Y));
+        var Factors, Offsets: array[0..3] of Double;
+        for I := 0 to 3 do
+        begin
+          Factors[I] := CoerceNumber(Transform.Props[#0 + ColorTransformFields[I]]);
+          Offsets[I] := CoerceNumber(Transform.Props[#0 + ColorTransformFields[I + 4]]);
+        end;
+        for J := Y to Integer(B) - 1 do
+          for I := X to Integer(R) - 1 do
+          begin
+            var Input := Target.Pixel(I, J);
+            Color := 0;
+            for var Component := 0 to 3 do
+            begin
+              var Shift: Integer;
+              if Component = 3 then
+                Shift := 24
+              else
+                Shift := (2 - Component) * 8;
+              var Adjusted := ((Input shr Shift) and $FF) * Factors[Component] + Offsets[Component];
+              if not IsNan(Adjusted) then
+                Color := Color or (Cardinal(Trunc(EnsureRange(Adjusted, 0.0, 255.0))) shl Shift);
+            end;
+            Target.SetPixel(I, J, Color);
+          end;
+      end;
     abFillRect:
       begin
         Rect := RectArg(0);
@@ -3218,7 +4598,71 @@ begin
             Clone.BitmapData.SetPixelPremultiplied(I, J, Target.PixelPremultiplied(I, J));
         Result := TAVM2Value.Ref(Clone);
       end;
-    abCopyPixels:
+    abSetPixels:
+      begin
+        Rect := RectArg(0);
+        SourceObject := CoerceValue(Args[1], atClass, FByteArrayClass, 'ByteArray').Obj;
+        if (SourceObject = nil) or (SourceObject.ByteArrayData = nil) then
+          RaiseScriptError('TypeError', 2007, 'inputByteArray must be non-null.');
+        var Data := SourceObject.ByteArrayData;
+        X := Integer(IntBits(Rect.X));
+        Y := Integer(IntBits(Rect.Y));
+        L := Max(0, X);
+        T := Max(0, Y);
+        R := Min(Target.Width, Int64(X) + Integer(IntBits(Rect.Width)));
+        B := Min(Target.Height, Int64(Y) + Integer(IntBits(Rect.Height)));
+        if (L >= R) or (T >= B) then
+          Exit;
+
+        W := Integer(R - L);
+        H := Integer(B - T);
+        var Wanted := W * H;
+        var Available := 0;
+        if Data.Position < Cardinal(Data.Size) then
+          Available := Min(Wanted, (Data.Size - Integer(Data.Position)) div 4);
+        Charge(Available);
+        SetLength(Saved, Available);
+        var Offset := Integer(Data.Position);
+        for I := 0 to Available - 1 do
+        begin
+          if Data.LittleEndian then
+            Color := Cardinal(Data.Buffer[Offset]) or (Cardinal(Data.Buffer[Offset + 1]) shl 8) or
+              (Cardinal(Data.Buffer[Offset + 2]) shl 16) or (Cardinal(Data.Buffer[Offset + 3]) shl 24)
+          else
+            Color := (Cardinal(Data.Buffer[Offset]) shl 24) or (Cardinal(Data.Buffer[Offset + 1]) shl 16) or
+              (Cardinal(Data.Buffer[Offset + 2]) shl 8) or Cardinal(Data.Buffer[Offset + 3]);
+          Saved[I] := PremultiplyBitmapColor(Color, Target.Transparent);
+          Inc(Offset, 4);
+        end;
+        Inc(Data.Position, Available * 4);
+        if (Available < Wanted) or not Target.TryWritePremultiplied(Saved, Integer(L), Integer(T), W, H) then
+          for I := 0 to Available - 1 do
+            Target.SetPixelPremultiplied(Integer(L) + I mod W, Integer(T) + I div W, Saved[I]);
+        if Available < Wanted then
+          RaiseScriptError('flash.errors' + #0 + 'EOFError', 2030, 'End of file was encountered.');
+      end;
+    abApplyFilter:
+      begin
+        SourceObject := Args[0].Obj;
+        if (SourceObject = nil) or (SourceObject.BitmapData = nil) or SourceObject.BitmapData.Disposed then
+          RaiseScriptError('ArgumentError', 2015, 'Invalid source BitmapData.');
+        Rect := RectArg(1);
+        Point := PointArgument(Args[2]);
+        var Filter := CoerceValue(Args[3], atClass, FBitmapFilterClass, 'BitmapFilter').Obj;
+        if Filter = nil then
+          RaiseScriptError('TypeError', 2007, 'BitmapFilter must be non-null.');
+        var PixelRect: TSWFRect;
+        PixelRect.Left := Integer(IntBits(Rect.X));
+        PixelRect.Top := Integer(IntBits(Rect.Y));
+        PixelRect.Right := Integer(EnsureRange(Int64(PixelRect.Left) + Integer(IntBits(Rect.Width)),
+            Low(Integer), High(Integer)));
+        PixelRect.Bottom := Integer(EnsureRange(Int64(PixelRect.Top) + Integer(IntBits(Rect.Height)),
+            Low(Integer), High(Integer)));
+        if FDisplay <> nil then
+          FDisplay.ApplyBitmapFilter(Target, SourceObject.BitmapData, PixelRect, PointCoord('x'), PointCoord('y'),
+            ReadFilter(Filter));
+      end;
+    abCopyPixels, abCopyChannel:
       begin
         SourceObject := Args[0].Obj;
         if (SourceObject = nil) or (SourceObject.BitmapData = nil) or SourceObject.BitmapData.Disposed then
@@ -3232,7 +4676,7 @@ begin
         DY := PointCoord('y');
         AX := 0;
         AY := 0;
-        if (Length(Args) > 3) and (Args[3].Obj <> nil) then
+        if (Method = abCopyPixels) and (Length(Args) > 3) and (Args[3].Obj <> nil) then
         begin
           Mask := Args[3].Obj.BitmapData;
           if (Mask = nil) or Mask.Disposed then
@@ -3245,6 +4689,10 @@ begin
           end;
         end;
         Merge := (Length(Args) > 5) and Truth(Args[5]);
+        if Mask <> nil then
+          Merge := Merge or not Target.Transparent
+        else
+          Merge := Source.Transparent and (Merge or not Target.Transparent);
         L := Max(0, Max(-Int64(SX), -Int64(DX)));
         T := Max(0, Max(-Int64(SY), -Int64(DY)));
         R := Min(Integer(IntBits(Rect.Width)), Min(Int64(Source.Width) - SX, Int64(Target.Width) - DX));
@@ -3260,6 +4708,31 @@ begin
         AX := Integer(EnsureRange(Int64(AX) + L, Low(Integer), High(Integer) - W));
         AY := Integer(EnsureRange(Int64(AY) + T, Low(Integer), High(Integer) - H));
         Charge(Int64(W) * H);
+        if Method = abCopyChannel then
+        begin
+          var FromShift := ChannelShift(3);
+          var ToShift := ChannelShift(4);
+          if (ToShift = 24) and not Target.Transparent then
+            Exit;
+          if Source = Target then
+          begin
+            SetLength(Saved, W * H);
+            for J := 0 to H - 1 do
+              for I := 0 to W - 1 do
+                Saved[J * W + I] := Source.Pixel(SX + I, SY + J);
+          end;
+          for J := 0 to H - 1 do
+            for I := 0 to W - 1 do
+            begin
+              if Saved <> nil then
+                Color := Saved[J * W + I]
+              else
+                Color := Source.Pixel(SX + I, SY + J);
+              var Destination := Target.Pixel(DX + I, DY + J) and not (Cardinal($FF) shl ToShift);
+              Target.SetPixel(DX + I, DY + J, Destination or (((Color shr FromShift) and $FF) shl ToShift));
+            end;
+          Exit;
+        end;
         if not Merge and (Mask = nil) and
           Target.TryCopyPremultiplied(Source, SX, SY, DX, DY, W, H) then
           Exit;
@@ -3278,7 +4751,12 @@ begin
             else
               Color := ColorMasked(Source.PixelPremultiplied(SX + I, SY + J), AX + I, AY + J);
             if Merge then
-              Color := BlendPremultiplied(Target.PixelPremultiplied(DX + I, DY + J), Color)
+            begin
+              if Color shr 24 = 0 then
+                Continue;
+              if Color shr 24 <> $FF then
+                Color := BlendPremultiplied(Target.PixelPremultiplied(DX + I, DY + J), Color);
+            end
             else if not Target.Transparent then
               Color := UnpremultiplyBitmapColor(Color) or $FF000000;
             Target.SetPixelPremultiplied(DX + I, DY + J, Color);
@@ -3455,8 +4933,6 @@ begin
 end;
 
 procedure TAVM2Runtime.InstallSystemClasses;
-const
-  Names: array[TAVM2DateMethod] of string = ('getTime', 'setTime', 'toString', 'valueOf');
 var
   Native, Capabilities, ExternalInterface, SystemClass: TAVM2Object;
   Method: TAVM2DateMethod;
@@ -3470,7 +4946,8 @@ begin
   Capabilities.Props.Add(#0 + 'screenColor', TAVM2Value.Str('color'));
   Capabilities.Props.Add(#0 + 'pixelAspectRatio', TAVM2Value.Num(1));
   Capabilities.Props.Add(#0 + 'playerType', TAVM2Value.Str('StandAlone'));
-  Capabilities.Props.Add(#0 + 'version', TAVM2Value.Str('RETROMUL 0,0,0,0'));
+  // Advertise the compatibility baseline used for AVM2 content version checks.
+  Capabilities.Props.Add(#0 + 'version', TAVM2Value.Str('RETROMUL 9,0,0,0'));
   Capabilities.Props.Add(#0 + 'isDebugger', TAVM2Value.Num(0, a2Boolean));
   Capabilities.Props.Add(#0 + 'hasAudio', TAVM2Value.Num(1, a2Boolean));
   Capabilities.Props.Add(#0 + 'hasMP3', TAVM2Value.Num(1, a2Boolean));
@@ -3498,12 +4975,600 @@ begin
   FDateClass.DisplayName := 'Date';
   FDateClass.Parent := FObjectClass;
   FNative.Props.Add(#0 + 'Date', TAVM2Value.Ref(FDateClass));
-  for Method := Low(TAVM2DateMethod) to High(TAVM2DateMethod) do
+  for Method := admGetTime to admValueOf do
   begin
     Native := NewObject(a2Function);
     Native.Index := DateMethodBase - Ord(Method);
-    ClassPrototype(FDateClass).Props.Add(#0 + Names[Method], TAVM2Value.Ref(Native));
-    ClassPrototype(FDateClass).Props.Add(BuiltinNamespace + Names[Method], TAVM2Value.Ref(Native));
+    ClassPrototype(FDateClass).Props.Add(#0 + DateNames[Method], TAVM2Value.Ref(Native));
+    ClassPrototype(FDateClass).Props.Add(BuiltinNamespace + DateNames[Method], TAVM2Value.Ref(Native));
+  end;
+end;
+
+function TAVM2Runtime.ParseJSON(const Text: string): TAVM2Value;
+var
+  Tree: TJSONValue;
+  Depth: Integer;
+  InString, Escaped: Boolean;
+
+  function Convert(Value: TJSONValue): TAVM2Value;
+  begin
+    Dec(FWork);
+    if FWork < 0 then
+      raise EAVM2Error.Create('AVM2 JSON work limit');
+    if Value is TJSONObject then
+    begin
+      var Obj := Construct(FObjectClass, nil);
+      for var Pair in TJSONObject(Value) do
+        StoreDynamicProperty(Obj, #0 + Pair.JsonString.Value, Convert(Pair.JsonValue));
+      Exit(TAVM2Value.Ref(Obj));
+    end;
+    if Value is TJSONArray then
+    begin
+      var Obj := Construct(FArrayClass, nil);
+      for var I := 0 to TJSONArray(Value).Count - 1 do
+        SetArrayElement(Obj.ArrayData, I, Convert(TJSONArray(Value).Items[I]));
+      Exit(TAVM2Value.Ref(Obj));
+    end;
+    if Value is TJSONNumber then
+      Exit(TAVM2Value.Num(TJSONNumber(Value).AsDouble));
+    if Value is TJSONString then
+      Exit(TAVM2Value.Str(Value.Value));
+    if Value is TJSONBool then
+      Exit(TAVM2Value.Num(Ord(TJSONBool(Value).AsBoolean), a2Boolean));
+    Result := TAVM2Value.Ref(nil);
+  end;
+
+begin
+  if Length(Text) > TextLimit then
+    raise EAVM2Error.Create('AVM2 JSON size limit');
+  Depth := 0;
+  InString := False;
+  Escaped := False;
+  for var Ch in Text do
+    if InString then
+    begin
+      if Escaped then
+        Escaped := False
+      else if Ch = '\' then
+        Escaped := True
+      else if Ch = '"' then
+        InString := False;
+    end
+    else
+      case Ch of
+        '"':
+          InString := True;
+        '[', '{':
+          begin
+            Inc(Depth);
+            if Depth > 128 then
+              raise EAVM2Error.Create('AVM2 JSON depth limit');
+          end;
+        ']', '}':
+          begin
+            Dec(Depth);
+            if Depth < 0 then
+              RaiseScriptError('SyntaxError', 1132, 'Invalid JSON text.');
+          end;
+      end;
+  Tree := TJSONObject.ParseJSONValue(Text, True);
+  if Tree = nil then
+    RaiseScriptError('SyntaxError', 1132, 'Invalid JSON text.');
+  try
+    Result := Convert(Tree);
+  finally
+    Tree.Free;
+  end;
+end;
+
+function TAVM2Runtime.StringifyJSON(const Value: TAVM2Value): TAVM2Value;
+var
+  Active: TDictionary<TAVM2Object, Boolean>;
+  Tree: TJSONValue;
+  Count: Integer;
+  TextBudget: Integer;
+
+  procedure Charge(Size: Integer);
+  begin
+    Dec(TextBudget, Size);
+    if TextBudget < 0 then
+      raise EAVM2Error.Create('AVM2 JSON size limit');
+  end;
+
+  function Convert(const Part: TAVM2Value; Depth: Integer): TJSONValue;
+  begin
+    Inc(Count);
+    Dec(FWork);
+    if (Depth > 128) or (Count > 32768) or (FWork < 0) then
+      raise EAVM2Error.Create('AVM2 JSON work limit');
+    Charge(1);
+    Result := nil;
+    case Part.Kind of
+      a2Undefined:
+        Exit;
+      a2Null:
+        Exit(TJSONNull.Create);
+      a2Boolean:
+        Exit(TJSONBool.Create(Truth(Part)));
+      a2Number, a2Int, a2UInt:
+        if IsNan(Part.Number) or IsInfinite(Part.Number) then
+          Exit(TJSONNull.Create)
+        else
+          Exit(TJSONNumber.Create(Part.Number));
+      a2String:
+        begin
+          Charge(Length(Part.Text));
+          Exit(TJSONString.Create(Part.Text));
+        end;
+      a2Object:
+        begin
+          var Obj := Part.Obj;
+          if (Obj = nil) or (Obj.Kind <> a2PlainObject) then
+            Exit;
+          if Active.ContainsKey(Obj) then
+            RaiseScriptError('TypeError', 1129, 'Cyclic structure in JSON.stringify.');
+          Active.Add(Obj, True);
+          try
+            if Obj.ArrayData <> nil then
+            begin
+              var Items := TJSONArray.Create;
+              Result := Items;
+              if Obj.ArrayData.ArrayLength <> 0 then
+                for var I := 0 to Obj.ArrayData.ArrayLength - 1 do
+                begin
+                  var Item: TAVM2Value;
+                  if not TryArrayElement(Obj.ArrayData, I, Item) then
+                    Item := Default(TAVM2Value);
+                  var JSONItem := Convert(Item, Depth + 1);
+                  if JSONItem = nil then
+                    JSONItem := TJSONNull.Create;
+                  Items.AddElement(JSONItem);
+                end;
+            end
+            else
+            begin
+              var Properties := TJSONObject.Create;
+              Result := Properties;
+              if Obj.DynamicProperties <> nil then
+                for var Entry in Obj.DynamicProperties do
+                begin
+                  var Item: TAVM2Value;
+                  if Entry.Enumerable and StartsStr(#0, Entry.Key) and Obj.Props.TryGetValue(Entry.Key, Item) then
+                  begin
+                    Charge(Length(Entry.Key));
+                    var JSONItem := Convert(Item, Depth + 1);
+                    if JSONItem <> nil then
+                      Properties.AddPair(TJSONPair.Create(Copy(Entry.Key, 2, MaxInt), JSONItem));
+                  end;
+                end;
+            end;
+          except
+            Result.Free;
+            raise;
+          end;
+          Active.Remove(Obj);
+        end;
+    end;
+  end;
+
+begin
+  Count := 0;
+  TextBudget := TextLimit;
+  Active := TDictionary<TAVM2Object, Boolean>.Create;
+  Tree := nil;
+  try
+    Tree := Convert(Value, 0);
+    if Tree = nil then
+      Exit(Default(TAVM2Value));
+    var Text := Tree.ToJSON;
+    if Length(Text) > TextLimit then
+      raise EAVM2Error.Create('AVM2 JSON size limit');
+    Result := TAVM2Value.Str(Text);
+  finally
+    Tree.Free;
+    Active.Free;
+  end;
+end;
+
+function TAVM2Runtime.DescribeType(const Value: TAVM2Value): TAVM2Value;
+var
+  Described, Base: TAVM2Object;
+  AStatic: Boolean;
+  Doc: IXMLDocument;
+
+  function QualifiedName(AClass: TAVM2Object): string;
+  begin
+    Result := QualifiedClassName(AClass);
+    var Separator := LastDelimiter('.', Result);
+    if Separator > 0 then
+      Result := Copy(Result, 1, Separator - 1) + '::' + Copy(Result, Separator + 1, MaxInt);
+  end;
+
+  procedure AppendTraits(const Parent: IXMLNode; AClass: TAVM2Object; const Traits: TArray<TABCTrait>);
+  begin
+    for var Trait in Traits do
+    begin
+      Dec(FWork);
+      if FWork < 0 then
+        raise EAVM2Error.Create('AVM2 reflection work limit');
+      var Key := TraitKey(AClass.Module, Trait.Name);
+      if not StartsStr(#0, Key) then
+        Continue;
+      var Tag: string;
+      case Trait.Kind of
+        0:
+          Tag := 'variable';
+        1:
+          Tag := 'method';
+        2, 3:
+          Tag := 'accessor';
+        6:
+          Tag := 'constant';
+      else
+        Continue;
+      end;
+      var Element := Parent.AddChild(Tag);
+      Element.Attributes['name'] := Copy(Key, 2, MaxInt);
+      Element.Attributes['declaredBy'] := QualifiedName(AClass);
+      if Trait.Kind in [0, 6] then
+        Element.Attributes['type'] := AClass.Module.ABC.Strings[AClass.Module.ABC.Multinames[Trait.Target].Name];
+      if Trait.Kind in [2, 3] then
+        if Trait.Kind = 2 then
+          Element.Attributes['access'] := 'readonly'
+        else
+          Element.Attributes['access'] := 'writeonly';
+    end;
+  end;
+
+begin
+  AStatic := (Value.Obj <> nil) and (Value.Obj.Kind = a2Class);
+  if AStatic then
+    Described := Value.Obj
+  else if Value.Obj <> nil then
+    Described := Value.Obj.ClassObject
+  else
+    Described := PrimitiveClass(Value);
+  if Described = nil then
+    Described := FObjectClass;
+  var NativeDoc := TXMLDocument.Create(nil);
+  Doc := NativeDoc;
+  NativeDoc.DOMVendor := GetDOMVendor(sOmniXmlVendor);
+  Doc.Options := [];
+  Doc.Active := True;
+  var Root := Doc.AddChild('type');
+  Root.Attributes['name'] := QualifiedName(Described);
+  Root.Attributes['isStatic'] := LowerCase(BoolToStr(AStatic, True));
+  if Described.Parent <> nil then
+    Root.Attributes['base'] := QualifiedName(Described.Parent);
+  var Instance := Root;
+  if AStatic then
+  begin
+    Instance := Root.AddChild('factory');
+    Instance.Attributes['type'] := QualifiedName(Described);
+  end;
+  Base := Described;
+  while Base <> nil do
+  begin
+    if Base <> Described then
+      Instance.AddChild('extendsClass').Attributes['type'] := QualifiedName(Base);
+    if (Base.Module <> nil) and (Base.Index >= 0) then
+    begin
+      if AStatic then
+        AppendTraits(Root, Base, Base.Module.ABC.Classes[Base.Index].Traits);
+      AppendTraits(Instance, Base, Base.Module.ABC.Instances[Base.Index].Definition.Traits);
+    end;
+    Base := Base.Parent;
+  end;
+  Result := XMLValue(Doc, [Root], False);
+end;
+
+function TAVM2Runtime.DescribeTypeJSON(const Value: TAVM2Value; Flags: Cardinal): TAVM2Value;
+var
+  Described: TAVM2Object;
+  NullValue: TAVM2Value;
+  AStatic, IsFinal, dynamic: Boolean;
+  Seen: TDictionary<string, TAVM2Object>;
+
+  function Has(Flag: Cardinal): Boolean;
+  begin
+    Result := (Flags and Flag) <> 0;
+  end;
+
+  function RecordObject: TAVM2Object;
+  begin
+    Result := NewObject(a2PlainObject, True);
+    Result.ClassObject := FObjectClass;
+    Result.Parent := FObjectPrototype;
+  end;
+
+  function List: TAVM2Object;
+  begin
+    Result := Construct(FArrayClass, nil);
+  end;
+
+  function DescribeList(Flag: Cardinal; out Items: TAVM2Object): TAVM2Value;
+  begin
+    Items := nil;
+    Result := NullValue;
+    if Has(Flag) then
+    begin
+      Items := List;
+      Result := TAVM2Value.Ref(Items);
+    end;
+  end;
+
+  function KeyName(const Key: string): string;
+  begin
+    if StartsStr(#0, Key) then
+      Exit(Copy(Key, 2, MaxInt));
+    Result := StringReplace(Key, #0, '::', []);
+  end;
+
+  function ClassNameOf(AClass: TAVM2Object): string;
+  begin
+    if (AClass.Module <> nil) and (AClass.Index >= 0) then
+      Exit(KeyName(TraitKey(AClass.Module, AClass.Module.ABC.Instances[AClass.Index].Name)));
+    Result := AClass.DisplayName;
+    if AClass.IsVectorType then
+    begin
+      if AClass.VectorElementType = nil then
+        Exit('__AS3__.vec::Vector.<*>');
+      Exit('__AS3__.vec::Vector.<' + ClassNameOf(AClass.VectorElementType) + '>');
+    end;
+    var Point := LastDelimiter('.', Result);
+    if Point > 0 then
+      Result := Copy(Result, 1, Point - 1) + '::' + Copy(Result, Point + 1, MaxInt);
+  end;
+
+  function TypeName(Module: TAVM2Module; Index: Integer; Depth: Integer = 0): string;
+  begin
+    if Index = 0 then
+      Exit('*');
+    if Depth >= 32 then
+      raise EAVM2Error.Create('AVM2 reflection type nesting limit');
+    var Name := Module.ABC.Multinames[Index];
+    if Name.Kind <> $1D then
+      Exit(KeyName(Names(Module, Index)[0]));
+    Result := TypeName(Module, Name.BaseType, Depth + 1) + '.<';
+    for var I := 0 to High(Name.Parameters) do
+    begin
+      if I <> 0 then
+        Result := Result + ',';
+      Result := Result + TypeName(Module, Name.Parameters[I], Depth + 1);
+    end;
+    Result := Result + '>';
+  end;
+
+  function Parameters(Module: TAVM2Module; const Method: TABCMethod): TAVM2Value;
+  begin
+    var Items := List;
+    for var I := 0 to High(Method.ParameterTypes) do
+    begin
+      var Param := RecordObject;
+      StoreDynamicProperty(Param, #0 + 'type', TAVM2Value.Str(TypeName(Module, Method.ParameterTypes[I])));
+      StoreDynamicProperty(Param, #0 + 'optional',
+        TAVM2Value.Num(Ord(I >= Length(Method.ParameterTypes) - Length(Method.DefaultValues)), a2Boolean));
+      AppendArray(Items.ArrayData, [TAVM2Value.Ref(Param)]);
+    end;
+    Result := TAVM2Value.Ref(Items);
+  end;
+
+  function Metadata(Module: TAVM2Module; const Indices: TArray<Integer>): TAVM2Value;
+  begin
+    Result := NullValue;
+    if not Has(DescribeIncludeMetadata) or (Length(Indices) = 0) then
+      Exit;
+    var Items := List;
+    for var Index in Indices do
+    begin
+      var Entry := Module.ABC.Metadata[Index];
+      var Item := RecordObject;
+      var Args := List;
+      StoreDynamicProperty(Item, #0 + 'name', TAVM2Value.Str(Module.ABC.Strings[Entry.Name]));
+      StoreDynamicProperty(Item, #0 + 'value', TAVM2Value.Ref(Args));
+      for var I := 0 to High(Entry.Keys) do
+      begin
+        var Pair := RecordObject;
+        StoreDynamicProperty(Pair, #0 + 'key', TAVM2Value.Str(Module.ABC.Strings[Entry.Keys[I]]));
+        StoreDynamicProperty(Pair, #0 + 'value', TAVM2Value.Str(Module.ABC.Strings[Entry.Values[I]]));
+        AppendArray(Args.ArrayData, [TAVM2Value.Ref(Pair)]);
+      end;
+      AppendArray(Items.ArrayData, [TAVM2Value.Ref(Item)]);
+    end;
+    Result := TAVM2Value.Ref(Items);
+  end;
+
+  procedure AddMembers(AClass: TAVM2Object; const Traits: TArray<TABCTrait>; Variables, Accessors, Methods: TAVM2Object);
+  begin
+    var Module := AClass.Module;
+    for var Trait in Traits do
+    begin
+      Dec(FWork);
+      if FWork < 0 then
+        raise EAVM2Error.Create('AVM2 reflection work limit');
+      var Name := Module.ABC.Multinames[Trait.Name];
+      var NS := Module.ABC.Namespaces[Name.NamespaceIndex];
+      var URI := Module.ABC.Strings[NS.Name];
+      if not (NS.Kind in [$08, $16]) or ((URI <> '') and Has(DescribeHideNamespaceMethods)) then
+        Continue;
+      var Items: TAVM2Object;
+      case Trait.Kind of
+        0, 6:
+          Items := Variables;
+        1:
+          Items := Methods;
+        2, 3:
+          Items := Accessors;
+      else
+        Continue;
+      end;
+      var Key := TraitKey(Module, Trait.Name);
+      var Member: TAVM2Object;
+      if Seen.TryGetValue(Key, Member) then
+      begin
+        if (Member <> nil) and (Trait.Kind in [2, 3]) then
+        begin
+          var Access := Member.Props[#0 + 'access'].Text;
+          if ((Access = 'readonly') and (Trait.Kind = 3)) or
+            ((Access = 'writeonly') and (Trait.Kind = 2)) then
+            StoreDynamicProperty(Member, #0 + 'access', TAVM2Value.Str('readwrite'));
+        end;
+        Continue;
+      end;
+      Seen.Add(Key, nil);
+      if Items = nil then
+        Continue;
+      Member := RecordObject;
+      StoreDynamicProperty(Member, #0 + 'name', TAVM2Value.Str(Module.ABC.Strings[Name.Name]));
+      StoreDynamicProperty(Member, #0 + 'metadata', Metadata(Module, Trait.Metadata));
+      var URIValue := NullValue;
+      if URI <> '' then
+        URIValue := TAVM2Value.Str(URI);
+      StoreDynamicProperty(Member, #0 + 'uri', URIValue);
+      case Trait.Kind of
+        0, 6:
+          begin
+            StoreDynamicProperty(Member, #0 + 'type', TAVM2Value.Str(TypeName(Module, Trait.Target)));
+            if Trait.Kind = 0 then
+              StoreDynamicProperty(Member, #0 + 'access', TAVM2Value.Str('readwrite'))
+            else
+              StoreDynamicProperty(Member, #0 + 'access', TAVM2Value.Str('readonly'));
+          end;
+        1:
+          begin
+            var Method := Module.ABC.Methods[Trait.Target];
+            StoreDynamicProperty(Member, #0 + 'declaredBy', TAVM2Value.Str(ClassNameOf(AClass)));
+            StoreDynamicProperty(Member, #0 + 'returnType', TAVM2Value.Str(TypeName(Module, Method.ReturnType)));
+            StoreDynamicProperty(Member, #0 + 'parameters', Parameters(Module, Method));
+          end;
+        2, 3:
+          begin
+            var Method := Module.ABC.Methods[Trait.Target];
+            StoreDynamicProperty(Member, #0 + 'declaredBy', TAVM2Value.Str(ClassNameOf(AClass)));
+            if Trait.Kind = 2 then
+            begin
+              StoreDynamicProperty(Member, #0 + 'access', TAVM2Value.Str('readonly'));
+              StoreDynamicProperty(Member, #0 + 'type', TAVM2Value.Str(TypeName(Module, Method.ReturnType)));
+            end
+            else
+            begin
+              StoreDynamicProperty(Member, #0 + 'access', TAVM2Value.Str('writeonly'));
+              StoreDynamicProperty(Member, #0 + 'type', TAVM2Value.Str('*'));
+              if Length(Method.ParameterTypes) > 0 then
+                StoreDynamicProperty(Member, #0 + 'type', TAVM2Value.Str(TypeName(Module, Method.ParameterTypes[0])));
+            end;
+            Seen[Key] := Member;
+          end;
+      end;
+      AppendArray(Items.ArrayData, [TAVM2Value.Ref(Member)]);
+    end;
+  end;
+
+begin
+  NullValue := Default(TAVM2Value);
+  NullValue.Kind := a2Null;
+  AStatic := (Value.Obj <> nil) and (Value.Obj.Kind = a2Class);
+  if Has(DescribeUseInstanceTraits) and not AStatic then
+    Exit(NullValue);
+  if AStatic then
+    Described := Value.Obj
+  else if Value.Obj <> nil then
+    Described := Value.Obj.ClassObject
+  else
+    Described := PrimitiveClass(Value);
+  if Described = nil then
+    Described := FObjectClass;
+  AStatic := AStatic and not Has(DescribeUseInstanceTraits);
+  dynamic := AStatic or (Described = FObjectClass) or
+    ((Described.Module <> nil) and (Described.Module.ABC.Instances[Described.Index].Flags and 1 = 0));
+  IsFinal := AStatic or ((Described.Module <> nil) and
+    (Described.Module.ABC.Instances[Described.Index].Flags and 2 <> 0));
+  var Description := RecordObject;
+  var ReportedName := ClassNameOf(Described);
+  case Value.Kind of
+    a2Undefined:
+      ReportedName := 'void';
+    a2Null:
+      ReportedName := 'null';
+  end;
+  StoreDynamicProperty(Description, #0 + 'name', TAVM2Value.Str(ReportedName));
+  StoreDynamicProperty(Description, #0 + 'isDynamic', TAVM2Value.Num(Ord(dynamic), a2Boolean));
+  StoreDynamicProperty(Description, #0 + 'isFinal', TAVM2Value.Num(Ord(IsFinal), a2Boolean));
+  StoreDynamicProperty(Description, #0 + 'isStatic', TAVM2Value.Num(Ord(AStatic), a2Boolean));
+  StoreDynamicProperty(Description, #0 + 'traits', NullValue);
+  Result := TAVM2Value.Ref(Description);
+  if not Has(DescribeIncludeTraits) then
+    Exit;
+
+  var Traits := RecordObject;
+  var Bases, Interfaces, Variables, Accessors, Methods: TAVM2Object;
+  StoreDynamicProperty(Traits, #0 + 'bases', DescribeList(DescribeIncludeBases, Bases));
+  StoreDynamicProperty(Traits, #0 + 'interfaces', DescribeList(DescribeIncludeInterfaces, Interfaces));
+  StoreDynamicProperty(Traits, #0 + 'variables', DescribeList(DescribeIncludeVariables, Variables));
+  StoreDynamicProperty(Traits, #0 + 'accessors', DescribeList(DescribeIncludeAccessors, Accessors));
+  StoreDynamicProperty(Traits, #0 + 'methods', DescribeList(DescribeIncludeMethods, Methods));
+  var ClassMetadata := NullValue;
+  if Has(DescribeIncludeMetadata) then
+  begin
+    if (Described.Module <> nil) and (Described.Script <> nil) and
+      (Described.Script.Module = Described.Module) then
+      for var Trait in Described.Module.ABC.Scripts[Described.Script.Index].Traits do
+        if (Trait.Kind = 4) and (Trait.Target = Described.Index) then
+        begin
+          ClassMetadata := Metadata(Described.Module, Trait.Metadata);
+          Break;
+        end;
+    if ClassMetadata.Kind = a2Null then
+      ClassMetadata := TAVM2Value.Ref(List);
+  end;
+  StoreDynamicProperty(Traits, #0 + 'metadata', ClassMetadata);
+  StoreDynamicProperty(Traits, #0 + 'constructor', NullValue);
+  StoreDynamicProperty(Description, #0 + 'traits', TAVM2Value.Ref(Traits));
+  if not AStatic and Has(DescribeIncludeConstructor) and (Described.Module <> nil) then
+  begin
+    var Init := Described.Module.ABC.Instances[Described.Index].Definition.Init;
+    var Initializer := Described.Module.ABC.Methods[Init];
+    if Length(Initializer.ParameterTypes) > 0 then
+      StoreDynamicProperty(Traits, #0 + 'constructor', Parameters(Described.Module, Initializer));
+  end;
+  if AStatic and (Bases <> nil) then
+    AppendArray(Bases.ArrayData, [TAVM2Value.Str('Class'), TAVM2Value.Str('Object')]);
+
+  Seen := TDictionary<string, TAVM2Object>.Create;
+  try
+    var Base := Described;
+    while Base <> nil do
+    begin
+      if not AStatic and (Bases <> nil) and (Base <> Described) then
+        AppendArray(Bases.ArrayData, [TAVM2Value.Str(ClassNameOf(Base))]);
+      if (Base.Module <> nil) and (Base.Index >= 0) and
+        (not Has(DescribeHideObject) or (Base.Parent <> nil) or
+        (Base.Module.ABC.Instances[Base.Index].Flags and 4 <> 0)) then
+      begin
+        if AStatic then
+          AddMembers(Base, Base.Module.ABC.Classes[Base.Index].Traits, Variables, Accessors, Methods)
+        else
+        begin
+          var Instance := Base.Module.ABC.Instances[Base.Index];
+          if Interfaces <> nil then
+            for var InterfaceIndex in Instance.Interfaces do
+            begin
+              var Name := TypeName(Base.Module, InterfaceIndex);
+              if not Seen.ContainsKey(#1 + Name) then
+              begin
+                Seen.Add(#1 + Name, nil);
+                AppendArray(Interfaces.ArrayData, [TAVM2Value.Str(Name)]);
+              end;
+            end;
+          AddMembers(Base, Instance.Definition.Traits, Variables, Accessors, Methods);
+        end;
+      end;
+      if AStatic then
+        Break;
+      Base := Base.Parent;
+    end;
+  finally
+    Seen.Free;
   end;
 end;
 
@@ -3533,6 +5598,36 @@ begin
       Exit(TAVM2Value.Str('Invalid Date'));
     Result := TAVM2Value.Str(FormatDateTime('ddd mmm d hh:nn:ss "GMT+0000" yyyy',
         IncMilliSecond(EncodeDate(1970, 1, 1), Trunc(Time)), TFormatSettings.Invariant));
+  end
+  else if Method >= admGetFullYear then
+  begin
+    Time := Result.Number;
+    if IsNan(Time) or (Time < -62135596800000.0) or (Time >= 253402300800000.0) then
+      Exit(TAVM2Value.Num(NaN));
+    var UTC := IncMilliSecond(EncodeDate(1970, 1, 1), Trunc(Time));
+    var local := TTimeZone.local.ToLocalTime(UTC);
+    var Component: Integer;
+    case Method of
+      admGetFullYear:
+        Component := YearOf(local);
+      admGetMonth:
+        Component := MonthOf(local) - 1;
+      admGetDate:
+        Component := DayOf(local);
+      admGetDay:
+        Component := DayOfWeek(local) - 1;
+      admGetHours:
+        Component := HourOf(local);
+      admGetMinutes:
+        Component := MinuteOf(local);
+      admGetSeconds:
+        Component := SecondOf(local);
+      admGetMilliseconds:
+        Component := MilliSecondOf(local);
+    else
+      Component := Round((UTC - local) * 1440);
+    end;
+    Result := TAVM2Value.Num(Component, a2Int);
   end;
 end;
 
@@ -3557,7 +5652,7 @@ end;
 
 procedure TAVM2Runtime.InstallTextClasses(InteractiveObject: TAVM2Object);
 const
-  Methods: array[TAVM2TextMethod] of string = ('setTextFormat', 'appendText', 'setSelection');
+  Methods: array[TAVM2TextMethod] of string = ('setTextFormat', 'appendText', 'setSelection', 'replaceText');
 var
   Method: TAVM2TextMethod;
   Native: TAVM2Object;
@@ -3609,7 +5704,8 @@ begin
     RaiseScriptError('TypeError', 1004, 'Incompatible TextField receiver.');
   if FDisplay = nil then
     Exit;
-  if (Length(Args) < 1) or ((Method = atfSetSelection) and (Length(Args) < 2)) then
+  if (Length(Args) < 1) or ((Method = atfSetSelection) and (Length(Args) < 2)) or
+    ((Method = atfReplaceText) and (Length(Args) < 3)) then
     RaiseScriptError('ArgumentError', 1063, 'Wrong argument count for TextField.');
   case Method of
     atfSetFormat:
@@ -3628,6 +5724,9 @@ begin
     atfAppendText:
       if FDisplay.GetTextProperty(Receiver.DisplayData, 'text', Value) then
         FDisplay.SetTextProperty(Receiver.DisplayData, 'text', TAVM2Value.Str(Value.Text + CoerceText(Args[0])));
+    atfReplaceText:
+      FDisplay.ReplaceText(Receiver.DisplayData, Integer(IntBits(CoerceNumber(Args[0]))),
+        Integer(IntBits(CoerceNumber(Args[1]))), CoerceText(Args[2]));
     atfSetSelection:
       begin
         Receiver.Props.AddOrSetValue(#0 + 'selectionBeginIndex', TAVM2Value.Num(IntBits(CoerceNumber(Args[0])), a2Int));
@@ -3702,6 +5801,31 @@ begin
     Result := TAVM2Value.Ref(CopyOfStyle);
 end;
 
+procedure TAVM2Runtime.AudioGains(out Left, Right: Double);
+
+  function Field(Obj: TAVM2Object; const Key: string; Default: Double): Double;
+  begin
+    var Value: TAVM2Value;
+    if Obj.Props.TryGetValue(#0 + Key, Value) and (Value.Kind in [a2Int, a2UInt, a2Number])
+      and not IsNan(Value.Number) then
+      Result := Value.Number
+    else
+      Result := Default;
+  end;
+
+begin
+  Left := 1;
+  Right := 1;
+  var Mixer := FNative.Props['flash.media' + #0 + 'SoundMixer'].Obj;
+  var Transform := Mixer.Props[#0 + 'soundTransform'].Obj;
+  if Transform = nil then
+    Exit;
+  var Volume := EnsureRange(Field(Transform, 'volume', 1), 0.0, 1.0);
+  var Pan := EnsureRange(Field(Transform, 'pan', 0), -1.0, 1.0);
+  Left := Volume * (1 - Max(0, Pan));
+  Right := Volume * (1 + Min(0, Pan));
+end;
+
 procedure TAVM2Runtime.InstallSound(EventDispatcher: TAVM2Object);
 var
   Native: TAVM2Object;
@@ -3727,6 +5851,17 @@ begin
   FSoundTransformClass.DisplayName := 'flash.media.SoundTransform';
   FSoundTransformClass.Parent := FObjectClass;
   FNative.Props.Add('flash.media' + #0 + 'SoundTransform', TAVM2Value.Ref(FSoundTransformClass));
+end;
+
+function TAVM2Runtime.AssetDisplay(ClassObject: TAVM2Object): TObject;
+begin
+  Result := nil;
+  if (ClassObject <> nil) and (ClassObject.Script <> nil) then
+  begin
+    var Content: TAVM2Value;
+    if ClassObject.Script.Props.TryGetValue(#1 + 'assetContent', Content) and (Content.Obj <> nil) then
+      Result := Content.Obj.DisplayData;
+  end;
 end;
 
 function TAVM2Runtime.SoundCall(Method: TAVM2SoundMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
@@ -3758,22 +5893,125 @@ begin
     Loops := Integer(IntBits(CoerceNumber(Args[1])));
   if Length(Args) >= 3 then
     Transform := CoerceValue(Args[2], atClass, FSoundTransformClass, 'flash.media.SoundTransform').Obj;
-  if Transform = nil then
-    Transform := Construct(FSoundTransformClass, nil);
   if IsNan(Start) or (Start < 0) then
     Start := 0;
-  Channel := NewObject(a2PlainObject, True);
-  Channel.ClassObject := FSoundChannelClass;
-  Channel.Parent := ClassPrototype(FSoundChannelClass);
-  Channel.DisplayName := FSoundChannelClass.DisplayName;
-  BindDispatcher(Channel);
-  Channel.Props.Add(#0 + 'position', TAVM2Value.Num(Start));
-  Channel.Props.Add(#0 + 'soundTransform', TAVM2Value.Ref(Transform));
-  if FDisplay.StartSound(QualifiedClassName(Receiver.ClassObject), Channel, Start, Max(0, Loops)) then
+  Channel := Construct(FSoundChannelClass, nil);
+  Channel.Props[#0 + 'position'] := TAVM2Value.Num(Start);
+  if Transform <> nil then
+    Channel.Props[#0 + 'soundTransform'] := TAVM2Value.Ref(Transform);
+  var ClassName := QualifiedClassName(Receiver.ClassObject);
+  var Content := AssetDisplay(Receiver.ClassObject);
+  if FDisplay.StartSound(ClassName, Channel, Start, Max(0, Loops), Content) then
   begin
     FSoundChannels.Add(Channel);
-    Result := TAVM2Value.Ref(Channel);
+    Exit(TAVM2Value.Ref(Channel));
   end;
+  if HasListener(Receiver, 'sampleData', False) and (FDisplay.SoundLength(ClassName, Content) = 0) then
+  begin
+    Channel.Props.Add(#1 + 'sampleSource', TAVM2Value.Ref(Receiver));
+    Channel.Props.Add(#1 + 'sampleFramesPlayed', TAVM2Value.Num(0));
+    Channel.Props.Add(#1 + 'sampleOffset', TAVM2Value.Num(0, a2Int));
+    Channel.Props.Add(#1 + 'sampleBuffer', TAVM2Value.Ref(nil));
+    Channel.Props.Add(#1 + 'sampleFinal', TAVM2Value.Num(0, a2Boolean));
+    FSoundChannels.Add(Channel);
+    Exit(TAVM2Value.Ref(Channel));
+  end;
+end;
+
+function TAVM2Runtime.ReadSampleData(Channel: TAVM2Object; Frames: Integer): TArray<SmallInt>;
+const
+  MinFrames = 2048;
+  MaxFrames = 8192;
+  SampleRate = 44100;
+  BytesPerFrame = 2 * SizeOf(Single);
+var
+  Source, Buffer: TAVM2Object;
+  Data: TAVM2ByteArray;
+  ReadFrames, Played, PositionInBuffer, Available: Integer;
+  TotalPlayed: Double;
+  Final: Boolean;
+
+  function PCM(Offset: Integer): SmallInt;
+  begin
+    var Bits: Cardinal;
+    if Data.LittleEndian then
+      Move(Data.Buffer[Offset], Bits, SizeOf(Bits))
+    else
+      Bits := (Cardinal(Data.Buffer[Offset]) shl 24) or (Cardinal(Data.Buffer[Offset + 1]) shl 16) or
+        (Cardinal(Data.Buffer[Offset + 2]) shl 8) or Cardinal(Data.Buffer[Offset + 3]);
+    var Sample: Single;
+    Move(Bits, Sample, SizeOf(Sample));
+    if IsNan(Sample) then
+      Exit(0);
+    Result := Round(EnsureRange(Double(Sample), -1.0, 1.0) * 32767);
+  end;
+
+begin
+  Result := nil;
+  Source := Channel.Props[#1 + 'sampleSource'].Obj;
+  Buffer := Channel.Props[#1 + 'sampleBuffer'].Obj;
+  PositionInBuffer := Trunc(Channel.Props[#1 + 'sampleOffset'].Number);
+  TotalPlayed := Channel.Props[#1 + 'sampleFramesPlayed'].Number;
+  Final := Truth(Channel.Props[#1 + 'sampleFinal']);
+  Played := 0;
+  while Played < Frames do
+  begin
+    if Buffer = nil then
+      Available := 0
+    else
+      Available := Min(Buffer.ByteArrayData.Size div BytesPerFrame, MaxFrames) - PositionInBuffer;
+    if Available <= 0 then
+    begin
+      if Final or not HasListener(Source, 'sampleData', False) then
+      begin
+        Channel.SoundFinished := True;
+        Break;
+      end;
+      Buffer := Construct(FByteArrayClass, nil);
+      var EventClass := FNative.Props['flash.events' + #0 + 'SampleDataEvent'].Obj;
+      var Event := HostEventObject(EventClass, 'sampleData', False, False);
+      Event.Props.AddOrSetValue(#0 + 'position', TAVM2Value.Num(TotalPlayed + Played));
+      Event.Props.AddOrSetValue(#0 + 'data', TAVM2Value.Ref(Buffer));
+      DispatchEventTo(Source, Event, False);
+      if FSoundChannels.IndexOf(Channel) < 0 then
+        Break;
+      PositionInBuffer := 0;
+      Available := Min(Buffer.ByteArrayData.Size div BytesPerFrame, MaxFrames);
+      Final := Available < MinFrames;
+      if Available = 0 then
+      begin
+        Channel.SoundFinished := True;
+        Break;
+      end;
+    end;
+    ReadFrames := Min(Frames - Played, Available);
+    Data := Buffer.ByteArrayData;
+    SetLength(Result, (Played + ReadFrames) * 2);
+    for var I := 0 to ReadFrames * 2 - 1 do
+      Result[Played * 2 + I] := PCM(PositionInBuffer * BytesPerFrame + I * SizeOf(Single));
+    Inc(PositionInBuffer, ReadFrames);
+    Inc(Played, ReadFrames);
+  end;
+  TotalPlayed := TotalPlayed + Played;
+  Channel.Props[#1 + 'sampleBuffer'] := TAVM2Value.Ref(Buffer);
+  Channel.Props[#1 + 'sampleOffset'] := TAVM2Value.Num(PositionInBuffer, a2Int);
+  Channel.Props[#1 + 'sampleFramesPlayed'] := TAVM2Value.Num(TotalPlayed);
+  Channel.Props[#1 + 'sampleFinal'] := TAVM2Value.Num(Ord(Final), a2Boolean);
+  Channel.Props[#0 + 'position'] := TAVM2Value.Num(TotalPlayed * 1000 / SampleRate);
+end;
+
+procedure TAVM2Runtime.StreamSound(Frames: Integer; const Accept: TProc<TAVM2Object, TArray<SmallInt>>);
+begin
+  if FSoundChannels.Count = 0 then
+    Exit;
+  for var Channel in FSoundChannels.ToArray do
+    if not Channel.SoundFinished and Channel.Props.ContainsKey(#1 + 'sampleSource') and
+      (FSoundChannels.IndexOf(Channel) >= 0) then
+    begin
+      var Samples := ReadSampleData(Channel, Frames);
+      if Length(Samples) <> 0 then
+        Accept(Channel, Samples);
+    end;
 end;
 
 procedure TAVM2Runtime.DeliverSoundComplete;
@@ -3819,6 +6057,201 @@ begin
   Result := (Obj <> nil) and ((Obj.ClassObject = FXMLClass) or (Obj.ClassObject = FXMLListClass));
 end;
 
+function TAVM2Runtime.HasXMLProperty(Obj: TAVM2Object; const Key: string): Boolean;
+begin
+  Result := False;
+  if not StartsStr(#0, Key) then
+    Exit;
+  var Index: Cardinal;
+  if TryPublicIndex(Key, Index) then
+    Exit(Index < Cardinal(Length(Obj.XMLNodes)));
+  var IsAttribute := StartsStr(#0 + '@', Key);
+  var Name := Copy(Key, 2 + Ord(IsAttribute), MaxInt);
+  for var Node in Obj.XMLNodes do
+    if Node.NodeType = ntElement then
+    begin
+      var Entries := Node.ChildNodes;
+      if IsAttribute then
+        Entries := Node.AttributeNodes;
+      for var I := 0 to Entries.Count - 1 do
+      begin
+        Dec(FWork);
+        if FWork < 0 then
+          raise EAVM2Error.Create('AVM2 instruction limit');
+        var Child := Entries[I];
+        if (Name = '*') or ((IsAttribute or (Child.NodeType = ntElement)) and (Child.LocalName = Name)) then
+          Exit(True);
+      end;
+    end;
+end;
+
+function TAVM2Runtime.XMLHasSimpleContent(Obj: TAVM2Object): Boolean;
+begin
+  for var Node in Obj.XMLNodes do
+    if Node.NodeType = ntElement then
+    begin
+      if Length(Obj.XMLNodes) > 1 then
+        Exit(False);
+      for var I := 0 to Node.ChildNodes.Count - 1 do
+        if Node.ChildNodes[I].NodeType = ntElement then
+          Exit(False);
+    end
+    else if (Length(Obj.XMLNodes) = 1) and (Node.NodeType in [ntComment, ntProcessingInstr]) then
+      Exit(False);
+  Result := True;
+end;
+
+function TAVM2Runtime.ScriptEqual(const Left, Right: TAVM2Value; strict: Boolean): Boolean;
+begin
+  if not strict then
+  begin
+    if (Left.Obj <> nil) and (Right.Obj <> nil) then
+    begin
+      if Left.Obj.HasNamespaceURI and Right.Obj.HasNamespaceURI then
+        Exit(Left.Obj.NamespaceURI = Right.Obj.NamespaceURI);
+      if (Left.Obj.ClassObject = FQNameClass) and (Right.Obj.ClassObject = FQNameClass) then
+        Exit(Equal(Left.Obj.Props[#0 + 'uri'], Right.Obj.Props[#0 + 'uri'], False) and
+          (Left.Obj.Props[#0 + 'localName'].Text = Right.Obj.Props[#0 + 'localName'].Text));
+    end;
+    if (Left.Obj <> nil) and (Left.Obj.ClassObject = FQNameClass) and (Right.Kind = a2String) then
+      Exit(CoerceText(Left) = Right.Text);
+    if (Right.Obj <> nil) and (Right.Obj.ClassObject = FQNameClass) and (Left.Kind = a2String) then
+      Exit(Left.Text = CoerceText(Right));
+    if IsXML(Left.Obj) and IsXML(Right.Obj) then
+    begin
+      var LeftNodes := Left.Obj.XMLNodes;
+      var RightNodes := Right.Obj.XMLNodes;
+      if Length(LeftNodes) <> Length(RightNodes) then
+        Exit(False);
+      for var I := 0 to High(LeftNodes) do
+      begin
+        Dec(FWork);
+        if FWork < 0 then
+          raise EAVM2Error.Create('AVM2 instruction limit');
+        var LeftNode := LeftNodes[I];
+        var RightNode := RightNodes[I];
+        if LeftNode = RightNode then
+          Continue;
+        if (LeftNode.NodeType in [ntAttribute, ntText, ntCData]) and
+          (RightNode.NodeType in [ntAttribute, ntText, ntCData]) then
+        begin
+          if VarToStr(LeftNode.NodeValue) <> VarToStr(RightNode.NodeValue) then
+            Exit(False);
+        end
+        else if LeftNode.XML <> RightNode.XML then
+          Exit(False);
+      end;
+      Exit(True);
+    end;
+    if (Left.Obj <> nil) and (Left.Obj.ClassObject = FXMLListClass) and
+      (Length(Left.Obj.XMLNodes) = 0) and (Right.Kind = a2Undefined) then
+      Exit(True);
+    if (Right.Obj <> nil) and (Right.Obj.ClassObject = FXMLListClass) and
+      (Length(Right.Obj.XMLNodes) = 0) and (Left.Kind = a2Undefined) then
+      Exit(True);
+    if IsXML(Left.Obj) and (Right.Kind in [a2String, a2Number, a2Int, a2UInt, a2Boolean]) and
+      XMLHasSimpleContent(Left.Obj) then
+      Exit(Equal(XMLCall(axString, Left.Obj, nil), Right, False));
+    if IsXML(Right.Obj) and (Left.Kind in [a2String, a2Number, a2Int, a2UInt, a2Boolean]) and
+      XMLHasSimpleContent(Right.Obj) then
+      Exit(Equal(Left, XMLCall(axString, Right.Obj, nil), False));
+  end;
+  Result := Equal(Left, Right, strict);
+end;
+
+function NormalizeXMLMarkup(const Text: string; IgnoreComments: Boolean = False; IgnoreInstructions: Boolean = False): string;
+const
+  PaddedCommentEnd = '-- ></!-->';
+var
+  Builder: TStringBuilder;
+  Position, Start, Finish, Padded: Integer;
+
+  procedure AppendLiteral(First, Last: Integer);
+  var
+    Ampersand: Integer;
+  begin
+    Ampersand := Pos('&', Text, First);
+    while (Ampersand > 0) and (Ampersand <= Last) do
+    begin
+      if (Ampersand = Length(Text)) or CharInSet(Text[Ampersand + 1], [#9, #10, #13, ' ', '<', '"', '''']) then
+      begin
+        Builder.Append(Copy(Text, First, Ampersand - First)).Append('&amp;');
+        First := Ampersand + 1;
+      end;
+      Ampersand := Pos('&', Text, Ampersand + 1);
+    end;
+    Builder.Append(Copy(Text, First, Last - First + 1));
+  end;
+
+begin
+  if (Pos('<?', Text) = 0) and (Pos('<!--', Text) = 0) and (Pos('&', Text) = 0) then
+    Exit(Text);
+  Builder := TStringBuilder.Create;
+  Position := 1;
+  try
+    while Position <= Length(Text) do
+    begin
+      Start := Pos('<', Text, Position);
+      if Start = 0 then
+        Break;
+      AppendLiteral(Position, Start - 1);
+      if Copy(Text, Start, 4) = '<!--' then
+      begin
+        Finish := Pos('-->', Text, Start + 4);
+        Padded := Pos(PaddedCommentEnd, Text, Start + 4);
+        if (Padded <> 0) and ((Finish = 0) or (Padded < Finish)) then
+        begin
+          if not IgnoreComments then
+            Builder.Append(Copy(Text, Start, Padded - Start)).Append('-->');
+          Position := Padded + Length(PaddedCommentEnd);
+          Continue;
+        end;
+        if Finish = 0 then
+        begin
+          Position := Start;
+          Break;
+        end;
+        if not IgnoreComments then
+          Builder.Append(Copy(Text, Start, Finish + 3 - Start));
+        Position := Finish + 3;
+      end
+      else if Copy(Text, Start, 9) = '<![CDATA[' then
+      begin
+        Finish := Pos(']]>', Text, Start + 9);
+        if Finish = 0 then
+        begin
+          Position := Start;
+          Break;
+        end;
+        Builder.Append(Copy(Text, Start, Finish + 3 - Start));
+        Position := Finish + 3;
+      end
+      else if Copy(Text, Start, 2) = '<?' then
+      begin
+        Finish := Pos('?>', Text, Start + 2);
+        if Finish = 0 then
+        begin
+          Position := Start;
+          Break;
+        end;
+        if not IgnoreInstructions and not ((Copy(Text, Start, 5) = '<?xml') and
+          (Start + 5 <= Length(Text)) and Text[Start + 5].IsWhiteSpace) then
+          Builder.Append(Copy(Text, Start, Finish + 2 - Start));
+        Position := Finish + 2;
+      end
+      else
+      begin
+        Builder.Append('<');
+        Position := Start + 1;
+      end;
+    end;
+    AppendLiteral(Position, Length(Text));
+    Result := Builder.ToString;
+  finally
+    Builder.Free;
+  end;
+end;
+
 procedure TAVM2Runtime.ParseXML(Obj: TAVM2Object; const Args: TArray<TAVM2Value>);
 var
   Text: string;
@@ -3842,7 +6275,12 @@ begin
   NativeDocument.DOMVendor := GetDOMVendor(sOmniXmlVendor);
   Document.Options := [];
   try
+    if StartsStr('<', TrimLeft(Text)) or (Obj.ClassObject = FXMLListClass) then
+      Text := NormalizeXMLMarkup(Text, Truth(FXMLClass.Props[#0 + 'ignoreComments']),
+        Truth(FXMLClass.Props[#0 + 'ignoreProcessingInstructions']));
     Text := Trim(Text);
+    if Length(Text) > TextLimit then
+      raise EAVM2Error.Create('AVM2 XML size limit');
     if Obj.ClassObject = FXMLListClass then
       Text := '<xml-list>' + Text + '</xml-list>'
     else if not StartsStr('<', Text) then
@@ -3881,6 +6319,191 @@ begin
   end;
 end;
 
+procedure TAVM2Runtime.InitLegacyXML(Node: TAVM2Object; Kind: Integer; const Text: string);
+begin
+  var Empty := TAVM2Value.Ref(nil);
+  Node.Props.Add(#0 + 'nodeType', TAVM2Value.Num(Kind, a2UInt));
+  Node.Props.Add(#0 + 'nodeName', Empty);
+  Node.Props.Add(#0 + 'nodeValue', Empty);
+  if Kind = 1 then
+    Node.Props[#0 + 'nodeName'] := TAVM2Value.Str(Text)
+  else if Kind <> 9 then
+    Node.Props[#0 + 'nodeValue'] := TAVM2Value.Str(Text);
+  Node.Props.Add(#0 + 'attributes', TAVM2Value.Ref(Construct(FObjectClass, nil)));
+  Node.Props.Add(#1 + 'childNodes', TAVM2Value.Ref(Construct(FArrayClass, nil)));
+  for var Name in ['parentNode', 'firstChild', 'lastChild', 'previousSibling', 'nextSibling'] do
+    Node.Props.Add(#1 + Name, Empty);
+end;
+
+procedure TAVM2Runtime.RemoveLegacyXML(Node: TAVM2Object);
+begin
+  var Parent := Node.Props[#1 + 'parentNode'].Obj;
+  if Parent = nil then
+    Exit;
+  var Prev := Node.Props[#1 + 'previousSibling'];
+  var Next := Node.Props[#1 + 'nextSibling'];
+  if Prev.Obj <> nil then
+    Prev.Obj.Props[#1 + 'nextSibling'] := Next
+  else
+    Parent.Props[#1 + 'firstChild'] := Next;
+  if Next.Obj <> nil then
+    Next.Obj.Props[#1 + 'previousSibling'] := Prev
+  else
+    Parent.Props[#1 + 'lastChild'] := Prev;
+  var Children := Parent.Props[#1 + 'childNodes'].Obj.ArrayData;
+  var Found := False;
+  for var I := 0 to Integer(Children.ArrayLength) - 1 do
+  begin
+    var Item: TAVM2Value;
+    if not TryArrayElement(Children, I, Item) then
+      Continue;
+    if Found then
+      SetArrayElement(Children, I - 1, Item)
+    else
+      Found := Item.Obj = Node;
+  end;
+  if Found then
+    SetArrayLength(Children, Children.ArrayLength - 1);
+  for var Name in ['parentNode', 'previousSibling', 'nextSibling'] do
+    Node.Props[#1 + Name] := TAVM2Value.Ref(nil);
+end;
+
+procedure TAVM2Runtime.AppendLegacyXML(Parent, Child: TAVM2Object);
+begin
+  var Node := Parent;
+  var Depth := 0;
+  while Node <> nil do
+  begin
+    Inc(Depth);
+    if Depth > 128 then
+      raise EAVM2Error.Create('AVM2 XML nesting limit');
+    if Node = Child then
+      RaiseScriptError('ArgumentError', 2004, 'An XML node cannot contain itself.');
+    Node := Node.Props[#1 + 'parentNode'].Obj;
+  end;
+  RemoveLegacyXML(Child);
+  var Prev := Parent.Props[#1 + 'lastChild'];
+  var Value := TAVM2Value.Ref(Child);
+  var Children := Parent.Props[#1 + 'childNodes'].Obj.ArrayData;
+  SetArrayElement(Children, Children.ArrayLength, Value);
+  Child.Props[#1 + 'parentNode'] := TAVM2Value.Ref(Parent);
+  Child.Props[#1 + 'previousSibling'] := Prev;
+  if Prev.Obj <> nil then
+    Prev.Obj.Props[#1 + 'nextSibling'] := Value
+  else
+    Parent.Props[#1 + 'firstChild'] := Value;
+  Parent.Props[#1 + 'lastChild'] := Value;
+end;
+
+procedure TAVM2Runtime.ParseLegacyXML(Node: TAVM2Object; const Text: string);
+var
+  Document: IXMLDocument;
+  NodeClass, Fragment: TAVM2Object;
+  Source: string;
+  IgnoreWhite: Boolean;
+  Count: Integer;
+
+  procedure ConvertChildren(Parent: TAVM2Object; const Element: IXMLNode; Depth: Integer);
+  begin
+    if Depth > 128 then
+      raise EAVM2Error.Create('AVM2 XML nesting limit');
+    for var I := 0 to Element.ChildNodes.Count - 1 do
+    begin
+      var SourceNode := Element.ChildNodes[I];
+      var Kind: Integer;
+      var Content: string;
+      case SourceNode.NodeType of
+        ntElement:
+          begin
+            Kind := 1;
+            Content := SourceNode.NodeName;
+          end;
+        ntText, ntCData:
+          begin
+            Kind := 3;
+            Content := SourceNode.Text;
+            if IgnoreWhite and (Trim(Content) = '') then
+              Continue;
+          end;
+      else
+        Continue;
+      end;
+      Inc(Count);
+      Dec(FWork);
+      if (Count > 32768) or (FWork < 0) then
+        raise EAVM2Error.Create('AVM2 XML node limit');
+      var Child := NewObject(a2PlainObject, True);
+      Child.ClassObject := NodeClass;
+      Child.Parent := ClassPrototype(NodeClass);
+      Child.DisplayName := NodeClass.DisplayName;
+      InitLegacyXML(Child, Kind, Content);
+      if Kind = 1 then
+      begin
+        var Attributes := Child.Props[#0 + 'attributes'].Obj;
+        for var A := 0 to SourceNode.AttributeNodes.Count - 1 do
+        begin
+          var Attribute := SourceNode.AttributeNodes[A];
+          StoreDynamicProperty(Attributes, #0 + Attribute.NodeName, TAVM2Value.Str(Attribute.Text));
+        end;
+        ConvertChildren(Child, SourceNode, Depth + 1);
+      end;
+      AppendLegacyXML(Parent, Child);
+    end;
+  end;
+
+begin
+  if Length(Text) > TextLimit then
+    raise EAVM2Error.Create('AVM2 XML size limit');
+  if (Pos('<!DOCTYPE', Text) > 0) or (Pos('<!ENTITY', Text) > 0) then
+    RaiseScriptError('TypeError', 1088, 'XML document type declarations are unsupported.');
+  Source := TrimLeft(Text);
+  if Source.StartsWith('<?xml ') then
+  begin
+    var Finish := Pos('?>', Source);
+    if Finish > 0 then
+    begin
+      Node.Props[#0 + 'xmlDecl'] := TAVM2Value.Str(Copy(Source, 1, Finish + 1));
+      Delete(Source, 1, Finish + 1);
+    end;
+  end;
+  var Native := TXMLDocument.Create(nil);
+  Document := Native;
+  Native.DOMVendor := GetDOMVendor(sOmniXmlVendor);
+  Document.Options := [];
+  try
+    Document.LoadFromXML('<avm2-document>' + NormalizeXMLMarkup(Source) + '</avm2-document>');
+  except
+    on E: EXMLDocError do
+      RaiseScriptError('TypeError', 1088, 'The markup in the document is not well formed.');
+    on E: EDOMParseError do
+      RaiseScriptError('TypeError', 1088, 'The markup in the document is not well formed.');
+  end;
+  IgnoreWhite := Truth(Node.Props[#0 + 'ignoreWhite']);
+  NodeClass := FNative.Props['flash.xml' + #0 + 'XMLNode'].Obj;
+  Fragment := NewObject(a2PlainObject, True);
+  InitLegacyXML(Fragment, 9, '');
+  Count := 0;
+  ConvertChildren(Fragment, Document.DocumentElement, 0);
+  var Child := Node.Props[#1 + 'firstChild'].Obj;
+  while Child <> nil do
+  begin
+    var Next := Child.Props[#1 + 'nextSibling'].Obj;
+    Child.Props[#1 + 'parentNode'] := TAVM2Value.Ref(nil);
+    Child.Props[#1 + 'previousSibling'] := TAVM2Value.Ref(nil);
+    Child.Props[#1 + 'nextSibling'] := TAVM2Value.Ref(nil);
+    Child := Next;
+  end;
+  Node.Props[#1 + 'childNodes'] := Fragment.Props[#1 + 'childNodes'];
+  Node.Props[#1 + 'firstChild'] := Fragment.Props[#1 + 'firstChild'];
+  Node.Props[#1 + 'lastChild'] := Fragment.Props[#1 + 'lastChild'];
+  Child := Node.Props[#1 + 'firstChild'].Obj;
+  while Child <> nil do
+  begin
+    Child.Props[#1 + 'parentNode'] := TAVM2Value.Ref(Node);
+    Child := Child.Props[#1 + 'nextSibling'].Obj;
+  end;
+end;
+
 function TAVM2Runtime.XMLValue(const Document: IXMLDocument; const Nodes: TArray<IXMLNode>; IsList: Boolean): TAVM2Value;
 var
   Obj: TAVM2Object;
@@ -3908,14 +6531,98 @@ begin
     begin
       if Obj.ClassObject = FXMLClass then
         Exit(TAVM2Value.Ref(Obj));
-      Exit(XMLValue(Obj.XMLDocument, [Obj.XMLNodes[Index]], False));
+      // An XMLList index denotes the existing XML node.
+      var NodeKey := #1 + Key;
+      if not Obj.Props.TryGetValue(NodeKey, Result) then
+      begin
+        Result := XMLValue(Obj.XMLDocument, [Obj.XMLNodes[Index]], False);
+        Obj.Props.Add(NodeKey, Result);
+      end;
+      Exit;
     end;
     Exit(Default(TAVM2Value));
   end;
   Name := Copy(Key, 2, MaxInt);
   if StartsStr('@', Name) then
-    Exit(XMLCall(axAttribute, Obj, [TAVM2Value.Str(Copy(Name, 2, MaxInt))]));
+  begin
+    var AttributeName := Copy(Name, 2, MaxInt);
+    if (Obj.ClassObject <> FXMLClass) or (AttributeName = '*') then
+      Exit(XMLCall(axAttribute, Obj, [TAVM2Value.Str(AttributeName)]));
+    var CacheKey := #1 + Name;
+    if not Obj.Props.TryGetValue(CacheKey, Result) then
+    begin
+      Result := XMLCall(axAttribute, Obj, [TAVM2Value.Str(AttributeName)]);
+      if Length(Result.Obj.XMLNodes) > 0 then
+      begin
+        // Keep the attribute view with the node for repeated filter evaluations.
+        Obj.Props.Add(CacheKey, Result);
+        Result.Obj.Props.Add(#1 + 'xmlAttributeOwner', TAVM2Value.Ref(Obj));
+        Result.Obj.Props.Add(#1 + 'xmlAttributeKey', TAVM2Value.Str(CacheKey));
+      end;
+    end;
+    Exit;
+  end;
   Result := XMLCall(axChild, Obj, [TAVM2Value.Str(Name)]);
+end;
+
+function TAVM2Runtime.XMLDescendants(Obj: TAVM2Object; const Keys: TArray<string>): TAVM2Value;
+var
+  Nodes: TList<IXMLNode>;
+  AllChildren: Boolean;
+
+  function Matches(const Node: IXMLNode; Attribute: Boolean): Boolean;
+  begin
+    Dec(FWork);
+    if FWork < 0 then
+      raise EAVM2Error.Create('AVM2 instruction limit');
+    for var Key in Keys do
+    begin
+      var Separator := Pos(#0, Key);
+      var LocalName := Copy(Key, Separator + 1, MaxInt);
+      if StartsStr('@', LocalName) <> Attribute then
+        Continue;
+      if Attribute then
+        Delete(LocalName, 1, 1);
+      var URI := Copy(Key, 1, Separator - 1);
+      if ((URI = '*') or ((URI = '') and (LocalName = '*')) or (URI = Node.NamespaceURI)) and
+        ((LocalName = '*') or (LocalName = Node.LocalName)) then
+        Exit(True);
+    end;
+    Result := False;
+  end;
+
+  procedure Visit(const Parent: IXMLNode; Depth: Integer);
+  begin
+    if Depth >= 256 then
+      raise EAVM2Error.Create('AVM2 XML depth limit');
+    if Parent.NodeType <> ntElement then
+      Exit;
+    var Attributes := Parent.AttributeNodes;
+    for var I := 0 to Attributes.Count - 1 do
+      if Matches(Attributes[I], True) then
+        Nodes.Add(Attributes[I]);
+    var Children := Parent.ChildNodes;
+    for var I := 0 to Children.Count - 1 do
+    begin
+      var Child := Children[I];
+      if ((Child.NodeType = ntElement) or AllChildren) and Matches(Child, False) then
+        Nodes.Add(Child);
+      Visit(Child, Depth + 1);
+    end;
+  end;
+
+begin
+  if not IsXML(Obj) then
+    RaiseScriptError('TypeError', 1016, 'Descendants can only be used with XML and XMLList.');
+  AllChildren := MatchStr(#0 + '*', Keys) or MatchStr('*' + #0 + '*', Keys);
+  Nodes := TList<IXMLNode>.Create;
+  try
+    for var Node in Obj.XMLNodes do
+      Visit(Node, 0);
+    Result := XMLValue(Obj.XMLDocument, Nodes.ToArray, True);
+  finally
+    Nodes.Free;
+  end;
 end;
 
 function TAVM2Runtime.XMLCall(Method: TAVM2XMLMethod; Obj: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
@@ -3928,14 +6635,12 @@ var
   Index: Cardinal;
   Simple: Boolean;
 
-  procedure SelectChildren(const Parent: IXMLNode; Depth: Integer);
+  procedure SelectChildren(const Parent: IXMLNode);
   var
     Children: IXMLNodeList;
     Child: IXMLNode;
     Matches: Boolean;
   begin
-    if Depth >= 256 then
-      raise EAVM2Error.Create('AVM2 XML depth limit');
     Children := Parent.ChildNodes;
     for var I := 0 to Children.Count - 1 do
     begin
@@ -3960,8 +6665,6 @@ var
       end;
       if Matches then
         Nodes.Add(Child);
-      if (Method = axDescendants) and (Child.NodeType = ntElement) then
-        SelectChildren(Child, Depth + 1);
     end;
   end;
 
@@ -3971,13 +6674,16 @@ begin
   Name := '*';
   if Length(Args) <> 0 then
     Name := CoerceText(Args[0]);
+  if Method = axDescendants then
+    Exit(XMLDescendants(Obj, [#0 + Name]));
   case Method of
     axLength:
       Exit(TAVM2Value.Num(Length(Obj.XMLNodes), a2Int));
     axName:
       begin
         if (Length(Obj.XMLNodes) = 1) and (Obj.XMLNodes[0].NodeType in [ntElement, ntAttribute]) then
-          Exit(TAVM2Value.Str(Obj.XMLNodes[0].LocalName));
+          Exit(TAVM2Value.Ref(Construct(FQNameClass, [TAVM2Value.Str(Obj.XMLNodes[0].NamespaceURI),
+                  TAVM2Value.Str(Obj.XMLNodes[0].LocalName)])));
         Exit(TAVM2Value.Ref(nil));
       end;
     axString, axXMLString:
@@ -4025,7 +6731,7 @@ begin
               Nodes.Add(List[I]);
         end
         else
-          SelectChildren(Node, 0);
+          SelectChildren(Node);
     Result := XMLValue(Obj.XMLDocument, Nodes.ToArray, True);
   finally
     Nodes.Free;
@@ -4095,6 +6801,8 @@ var
     Entry: TAVM2DynamicProperty;
     Element: TPair<Cardinal, TAVM2Value>;
     Member: TAVM2Value;
+    ElementClass: TAVM2Object;
+    ElementKind: string;
   begin
     if (Depth >= 64) or (Stream.Size > SharedDataLimit - 16) then
       RaiseScriptError('Error', 0, 'SharedObject data exceeds the local storage limit.');
@@ -4122,7 +6830,39 @@ var
           ID := Seen.Count;
           Seen.Add(Obj, ID);
           WriteUInt(ID);
-          WriteByte(Ord(Obj.ArrayData <> nil));
+          ElementKind := '';
+          if Obj.VectorData <> nil then
+          begin
+            ElementClass := Obj.ClassObject.VectorElementType;
+            if ElementClass = nil then
+              ElementKind := '*'
+            else if (ElementClass = FObjectClass) or
+              (ElementClass.PrimitiveKind in [atBoolean, atInt, atUInt, atNumber, atString]) then
+              ElementKind := ElementClass.DisplayName;
+          end;
+          if ElementKind <> '' then
+          begin
+            if Obj.VectorData.Count > SharedItemLimit then
+              RaiseScriptError('Error', 0, 'SharedObject vector size limit.');
+            WriteByte(2);
+            WriteText(ElementKind);
+            WriteByte(Ord(Obj.VectorFixed));
+            WriteUInt(Obj.VectorData.Count);
+            for Member in Obj.VectorData do
+              WriteValue(Member, Depth + 1);
+          end
+          else if Obj.ByteArrayData <> nil then
+          begin
+            Count := Obj.ByteArrayData.Size;
+            if Count > SharedDataLimit - Stream.Size - SizeOf(Cardinal) - 1 then
+              RaiseScriptError('Error', 0, 'SharedObject byte array size limit.');
+            WriteByte(3);
+            WriteUInt(Count);
+            if Count <> 0 then
+              Stream.WriteBuffer(Obj.ByteArrayData.Buffer[0], Count);
+          end
+          else
+            WriteByte(Ord(Obj.ArrayData <> nil));
           if Obj.ArrayData <> nil then
           begin
             if (Obj.ArrayData.ArrayLength > SharedItemLimit) or (Obj.ArrayData.Elements.Count > SharedItemLimit) then
@@ -4206,6 +6946,7 @@ var
     Key: string;
     Number: Double;
     Item: TAVM2Value;
+    Fixed: Boolean;
   begin
     if Depth >= 64 then
       raise EReadError.Create('Invalid SharedObject nesting.');
@@ -4232,6 +6973,19 @@ var
           Shape := ReadByte;
           if Shape = 1 then
             Obj := Construct(FArrayClass, nil)
+          else if Shape = 2 then
+          begin
+            Key := ReadText;
+            if Key = '*' then
+              Obj := Construct(VectorType(nil), nil)
+            else if MatchStr(Key, ['Object', 'Boolean', 'int', 'uint', 'Number', 'String']) and
+              FNative.Props.TryGetValue(#0 + Key, Item) then
+              Obj := Construct(VectorType(Item.Obj), nil)
+            else
+              raise EReadError.Create('Invalid SharedObject vector element type.');
+          end
+          else if Shape = 3 then
+            Obj := Construct(FByteArrayClass, nil)
           else if Shape = 0 then
           begin
             Obj := NewObject(a2PlainObject, True);
@@ -4240,6 +6994,30 @@ var
           else
             raise EReadError.Create('Invalid SharedObject object shape.');
           Seen.Add(Obj);
+          if Shape = 3 then
+          begin
+            Extent := ReadUInt;
+            if (Extent > Stream.Size - Stream.Position) or (Extent > Cardinal(FByteArraySizeLimit)) then
+              raise EReadError.Create('Invalid SharedObject byte array.');
+            ResizeByteArray(Obj.ByteArrayData, Extent);
+            if Extent <> 0 then
+              Stream.ReadBuffer(Obj.ByteArrayData.Buffer[0], Extent);
+          end;
+          if Shape = 2 then
+          begin
+            Fixed := ReadByte <> 0;
+            Count := ReadUInt;
+            if Count > SharedItemLimit then
+              raise EReadError.Create('Invalid SharedObject vector length.');
+            for Index := 1 to Count do
+            begin
+              if FArrayElements >= ArrayElementLimit then
+                raise EReadError.Create('Invalid SharedObject vector length.');
+              Obj.VectorData.Add(VectorElement(Obj, ReadValue(Depth + 1)));
+              Inc(FArrayElements);
+            end;
+            Obj.VectorFixed := Fixed;
+          end;
           if Shape = 1 then
           begin
             Extent := ReadUInt;
@@ -4283,7 +7061,9 @@ begin
       if ReadUInt = SharedDataSignature then
       begin
         Value := ReadValue(0);
-        if (Value.Obj <> nil) and (Value.Obj.ArrayData = nil) and (Stream.Position = Stream.Size) then
+        if (Value.Obj <> nil) and (Value.Obj.ArrayData = nil) and (Value.Obj.VectorData = nil) and
+          (Value.Obj.ByteArrayData = nil) and
+          (Stream.Position = Stream.Size) then
           Result := Value.Obj;
       end;
     except
@@ -4340,6 +7120,33 @@ begin
             Cookie.Obj.Props.TryGetValue(#0 + 'key_stageQuality', Quality) and
             (Quality.Kind = a2String) and MatchStr(Quality.Text, ['LOW', 'MEDIUM', 'HIGH']) then
             Cookie.Obj.Props[#0 + 'key_stageQuality'] := TAVM2Value.Str(LowerCase(Quality.Text));
+        end;
+        if (Data <> nil) and (LocalPath = '/') and MatchStr(Name, ['TrucksCookie1', 'TrucksCookie2', 'TrucksCookie3',
+            'raicingCookie1', 'raicingCookie2', 'raicingCookie3']) then
+        begin
+          var Cookie, Levels: TAVM2Value;
+          if Data.Props.TryGetValue(#0 + 'cookie', Cookie) and (Cookie.Obj <> nil) and
+            Cookie.Obj.Props.TryGetValue(#0 + 'key_Levels', Levels) and (Levels.Obj <> nil) and
+            (Levels.Obj.VectorData = nil) and (Levels.Obj.ArrayData = nil) and (Levels.Obj.Props.FCount = 0) then
+            // Older versions saved vectors as empty objects. Let the game
+            // recreate this field while keeping the rest of the profile.
+            if StartsStr('raicingCookie', Name) then
+              StoreDynamicProperty(Cookie.Obj, #0 + 'key_Levels',
+                TAVM2Value.Ref(Construct(VectorType(FObjectClass), nil)))
+            else
+              DeleteProperty(Cookie.Obj, [#0 + 'key_Levels']);
+        end;
+        if (Data <> nil) and MatchStr(Name, ['CT2_GLOB', 'CT2_0', 'CT2_1', 'CT2_2']) then
+        begin
+          var Payload: TAVM2Value;
+          if Data.Props.TryGetValue(#0 + 'SDAT', Payload) and (Payload.Obj <> nil) and
+            (Payload.Obj.ByteArrayData = nil) and (Payload.Obj.ClassObject = FObjectClass) and
+            (Payload.Obj.Props.FCount = 0) then
+          begin
+            // The old SharedObject encoder wrote a ByteArray without its data.
+            DeleteProperty(Data, [#0 + 'SDAT']);
+            DeleteProperty(Data, [#0 + 'saveComplete']);
+          end;
         end;
       end;
       if Data = nil then
@@ -4445,7 +7252,7 @@ end;
 
 function TAVM2Runtime.URLCall(Method: TAVM2URLMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
 var
-  Request, Info: TAVM2Object;
+  Request, Info, Context: TAVM2Object;
   Load: TAVM2URLLoad;
   Builder: TStringBuilder;
   PendingBytes: Int64;
@@ -4528,8 +7335,6 @@ begin
     Request := CoerceValue(Args[0], atClass, FByteArrayClass, 'flash.utils.ByteArray').Obj;
     if Request = nil then
       RaiseScriptError('TypeError', 2007, 'ByteArray must be non-null.');
-    if Length(Args) > 1 then
-      CoerceValue(Args[1], atClass, FLoaderContextClass, 'flash.system.LoaderContext');
     PendingBytes := Request.ByteArrayData.Size;
     for var Pending in FURLLoads do
       Inc(PendingBytes, Length(Pending.Bytes));
@@ -4548,6 +7353,15 @@ begin
       RaiseScriptError('TypeError', 2007, 'URLRequest must be non-null.');
     Load.URL := CoerceText(Request.Props[#0 + 'url']);
     Load.Method := CoerceText(Request.Props[#0 + 'method']);
+  end;
+  if Info <> nil then
+  begin
+    Context := nil;
+    if Length(Args) > 1 then
+      Context := CoerceValue(Args[1], atClass, FLoaderContextClass, 'flash.system.LoaderContext').Obj;
+    Receiver.Props.Remove(#1 + 'requestedApplicationDomain');
+    if Context <> nil then
+      Receiver.Props.Add(#1 + 'requestedApplicationDomain', Context.Props[#0 + 'applicationDomain']);
   end;
   Inc(FURLSerial);
   Load.Loader := Receiver;
@@ -4581,6 +7395,7 @@ begin
   Content := Loader.Props[#0 + 'content'].Obj;
   Loader.Props[#0 + 'content'] := TAVM2Value.Ref(nil);
   Info.Props[#0 + 'content'] := TAVM2Value.Ref(nil);
+  Info.Props[#0 + 'applicationDomain'] := FLoaderInfo.Props[#0 + 'applicationDomain'];
   Info.Props[#0 + 'bytesLoaded'] := TAVM2Value.Num(0, a2UInt);
   Info.Props[#0 + 'bytesTotal'] := TAVM2Value.Num(0, a2UInt);
   if Content = nil then
@@ -4605,7 +7420,7 @@ begin
     Exit;
   Display := nil;
   if FDisplay <> nil then
-    Display := FDisplay.LoadTimeline(Load.Bytes, MovieInfo);
+    Display := FDisplay.LoadTimeline(Load.Bytes, Load.URL, MovieInfo);
   if Display = nil then
   begin
     Loader.URLTicket := 0;
@@ -4614,6 +7429,8 @@ begin
   end;
   Content := Construct(FNative.Props['flash.display' + #0 + 'MovieClip'].Obj, nil, Display);
   ByteCount := TAVM2Value.Num(Length(Load.Bytes), a2UInt);
+  Info.Props.AddOrSetValue(#0 + 'url', TAVM2Value.Str(MovieURL(Load.URL)));
+  Info.Props.AddOrSetValue(#0 + 'loaderURL', TAVM2Value.Str(MovieURL(FMovieURL)));
   Info.Props[#0 + 'bytesLoaded'] := ByteCount;
   Info.Props[#0 + 'bytesTotal'] := ByteCount;
   Info.Props.AddOrSetValue(#0 + 'width', TAVM2Value.Num(MovieInfo.Width, a2Int));
@@ -4622,6 +7439,26 @@ begin
   Info.Props.AddOrSetValue(#0 + 'frameRate', TAVM2Value.Num(MovieInfo.FrameRate));
   Info.Props.AddOrSetValue(#0 + 'actionScriptVersion', TAVM2Value.Num(3, a2UInt));
   Info.Props.AddOrSetValue(#0 + 'contentType', TAVM2Value.Str('application/x-shockwave-flash'));
+  var DomainClass := FNative.Props['flash.system' + #0 + 'ApplicationDomain'].Obj;
+  var RequestedDomain: TAVM2Value;
+  var Domain: TAVM2Object;
+  if Loader.Props.TryGetValue(#1 + 'requestedApplicationDomain', RequestedDomain) and
+    (RequestedDomain.Obj <> nil) and (RequestedDomain.Obj.ClassObject = DomainClass) then
+  begin
+    Domain := RequestedDomain.Obj;
+    FDisplay.ReadLoadedDefinitions(Content.DisplayData,
+      procedure(Code: TBytes)
+      begin
+        LoadABC(-1 - FModules.Count, Code, True, Domain, Content);
+      end);
+  end
+  else
+  begin
+    Domain := Construct(DomainClass, [DomainClass.Props[#0 + 'currentDomain']]);
+    Domain.Props.Add(#1 + 'content', TAVM2Value.Ref(Content));
+  end;
+  Loader.Props.Remove(#1 + 'requestedApplicationDomain');
+  Info.Props[#0 + 'applicationDomain'] := TAVM2Value.Ref(Domain);
   Content.Props[#0 + 'loaderInfo'] := TAVM2Value.Ref(Info);
   Loader.Props[#0 + 'content'] := TAVM2Value.Ref(Content);
   Info.Props[#0 + 'content'] := TAVM2Value.Ref(Content);
@@ -4639,6 +7476,22 @@ begin
     Exit;
   Loader.URLTicket := 0;
   DispatchEventTo(Info, HostEventObject(FEnterFrameClass, 'complete', False, False), False);
+end;
+
+procedure TAVM2Runtime.DeliverDocumentLoad;
+begin
+  if (FDocument = nil) or not FLoaderInfo.Props.ContainsKey(#1 + 'pendingDocumentLoad') then
+    Exit;
+  FLoaderInfo.Props.Remove(#1 + 'pendingDocumentLoad');
+
+  if (StageOf(FDocument) = FStage) and HasListener(FDocument, 'addedToStage', False) then
+    DispatchEventTo(FDocument, HostEventObject(FEnterFrameClass, 'addedToStage', False, False), False);
+
+  // The host transferred the entire root file before any guest listeners existed.
+  if HasListener(FLoaderInfo, 'init', False) then
+    DispatchEventTo(FLoaderInfo, HostEventObject(FEnterFrameClass, 'init', False, False), False);
+  if HasListener(FLoaderInfo, 'complete', False) then
+    DispatchEventTo(FLoaderInfo, HostEventObject(FEnterFrameClass, 'complete', False, False), False);
 end;
 
 procedure TAVM2Runtime.DeliverURLLoads;
@@ -4673,7 +7526,7 @@ begin
       DeliverTimelineLoad(Load, Info);
       Continue;
     end;
-    if (Info = Loader) and Assigned(FReadResource) and SameText(Load.Method, 'GET') and
+    if Assigned(FReadResource) and SameText(Load.Method, 'GET') and
       (Pos(':', Load.URL) = 0) and (Load.URL <> '') then
     try
       Loaded := FReadResource(FMovieURL, Load.URL, Data, Resolved) and (Length(Data) <= ByteArraySizeLimit);
@@ -4687,13 +7540,35 @@ begin
       DispatchStreamError(Info);
       Continue;
     end;
+    if Info <> Loader then
+    begin
+      var LocalLoad := Load;
+      LocalLoad.Bytes := Data;
+      LocalLoad.URL := Resolved;
+      DeliverTimelineLoad(LocalLoad, Info);
+      Continue;
+    end;
     DispatchEventTo(Loader, HostEventObject(FEnterFrameClass, 'open', False, False), False);
     if Loader.URLTicket <> Load.Ticket then
       Continue;
     Loader.Props[#0 + 'bytesLoaded'] := TAVM2Value.Num(Length(Data), a2UInt);
     Loader.Props[#0 + 'bytesTotal'] := TAVM2Value.Num(Length(Data), a2UInt);
     FormatName := CoerceText(Loader.Props[#0 + 'dataFormat']);
-    if FormatName = 'binary' then
+    if Loader.ByteArrayData <> nil then
+    begin
+      ResizeByteArray(Loader.ByteArrayData, Length(Data));
+      Loader.ByteArrayData.Position := 0;
+      if Length(Data) > 0 then
+        Move(Data[0], Loader.ByteArrayData.Buffer[0], Length(Data));
+      var Progress := HostEventObject(FNative.Props['flash.events' + #0 + 'ProgressEvent'].Obj,
+        'progress', False, False);
+      Progress.Props.Add(#0 + 'bytesLoaded', Loader.Props[#0 + 'bytesLoaded']);
+      Progress.Props.Add(#0 + 'bytesTotal', Loader.Props[#0 + 'bytesTotal']);
+      DispatchEventTo(Loader, Progress, False);
+      if Loader.URLTicket <> Load.Ticket then
+        Continue;
+    end
+    else if FormatName = 'binary' then
     begin
       Content := Construct(FByteArrayClass, nil);
       ResizeByteArray(Content.ByteArrayData, Length(Data));
@@ -4936,7 +7811,15 @@ begin
         end;
       end;
     tmGetTimer:
-      Result := TAVM2Value.Num(Integer(IntBits(FMilliseconds)), a2Int);
+      begin
+        // Advance the clock during busy polling. Ordinary frame measurements
+        // keep their timeline value regardless of the cost of native operations.
+        Inc(FScriptClockReads);
+        var Clock := Max(FMilliseconds, FScriptFrameTime) +
+          FScriptClockReads div ScriptClockReadsPerMillisecond;
+        FLastScriptClock := Max(FLastScriptClock, Clock);
+        Result := TAVM2Value.Num(Integer(IntBits(FLastScriptClock)), a2Int);
+      end;
     tmSetInterval, tmSetTimeout:
       begin
         if Length(Args) < 2 then
@@ -4976,7 +7859,17 @@ var
 begin
   DeliverSoundComplete;
   DeliverConnectionMessages;
+  DeliverDocumentLoad;
   DeliverURLLoads;
+  if FStage.Props.ContainsKey(#1 + 'renderPending') then
+  begin
+    FStage.Props.Remove(#1 + 'renderPending');
+    if HasListener(FStage, 'render', False) then
+      DispatchEventTo(FStage, HostEventObject(FEnterFrameClass, 'render', False, False), False);
+    for var Display in FDisplayObjects.Values.ToArray do
+      if (Display <> FStage) and (StageOf(Display) = FStage) and HasListener(Display, 'render', False) then
+        DispatchEventTo(Display, HostEventObject(FEnterFrameClass, 'render', False, False), False);
+  end;
   FMilliseconds := Milliseconds;
   for Fired := 1 to 10 do
   begin
@@ -5035,7 +7928,7 @@ begin
   else
   begin
     Owner := FObjects;
-    Limit := ObjectLimit;
+    Limit := FSessionObjectLimit;
   end;
   if Owner.Count >= Limit then
     raise EAVM2Error.Create('AVM2 object limit');
@@ -5297,7 +8190,7 @@ begin
   end;
 end;
 
-procedure TAVM2Runtime.LoadABC(TagId: Integer; const Data: TBytes; Lazy: Boolean);
+procedure TAVM2Runtime.LoadABC(TagId: Integer; const Data: TBytes; Lazy: Boolean; Domain, Content: TAVM2Object);
 var
   Module: TAVM2Module;
   Script: TAVM2Object;
@@ -5307,7 +8200,7 @@ var
 begin
   if FLoadedTags.ContainsKey(TagId) then
     Exit;
-  if FModules.Count >= 1024 then
+  if FModules.Count >= 4096 then
     raise EAVM2Error.Create('AVM2 module limit');
   Module := TAVM2Module.Create(Data, FModules.Count);
   FModules.Add(Module);
@@ -5322,10 +8215,21 @@ begin
     Script.Script := Script;
     Script.Scope := [TAVM2Value.Ref(Script)];
     Module.Scripts[I] := Script;
+    if Domain <> nil then
+    begin
+      Script.Props.Add(#1 + 'applicationDomain', TAVM2Value.Ref(Domain));
+      Script.Props.Add(#1 + 'assetContent', TAVM2Value.Ref(Content));
+    end;
     for Trait in Module.ABC.Scripts[I].Traits do
     begin
       Name := TraitKey(Module, Trait.Name);
-      if not FDefinitions.ContainsKey(Name) then
+      if Domain <> nil then
+      begin
+        var DomainKey := #1 + 'definition:' + Name;
+        if not Domain.Props.ContainsKey(DomainKey) then
+          Domain.Props.Add(DomainKey, TAVM2Value.Ref(Script));
+      end
+      else if not FDefinitions.ContainsKey(Name) then
         FDefinitions.Add(Name, Script);
     end;
   end;
@@ -5344,6 +8248,24 @@ begin
   Script.State := 2;
 end;
 
+function TAVM2Runtime.CaptureStackTrace: string;
+begin
+  var Builder := TStringBuilder.Create;
+  try
+    for var Depth := FDepth - 1 downto Max(0, FDepth - 32) do
+    begin
+      var Frame: ^TExecutionScratch := @FExecutionScratch[Depth];
+      var MethodName := Frame.MethodModule.ABC.Strings[Frame.MethodModule.ABC.Methods[Frame.MethodIndex].Name];
+      if MethodName = '' then
+        MethodName := 'Method' + IntToStr(Frame.MethodIndex);
+      Builder.Append(#10#9'at ').Append(Copy(MethodName, 1, 96)).Append('()');
+    end;
+    Result := Builder.ToString;
+  finally
+    Builder.Free;
+  end;
+end;
+
 procedure TAVM2Runtime.RaiseScriptError(const ClassName: string; Code: Integer; const Detail: string);
 var
   ErrorClass: TAVM2Object;
@@ -5355,20 +8277,42 @@ begin
   raise EAVM2Thrown.Create(TAVM2Value.Ref(Construct(ErrorClass, [TAVM2Value.Str(Format('Error #%d: %s', [Code, Detail])), TAVM2Value.Num(Code, a2Int)])));
 end;
 
-function TAVM2Runtime.Find(Module: TAVM2Module; Index: Integer; Script: TAVM2Object; const Scope, Outer: TArray<TAVM2Value>; ScopeCount: Integer; Op: Byte; out FoundValue: PAVM2Value): TAVM2Object;
+function TAVM2Runtime.FindDefinition(const Name: string; Script: TAVM2Object; out Definition: TAVM2Object): Boolean;
 var
-  Candidates: TArray<string>;
+  Domain, Entry, DomainClass: TAVM2Value;
+begin
+  if (Script <> nil) and Script.Props.TryGetValue(#1 + 'applicationDomain', Domain) and
+    Domain.Obj.Props.TryGetValue(#1 + 'definition:' + Name, Entry) then
+  begin
+    Definition := Entry.Obj;
+    Exit(True);
+  end;
+  if FDefinitions.TryGetValue(Name, Definition) then
+    Exit(True);
+  if FNative.Props.TryGetValue('flash.system' + #0 + 'ApplicationDomain', DomainClass) and
+    DomainClass.Obj.Props.TryGetValue(#0 + 'currentDomain', Domain) and
+    Domain.Obj.Props.TryGetValue(#1 + 'definition:' + Name, Entry) then
+  begin
+    Definition := Entry.Obj;
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function TAVM2Runtime.Find(Module: TAVM2Module; Index: Integer; Script: TAVM2Object; const Candidates: TArray<string>; const Scope, Outer: TArray<TAVM2Value>; ScopeCount: Integer; Op: Byte; out FoundValue: PAVM2Value): TAVM2Object;
+var
   Name: string;
   I: Integer;
 begin
   FoundValue := nil;
-  Candidates := Names(Module, Index);
   if Length(Candidates) = 1 then
   begin
     Name := Candidates[0];
     for I := ScopeCount - 1 downto 0 do
       if Scope[I].Obj <> nil then
       begin
+        if IsXML(Scope[I].Obj) and HasXMLProperty(Scope[I].Obj, Name) then
+          Exit(Scope[I].Obj);
         FoundValue := Scope[I].Obj.Props.FindHinted(Name, Module.PropertyHints[Index]);
         if FoundValue <> nil then
           Exit(Scope[I].Obj);
@@ -5376,6 +8320,8 @@ begin
     for I := High(Outer) downto 0 do
       if Outer[I].Obj <> nil then
       begin
+        if IsXML(Outer[I].Obj) and HasXMLProperty(Outer[I].Obj, Name) then
+          Exit(Outer[I].Obj);
         FoundValue := Outer[I].Obj.Props.FindHinted(Name, Module.PropertyHints[Index]);
         if FoundValue <> nil then
           Exit(Outer[I].Obj);
@@ -5386,17 +8332,19 @@ begin
     for I := ScopeCount - 1 downto 0 do
       if Scope[I].Obj <> nil then
         for Name in Candidates do
-          if Scope[I].Obj.Props.ContainsKey(Name) then
+          if Scope[I].Obj.Props.ContainsKey(Name) or
+            (IsXML(Scope[I].Obj) and HasXMLProperty(Scope[I].Obj, Name)) then
             Exit(Scope[I].Obj);
     for I := High(Outer) downto 0 do
       if Outer[I].Obj <> nil then
         for Name in Candidates do
-          if Outer[I].Obj.Props.ContainsKey(Name) then
+          if Outer[I].Obj.Props.ContainsKey(Name) or
+            (IsXML(Outer[I].Obj) and HasXMLProperty(Outer[I].Obj, Name)) then
             Exit(Outer[I].Obj);
   end;
   for Name in Candidates do
   begin
-    if FDefinitions.TryGetValue(Name, Result) then
+    if FindDefinition(Name, Script, Result) then
     begin
       Initialize(Result);
       Exit;
@@ -6389,7 +9337,7 @@ procedure TAVM2Runtime.ResizeByteArray(Data: TAVM2ByteArray; Size: Cardinal);
 var
   PreviousCapacity, Capacity: Integer;
 begin
-  if Size > ByteArraySizeLimit then
+  if Size > Cardinal(FByteArraySizeLimit) then
     raise EAVM2Error.Create('AVM2 ByteArray size limit');
   if Size = 0 then
   begin
@@ -6402,7 +9350,7 @@ begin
     Capacity := Max(64, PreviousCapacity);
     while Capacity < Integer(Size) do
       Capacity := Capacity * 2;
-    if Capacity - PreviousCapacity > ByteArrayTotalLimit - FByteArrayCapacity then
+    if Capacity - PreviousCapacity > FByteArrayTotalLimit - FByteArrayCapacity then
       raise EAVM2Error.Create('AVM2 ByteArray memory limit');
     SetLength(Data.Buffer, Capacity);
     Inc(FByteArrayCapacity, Capacity - PreviousCapacity);
@@ -6559,7 +9507,7 @@ begin
     Algorithm := AsText(Args[0]);
   end;
 
-  Limit := Min(ByteArraySizeLimit, ByteArrayTotalLimit - FByteArrayCapacity + Length(Data.Buffer));
+  Limit := Min(FByteArraySizeLimit, FByteArrayTotalLimit - FByteArrayCapacity + Length(Data.Buffer));
   if (Algorithm = 'lzma') and not Compress then
     Status := InflateLzmaAlone(Data.Buffer, Data.Size, Limit, Output)
   else if (Algorithm = 'zlib') or (Algorithm = 'deflate') then
@@ -6586,6 +9534,418 @@ begin
     Data.Position := 0;
 end;
 
+function TAVM2Runtime.ReadAMF3(Data: TAVM2ByteArray): TAVM2Value;
+const
+  MaxDepth = 128;
+  MaxEntries = 32768;
+type
+  TTraits = record
+    dynamic: Boolean;
+    Names: TArray<string>;
+  end;
+var
+  Strings: TList<string>;
+  Objects: TList<TAVM2Value>;
+  Traits: TList<TTraits>;
+  Position: Cardinal;
+  Entries: Integer;
+
+  procedure InvalidAMF;
+  begin
+    RaiseScriptError('flash.errors' + #0 + 'IOError', 2173, 'Unable to read AMF3 object.');
+  end;
+
+  procedure NeedBytes(Count: Cardinal);
+  begin
+    if (Position > Cardinal(Data.Size)) or (Count > Cardinal(Data.Size) - Position) then
+      RaiseScriptError('flash.errors' + #0 + 'EOFError', 2030, 'End of file was encountered.');
+  end;
+
+  function ReadByte: Byte;
+  begin
+    NeedBytes(1);
+    Result := Data.Buffer[Position];
+    Inc(Position);
+  end;
+
+  function ReadU29: Cardinal;
+  begin
+    Result := 0;
+    for var I := 1 to 3 do
+    begin
+      var Part := ReadByte;
+      Result := (Result shl 7) or (Part and $7F);
+      if Part < $80 then
+        Exit;
+    end;
+    Result := (Result shl 8) or ReadByte;
+  end;
+
+  function ReadNumber: Double;
+  begin
+    var Bits: UInt64 := 0;
+    for var I := 1 to 8 do
+      Bits := (Bits shl 8) or ReadByte;
+    Move(Bits, Result, SizeOf(Result));
+  end;
+
+  function ReadString: string;
+  begin
+    var Header := ReadU29;
+    var Count := Header shr 1;
+    if (Header and 1) = 0 then
+    begin
+      if Count >= Cardinal(Strings.Count) then
+        InvalidAMF;
+      Exit(Strings[Count]);
+    end;
+    if Count = 0 then
+      Exit('');
+    if (Count > 4 * TextLimit) or (Strings.Count >= MaxEntries) then
+      InvalidAMF;
+    NeedBytes(Count);
+    Result := TEncoding.UTF8.GetString(Data.Buffer, Integer(Position), Integer(Count));
+    if Length(Result) > TextLimit then
+      InvalidAMF;
+    Inc(Position, Count);
+    Strings.Add(Result);
+  end;
+
+  function ReadValue(Depth: Integer): TAVM2Value;
+  var
+    Marker: Byte;
+    Header, Count: Cardinal;
+    Obj: TAVM2Object;
+    Shape: TTraits;
+    Number: Int64;
+    Name: string;
+  begin
+    Inc(Entries);
+    Dec(FWork);
+    if (Depth > MaxDepth) or (Entries > MaxEntries) or (FWork < 0) then
+      InvalidAMF;
+    Header := 0;
+    Marker := ReadByte;
+    case Marker of
+      $00:
+        Exit(Default(TAVM2Value));
+      $01:
+        Exit(TAVM2Value.Ref(nil));
+      $02, $03:
+        Exit(TAVM2Value.Num(Ord(Marker = $03), a2Boolean));
+      $04:
+        begin
+          Number := ReadU29;
+          if Number >= $10000000 then
+            Dec(Number, $20000000);
+          Exit(TAVM2Value.Num(Number, a2Int));
+        end;
+      $05:
+        Exit(TAVM2Value.Num(ReadNumber));
+      $06:
+        Exit(TAVM2Value.Str(ReadString));
+      $08, $09, $0A, $0C:
+        begin
+          Header := ReadU29;
+          if (Header and 1) = 0 then
+          begin
+            if (Header shr 1) >= Cardinal(Objects.Count) then
+              InvalidAMF;
+            Exit(Objects[Header shr 1]);
+          end;
+        end;
+    else
+      InvalidAMF;
+    end;
+
+    case Marker of
+      $08:
+        begin
+          Obj := Construct(FDateClass, [TAVM2Value.Num(ReadNumber)]);
+          Result := TAVM2Value.Ref(Obj);
+          Objects.Add(Result);
+        end;
+      $09:
+        begin
+          Count := Header shr 1;
+          if Count > MaxEntries then
+            InvalidAMF;
+          Obj := Construct(FArrayClass, nil);
+          Result := TAVM2Value.Ref(Obj);
+          Objects.Add(Result);
+          Name := ReadString;
+          while Name <> '' do
+          begin
+            var Index: Cardinal;
+            if TryPublicIndex(#0 + Name, Index) then
+              SetArrayElement(Obj.ArrayData, Index, ReadValue(Depth + 1))
+            else
+              StoreDynamicProperty(Obj, #0 + Name, ReadValue(Depth + 1));
+            Name := ReadString;
+          end;
+          if Count <> 0 then
+            for var I := 0 to Count - 1 do
+              SetArrayElement(Obj.ArrayData, I, ReadValue(Depth + 1));
+        end;
+      $0A:
+        begin
+          if (Header and 2) = 0 then
+          begin
+            if (Header shr 2) >= Cardinal(Traits.Count) then
+              InvalidAMF;
+            Shape := Traits[Header shr 2];
+          end
+          else
+          begin
+            Count := Header shr 4;
+            if ((Header and 4) <> 0) or (Count > MaxEntries) then
+              InvalidAMF; // Externalizable types require a registered ActionScript decoder.
+            ReadString; // Unknown class aliases decode to plain objects.
+            Shape.dynamic := (Header and 8) <> 0;
+            SetLength(Shape.Names, Count);
+            for var I := 0 to High(Shape.Names) do
+              Shape.Names[I] := ReadString;
+            Traits.Add(Shape);
+          end;
+          Obj := NewObject(a2PlainObject, True);
+          Obj.ClassObject := FObjectClass;
+          Obj.Parent := FObjectPrototype;
+          Result := TAVM2Value.Ref(Obj);
+          Objects.Add(Result);
+          for Name in Shape.Names do
+            StoreDynamicProperty(Obj, #0 + Name, ReadValue(Depth + 1));
+          if Shape.dynamic then
+          begin
+            Name := ReadString;
+            while Name <> '' do
+            begin
+              StoreDynamicProperty(Obj, #0 + Name, ReadValue(Depth + 1));
+              Name := ReadString;
+            end;
+          end;
+        end;
+      $0C:
+        begin
+          Count := Header shr 1;
+          NeedBytes(Count);
+          Obj := Construct(FByteArrayClass, nil);
+          ResizeByteArray(Obj.ByteArrayData, Count);
+          if Count <> 0 then
+            Move(Data.Buffer[Position], Obj.ByteArrayData.Buffer[0], Count);
+          Inc(Position, Count);
+          Result := TAVM2Value.Ref(Obj);
+          Objects.Add(Result);
+        end;
+    end;
+  end;
+
+begin
+  Position := Data.Position;
+  Entries := 0;
+  Strings := nil;
+  Objects := nil;
+  Traits := nil;
+  try
+    Strings := TList<string>.Create;
+    Objects := TList<TAVM2Value>.Create;
+    Traits := TList<TTraits>.Create;
+    Result := ReadValue(0);
+    Data.Position := Position;
+  finally
+    Traits.Free;
+    Objects.Free;
+    Strings.Free;
+  end;
+end;
+
+procedure TAVM2Runtime.WriteAMF3(Data: TAVM2ByteArray; const Value: TAVM2Value);
+const
+  MaxEntries = 32768;
+var
+  Stream: TMemoryStream;
+  Objects: TDictionary<TAVM2Object, Cardinal>;
+  Entries: Integer;
+
+  procedure Limit;
+  begin
+    RaiseScriptError('flash.errors' + #0 + 'IOError', 2173, 'AMF3 object exceeds serialization limits.');
+  end;
+
+  procedure Write(const Buffer; Count: Cardinal);
+  begin
+    if (Data.Position > Cardinal(FByteArraySizeLimit)) or
+      (Stream.Size + Count > Int64(FByteArraySizeLimit) - Data.Position) then
+      Limit;
+    Stream.WriteBuffer(Buffer, Count);
+  end;
+
+  procedure WriteByte(B: Byte);
+  begin
+    Write(B, 1);
+  end;
+
+  procedure WriteU29(Bits: Cardinal);
+  begin
+    if Bits >= $200000 then
+    begin
+      WriteByte(Byte((Bits shr 22) or $80));
+      WriteByte(Byte((Bits shr 15) or $80));
+      WriteByte(Byte((Bits shr 8) or $80));
+    end
+    else
+    begin
+      if Bits >= $4000 then
+        WriteByte(Byte((Bits shr 14) or $80));
+      if Bits >= $80 then
+        WriteByte(Byte((Bits shr 7) or $80));
+      Bits := Bits and $7F;
+    end;
+    WriteByte(Byte(Bits));
+  end;
+
+  procedure WriteNumber(Number: Double);
+  begin
+    var Bits: UInt64;
+    Move(Number, Bits, SizeOf(Bits));
+    for var I := 7 downto 0 do
+      WriteByte(Byte(Bits shr (8 * I)));
+  end;
+
+  procedure WriteString(const Text: string);
+  begin
+    if Length(Text) > TextLimit then
+      Limit;
+    var Encoded := TEncoding.UTF8.GetBytes(Text);
+    WriteU29(Cardinal(Length(Encoded)) shl 1 or 1);
+    if Length(Encoded) <> 0 then
+      Write(Encoded[0], Length(Encoded));
+  end;
+
+  procedure WriteValue(const Part: TAVM2Value; Depth: Integer);
+  begin
+    Inc(Entries);
+    Dec(FWork);
+    if (Depth > 128) or (Entries > MaxEntries) or (FWork < 0) then
+      Limit;
+    case Part.Kind of
+      a2Undefined:
+        WriteByte(0);
+      a2Null:
+        WriteByte(1);
+      a2Boolean:
+        WriteByte(2 + Ord(Truth(Part)));
+      a2Int, a2UInt, a2Number:
+        if (Part.Kind <> a2Number) and (Part.Number >= -$10000000) and (Part.Number < $10000000) then
+        begin
+          WriteByte(4);
+          WriteU29(IntBits(Part.Number) and $1FFFFFFF);
+        end
+        else
+        begin
+          WriteByte(5);
+          WriteNumber(Part.Number);
+        end;
+      a2String:
+        begin
+          WriteByte(6);
+          WriteString(Part.Text);
+        end;
+      a2Object:
+        begin
+          var Obj := Part.Obj;
+          if (Obj = nil) or (Obj.Kind <> a2PlainObject) then
+          begin
+            WriteByte(0);
+            Exit;
+          end;
+          var Marker: Byte := $0A;
+          if Obj.ArrayData <> nil then
+            Marker := $09
+          else if Obj.ByteArrayData <> nil then
+            Marker := $0C
+          else if Obj.ClassObject = FDateClass then
+            Marker := $08;
+          WriteByte(Marker);
+          var Reference: Cardinal;
+          if Objects.TryGetValue(Obj, Reference) then
+          begin
+            WriteU29(Reference shl 1);
+            Exit;
+          end;
+          Objects.Add(Obj, Objects.Count);
+          case Marker of
+            $08:
+              begin
+                WriteU29(1);
+                WriteNumber(Obj.Props[#0 + 'time'].Number);
+                Exit;
+              end;
+            $0C:
+              begin
+                var Size := Obj.ByteArrayData.Size;
+                WriteU29(Cardinal(Size) shl 1 or 1);
+                if Size <> 0 then
+                  Write(Obj.ByteArrayData.Buffer[0], Size);
+                Exit;
+              end;
+            $09:
+              begin
+                if Obj.ArrayData.ArrayLength > MaxEntries then
+                  Limit;
+                WriteU29(Obj.ArrayData.ArrayLength shl 1 or 1);
+              end;
+            $0A:
+              begin
+                WriteU29($0B); // Inline object with dynamic properties.
+                var Alias: TAVM2Value;
+                if (Obj.ClassObject <> nil) and Obj.ClassObject.Props.TryGetValue(#1 + 'amfAlias', Alias) then
+                  WriteString(Alias.Text)
+                else
+                  WriteString('');
+              end;
+          end;
+          if Obj.DynamicProperties <> nil then
+            for var Entry in Obj.DynamicProperties do
+            begin
+              var Item: TAVM2Value;
+              if Entry.Enumerable and StartsStr(#0, Entry.Key) and (Length(Entry.Key) > 1) and
+                Obj.Props.TryGetValue(Entry.Key, Item) then
+              begin
+                WriteString(Copy(Entry.Key, 2, MaxInt));
+                WriteValue(Item, Depth + 1);
+              end;
+            end;
+          WriteString('');
+          if (Marker = $09) and (Obj.ArrayData.ArrayLength <> 0) then
+            for var I := 0 to Obj.ArrayData.ArrayLength - 1 do
+            begin
+              var Item: TAVM2Value;
+              if not TryArrayElement(Obj.ArrayData, I, Item) then
+                Item := Default(TAVM2Value);
+              WriteValue(Item, Depth + 1);
+            end;
+        end;
+    end;
+  end;
+
+begin
+  Entries := 0;
+  Stream := TMemoryStream.Create;
+  Objects := nil;
+  try
+    Objects := TDictionary<TAVM2Object, Cardinal>.Create;
+    WriteValue(Value, 0);
+    var Finish := Data.Position + Cardinal(Stream.Size);
+    if Finish > Cardinal(Data.Size) then
+      ResizeByteArray(Data, Finish);
+    Move(Stream.Memory^, Data.Buffer[Data.Position], Stream.Size);
+    Data.Position := Finish;
+  finally
+    Objects.Free;
+    Stream.Free;
+  end;
+end;
+
 function TAVM2Runtime.ByteArrayCall(Command: TAVM2ByteMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
 var
   Data: TAVM2ByteArray;
@@ -6605,7 +9965,7 @@ var
   var
     Finish: Cardinal;
   begin
-    if (Offset > ByteArraySizeLimit) or (Bytes > ByteArraySizeLimit - Offset) then
+    if (Offset > Cardinal(FByteArraySizeLimit)) or (Bytes > Cardinal(FByteArraySizeLimit) - Offset) then
       raise EAVM2Error.Create('AVM2 ByteArray size limit');
     Finish := Offset + Bytes;
     if Finish > Cardinal(Destination.Size) then
@@ -6915,6 +10275,8 @@ begin
     Exit(TAVM2Value.Num(Ord((Method = omHasOwnProperty) and (Receiver.Kind = a2String) and
           (Key = #0 + 'length')), a2Boolean));
   end;
+  if (Method = omHasOwnProperty) and IsXML(Obj) then
+    Exit(TAVM2Value.Num(Ord(HasXMLProperty(Obj, Key)), a2Boolean));
   IsDynamic := (Obj.DynamicIndices <> nil) and Obj.DynamicIndices.TryGetValue(Key, Slot);
   case Method of
     omSetPropertyIsEnumerable:
@@ -7129,38 +10491,91 @@ end;
 function TAVM2Runtime.InterfacePublicName(Receiver: TAVM2Object; const Key: string): string;
 var
   Separator, Member: Integer;
-  InterfaceClass: TAVM2Object;
+  InterfaceClass, ImplementationClass: TAVM2Object;
   ClassName: string;
+
+  function DeclaresMember(AClass: TAVM2Object; Depth: Integer): Boolean;
+  begin
+    if (AClass = nil) or (AClass.Module = nil) or (AClass.Index < 0) then
+      Exit(False);
+    if Depth >= 128 then
+      raise EAVM2Error.Create('AVM2 inheritance depth limit');
+    var M := AClass.Module;
+    for var Index in M.ABC.Instances[AClass.Index].Interfaces do
+    begin
+      Dec(FWork);
+      if FWork < 0 then
+        raise EAVM2Error.Create('AVM2 instruction limit');
+      var DeclaredInterface := ResolveTypeClass(M, Index, 0);
+      if (DeclaredInterface.Module = nil) or (DeclaredInterface.Index < 0) then
+        Continue;
+      var InterfaceModule := DeclaredInterface.Module;
+      for var Trait in InterfaceModule.ABC.Instances[DeclaredInterface.Index].Definition.Traits do
+        if (Trait.Kind in [1, 2, 3]) and (TraitKey(InterfaceModule, Trait.Name) = Key) then
+          Exit(True);
+      if DeclaresMember(DeclaredInterface, Depth + 1) then
+        Exit(True);
+    end;
+    Result := False;
+  end;
+
 begin
   Result := Key;
   if (Receiver = nil) or (Receiver.ClassObject = nil) or (Key = '') or CharInSet(Key[1], [#0, '#']) then
     Exit;
   Member := Pos(#0, Key);
   Separator := Pos(':', Key);
-  if (Separator < 1) or (Separator >= Member - 1) or (Pos('/', Key) > 0) then
+  if (Member <= 1) or (Separator >= Member - 1) or (Pos('/', Key) > 0) then
     Exit;
-  ClassName := Copy(Key, 1, Separator - 1) + '.' + Copy(Key, Separator + 1, Member - Separator - 1);
+  if Separator > 0 then
+    ClassName := Copy(Key, 1, Separator - 1) + '.' + Copy(Key, Separator + 1, Member - Separator - 1)
+  else
+    ClassName := Copy(Key, 1, Member - 1);
+  InterfaceClass := nil;
   if ClassName = 'flash.events.IEventDispatcher' then
     InterfaceClass := FEventDispatcherInterface
-  else
+  else if (Separator > 0) or FDefinitions.ContainsKey(#0 + ClassName) then
     InterfaceClass := LinkedClass(ClassName);
   if (InterfaceClass <> nil) and
     ((InterfaceClass = FEventDispatcherInterface) or ((InterfaceClass.Module <> nil) and
     (InterfaceClass.Module.ABC.Instances[InterfaceClass.Index].Flags and 4 <> 0))) and
     ClassHasType(Receiver.ClassObject, InterfaceClass) then
-    Result := Copy(Key, Member, MaxInt);
+    Exit(Copy(Key, Member, MaxInt));
+
+  // A method's interface namespace can differ from its interface class name.
+  // Only accept the public implementation if an implemented interface declares this key.
+  if (Separator <= 0) and not Receiver.Props.ContainsKey(Copy(Key, Member, MaxInt)) then
+    Exit;
+  ImplementationClass := Receiver.ClassObject;
+  while (ImplementationClass <> nil) and (ImplementationClass.Module <> nil) do
+  begin
+    if DeclaresMember(ImplementationClass, 0) then
+      Exit(Copy(Key, Member, MaxInt));
+    ImplementationClass := ImplementationClass.Parent;
+  end;
 end;
 
 function TAVM2Runtime.HasProperty(Receiver: TAVM2Object; const Name: string): Boolean;
 var
   Index: Cardinal;
   Value: TAVM2Value;
+  Member: string;
 begin
   while Receiver <> nil do
   begin
+    Member := Name;
+    if StartsStr('#24:', Member) then
+      Member := ProtectedMemberName(Receiver, Member)
+    else if (Member <> '') and not CharInSet(Member[1], [#0, '#']) and
+      not Receiver.Props.ContainsKey(Member) then
+      Member := InterfacePublicName(Receiver, Member);
     if (Receiver.VectorData <> nil) and HasVectorProperty(Receiver, Name) then
       Exit(True);
     if (Receiver.RegExp <> nil) and RegExpProperty(Receiver.RegExp, Name, Value) then
+      Exit(True);
+    if IsXML(Receiver) and HasXMLProperty(Receiver, Name) then
+      Exit(True);
+    if (Receiver.Kind = a2Function) and (Name = #0 + 'length') then
       Exit(True);
     if (Receiver.Kind in [a2Class, a2Function]) and (Name = #0 + 'prototype') then
       Exit(True);
@@ -7178,13 +10593,52 @@ begin
       if GetByteArrayProperty(Receiver.ByteArrayData, Name, Value) then
         Exit(True);
     end;
-    if Receiver.Props.ContainsKey(Name) then
+    if (Receiver.DisplayKind = adButton) and StartsStr(#0, Member) and
+      MatchStr(Copy(Member, 2, MaxInt), ButtonStateNames) then
       Exit(True);
-    if (Receiver.TimelineBindings <> nil) and Receiver.TimelineBindings.ContainsKey(Name) then
+    if (Receiver.DisplayKind = adText) and (Member = #0 + 'defaultTextFormat') then
+      Exit(True);
+    if (Receiver.DisplayKind = adMovieClip) and ((Member = #0 + 'scenes') or (Member = #0 + 'currentScene')) then
+      Exit(True);
+    if ((Receiver.DisplayData <> nil) or (Receiver = FStage)) and
+      ((Member = #0 + 'mouseX') or (Member = #0 + 'mouseY') or
+      ((Member = #0 + 'framesLoaded') and (Receiver.DisplayKind = adMovieClip))) then
+      Exit(True);
+    if ((Member = #0 + 'rawData') or (Member = #0 + 'position')) and
+      (Receiver.ClassObject <> nil) and (Receiver.ClassObject.DisplayName = 'flash.geom.Matrix3D') then
+      Exit(True);
+    if (Member = #0 + 'connected') and (Receiver.ClassObject <> nil) and
+      (Receiver.ClassObject.DisplayName = 'flash.net.URLStream') then
+      Exit(True);
+    if (Member = #0 + 'size') and (Receiver.ClassObject = FSharedObjectClass) then
+      Exit(True);
+    if (Member = #0 + 'perspectiveProjection') and (Receiver.TransformOwner <> nil) then
+      Exit(True);
+    if (Member = #0 + 'data') and (Receiver.ClassObject <> nil) and
+      (Receiver.ClassObject.DisplayName = 'flash.events.DataEvent') then
+      Exit(True);
+    if Receiver.Props.ContainsKey(Member) then
+      Exit(True);
+    if StartsStr(#0, Member) and Receiver.Props.ContainsKey(#1 + 'childNodes') and
+      Receiver.Props.ContainsKey(#1 + Copy(Member, 2, MaxInt)) then
+      Exit(True);
+    if (Receiver.TimelineBindings <> nil) and Receiver.TimelineBindings.ContainsKey(Member) then
       Exit(True);
     Receiver := ObjectPrototype(Receiver);
   end;
   Result := False;
+end;
+
+function TAVM2Runtime.DisplayDimension(Obj: TAVM2Object; IsWidth: Boolean): TAVM2Value;
+begin
+  var Space := Obj;
+  if Obj.DisplayParent <> nil then
+    Space := Obj.DisplayParent;
+  var Rect := FDisplay.GetBounds(Obj.DisplayData, Space.DisplayData, False, False);
+  if IsWidth then
+    Result := TAVM2Value.Num(Rect.Width)
+  else
+    Result := TAVM2Value.Num(Rect.Height);
 end;
 
 function TAVM2Runtime.PropertyValue(Receiver: TAVM2Object; const Names: TArray<string>): TAVM2Value;
@@ -7209,13 +10663,97 @@ begin
     for Candidate in Names do
     begin
       Name := Candidate;
+      if (Name = #0 + 'length') and (Receiver.Kind = a2Function) then
+      begin
+        if Receiver.Module <> nil then
+          Exit(TAVM2Value.Num(Length(Receiver.Module.ABC.Methods[Receiver.Index].ParameterTypes), a2Int));
+        Exit(TAVM2Value.Num(0, a2Int));
+      end;
+      if (Receiver.ClassObject <> nil) and (Receiver.ClassObject.DisplayName = 'flash.geom.Matrix3D') then
+      begin
+        if Name = #0 + 'rawData' then
+        begin
+          var RawMatrix := ReadMatrix3D(Receiver);
+          var CopyOfData := Construct(VectorType(FPrimitiveClasses[atNumber]), [TAVM2Value.Num(16, a2UInt)]);
+          for var I := 0 to High(RawMatrix) do
+            CopyOfData.VectorData[I] := TAVM2Value.Num(RawMatrix[I]);
+          Exit(TAVM2Value.Ref(CopyOfData));
+        end;
+        if Name = #0 + 'position' then
+        begin
+          var RawMatrix := ReadMatrix3D(Receiver);
+          Exit(TAVM2Value.Ref(Construct(FVector3DClass,
+                [TAVM2Value.Num(RawMatrix[12]), TAVM2Value.Num(RawMatrix[13]), TAVM2Value.Num(RawMatrix[14])])));
+        end;
+      end;
+      if (Receiver.DisplayKind = adText) and (Receiver.DisplayData <> nil) and (FDisplay <> nil) and
+        ((Name = #0 + 'textWidth') or (Name = #0 + 'textHeight')) then
+      begin
+        var Metrics := FDisplay.TextMetrics(Receiver.DisplayData);
+        if Name = #0 + 'textWidth' then
+          Exit(TAVM2Value.Num(Metrics.Width));
+        Exit(TAVM2Value.Num(Metrics.Height));
+      end;
+      if (Name = #0 + 'connected') and (Receiver.ClassObject <> nil) and
+        (Receiver.ClassObject.DisplayName = 'flash.net.URLStream') then
+        Exit(TAVM2Value.Num(Ord(Receiver.URLTicket <> 0), a2Boolean));
+      if (Name = #0 + 'size') and (Receiver.ClassObject = FSharedObjectClass) then
+      begin
+        var Data := Receiver.Props[#0 + 'data'].Obj;
+        if Data.DynamicProperties <> nil then
+          for var Entry in Data.DynamicProperties do
+            if Entry.Enumerable and StartsStr(#0, Entry.Key) and Data.Props.ContainsKey(Entry.Key) then
+              Exit(TAVM2Value.Num(Length(EncodeSharedObject(Data)), a2UInt));
+        Exit(TAVM2Value.Num(0, a2UInt));
+      end;
+      if (Name = #0 + 'data') and (Receiver.ClassObject <> nil) and
+        (Receiver.ClassObject.DisplayName = 'flash.events.DataEvent') then
+        Name := #0 + 'text';
       if (Length(Name) >= 4) and (Name[1] = '#') and (Name[2] = '2') and (Name[3] = '4') and (Name[4] = ':') then
         Name := ProtectedMemberName(Receiver, Name);
       if (Name <> '') and not CharInSet(Name[1], [#0, '#']) and
-        (Pos(':', Name) > 0) and not Receiver.Props.ContainsKey(Name) then
+        not Receiver.Props.ContainsKey(Name) then
         Name := InterfacePublicName(Receiver, Name);
       if HasNativeProperties then
       begin
+        if (Receiver.DisplayKind = adButton) and (Receiver.DisplayData <> nil) and
+          (FDisplay <> nil) and StartsStr(#0, Name) then
+        begin
+          var State := IndexStr(Copy(Name, 2, MaxInt), ButtonStateNames);
+          if State >= 0 then
+          begin
+            if Receiver.Props.TryGetValue(Name, Result) then
+              Exit;
+            var StateClass: string;
+            var StateDisplay := FDisplay.ButtonStateDisplay(Receiver.DisplayData, 1 shl State, StateClass);
+            if StateDisplay = nil then
+              Exit(TAVM2Value.Ref(nil));
+            var Child: TAVM2Object;
+            if not FDisplayObjects.TryGetValue(StateDisplay, Child) then
+            begin
+              var StateClassKey := 'flash.display' + #0 + StateClass;
+              if StateClass = 'TextField' then
+                StateClassKey := 'flash.text' + #0 + StateClass;
+              Child := Construct(FNative.Props[StateClassKey].Obj, nil, StateDisplay);
+            end;
+            Result := TAVM2Value.Ref(Child);
+            Receiver.Props.Add(Name, Result);
+            Exit;
+          end;
+        end;
+        if (FDisplay <> nil) and ((Receiver.DisplayData <> nil) or (Receiver = FStage)) then
+        begin
+          if (Name = #0 + 'framesLoaded') and (Receiver.DisplayKind = adMovieClip) then
+            Exit(TAVM2Value.Num(FDisplay.TimelineFrame(Receiver.DisplayData, True), a2Int));
+          if (Name = #0 + 'mouseX') or (Name = #0 + 'mouseY') then
+          begin
+            var X, Y: Double;
+            FDisplay.LocalPointer(Receiver.DisplayData, X, Y);
+            if Name = #0 + 'mouseX' then
+              Exit(TAVM2Value.Num(X));
+            Exit(TAVM2Value.Num(Y));
+          end;
+        end;
         if (Receiver.BitmapData <> nil) and ((Name = #0 + 'width') or (Name = #0 + 'height') or
           (Name = #0 + 'transparent') or (Name = #0 + 'rect')) then
         begin
@@ -7235,6 +10773,13 @@ begin
         if (Receiver.DisplayKind = adMovieClip) and (Receiver.DisplayData <> nil) and
           ((Name = #0 + 'currentLabels') or (Name = #0 + 'currentLabel') or (Name = #0 + 'currentFrameLabel')) then
           Exit(FrameLabelProperty(Receiver.DisplayData, Name));
+        if (FDisplay <> nil) and (Receiver.DisplayData <> nil) then
+        begin
+          if (Receiver.DisplayKind = adText) and (Name = #0 + 'defaultTextFormat') then
+            Exit(TAVM2Value.Ref(Construct(FTextFormatClass, FDisplay.ReadTextFormat(Receiver.DisplayData, -1, -1))));
+          if (Receiver.DisplayKind = adMovieClip) and ((Name = #0 + 'scenes') or (Name = #0 + 'currentScene')) then
+            Exit(SceneProperty(Receiver.DisplayData, Name = #0 + 'currentScene'));
+        end;
         if (Receiver = FLoaderInfo) and (Name = #0 + 'bytes') then
           Exit(LoaderBytes);
         if (Receiver.DisplayKind = adText) and (Receiver.DisplayData <> nil) and
@@ -7242,14 +10787,10 @@ begin
           Exit;
         if (Receiver.DisplayData <> nil) and ((Name = #0 + 'width') or (Name = #0 + 'height')) then
         begin
-          Owner := Receiver.DisplayParent;
-          if Owner <> nil then
-            Rect := FDisplay.GetBounds(Receiver.DisplayData, Owner.DisplayData, False, False)
-          else
-            Rect := FDisplay.GetBounds(Receiver.DisplayData, Receiver.DisplayData, False, False);
-          if Name = #0 + 'width' then
-            Exit(TAVM2Value.Num(Rect.Width));
-          Exit(TAVM2Value.Num(Rect.Height));
+          if (Receiver.Accessors <> nil) and Receiver.Accessors.TryGetValue(Name, Accessor) and
+            (Accessor.Getter <> nil) then
+            Exit(Invoke(Accessor.Getter, Receiver, nil));
+          Exit(DisplayDimension(Receiver, Name = #0 + 'width'));
         end;
         if (Name = #0 + 'transform') and ((Receiver = FStage) or
           (Receiver.DisplayKind in [adContainer, adSprite, adMovieClip, adShape, adText, adBitmap, adButton])) then
@@ -7258,6 +10799,22 @@ begin
           [adContainer, adSprite, adMovieClip, adShape, adText, adBitmap, adButton]) then
           Exit(DisplayFilters(Receiver));
         Owner := Receiver.TransformOwner;
+        if (Owner <> nil) and (Name = #0 + 'matrix3D') then
+        begin
+          if Owner.Props.TryGetValue(#1 + 'matrix3D', Result) then
+            Exit;
+          Exit(TAVM2Value.Ref(nil));
+        end;
+        if (Owner <> nil) and (Name = #0 + 'perspectiveProjection') then
+        begin
+          if Owner.Props.TryGetValue(#1 + 'perspectiveProjection', Result) then
+            Exit;
+          if Owner <> FDocument then
+            Exit(TAVM2Value.Ref(nil));
+          Result := TAVM2Value.Ref(Construct(FNative.Props['flash.geom' + #0 + 'PerspectiveProjection'].Obj, nil));
+          Owner.Props.Add(#1 + 'perspectiveProjection', Result);
+          Exit;
+        end;
         if (Owner <> nil) and (Name = #0 + 'colorTransform') then
         begin
           Color := TSWFColorTransform.Identity;
@@ -7323,6 +10880,20 @@ begin
         if (Receiver.ByteArrayData <> nil) and GetByteArrayProperty(Receiver.ByteArrayData, Name, Result) then
           Exit;
       end;
+      if StartsStr(#0, Name) and Receiver.Props.ContainsKey(#1 + 'childNodes') and
+        Receiver.Props.TryGetValue(#1 + Copy(Name, 2, MaxInt), Result) then
+      begin
+        if Name = #0 + 'childNodes' then
+        begin
+          var Children := Result.Obj.ArrayData;
+          var Values: TArray<TAVM2Value>;
+          SetLength(Values, Children.ArrayLength);
+          for var I := 0 to High(Values) do
+            TryArrayElement(Children, I, Values[I]);
+          Result := TAVM2Value.Ref(Construct(FArrayClass, Values));
+        end;
+        Exit;
+      end;
       if Receiver.Props.TryGetValue(Name, Result) then
       begin
         if (Receiver.Accessors <> nil) and Receiver.Accessors.TryGetValue(Name, Accessor) then
@@ -7335,7 +10906,7 @@ begin
               Copy(Name, LastDelimiter(#0, Name) + 1, MaxInt) + ' on ' + Receiver.DisplayName + '.');
         end;
         if (Name = #0 + 'length') and ClassHasType(Receiver.ClassObject, FSoundClass) and (FDisplay <> nil) then
-          Exit(TAVM2Value.Num(FDisplay.SoundLength(QualifiedClassName(Receiver.ClassObject))));
+          Exit(TAVM2Value.Num(FDisplay.SoundLength(QualifiedClassName(Receiver.ClassObject), AssetDisplay(Receiver.ClassObject))));
         if (Receiver.DisplayKind = adMovieClip) and (FDisplay <> nil) and
           ((Name = #0 + 'currentFrame') or (Name = #0 + 'totalFrames')) then
           Exit(TAVM2Value.Num(FDisplay.TimelineFrame(Receiver.DisplayData, Name = #0 + 'totalFrames'), a2Int));
@@ -7417,15 +10988,24 @@ begin
         QualifiedName := BuiltinTypeNames[Kind];
         Exit(Remember(Kind));
       end;
-    if FDefinitions.TryGetValue(Name, Scope) then
+    if FindDefinition(Name, Module.Scripts[0], Scope) then
     begin
       Initialize(Scope);
       TypeValue := PropertyValue(Scope, [Name]);
+      if (TypeValue.Kind = a2Undefined) and (Scope.State = 1) and (Scope.Module <> nil) then
+        for var Trait in Scope.Module.ABC.Scripts[Scope.Index].Traits do
+          if (Trait.Kind = 4) and (TraitKey(Scope.Module, Trait.Name) = Name) and
+            (Scope.Module.Classes[Trait.Target] <> nil) then
+          begin
+            // A static initializer may refer to its own type before initproperty publishes it.
+            TypeValue := TAVM2Value.Ref(Scope.Module.Classes[Trait.Target]);
+            Break;
+          end;
     end
     else if not FNative.Props.TryGetValue(Name, TypeValue) then
       Continue;
     if (TypeValue.Kind <> a2Object) or (TypeValue.Obj.Kind <> a2Class) then
-      raise EAVM2Error.Create('AVM2 type is not a class');
+      raise EAVM2Error.Create('AVM2 type is not a class: ' + Name.Replace(#0, '::'));
     ClassObject := TypeValue.Obj;
     if Name[1] = #0 then
       QualifiedName := Copy(Name, 2, MaxInt)
@@ -8336,6 +11916,24 @@ begin
   FStage.Props.AddOrSetValue(#0 + 'focus', TAVM2Value.Ref(nil));
 end;
 
+function TAVM2Runtime.MovieURL(const Location: string): string;
+begin
+  Result := Location;
+  if Location.Contains('://') then
+    Exit;
+  var Path := Location.Replace('\', '/');
+  if (Length(Path) >= 3) and CharInSet(Path[1], ['A'..'Z', 'a'..'z']) and
+    (Path[2] = ':') and (Path[3] = '/') then
+    Path := '/' + Path
+  else if not Path.StartsWith('/') then
+    Exit;
+  Path := TransformURI(Path, False, False).Replace('#', '%23').Replace('?', '%3F');
+  if Location.StartsWith('\') then
+    Result := 'file:' + Path
+  else
+    Result := 'file://' + Path;
+end;
+
 procedure TAVM2Runtime.SetMovieInfo(const URL: string; SourceBytes, Width, Height: Integer; FrameRate: Double);
 var
   Parameters: TAVM2Object;
@@ -8343,8 +11941,9 @@ var
   Start, Separator: Integer;
 begin
   FMovieURL := URL;
-  FLoaderInfo.Props.AddOrSetValue(#0 + 'url', TAVM2Value.Str(URL));
-  FLoaderInfo.Props.AddOrSetValue(#0 + 'loaderURL', TAVM2Value.Str(URL));
+  var SourceURL := TAVM2Value.Str(MovieURL(URL));
+  FLoaderInfo.Props.AddOrSetValue(#0 + 'url', SourceURL);
+  FLoaderInfo.Props.AddOrSetValue(#0 + 'loaderURL', SourceURL);
   FLoaderInfo.Props.AddOrSetValue(#0 + 'bytesLoaded', TAVM2Value.Num(SourceBytes, a2UInt));
   FLoaderInfo.Props.AddOrSetValue(#0 + 'bytesTotal', TAVM2Value.Num(SourceBytes, a2UInt));
   FLoaderInfo.Props.AddOrSetValue(#0 + 'width', TAVM2Value.Num(Width, a2Int));
@@ -8352,10 +11951,10 @@ begin
   FLoaderInfo.Props.AddOrSetValue(#0 + 'frameRate', TAVM2Value.Num(FrameRate));
   Parameters := Construct(FObjectClass, nil);
   FLoaderInfo.Props.AddOrSetValue(#0 + 'parameters', TAVM2Value.Ref(Parameters));
-  Start := Pos('?', URL);
+  Start := Pos('?', SourceURL.Text);
   if Start = 0 then
     Exit;
-  Query := Copy(URL, Start + 1, MaxInt);
+  Query := Copy(SourceURL.Text, Start + 1, MaxInt);
   Separator := Pos('#', Query);
   if Separator <> 0 then
     SetLength(Query, Separator - 1);
@@ -8577,6 +12176,10 @@ var
     Mark(Subject.Parent);
     Mark(Subject.FunctionPrototype);
     Mark(Subject.TransformOwner);
+    Mark(Subject.DisplayParent);
+    if Subject.DisplayChildren <> nil then
+      for var Child in Subject.DisplayChildren do
+        Mark(Child);
   end;
 
 begin
@@ -8667,6 +12270,16 @@ begin
           Dec(FArrayElements, Obj.VectorData.Count);
         if Obj.ByteArrayData <> nil then
           Dec(FByteArrayCapacity, Length(Obj.ByteArrayData.Buffer));
+        if (Obj.DisplayData <> nil) and
+          (Obj.DisplayKind in [adContainer, adSprite, adMovieClip, adShape, adText, adBitmap, adButton]) then
+        begin
+          var Mapped: TAVM2Object;
+          if FDisplayObjects.TryGetValue(Obj.DisplayData, Mapped) and (Mapped = Obj) then
+          begin
+            FDisplayObjects.Remove(Obj.DisplayData);
+            FDisplay.ReleaseDisplay(Obj);
+          end;
+        end;
         // Finish quota accounting now. Resources with their own pools or
         // potentially large buffers also release synchronously.
         if (FDeadHostCount < HostReclaimQueueLimit) and (Obj.BitmapData = nil) and
@@ -8950,6 +12563,11 @@ begin
   DispatchEventTo(Target, Event, False);
 end;
 
+function TAVM2Runtime.HasDisplayHandle(Handle: TObject): Boolean;
+begin
+  Result := FDisplayObjects.ContainsKey(Handle);
+end;
+
 function TAVM2Runtime.DisplayObjectAt(Handle: TObject): TAVM2Object;
 begin
   if not FDisplayObjects.TryGetValue(Handle, Result) or
@@ -8957,7 +12575,23 @@ begin
     Result := nil;
 end;
 
-procedure TAVM2Runtime.Mouse(Target: TAVM2Object; const Name: string; StageX, StageY, LocalX, LocalY: Double; ButtonDown, Ctrl, Alt, Shift: Boolean);
+function TAVM2Runtime.MouseTarget(Receiver: TAVM2Object): TAVM2Object;
+var
+  Value: TAVM2Value;
+begin
+  Result := nil;
+  while Receiver <> nil do
+  begin
+    if Receiver.Props.TryGetValue(#0 + 'mouseChildren', Value) and not Truth(Value) then
+      Result := nil;
+    if (Result = nil) and
+      (not Receiver.Props.TryGetValue(#0 + 'mouseEnabled', Value) or Truth(Value)) then
+      Result := Receiver;
+    Receiver := Receiver.DisplayParent;
+  end;
+end;
+
+procedure TAVM2Runtime.Mouse(Target: TAVM2Object; const Name: string; StageX, StageY, LocalX, LocalY: Double; ButtonDown, Ctrl, Alt, Shift: Boolean; Related: TAVM2Object);
 var
   Event: TAVM2Object;
 begin
@@ -8970,6 +12604,9 @@ begin
   Event.Props.Add(#0 + 'stageY', TAVM2Value.Num(StageY));
   Event.Props.Add(#0 + 'localX', TAVM2Value.Num(LocalX));
   Event.Props.Add(#0 + 'localY', TAVM2Value.Num(LocalY));
+  if StageOf(Related) <> FStage then
+    Related := nil;
+  Event.Props.Add(#0 + 'relatedObject', TAVM2Value.Ref(Related));
   Event.Props.Add(#0 + 'buttonDown', TAVM2Value.Num(Ord(ButtonDown), a2Boolean));
   Event.Props.Add(#0 + 'ctrlKey', TAVM2Value.Num(Ord(Ctrl), a2Boolean));
   Event.Props.Add(#0 + 'altKey', TAVM2Value.Num(Ord(Alt), a2Boolean));
@@ -9050,7 +12687,15 @@ begin
           AClass := AClass.Parent;
         end;
       end;
-      Instance.DisplayData := FDisplay.CreateDisplay(Document, Classes, InstanceName);
+      var AssetContent: TObject := nil;
+      if (Length(Classes) > 0) and (Instance.ClassObject.Module <> nil) then
+      begin
+        var Content: TAVM2Value;
+        if Instance.ClassObject.Module.Scripts[0].Props.TryGetValue(#1 + 'assetContent', Content) and
+          (Content.Obj <> nil) then
+          AssetContent := Content.Obj.DisplayData;
+      end;
+      Instance.DisplayData := FDisplay.CreateDisplay(Document, Classes, AssetContent, InstanceName);
       if Kind = adText then
         FDisplay.InitializeText(Instance.DisplayData);
     end;
@@ -9078,8 +12723,11 @@ begin
   Empty := Default(TAVM2Value);
   Empty.Kind := a2Null;
   Instance.Props.Add(#0 + 'parent', Empty);
+  if Kind in [adContainer, adSprite, adMovieClip, adText, adButton] then
+    Instance.Props.Add(#0 + 'mouseEnabled', TAVM2Value.Num(1, a2Boolean));
   if Kind in [adContainer, adSprite, adMovieClip] then
   begin
+    Instance.Props.Add(#0 + 'mouseChildren', TAVM2Value.Num(1, a2Boolean));
     Instance.DisplayChildren := TList<TAVM2Object>.Create;
     Instance.Props.Add(#0 + 'numChildren', TAVM2Value.Num(0, a2Int));
     for Command := adAddChild to adContains do
@@ -9088,7 +12736,11 @@ begin
   end;
   if Kind in [adShape, adSprite, adMovieClip] then
   begin
-    Graphics := NewObject(a2PlainObject);
+    Graphics := NewObject(a2PlainObject, True);
+    Graphics.Props.Add(#1 + 'graphicsOwner', TAVM2Value.Ref(Instance));
+    Graphics.ClassObject := FNative.Props['flash.display' + #0 + 'Graphics'].Obj;
+    Graphics.Parent := ClassPrototype(Graphics.ClassObject);
+    Graphics.DisplayName := Graphics.ClassObject.DisplayName;
     Graphics.DisplayKind := adGraphics;
     Graphics.DisplayName := 'Graphics';
     Graphics.DisplayData := Instance.DisplayData;
@@ -9176,14 +12828,17 @@ begin
           NativeClass := FTextFieldClass
         else
           NativeClass := FNative.Props['flash.display' + #0 + Description.ClassName].Obj;
-        SymbolClass := LinkedClass(Description.SymbolClass);
+        var Scope: TAVM2Object := nil;
+        if (Parent.ClassObject <> nil) and (Parent.ClassObject.Module <> nil) then
+          Scope := Parent.ClassObject.Module.Scripts[0];
+        SymbolClass := LinkedClass(Description.SymbolClass, Scope);
         Base := SymbolClass;
         while (Base <> nil) and (Base <> NativeClass) do
           Base := Base.Parent;
         if (Base = nil) and ((SymbolClass = nil) or (Description.ClassName <> 'MovieClip') or
           not (SymbolClass.DisplayKind in [adContainer, adSprite])) then
           SymbolClass := NativeClass;
-        Child := NewObject(a2PlainObject);
+        Child := NewObject(a2PlainObject, True);
         Child.ClassObject := SymbolClass;
         Child.Parent := ClassPrototype(SymbolClass);
         Child.DisplayName := Description.ClassName;
@@ -9245,10 +12900,52 @@ end;
 procedure TAVM2Runtime.SyncTimelineDisplay(Handle: TObject);
 var
   Parent: TAVM2Object;
+  FrameWork: Integer;
 begin
   Parent := DisplayObjectAt(Handle);
   SyncDisplayChildren(Parent, 0);
-  ConstructTimelineChildren(Parent);
+  if FConstructingTimeline then
+  begin
+    ConstructTimelineChildren(Parent);
+    Exit;
+  end;
+  // Host-placed symbols can initialize large asset libraries. All top-level
+  // placements in the frame share the allowance, including synchronous seeks.
+  FrameWork := FWork;
+  Inc(FWork, FTimelineWork);
+  FConstructingTimeline := True;
+  try
+    ConstructTimelineChildren(Parent);
+  finally
+    FConstructingTimeline := False;
+    FTimelineWork := Max(0, FWork - FrameWork);
+    FWork := Min(FWork, FrameWork);
+  end;
+end;
+
+procedure TAVM2Runtime.RestoreDeadZed2Camera;
+begin
+  // Older saves can persist NaN in the camera interpolators after reading Stage.mouseX/Y.
+  for var Obj in FHostObjects do
+    if (Obj.ClassObject <> nil) and (Obj.ClassObject.DisplayName = 'PlayerControlSystem') and
+      (QualifiedClassName(Obj.ClassObject) = 'Systems.PlayerControlSystem') then
+    begin
+      var ClassObject := Obj.ClassObject;
+      var Module := ClassObject.Module;
+      for var Trait in Module.ABC.Instances[ClassObject.Index].Definition.Traits do
+        if Trait.Kind = 0 then
+        begin
+          var FieldName := Module.ABC.Strings[Module.ABC.Multinames[Trait.Name].Name];
+          if MatchStr(FieldName, ['mWorkAreaCursorX', 'mWorkAreaCursorY', 'mWorkAreaCursorXDest',
+              'mWorkAreaCursorYDest', 'mWeaponCurX', 'mWeaponCurY', 'mWeaponDestX', 'mWeaponDestY']) then
+          begin
+            var Key := TraitKey(Module, Trait.Name);
+            var Current: TAVM2Value;
+            if Obj.Props.TryGetValue(Key, Current) and (Current.Kind = a2Number) and IsNan(Current.Number) then
+              Obj.Props[Key] := TAVM2Value.Num(CoerceNumber(ConstantValue(Module, Trait.Value, Trait.ValueKind)));
+          end;
+        end;
+    end;
 end;
 
 function TAVM2Runtime.QualifiedClassName(Obj: TAVM2Object): string;
@@ -9261,6 +12958,36 @@ begin
       Delete(Result, 1, 1)
     else
       Result := StringReplace(Result, #0, '.', []);
+  end;
+end;
+
+function TAVM2Runtime.StaticMethod(Module: TAVM2Module; Receiver: TAVM2Object; MethodIndex: Integer): TAVM2Object;
+var
+  Owner: TAVM2Object;
+  Value: TAVM2Value;
+  Traits: TArray<TABCTrait>;
+begin
+  Result := nil;
+  if Receiver = nil then
+    Exit;
+  Owner := Receiver;
+  while (Owner <> nil) and (Owner.Module <> nil) do
+  begin
+    if (Owner.Module = Module) and (Owner.Index >= 0) then
+    begin
+      if Owner.Kind = a2Class then
+        Traits := Module.ABC.Classes[Owner.Index].Traits
+      else if Owner.Kind = a2Script then
+        Traits := Module.ABC.Scripts[Owner.Index].Traits
+      else
+        Exit;
+      for var Trait in Traits do
+        if (Trait.Kind in [1, 5]) and (Trait.Target = MethodIndex) and
+          Owner.Props.TryGetValue(TraitKey(Module, Trait.Name), Value) and
+          (Value.Obj <> nil) and (Value.Obj.Module = Module) and (Value.Obj.Index = MethodIndex) then
+          Exit(Value.Obj);
+    end;
+    Owner := Owner.Parent;
   end;
 end;
 
@@ -9304,6 +13031,14 @@ begin
     Exit;
   for Name in Names do
   begin
+    if (Kind = 2) and (Base.DisplayKind <> adNone) and StartsStr(#0, Name) then
+    begin
+      if (FDisplay <> nil) and (Receiver.DisplayData <> nil) and
+        ((Name = #0 + 'width') or (Name = #0 + 'height')) then
+        Exit(DisplayDimension(Receiver, Name = #0 + 'width'));
+      if IndexStr(Copy(Name, 2, MaxInt), DisplayProperties) >= 0 then
+        Exit(Receiver.Props[Name]);
+    end;
     if Base.CanDispatch then
       for EventMethod := aeAddListener to aeDispatch do
         if Name = #0 + EventMethods[EventMethod] then
@@ -9339,11 +13074,52 @@ var
   Accessor: TAVM2Accessor;
   Color: TSWFColorTransform;
 begin
+  if (Length(Keys) <> 0) and (Keys[0] = #0 + 'data') and (Receiver.ClassObject <> nil) and
+    (Receiver.ClassObject.DisplayName = 'flash.events.DataEvent') then
+  begin
+    Receiver.Props.AddOrSetValue(#0 + 'text', TAVM2Value.Str(CoerceText(Value)));
+    Exit;
+  end;
+  if (Length(Keys) <> 0) and StartsStr(#0, Keys[0]) and
+    Receiver.Props.ContainsKey(#1 + 'childNodes') and
+    Receiver.Props.ContainsKey(#1 + Copy(Keys[0], 2, MaxInt)) then
+    RaiseScriptError('ReferenceError', 1074, 'Illegal write to a read-only XMLNode property.');
+  if (Length(Keys) <> 0) and (Keys[0] = #0 + 'domainMemory') and (Receiver.ClassObject <> nil) and
+    (Receiver.ClassObject.DisplayName = 'flash.system.ApplicationDomain') then
+  begin
+    var Buffer := CoerceValue(Value, atClass, FByteArrayClass, 'flash.utils.ByteArray').Obj;
+    if (Buffer <> nil) and (Buffer.ByteArrayData.Size < DomainMemoryMinimum) then
+      RaiseScriptError('ArgumentError', 1504, 'Domain memory is smaller than the minimum length.');
+    Receiver.Props.AddOrSetValue(#0 + 'domainMemory', TAVM2Value.Ref(Buffer));
+    Exit;
+  end;
   if Receiver.VectorData <> nil then
   begin
     SetVectorProperty(Receiver, Keys, Value);
     Exit;
   end;
+  if (Receiver.ClassObject = FXMLListClass) and IsXML(Value.Obj) then
+    for Candidate in Keys do
+      if TryPublicIndex(Candidate, Index) and (Index >= Cardinal(Length(Receiver.XMLNodes))) then
+      begin
+        // A numeric assignment beyond the end appends to the result of an E4X filter.
+        if Length(Receiver.XMLNodes) = 0 then
+          Receiver.XMLDocument := Value.Obj.XMLDocument;
+        if Receiver.XMLDocument = Value.Obj.XMLDocument then
+        begin
+          if Length(Value.Obj.XMLNodes) > 65536 - Length(Receiver.XMLNodes) then
+            raise EAVM2Error.Create('AVM2 XML list limit');
+          var AttributeOwner: TAVM2Value;
+          if Receiver.Props.TryGetValue(#1 + 'xmlAttributeOwner', AttributeOwner) then
+          begin
+            AttributeOwner.Obj.Props.Remove(Receiver.Props[#1 + 'xmlAttributeKey'].Text);
+            Receiver.Props.Remove(#1 + 'xmlAttributeOwner');
+            Receiver.Props.Remove(#1 + 'xmlAttributeKey');
+          end;
+          Receiver.XMLNodes := Receiver.XMLNodes + Value.Obj.XMLNodes;
+          Exit;
+        end;
+      end;
   Key := Keys[0];
   for Candidate in Keys do
   begin
@@ -9367,6 +13143,33 @@ begin
     Owner := Receiver.TransformOwner;
     if Owner <> nil then
     begin
+      if Candidate = #0 + 'matrix3D' then
+      begin
+        var MatrixType := FNative.Props['flash.geom' + #0 + 'Matrix3D'].Obj;
+        SourceObject := CoerceValue(Value, atClass, MatrixType, 'flash.geom.Matrix3D').Obj;
+        Owner.Props.AddOrSetValue(#1 + 'matrix3D', TAVM2Value.Ref(SourceObject));
+        Owner.Matrix3DActive := SourceObject <> nil;
+        if SourceObject <> nil then
+        begin
+          var Data := ReadMatrix3D(SourceObject);
+          var Matrix := IdentityMatrix;
+          Matrix.A := Data[0];
+          Matrix.B := Data[1];
+          Matrix.C := Data[4];
+          Matrix.D := Data[5];
+          Matrix.TX := Data[12];
+          Matrix.TY := Data[13];
+          ApplyDisplayMatrix(Owner, Matrix);
+        end;
+        Exit;
+      end;
+      if Candidate = #0 + 'perspectiveProjection' then
+      begin
+        var ProjectionClass := FNative.Props['flash.geom' + #0 + 'PerspectiveProjection'].Obj;
+        var Projection := CoerceValue(Value, atClass, ProjectionClass, 'flash.geom.PerspectiveProjection');
+        Owner.Props.AddOrSetValue(#1 + 'perspectiveProjection', Projection);
+        Exit;
+      end;
       if Candidate = #0 + 'colorTransform' then
       begin
         SourceObject := CoerceValue(Value, atClass, FColorTransformClass, 'flash.geom.ColorTransform').Obj;
@@ -9406,6 +13209,61 @@ begin
         Receiver.Matrix3DActive := Owner.Matrix3DActive;
       end;
       Exit;
+    end;
+    if (Receiver.ClassObject <> nil) and (Receiver.ClassObject.DisplayName = 'flash.geom.Matrix3D') then
+    begin
+      if Candidate = #0 + 'rawData' then
+      begin
+        var Raw := CoerceValue(Value, atClass, VectorType(FPrimitiveClasses[atNumber]), 'Vector.<Number>').Obj;
+        if (Raw = nil) or (Raw.VectorData.Count < 16) then
+          RaiseScriptError('ArgumentError', 2004, 'Matrix3D requires sixteen values.');
+        var Matrix: TAVM2Matrix3DValues;
+        for var I := 0 to High(Matrix) do
+          Matrix[I] := Raw.VectorData[I].Number;
+        WriteMatrix3D(Receiver, Matrix);
+        Exit;
+      end;
+      if Candidate = #0 + 'position' then
+      begin
+        var Pos3D := CoerceValue(Value, atClass, FVector3DClass, 'flash.geom.Vector3D').Obj;
+        if Pos3D = nil then
+          RaiseScriptError('TypeError', 2007, 'Vector3D must be non-null.');
+        var RawMatrix := ReadMatrix3D(Receiver);
+        RawMatrix[12] := Pos3D.Props[#0 + 'x'].Number;
+        RawMatrix[13] := Pos3D.Props[#0 + 'y'].Number;
+        RawMatrix[14] := Pos3D.Props[#0 + 'z'].Number;
+        WriteMatrix3D(Receiver, RawMatrix);
+        Exit;
+      end;
+    end;
+    if (Receiver.ClassObject <> nil) and (Receiver.ClassObject.DisplayName = 'flash.geom.PerspectiveProjection') then
+    begin
+      if Candidate = #0 + 'projectionCenter' then
+      begin
+        var Center := PointArgument(Value);
+        Receiver.Props[Candidate] := NewPoint(Center.Props[#0 + 'x'].Number, Center.Props[#0 + 'y'].Number);
+        Exit;
+      end;
+      if (Candidate = #0 + 'fieldOfView') or (Candidate = #0 + 'focalLength') then
+      begin
+        Number := CoerceNumber(Value);
+        var HalfWidth := FStage.Props[#0 + 'stageWidth'].Number / 2;
+        if Candidate = #0 + 'fieldOfView' then
+        begin
+          if IsNan(Number) or (Number <= 0) or (Number >= 180) then
+            RaiseScriptError('ArgumentError', 2004, 'Invalid perspective field of view.');
+          Receiver.Props[#0 + 'fieldOfView'] := TAVM2Value.Num(Number);
+          Receiver.Props[#0 + 'focalLength'] := TAVM2Value.Num(HalfWidth / Tan(DegToRad(Number / 2)));
+        end
+        else
+        begin
+          if IsNan(Number) or IsInfinite(Number) or (Number <= 0) then
+            RaiseScriptError('ArgumentError', 2004, 'Invalid perspective focal length.');
+          Receiver.Props[#0 + 'focalLength'] := TAVM2Value.Num(Number);
+          Receiver.Props[#0 + 'fieldOfView'] := TAVM2Value.Num(2 * RadToDeg(ArcTan(HalfWidth / Number)));
+        end;
+        Exit;
+      end;
     end;
     if Receiver.IsRectangle and SetRectangleProperty(Receiver, Candidate, Value) then
       Exit;
@@ -9472,6 +13330,8 @@ begin
       end;
       Exit;
     end;
+    if (Candidate = #0 + 'size') and (Receiver.ClassObject = FSharedObjectClass) then
+      RaiseScriptError('ReferenceError', 1074, 'Illegal write to read-only property size on SharedObject.');
     if (Receiver = FLoaderInfo) and MatchStr(Candidate, [#0 + 'url', #0 + 'loaderURL',
         #0 + 'parameters', #0 + 'bytesLoaded', #0 + 'bytesTotal', #0 + 'width', #0 + 'height',
         #0 + 'frameRate', #0 + 'content', #0 + 'contentType', #0 + 'loader', #0 + 'swfVersion',
@@ -9654,6 +13514,205 @@ begin
   end
   else
     StoreSlot(Receiver, Key, Value);
+end;
+
+procedure TAVM2Runtime.DrawTriangles(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>);
+var
+  Vertices, Texture: TArray<Double>;
+  Indices: TArray<Integer>;
+  Culling, VertexCount, Count: Integer;
+
+  procedure Charge(Work: Integer);
+  begin
+    Dec(FWork, Work);
+    if FWork < 0 then
+      raise EAVM2Error.Create('AVM2 instruction limit');
+  end;
+
+  function ReadVector(Index: Integer; Kind: TAVM2TypeKind): TAVM2Object;
+  begin
+    Result := nil;
+    if Index < Length(Args) then
+      Result := CoerceValue(Args[Index], atClass, VectorType(FPrimitiveClasses[Kind]),
+        'Vector.<' + FPrimitiveClasses[Kind].DisplayName + '>').Obj;
+  end;
+
+  function ReadNumbers(Vector: TAVM2Object): TArray<Double>;
+  begin
+    Result := nil;
+    if Vector = nil then
+      Exit;
+    Charge(Vector.VectorData.Count);
+    SetLength(Result, Vector.VectorData.Count);
+    for var I := 0 to High(Result) do
+      Result[I] := Vector.VectorData[I].Number;
+  end;
+
+begin
+  if (Receiver = nil) or (Receiver.DisplayKind <> adGraphics) then
+    RaiseScriptError('TypeError', 1004, 'Method was invoked on an incompatible object.');
+  if (Length(Args) < 1) or (Length(Args) > 4) then
+    RaiseScriptError('ArgumentError', 1063, 'drawTriangles requires one to four arguments.');
+  var Positions := ReadVector(0, atNumber);
+  if Positions = nil then
+    RaiseScriptError('TypeError', 2007, 'Parameter vertices must be non-null.');
+  Vertices := ReadNumbers(Positions);
+  VertexCount := Length(Vertices) div 2;
+  if Length(Vertices) mod 2 <> 0 then
+    RaiseScriptError('ArgumentError', 2004, 'Invalid triangle vertex coordinates.');
+  var IndexVector := ReadVector(1, atInt);
+  Count := VertexCount;
+  if IndexVector <> nil then
+    Count := IndexVector.VectorData.Count;
+  if Count mod 3 <> 0 then
+    RaiseScriptError('ArgumentError', 2004, 'Triangle indices must occur in groups of three.');
+  Charge(Count);
+  SetLength(Indices, Count);
+  for var I := 0 to High(Indices) do
+  begin
+    Indices[I] := I;
+    if IndexVector <> nil then
+      Indices[I] := Trunc(IndexVector.VectorData[I].Number);
+    if (Indices[I] < 0) or (Indices[I] >= VertexCount) then
+      RaiseScriptError('RangeError', 2006, 'The supplied triangle vertex index is out of bounds.');
+  end;
+  Texture := ReadNumbers(ReadVector(2, atNumber));
+  if (Length(Texture) <> 0) and (Length(Texture) <> VertexCount * 2) and
+    (Length(Texture) <> VertexCount * 3) then
+    RaiseScriptError('ArgumentError', 2004, 'Invalid triangle texture coordinates.');
+  Culling := 0;
+  if Length(Args) > 3 then
+    Culling := IndexStr(CoerceText(Args[3]), ['none', 'positive', 'negative']);
+  if Culling < 0 then
+    RaiseScriptError('ArgumentError', 2008, 'Invalid triangle culling mode.');
+  if (FDisplay <> nil) and (Receiver.DisplayData <> nil) and (Count <> 0) then
+    FDisplay.DrawTriangles(Receiver.DisplayData, Vertices, Texture, Indices, TAVM2TriangleCulling(Culling));
+end;
+
+procedure TAVM2Runtime.DrawGradient(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>);
+var
+  Fill: TSWFFill;
+  Colors, Alphas, Ratios: TAVM2Array;
+  Matrix: TAVM2Matrix;
+  Count: Integer;
+
+  function AsArray(const Value: TAVM2Value): TAVM2Array;
+  begin
+    var Obj := CoerceValue(Value, atClass, FArrayClass, 'Array').Obj;
+    if Obj = nil then
+      RaiseScriptError('TypeError', 2007, 'Gradient array must be non-null.');
+    Result := Obj.ArrayData;
+  end;
+
+  function Item(Data: TAVM2Array; Index: Integer): Double;
+  begin
+    var Value: TAVM2Value;
+    if not TryArrayElement(Data, Index, Value) then
+      Value := Default(TAVM2Value);
+    Result := CoerceNumber(Value);
+    if IsNan(Result) then
+      Result := 0;
+  end;
+
+begin
+  if (Receiver = nil) or (Receiver.DisplayKind <> adGraphics) then
+    RaiseScriptError('TypeError', 1004, 'Incompatible Graphics receiver.');
+  if Length(Args) < 4 then
+    RaiseScriptError('ArgumentError', 1063, 'beginGradientFill requires a type, colors, alphas and ratios.');
+  Fill := Default(TSWFFill);
+  var Mode := CoerceText(Args[0]);
+  if Mode = 'linear' then
+    Fill.Gradient.Kind := sgLinear
+  else if Mode = 'radial' then
+    Fill.Gradient.Kind := sgRadial
+  else
+    RaiseScriptError('ArgumentError', 2008, 'Invalid gradient type.');
+  Colors := AsArray(Args[1]);
+  Alphas := AsArray(Args[2]);
+  Ratios := AsArray(Args[3]);
+  if (Colors.ArrayLength = 0) or (Colors.ArrayLength > 15) or
+    (Colors.ArrayLength <> Alphas.ArrayLength) or (Colors.ArrayLength <> Ratios.ArrayLength) then
+    RaiseScriptError('ArgumentError', 2004, 'Invalid gradient stops.');
+  Count := Colors.ArrayLength;
+  SetLength(Fill.Gradient.Stops, Count);
+  for var I := 0 to Count - 1 do
+  begin
+    Fill.Gradient.Stops[I].Ratio := Trunc(EnsureRange(Item(Ratios, I), 0.0, 255.0));
+    Fill.Gradient.Stops[I].Color := (IntBits(Item(Colors, I)) and $FFFFFF) or
+      (Cardinal(Round(EnsureRange(Item(Alphas, I), 0.0, 1.0) * 255)) shl 24);
+  end;
+  Matrix := IdentityMatrix;
+  if (Length(Args) > 4) and not (Args[4].Kind in [a2Null, a2Undefined]) then
+    Matrix := ReadNativeMatrix(CoerceValue(Args[4], atClass, FMatrixClass, 'flash.geom.Matrix').Obj);
+  Fill.Gradient.Matrix.A := SWFFloat32(Matrix.A);
+  Fill.Gradient.Matrix.B := SWFFloat32(Matrix.B);
+  Fill.Gradient.Matrix.C := SWFFloat32(Matrix.C);
+  Fill.Gradient.Matrix.D := SWFFloat32(Matrix.D);
+  Fill.Gradient.Matrix.TX := SWFTwipsFromPixels(Matrix.TX);
+  Fill.Gradient.Matrix.TY := SWFTwipsFromPixels(Matrix.TY);
+  if Length(Args) > 5 then
+  begin
+    Mode := CoerceText(Args[5]);
+    if Mode = 'reflect' then
+      Fill.Gradient.Spread := gsReflect
+    else if Mode = 'repeat' then
+      Fill.Gradient.Spread := gsRepeat;
+  end;
+  if Length(Args) > 6 then
+    Fill.Gradient.LinearRGB := CoerceText(Args[6]) = 'linearRGB';
+  if (Length(Args) > 7) and (Fill.Gradient.Kind = sgRadial) then
+  begin
+    var Focal := CoerceNumber(Args[7]);
+    if not IsNan(Focal) and (Focal <> 0) then
+    begin
+      Fill.Gradient.Kind := sgFocal;
+      Fill.Gradient.Focal := EnsureRange(Focal, -1.0, 1.0);
+    end;
+  end;
+  if FDisplay <> nil then
+    FDisplay.BeginGradientFill(Receiver.DisplayData, Fill);
+end;
+
+function TAVM2Runtime.ObjectsUnderPoint(Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
+var
+  Hits: TList<TAVM2Value>;
+  X, Y: Double;
+
+  procedure Visit(Parent: TAVM2Object; Depth: Integer);
+  begin
+    if (Depth >= 128) or (Parent.DisplayChildren = nil) then
+      Exit;
+    for var Child in Parent.DisplayChildren do
+    begin
+      Dec(FWork);
+      if FWork < 0 then
+        raise EAVM2Error.Create('AVM2 instruction limit');
+      if (Child.DisplayData = nil) or not Truth(Child.Props[#0 + 'visible']) or
+        not FDisplay.HitTestPoint(Child.DisplayData, X, Y, True, True) then
+        Continue;
+      var Count := Hits.Count;
+      Visit(Child, Depth + 1);
+      if Hits.Count = Count then
+        Hits.Add(TAVM2Value.Ref(Child));
+    end;
+  end;
+
+begin
+  if (Receiver = nil) or not (Receiver.DisplayKind in [adContainer, adSprite, adMovieClip]) then
+    RaiseScriptError('TypeError', 1004, 'Method was invoked on an incompatible object.');
+  if Length(Args) <> 1 then
+    RaiseScriptError('ArgumentError', 1063, 'getObjectsUnderPoint requires one argument.');
+  var Point := PointArgument(Args[0]);
+  X := CoerceNumber(Point.Props[#0 + 'x']);
+  Y := CoerceNumber(Point.Props[#0 + 'y']);
+  Hits := TList<TAVM2Value>.Create;
+  try
+    if FDisplay <> nil then
+      Visit(Receiver, 0);
+    Result := TAVM2Value.Ref(Construct(FArrayClass, Hits.ToArray));
+  finally
+    Hits.Free;
+  end;
 end;
 
 function TAVM2Runtime.DisplayCall(Command: TAVM2DisplayMethod; Receiver: TAVM2Object; const Args: TArray<TAVM2Value>): TAVM2Value;
@@ -9955,6 +14014,18 @@ begin
   Result.DisplayName := Module.ABC.Strings[Module.ABC.Multinames[Module.ABC.Instances[Index].Name].Name];
   AddTraits(Result, Module, Module.ABC.Classes[Index].Traits);
   Execute(Module, Module.ABC.Classes[Index].Init, TAVM2Value.Ref(Result), Script, Result, Outer, []);
+  if (FDisplay <> nil) and (Result.DisplayName = 'BrandingSettings') then
+  begin
+    var Asset: TAVM2Value;
+    if Result.Props.TryGetValue(#0 + 'NO_ADS_DOMAINS', Asset) and (Asset.Obj <> nil) and
+      (Asset.Obj.ByteArrayData <> nil) then
+    begin
+      var EmbeddedText: string;
+      if FDisplay.EmbeddedTextProperty(Result.DisplayName, #0 + 'NO_ADS_DOMAINS', Asset.Obj.DisplayName,
+        EmbeddedText) then
+        Result.Props[#0 + 'NO_ADS_DOMAINS'] := TAVM2Value.Str(EmbeddedText);
+    end;
+  end;
 end;
 
 procedure TAVM2Runtime.ShareInstanceSlots(ClassObject, Instance: TAVM2Object);
@@ -10154,6 +14225,14 @@ begin
     Instance.Props.Add(#0 + 'name', TAVM2Value.Str(CoerceText(Args[0])));
     Instance.Props.Add(#0 + 'frame', TAVM2Value.Num(Integer(IntBits(CoerceNumber(Args[1]))), a2Int));
   end
+  else if ClassObject.DisplayName = 'flash.display.Scene' then
+  begin
+    if Length(Args) <> 3 then
+      RaiseScriptError('ArgumentError', 1063, 'Scene requires a name, labels and frame count.');
+    Instance.Props.Add(#0 + 'name', TAVM2Value.Str(CoerceText(Args[0])));
+    Instance.Props.Add(#0 + 'labels', CoerceValue(Args[1], atClass, FArrayClass, 'Array'));
+    Instance.Props.Add(#0 + 'numFrames', TAVM2Value.Num(Integer(IntBits(CoerceNumber(Args[2]))), a2Int));
+  end
   else if ClassObject = FBitmapDataClass then
     InitBitmapData(Instance, Args)
   else if ClassObject = FBitmapClass then
@@ -10165,8 +14244,170 @@ begin
       Instance.Props[#0 + 'pixelSnapping'] := TAVM2Value.Str(CoerceText(Args[1]));
     if Length(Args) > 2 then
       Instance.Props[#0 + 'smoothing'] := TAVM2Value.Num(Ord(Truth(Args[2])), a2Boolean);
+    if (Length(Args) > 0) and not (Args[0].Kind in [a2Null, a2Undefined]) then
+      SetProperty(Instance, [#0 + 'bitmapData'], Args[0])
+    else if (FDisplay <> nil) and (Instance.ClassObject <> FBitmapClass) then
+    begin
+      var Buffer := FDisplay.EmbeddedBitmap(QualifiedClassName(Instance.ClassObject));
+      if Buffer <> nil then
+      begin
+        var Data := NewObject(a2PlainObject, True);
+        Data.ClassObject := FBitmapDataClass;
+        Data.Parent := ClassPrototype(FBitmapDataClass);
+        Data.DisplayName := FBitmapDataClass.DisplayName;
+        Data.BitmapData := Buffer;
+        SetProperty(Instance, [#0 + 'bitmapData'], TAVM2Value.Ref(Data));
+      end;
+    end;
+  end
+  else if ClassObject.DisplayName = 'flash.net.URLRequestHeader' then
+  begin
+    for I := 0 to 1 do
+    begin
+      var Key := IfThen(I = 0, 'name', 'value');
+      MessageValue := TAVM2Value.Str('');
+      if I < Length(Args) then
+        MessageValue := TAVM2Value.Str(CoerceText(Args[I]));
+      Instance.Props.Add(#0 + Key, MessageValue);
+    end;
+  end
+  else if ClassObject.DisplayName = 'flash.filters.ShaderFilter' then
+  begin
     if Length(Args) > 0 then
-      SetProperty(Instance, [#0 + 'bitmapData'], Args[0]);
+      Instance.Props.Add(#0 + 'shader', Args[0])
+    else
+      Instance.Props.Add(#0 + 'shader', TAVM2Value.Ref(nil));
+    for var Field in ['leftExtension', 'rightExtension', 'topExtension', 'bottomExtension'] do
+      Instance.Props.Add(#0 + Field, TAVM2Value.Num(0, a2Int));
+  end
+  else if ClassObject.DisplayName = 'flash.filters.DisplacementMapFilter' then
+  begin
+    var Fields := TArray<string>.Create('mapBitmap', 'mapPoint', 'componentX', 'componentY', 'scaleX', 'scaleY', 'mode', 'color', 'alpha');
+    var Values := TArray<TAVM2Value>.Create(TAVM2Value.Ref(nil), TAVM2Value.Ref(nil),
+      TAVM2Value.Num(0, a2UInt), TAVM2Value.Num(0, a2UInt), TAVM2Value.Num(0), TAVM2Value.Num(0),
+      TAVM2Value.Str('wrap'), TAVM2Value.Num(0, a2UInt), TAVM2Value.Num(0));
+    for I := 0 to Min(High(Args), High(Values)) do
+      case I of
+        0:
+          Values[I] := CoerceValue(Args[I], atClass, FBitmapDataClass, 'BitmapData');
+        1:
+          Values[I] := CoerceValue(Args[I], atClass, FPointClass, 'Point');
+        2, 3, 7:
+          Values[I] := TAVM2Value.Num(IntBits(CoerceNumber(Args[I])), a2UInt);
+        6:
+          Values[I] := TAVM2Value.Str(CoerceText(Args[I]));
+      else
+        Values[I] := TAVM2Value.Num(CoerceNumber(Args[I]));
+      end;
+    for I := 0 to High(Fields) do
+      Instance.Props.Add(#0 + Fields[I], Values[I]);
+  end
+  else if ClassObject.DisplayName = 'flash.filters.ConvolutionFilter' then
+  begin
+    var Fields := TArray<string>.Create('matrixX', 'matrixY', 'matrix', 'divisor', 'bias', 'preserveAlpha', 'clamp', 'color', 'alpha');
+    var Values := TArray<TAVM2Value>.Create(TAVM2Value.Num(0), TAVM2Value.Num(0),
+      TAVM2Value.Ref(Construct(FArrayClass, nil)), TAVM2Value.Num(1), TAVM2Value.Num(0),
+      TAVM2Value.Num(1, a2Boolean), TAVM2Value.Num(1, a2Boolean), TAVM2Value.Num(0, a2UInt), TAVM2Value.Num(0));
+    for I := 0 to Min(High(Args), High(Values)) do
+      case I of
+        2:
+          begin
+            var Source := CoerceValue(Args[I], atClass, FArrayClass, 'Array').Obj;
+            if Source <> nil then
+            begin
+              var Elements: TArray<TAVM2Value>;
+              SetLength(Elements, Min(Source.ArrayData.ArrayLength, Cardinal(225)));
+              for var J := 0 to High(Elements) do
+                TryArrayElement(Source.ArrayData, J, Elements[J]);
+              Values[I] := TAVM2Value.Ref(Construct(FArrayClass, Elements));
+            end;
+          end;
+        5, 6:
+          Values[I] := TAVM2Value.Num(Ord(Truth(Args[I])), a2Boolean);
+        7:
+          Values[I] := TAVM2Value.Num(IntBits(CoerceNumber(Args[I])), a2UInt);
+      else
+        Values[I] := TAVM2Value.Num(CoerceNumber(Args[I]));
+      end;
+    for I := 0 to High(Fields) do
+      Instance.Props.Add(#0 + Fields[I], Values[I]);
+  end
+  else if ClassObject.DisplayName = 'flash.filters.ColorMatrixFilter' then
+  begin
+    var Values: TArray<TAVM2Value>;
+    SetLength(Values, 20);
+    var Source: TAVM2Object := nil;
+    if Length(Args) > 0 then
+      Source := CoerceValue(Args[0], atClass, FArrayClass, 'Array').Obj;
+    for I := 0 to High(Values) do
+      if (Source = nil) or not TryArrayElement(Source.ArrayData, I, Values[I]) then
+        Values[I] := TAVM2Value.Num(Ord(I mod 6 = 0));
+    Instance.Props.Add(#0 + 'matrix', TAVM2Value.Ref(Construct(FArrayClass, Values)));
+  end
+  else if MatchStr(ClassObject.DisplayName, ['flash.filters.BevelFilter', 'flash.filters.GradientGlowFilter',
+      'flash.filters.GradientBevelFilter']) then
+  begin
+    var Fields: TArray<string>;
+    var Values: TArray<TAVM2Value>;
+    if ClassObject.DisplayName = 'flash.filters.BevelFilter' then
+    begin
+      Fields := ['distance', 'angle', 'highlightColor', 'highlightAlpha', 'shadowColor', 'shadowAlpha',
+          'blurX', 'blurY', 'strength', 'quality', 'type', 'knockout'];
+      Values := [TAVM2Value.Num(4), TAVM2Value.Num(45), TAVM2Value.Num($FFFFFF, a2UInt),
+          TAVM2Value.Num(1), TAVM2Value.Num(0, a2UInt), TAVM2Value.Num(1), TAVM2Value.Num(4),
+          TAVM2Value.Num(4), TAVM2Value.Num(1), TAVM2Value.Num(1, a2Int),
+          TAVM2Value.Str('inner'), TAVM2Value.Num(0, a2Boolean)];
+    end
+    else
+    begin
+      Fields := ['distance', 'angle', 'colors', 'alphas', 'ratios', 'blurX', 'blurY',
+          'strength', 'quality', 'type', 'knockout'];
+      Values := [TAVM2Value.Num(4), TAVM2Value.Num(45), TAVM2Value.Ref(nil), TAVM2Value.Ref(nil),
+          TAVM2Value.Ref(nil), TAVM2Value.Num(4), TAVM2Value.Num(4), TAVM2Value.Num(1),
+          TAVM2Value.Num(1, a2Int), TAVM2Value.Str('inner'), TAVM2Value.Num(0, a2Boolean)];
+    end;
+    for I := 0 to High(Fields) do
+    begin
+      if I < Length(Args) then
+        Values[I] := Args[I];
+      Instance.Props.Add(#0 + Fields[I], Values[I]);
+    end;
+  end
+  else if ClassObject.DisplayName = 'flash.filters.DropShadowFilter' then
+  begin
+    for var Field in ['distance', 'angle', 'color', 'alpha', 'blurX', 'blurY', 'strength', 'quality', 'inner', 'knockout', 'hideObject'] do
+      Instance.Props.Add(#0 + Field, Default(TAVM2Value));
+    Instance.Props[#0 + 'distance'] := TAVM2Value.Num(4);
+    Instance.Props[#0 + 'angle'] := TAVM2Value.Num(45);
+    Instance.Props[#0 + 'color'] := TAVM2Value.Num(0, a2UInt);
+    Instance.Props[#0 + 'alpha'] := TAVM2Value.Num(1);
+    Instance.Props[#0 + 'blurX'] := TAVM2Value.Num(4);
+    Instance.Props[#0 + 'blurY'] := TAVM2Value.Num(4);
+    Instance.Props[#0 + 'strength'] := TAVM2Value.Num(1);
+    Instance.Props[#0 + 'quality'] := TAVM2Value.Num(1, a2Int);
+    Instance.Props[#0 + 'inner'] := TAVM2Value.Num(0, a2Boolean);
+    Instance.Props[#0 + 'knockout'] := TAVM2Value.Num(0, a2Boolean);
+    Instance.Props[#0 + 'hideObject'] := TAVM2Value.Num(0, a2Boolean);
+    I := 0;
+    for var Field in ['distance', 'angle', 'color', 'alpha', 'blurX', 'blurY', 'strength', 'quality', 'inner', 'knockout', 'hideObject'] do
+    begin
+      if I >= Length(Args) then
+        Break;
+      Instance.Props[#0 + Field] := Args[I];
+      Inc(I);
+    end;
+  end
+  else if ClassObject.DisplayName = 'flash.filters.BlurFilter' then
+  begin
+    Instance.Props.Add(#0 + 'blurX', TAVM2Value.Num(4));
+    Instance.Props.Add(#0 + 'blurY', TAVM2Value.Num(4));
+    Instance.Props.Add(#0 + 'quality', TAVM2Value.Num(1, a2Int));
+    if Length(Args) > 0 then
+      Instance.Props[#0 + 'blurX'] := Args[0];
+    if Length(Args) > 1 then
+      Instance.Props[#0 + 'blurY'] := Args[1];
+    if Length(Args) > 2 then
+      Instance.Props[#0 + 'quality'] := Args[2];
   end
   else if ClassObject = FGlowFilterClass then
   begin
@@ -10191,13 +14432,41 @@ begin
       Instance.Props.Add(#0 + ColorTransformFields[I], MessageValue);
     end;
   end
+  else if ClassObject = FNamespaceClass then
+  begin
+    var URI := '';
+    var Prefix := TAVM2Value.Str('');
+    if Length(Args) > 0 then
+    begin
+      var Source := Args[High(Args)].Obj;
+      if (Source <> nil) and Source.HasNamespaceURI then
+      begin
+        URI := Source.NamespaceURI;
+        Prefix := Source.Props[#0 + 'prefix'];
+      end
+      else if (Source <> nil) and (Source.ClassObject = FQNameClass) then
+        URI := CoerceText(Source.Props[#0 + 'uri'])
+      else
+        URI := CoerceText(Args[High(Args)]);
+      if (Length(Args) = 2) and (Args[0].Kind <> a2Undefined) then
+        Prefix := TAVM2Value.Str(CoerceText(Args[0]))
+      else if (URI <> '') and ((Source = nil) or not Source.HasNamespaceURI) then
+        Prefix := Default(TAVM2Value);
+    end;
+    Instance.HasNamespaceURI := True;
+    Instance.NamespaceURI := URI;
+    Instance.Props.Add(#0 + 'uri', TAVM2Value.Str(URI));
+    Instance.Props.Add(#0 + 'prefix', Prefix);
+  end
   else if ClassObject = FQNameClass then
   begin
     MessageValue := TAVM2Value.Str('');
     if Length(Args) > 1 then
     begin
       MessageValue := Args[0];
-      if MessageValue.Obj <> nil then
+      if MessageValue.Kind = a2Null then
+        MessageValue := TAVM2Value.Ref(nil)
+      else if MessageValue.Obj <> nil then
         if MessageValue.Obj.HasNamespaceURI then
           MessageValue := TAVM2Value.Str(MessageValue.Obj.NamespaceURI)
         else
@@ -10211,7 +14480,15 @@ begin
   end
   else if ClassObject = FDateClass then
   begin
-    if Assigned(FReadClock) then
+    if Length(Args) = 1 then
+    begin
+      var Time := CoerceNumber(Args[0]);
+      if IsNan(Time) or (Abs(Time) > 8640000000000000.0) then
+        MessageValue := TAVM2Value.Num(NaN)
+      else
+        MessageValue := TAVM2Value.Num(Int(Time));
+    end
+    else if Assigned(FReadClock) then
       MessageValue := TAVM2Value.Num(FReadClock())
     else
     begin
@@ -10222,6 +14499,36 @@ begin
     if Length(Args) > 0 then
       DateCall(admSetTime, Instance, Args);
   end
+  else if ClassObject.DisplayName = 'flash.ui.ContextMenu' then
+  begin
+    Instance.Props.Add(#0 + 'customItems', TAVM2Value.Ref(Construct(FArrayClass, nil)));
+    Instance.Props.Add(#0 + 'builtInItems', TAVM2Value.Ref(
+        Construct(FNative.Props['flash.ui' + #0 + 'ContextMenuBuiltInItems'].Obj, nil)));
+  end
+  else if ClassObject.DisplayName = 'flash.ui.ContextMenuBuiltInItems' then
+  begin
+    for var Flag in ContextMenuFlags do
+      Instance.Props.Add(#0 + Flag, TAVM2Value.Num(1, a2Boolean));
+  end
+  else if ClassObject.DisplayName = 'flash.ui.ContextMenuItem' then
+  begin
+    if Length(Args) = 0 then
+      RaiseScriptError('ArgumentError', 1063, 'ContextMenuItem requires a caption.');
+    Instance.Props.Add(#0 + 'caption', TAVM2Value.Str(CoerceText(Args[0])));
+    Instance.Props.Add(#0 + 'separatorBefore',
+      TAVM2Value.Num(Ord((Length(Args) > 1) and Truth(Args[1])), a2Boolean));
+    Instance.Props.Add(#0 + 'enabled',
+      TAVM2Value.Num(Ord((Length(Args) <= 2) or Truth(Args[2])), a2Boolean));
+    Instance.Props.Add(#0 + 'visible',
+      TAVM2Value.Num(Ord((Length(Args) <= 3) or Truth(Args[3])), a2Boolean));
+  end
+  else if ClassObject.DisplayName = 'flash.system.ApplicationDomain' then
+  begin
+    MessageValue := TAVM2Value.Ref(nil);
+    if Length(Args) > 0 then
+      MessageValue := CoerceValue(Args[0], atClass, ClassObject, ClassObject.DisplayName);
+    Instance.Props.Add(#0 + 'parentDomain', MessageValue);
+  end
   else if ClassObject = FTextFormatClass then
   begin
     for I := Low(AVMFormatNames) to High(AVMFormatNames) do
@@ -10231,6 +14538,11 @@ begin
         MessageValue := Args[I];
       Instance.Props.Add(#0 + AVMFormatNames[I], MessageValue);
     end;
+  end
+  else if ClassObject = FSoundChannelClass then
+  begin
+    Instance.Props.Add(#0 + 'position', TAVM2Value.Num(0));
+    Instance.Props.Add(#0 + 'soundTransform', TAVM2Value.Ref(Construct(FSoundTransformClass, nil)));
   end
   else if ClassObject = FSoundTransformClass then
   begin
@@ -10246,6 +14558,94 @@ begin
       MessageValue := TAVM2Value.Num(0);
     Instance.Props.Add(#0 + 'pan', MessageValue);
   end
+  else if ClassObject.DisplayName = 'flash.text.CSMSettings' then
+  begin
+    if Length(Args) <> 3 then
+      RaiseScriptError('ArgumentError', 1063, 'CSMSettings requires three numbers.');
+    Instance.Props.Add(#0 + 'fontSize', TAVM2Value.Num(CoerceNumber(Args[0])));
+    Instance.Props.Add(#0 + 'insideCutoff', TAVM2Value.Num(CoerceNumber(Args[1])));
+    Instance.Props.Add(#0 + 'outsideCutoff', TAVM2Value.Num(CoerceNumber(Args[2])));
+  end
+  else if ClassObject.DisplayName = 'flash.geom.Matrix3D' then
+  begin
+    var Values := IdentityMatrix3D;
+    if (Length(Args) > 0) and (Args[0].Obj <> nil) then
+    begin
+      var Data := CoerceValue(Args[0], atClass, VectorType(FPrimitiveClasses[atNumber]), 'Vector.<Number>').Obj;
+      if Data.VectorData.Count < 16 then
+        RaiseScriptError('ArgumentError', 2004, 'Matrix3D requires sixteen values.');
+      for I := 0 to High(Values) do
+        Values[I] := Data.VectorData[I].Number;
+    end;
+    WriteMatrix3D(Instance, Values);
+  end
+  else if ClassObject.DisplayName = 'flash.geom.PerspectiveProjection' then
+  begin
+    var HalfWidth := FStage.Props[#0 + 'stageWidth'].Number / 2;
+    var HalfHeight := FStage.Props[#0 + 'stageHeight'].Number / 2;
+    Instance.Props.Add(#0 + 'projectionCenter', NewPoint(HalfWidth, HalfHeight));
+    Instance.Props.Add(#0 + 'fieldOfView', TAVM2Value.Num(55));
+    Instance.Props.Add(#0 + 'focalLength', TAVM2Value.Num(HalfWidth / Tan(DegToRad(27.5))));
+  end
+  else if MatchStr(ClassObject.DisplayName, ['flash.globalization.NumberFormatter', 'flash.globalization.CurrencyFormatter']) then
+  begin
+    if Length(Args) = 0 then
+      RaiseScriptError('ArgumentError', 1063, 'A locale name is required.');
+    var Requested := CoerceText(Args[0]);
+    var Actual := Requested;
+    var Settings: TFormatSettings;
+    try
+      Settings := TFormatSettings.Create(Actual);
+    except
+      on E: EArgumentException do
+      begin
+        Actual := 'en-US';
+        Settings := TFormatSettings.Invariant;
+      end;
+    end;
+    Instance.Props.Add(#0 + 'requestedLocaleIDName', TAVM2Value.Str(Requested));
+    Instance.Props.Add(#0 + 'actualLocaleIDName', TAVM2Value.Str(Actual));
+    Instance.Props.Add(#0 + 'decimalSeparator', TAVM2Value.Str(Settings.DecimalSeparator));
+    Instance.Props.Add(#0 + 'groupingSeparator', TAVM2Value.Str(Settings.ThousandSeparator));
+    Instance.Props.Add(#0 + 'fractionalDigits', TAVM2Value.Num(2, a2Int));
+    Instance.Props.Add(#0 + 'trailingZeros', TAVM2Value.Num(0, a2Boolean));
+    Instance.Props.Add(#0 + 'useGrouping', TAVM2Value.Num(1, a2Boolean));
+    if ClassObject.DisplayName = 'flash.globalization.CurrencyFormatter' then
+    begin
+      var ISOCode := 'USD';
+      if Settings.CurrencyString = #$20AC then
+        ISOCode := 'EUR'
+      else if Settings.CurrencyString = #$00A3 then
+        ISOCode := 'GBP'
+      else if Settings.CurrencyString = #$20BD then
+        ISOCode := 'RUB'
+      else if Settings.CurrencyString = #$00A5 then
+      begin
+        if StartsText('zh', Actual) then
+          ISOCode := 'CNY'
+        else
+          ISOCode := 'JPY';
+      end;
+      Instance.Props.Add(#0 + 'currencyISOCode', TAVM2Value.Str(ISOCode));
+      Instance.Props.Add(#0 + 'currencySymbol', TAVM2Value.Str(Settings.CurrencyString));
+      Instance.Props[#0 + 'trailingZeros'] := TAVM2Value.Num(1, a2Boolean);
+      Instance.Props[#0 + 'fractionalDigits'] := TAVM2Value.Num(Settings.CurrencyDecimals, a2Int);
+    end;
+  end
+  else if ClassObject.DisplayName = 'flash.xml.XMLNode' then
+  begin
+    if Length(Args) < 2 then
+      RaiseScriptError('ArgumentError', 1063, 'XMLNode requires a node type and value.');
+    InitLegacyXML(Instance, Integer(IntBits(CoerceNumber(Args[0]))), CoerceText(Args[1]));
+  end
+  else if ClassObject.DisplayName = 'flash.xml.XMLDocument' then
+  begin
+    InitLegacyXML(Instance, 9, '');
+    Instance.Props.Add(#0 + 'ignoreWhite', TAVM2Value.Num(0, a2Boolean));
+    Instance.Props.Add(#0 + 'xmlDecl', TAVM2Value.Ref(nil));
+    if (Length(Args) > 0) and not (Args[0].Kind in [a2Null, a2Undefined]) then
+      ParseLegacyXML(Instance, CoerceText(Args[0]));
+  end
   else if (ClassObject = FXMLClass) or (ClassObject = FXMLListClass) then
     ParseXML(Instance, Args)
   else if ClassObject.Index >= 0 then
@@ -10259,6 +14659,7 @@ begin
     LoaderInfo.DisplayName := FLoaderInfo.DisplayName;
     BindDispatcher(LoaderInfo);
     LoaderInfo.Props.Add(#0 + 'loader', TAVM2Value.Ref(Instance));
+    LoaderInfo.Props.Add(#0 + 'applicationDomain', FLoaderInfo.Props[#0 + 'applicationDomain']);
     LoaderInfo.Props.Add(#0 + 'content', TAVM2Value.Ref(nil));
     LoaderInfo.Props.Add(#0 + 'bytesLoaded', TAVM2Value.Num(0, a2UInt));
     LoaderInfo.Props.Add(#0 + 'bytesTotal', TAVM2Value.Num(0, a2UInt));
@@ -10296,8 +14697,14 @@ begin
       MessageValue := TAVM2Value.Str(CoerceText(Args[0]));
     Instance.Props.Add(#0 + 'url', MessageValue);
     Instance.Props.Add(#0 + 'method', TAVM2Value.Str('GET'));
+    Instance.Props.Add(#0 + 'requestHeaders', TAVM2Value.Ref(Construct(FArrayClass, nil)));
     Instance.Props.Add(#0 + 'data', Default(TAVM2Value));
     Instance.Props.Add(#0 + 'contentType', TAVM2Value.Str('application/x-www-form-urlencoded'));
+  end
+  else if ClassObject.DisplayName = 'flash.net.URLStream' then
+  begin
+    Instance.ByteArrayData := TAVM2ByteArray.Create;
+    ConstructInto(FURLLoaderClass, Instance, Args);
   end
   else if ClassObject = FURLLoaderClass then
   begin
@@ -10376,6 +14783,7 @@ begin
     Instance.Props.AddOrSetValue(#0 + 'name', TAVM2Value.Str(ClassObject.DisplayName));
     Instance.Props.AddOrSetValue(#0 + 'message', MessageValue);
     Instance.Props.AddOrSetValue(#0 + 'errorID', TAVM2Value.Num(Integer(ErrorID), a2Int));
+    Instance.Props.AddOrSetValue(#1 + 'stackTrace', TAVM2Value.Str(CaptureStackTrace));
     if not Instance.Props.ContainsKey(#0 + 'toString') then
       Instance.Props.Add(#0 + 'toString', TAVM2Value.Ref(FErrorToString));
   end
@@ -10390,6 +14798,70 @@ begin
       Bubbles := Truth(Args[1]);
     Cancelable := (Length(Args) > 2) and Truth(Args[2]);
     InitEvent(Instance, ClassObject.EventKind, AsText(Args[0]), Bubbles, Cancelable);
+    if ClassObject.DisplayName = 'flash.events.NetStatusEvent' then
+    begin
+      Instance.Props.Add(#0 + 'info', TAVM2Value.Ref(nil));
+      if Length(Args) > 3 then
+        Instance.Props[#0 + 'info'] := Args[3];
+    end;
+    if ClassObject.DisplayName = 'flash.events.SampleDataEvent' then
+    begin
+      Instance.Props.Add(#0 + 'position', TAVM2Value.Num(0));
+      Instance.Props.Add(#0 + 'data', TAVM2Value.Ref(nil));
+      if Length(Args) > 3 then
+        Instance.Props[#0 + 'position'] := TAVM2Value.Num(CoerceNumber(Args[3]));
+      if Length(Args) > 4 then
+        Instance.Props[#0 + 'data'] := CoerceValue(Args[4], atClass, FByteArrayClass, 'flash.utils.ByteArray');
+    end;
+    if ClassObject.DisplayName = 'flash.events.TouchEvent' then
+    begin
+      for var Field in ['touchPointID', 'localX', 'localY', 'sizeX', 'sizeY', 'pressure'] do
+        Instance.Props.Add(#0 + Field, TAVM2Value.Num(0));
+      Instance.Props.Add(#0 + 'isPrimaryTouchPoint', TAVM2Value.Num(0, a2Boolean));
+      if Length(Args) > 3 then
+        Instance.Props[#0 + 'touchPointID'] := TAVM2Value.Num(Integer(IntBits(CoerceNumber(Args[3]))), a2Int);
+      if Length(Args) > 4 then
+        Instance.Props[#0 + 'isPrimaryTouchPoint'] := TAVM2Value.Num(Ord(Truth(Args[4])), a2Boolean);
+      if Length(Args) > 5 then
+        Instance.Props[#0 + 'localX'] := TAVM2Value.Num(CoerceNumber(Args[5]));
+      if Length(Args) > 6 then
+        Instance.Props[#0 + 'localY'] := TAVM2Value.Num(CoerceNumber(Args[6]));
+      if Length(Args) > 7 then
+        Instance.Props[#0 + 'sizeX'] := TAVM2Value.Num(CoerceNumber(Args[7]));
+      if Length(Args) > 8 then
+        Instance.Props[#0 + 'sizeY'] := TAVM2Value.Num(CoerceNumber(Args[8]));
+      if Length(Args) > 9 then
+        Instance.Props[#0 + 'pressure'] := TAVM2Value.Num(CoerceNumber(Args[9]));
+    end;
+    if ClassObject.DisplayName = 'flash.events.ContextMenuEvent' then
+    begin
+      MessageValue := TAVM2Value.Ref(nil);
+      if Length(Args) > 3 then
+        MessageValue := Args[3];
+      Instance.Props.Add(#0 + 'mouseTarget', MessageValue);
+      MessageValue := TAVM2Value.Ref(nil);
+      if Length(Args) > 4 then
+        MessageValue := Args[4];
+      Instance.Props.Add(#0 + 'contextMenuOwner', MessageValue);
+      Instance.Props.Add(#0 + 'isMouseTargetInaccessible',
+        TAVM2Value.Num(Ord((Length(Args) > 5) and Truth(Args[5])), a2Boolean));
+    end;
+    if ClassObject.DisplayName = 'flash.events.HTTPStatusEvent' then
+    begin
+      MessageValue := TAVM2Value.Num(0, a2Int);
+      if Length(Args) > 3 then
+        MessageValue := TAVM2Value.Num(Integer(IntBits(CoerceNumber(Args[3]))), a2Int);
+      Instance.Props.Add(#0 + 'status', MessageValue);
+      Instance.Props.Add(#0 + 'redirected',
+        TAVM2Value.Num(Ord((Length(Args) > 4) and Truth(Args[4])), a2Boolean));
+    end
+    else if ClassObject.DisplayName = 'flash.events.AsyncErrorEvent' then
+    begin
+      MessageValue := TAVM2Value.Ref(nil);
+      if Length(Args) > 4 then
+        MessageValue := Args[4];
+      Instance.Props.Add(#0 + 'error', MessageValue);
+    end;
     case ClassObject.EventKind of
       aeStatus:
         begin
@@ -12039,10 +16511,20 @@ begin
   end;
   if (ClassObject.Module <> nil) or (Existing <> nil) then
     SyncDisplayChildren(Result, 0);
+  if (FDisplay <> nil) and (ClassObject.DisplayKind = adNone) and (ClassObject.Module <> nil) and
+    ClassHasType(ClassObject, FNative.Props['flash.text' + #0 + 'Font'].Obj, 0) then
+  begin
+    var Name := FDisplay.EmbeddedFontName(QualifiedClassName(ClassObject));
+    if Name <> '' then
+    begin
+      Result.Props.Add(#0 + 'fontName', TAVM2Value.Str(Name));
+      Result.Props.Add(#0 + 'fontType', TAVM2Value.Str('embedded'));
+    end;
+  end;
   ConstructInto(ClassObject, Result, Args);
 end;
 
-function TAVM2Runtime.LinkedClass(const Name: string): TAVM2Object;
+function TAVM2Runtime.LinkedClass(const Name: string; Scope: TAVM2Object): TAVM2Object;
 var
   KeyName: string;
   I: Integer;
@@ -12056,7 +16538,7 @@ begin
     KeyName := #0 + Name
   else
     KeyName := Copy(Name, 1, I - 1) + #0 + Copy(Name, I + 1, MaxInt);
-  if not FDefinitions.TryGetValue(KeyName, Script) then
+  if not FindDefinition(KeyName, Scope, Script) then
     Exit(nil);
   Initialize(Script);
   Value := PropertyValue(Script, [KeyName]);
@@ -12096,6 +16578,8 @@ begin
   FLoaderInfo.Props[#0 + 'content'] := TAVM2Value.Ref(Instance);
   SyncDisplayChildren(Instance, 0);
   ConstructInto(DocumentClass, Instance, nil);
+  // Local files are already available, but listeners may be set by frame one.
+  FLoaderInfo.Props.Add(#1 + 'pendingDocumentLoad', TAVM2Value.Num(1, a2Boolean));
 end;
 
 procedure TAVM2Runtime.RunFrameScript(Handle: TObject; Frame: Integer);
@@ -12330,7 +16814,8 @@ function TAVM2Runtime.InvokeClass(ClassObject: TAVM2Object; const Args: TArray<T
 begin
   if ClassObject = FObjectClass then
     Exit(Instantiate(ClassObject, Args));
-  if (ClassObject = FMatrixClass) or (ClassObject = FTransformClass) or (ClassObject = FVector3DClass) then
+  if (ClassObject = FMatrixClass) or (ClassObject = FTransformClass) or (ClassObject = FVector3DClass) or
+    (ClassObject = FNamespaceClass) then
   begin
     if Length(Args) <> 1 then
       RaiseScriptError('ArgumentError', 1112, 'Incorrect number of arguments for class coercion.');
@@ -12398,6 +16883,16 @@ begin
     FMouseVisible := FunctionObject.Index = MouseShowMethod;
     Exit;
   end;
+  if FunctionObject.Index = BitmapCopyChannelMethod then
+    Exit(BitmapCall(abCopyChannel, ThisObject, Args));
+  if FunctionObject.Index = BitmapColorTransformMethod then
+    Exit(BitmapCall(abColorTransform, ThisObject, Args));
+  if FunctionObject.Index = BitmapSetPixelsMethod then
+    Exit(BitmapCall(abSetPixels, ThisObject, Args));
+  if FunctionObject.Index = BitmapApplyFilterMethod then
+    Exit(BitmapCall(abApplyFilter, ThisObject, Args));
+  if FunctionObject.Index = BitmapFloodFillMethod then
+    Exit(BitmapCall(abFloodFill, ThisObject, Args));
   if FunctionObject.Index <= BitmapMethodBase then
     Exit(BitmapCall(TAVM2BitmapMethod(BitmapMethodBase - FunctionObject.Index), ThisObject, Args));
   if FunctionObject.Index <= MathMethodBase then
@@ -12528,7 +17023,222 @@ begin
     Exit(RectangleCall(TAVM2RectangleMethod(RectangleMethodBase - FunctionObject.Index), ThisObject, Args));
   if FunctionObject.Index <= PointMethodBase then
     Exit(PointCall(TAVM2PointMethod(PointMethodBase - FunctionObject.Index), ThisObject, Args));
-  if FunctionObject.Index = DefinitionByNameMethod then
+  if FunctionObject.Index = ContextMenuHideMethod then
+  begin
+    if ThisObject = nil then
+      RaiseScriptError('TypeError', 1004, 'Incompatible ContextMenu receiver.');
+    var Items := ThisObject.Props[#0 + 'builtInItems'].Obj;
+    if Items <> nil then
+      for var Flag in ContextMenuFlags do
+        Items.Props.AddOrSetValue(#0 + Flag, TAVM2Value.Num(0, a2Boolean));
+    Exit;
+  end;
+  if FunctionObject.Index = TextRendererSetTableMethod then
+  begin
+    if Length(Args) <> 4 then
+      RaiseScriptError('ArgumentError', 1063, 'A font, style, color type and settings array are required.');
+    var FontName := CoerceText(Args[0]);
+    var FontStyle := CoerceText(Args[1]);
+    var ColorType := CoerceText(Args[2]);
+    var Settings := CoerceValue(Args[3], atClass, FArrayClass, 'Array').Obj;
+    if (Settings = nil) or (FontName = '') or
+      not MatchStr(FontStyle, ['regular', 'bold', 'italic', 'boldItalic']) or
+      not MatchStr(ColorType, ['dark', 'light']) then
+      RaiseScriptError('ArgumentError', 2004, 'Invalid advanced text anti-aliasing parameters.');
+    // The rasterizer uses its standard glyph coverage for this font.
+    Exit;
+  end;
+  if (FunctionObject.Index <= XMLLocalNameMethod) and (FunctionObject.Index >= XMLSettingsMethod) then
+  begin
+    if FunctionObject.Index >= XMLNodeKindMethod then
+    begin
+      if not IsXML(ThisObject) then
+        RaiseScriptError('TypeError', 1004, 'Incompatible XML receiver.');
+      if Length(ThisObject.XMLNodes) <> 1 then
+        RaiseScriptError('TypeError', 1086, 'This XML method requires an XMLList with one item.');
+      var Node := ThisObject.XMLNodes[0];
+      if FunctionObject.Index = XMLLocalNameMethod then
+      begin
+        if Node.NodeType in [ntElement, ntAttribute, ntProcessingInstr] then
+          Exit(TAVM2Value.Str(Node.LocalName));
+        Exit(TAVM2Value.Ref(nil));
+      end;
+      if FunctionObject.Index = XMLNamespaceMethod then
+      begin
+        if Length(Args) = 0 then
+        begin
+          if not (Node.NodeType in [ntElement, ntAttribute]) then
+            Exit(TAVM2Value.Ref(nil));
+          Exit(TAVM2Value.Ref(Construct(FNamespaceClass,
+                [TAVM2Value.Str(Node.Prefix), TAVM2Value.Str(Node.NamespaceURI)])));
+        end;
+        var Prefix := CoerceText(Args[0]);
+        var Declaration := 'xmlns';
+        if Prefix <> '' then
+          Declaration := Declaration + ':' + Prefix;
+        if Prefix = 'xml' then
+          Exit(TAVM2Value.Ref(Construct(FNamespaceClass,
+                [TAVM2Value.Str(Prefix), TAVM2Value.Str('http://www.w3.org/XML/1998/namespace')])));
+        for var Depth := 1 to 256 do
+        begin
+          if Node = nil then
+            Break;
+          if Node.NodeType = ntElement then
+            for var AttributeIndex := 0 to Node.AttributeNodes.Count - 1 do
+              if Node.AttributeNodes[AttributeIndex].NodeName = Declaration then
+                Exit(TAVM2Value.Ref(Construct(FNamespaceClass,
+                      [TAVM2Value.Str(Prefix), TAVM2Value.Str(VarToStr(Node.AttributeNodes[AttributeIndex].NodeValue))])));
+          Node := Node.ParentNode;
+        end;
+        Exit(Default(TAVM2Value));
+      end;
+      case Node.NodeType of
+        ntAttribute:
+          Exit(TAVM2Value.Str('attribute'));
+        ntComment:
+          Exit(TAVM2Value.Str('comment'));
+        ntElement:
+          Exit(TAVM2Value.Str('element'));
+        ntProcessingInstr:
+          Exit(TAVM2Value.Str('processing-instruction'));
+      else
+        Exit(TAVM2Value.Str('text'));
+      end;
+    end;
+    var Settings := NewObject(a2PlainObject);
+    Settings.Parent := FObjectPrototype;
+    var Apply := FunctionObject.Index = XMLSetSettingsMethod;
+    for var Setting in XMLSettingNames do
+    begin
+      var Key := #0 + Setting;
+      var SettingValue := TAVM2Value.Num(1, a2Boolean);
+      if Setting = 'prettyIndent' then
+        SettingValue := TAVM2Value.Num(2, a2Int);
+      if FunctionObject.Index = XMLSettingsMethod then
+        SettingValue := FXMLClass.Props[Key]
+      else if Apply and (Length(Args) > 0) and not (Args[0].Kind in [a2Null, a2Undefined]) then
+      begin
+        if Args[0].Obj = nil then
+          Continue;
+        SettingValue := PropertyValue(Args[0].Obj, [Key]);
+        if (Setting = 'prettyIndent') and (SettingValue.Kind in [a2Int, a2Number, a2UInt]) then
+          SettingValue := TAVM2Value.Num(Integer(IntBits(SettingValue.Number)), a2Int)
+        else if (Setting = 'prettyIndent') or (SettingValue.Kind <> a2Boolean) then
+          Continue;
+      end;
+      if Apply then
+        FXMLClass.Props[Key] := SettingValue
+      else
+        Settings.Props.Add(Key, SettingValue);
+    end;
+    if Apply then
+      Exit(Default(TAVM2Value));
+    Exit(TAVM2Value.Ref(Settings));
+  end;
+  if FunctionObject.Index = SamplerGetSizeMethod then
+  begin
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'getSize requires one argument.');
+    // The non-debug Flash Player returns zero for sampler sizes.
+    Exit(TAVM2Value.Num(0));
+  end;
+  if FunctionObject.Index = GameInputGetDeviceMethod then
+  begin
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'GameInput.getDeviceAt requires an index.');
+    RaiseScriptError('RangeError', 2006, 'The supplied index is out of bounds.');
+  end;
+  if FunctionObject.Index = TextGetFormatMethod then
+  begin
+    if (ThisObject = nil) or (ThisObject.DisplayKind <> adText) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible TextField receiver.');
+    if Length(Args) > 2 then
+      RaiseScriptError('ArgumentError', 1063, 'getTextFormat takes at most two indices.');
+    var First := -1;
+    var Last := -1;
+    if Length(Args) > 0 then
+      First := Integer(IntBits(CoerceNumber(Args[0])));
+    if Length(Args) > 1 then
+      Last := Integer(IntBits(CoerceNumber(Args[1])));
+    var TextLength := 0;
+    var TextValue: TAVM2Value;
+    if (FDisplay <> nil) and (ThisObject.DisplayData <> nil) and
+      FDisplay.GetTextProperty(ThisObject.DisplayData, 'text', TextValue) then
+      TextLength := Length(TextValue.Text);
+    if (First < -1) or (Last < -1) or (First > TextLength) or (Last > TextLength) or
+      ((Last >= 0) and (First > Last)) then
+      RaiseScriptError('RangeError', 2006, 'The supplied index is out of bounds.');
+    var Values: TArray<TAVM2Value> := nil;
+    if (FDisplay <> nil) and (ThisObject.DisplayData <> nil) then
+      Values := FDisplay.ReadTextFormat(ThisObject.DisplayData, Max(0, First), IfThen(Last < 0, TextLength, Last));
+    var TextFormat := Construct(FTextFormatClass, Values);
+    for var Field := 13 to High(Values) do
+      TextFormat.Props[#0 + AVMFormatNames[Field]] := Values[Field];
+    Exit(TAVM2Value.Ref(TextFormat));
+  end;
+  if FunctionObject.Index = TextCharBoundsMethod then
+  begin
+    if (ThisObject = nil) or (ThisObject.DisplayKind <> adText) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible TextField receiver.');
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'getCharBoundaries requires a character index.');
+    var Bounds: TAVM2Rectangle;
+    if (FDisplay <> nil) and (ThisObject.DisplayData <> nil) and
+      FDisplay.CharacterBounds(ThisObject.DisplayData, Integer(IntBits(CoerceNumber(Args[0]))), Bounds) then
+      Exit(NewRectangle(Bounds));
+    Exit(TAVM2Value.Ref(nil));
+  end;
+  if FunctionObject.Index = FontHasGlyphsMethod then
+  begin
+    if (Length(Args) <> 1) or (ThisObject = nil) then
+      RaiseScriptError('ArgumentError', 1063, 'Font.hasGlyphs requires a string.');
+    Exit(TAVM2Value.Num(Ord((FDisplay <> nil) and
+          FDisplay.EmbeddedFontHasGlyphs(QualifiedClassName(ThisObject.ClassObject), CoerceText(Args[0]))), a2Boolean));
+  end;
+  if FunctionObject.Index = FontRegisterMethod then
+  begin
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'Font.registerFont requires a class.');
+    var Font := FNative.Props['flash.text' + #0 + 'Font'].Obj;
+    if (Args[0].Obj = nil) or (Args[0].Obj.Kind <> a2Class) or
+      not ClassHasType(Args[0].Obj, Font, 0) then
+      RaiseScriptError('ArgumentError', 1508, 'The value must be an embedded font class.');
+    var Registered: TAVM2Value;
+    if not Font.Props.TryGetValue(#1 + 'registeredFonts', Registered) then
+    begin
+      Registered := TAVM2Value.Ref(Construct(FArrayClass, nil));
+      Font.Props.Add(#1 + 'registeredFonts', Registered);
+    end;
+    var Elements := Registered.Obj.ArrayData;
+    for var Entry in Elements.Elements.Values do
+      if Entry.Obj = Args[0].Obj then
+        Exit;
+    SetArrayElement(Elements, Elements.ArrayLength, Args[0]);
+    Exit;
+  end;
+  if FunctionObject.Index = FontEnumerateMethod then
+  begin
+    var Font := FNative.Props['flash.text' + #0 + 'Font'].Obj;
+    var Fonts := Construct(FArrayClass, nil);
+    var Registered: TAVM2Value;
+    if Font.Props.TryGetValue(#1 + 'registeredFonts', Registered) then
+      for var IFont := 0 to Integer(Registered.Obj.ArrayData.ArrayLength) - 1 do
+      begin
+        var FontClass := Registered.Obj.ArrayData.Elements[Cardinal(IFont)].Obj;
+        SetArrayElement(Fonts.ArrayData, IFont, TAVM2Value.Ref(Construct(FontClass, nil)));
+      end;
+    Exit(TAVM2Value.Ref(Fonts));
+  end;
+  if FunctionObject.Index = ExternalAddCallbackMethod then
+  begin
+    if Length(Args) <> 2 then
+      RaiseScriptError('ArgumentError', 1063, 'ExternalInterface.addCallback requires a name and a function.');
+    CoerceText(Args[0]);
+    // No browser callback target exists for a local movie.
+    Exit;
+  end;
+  if (FunctionObject.Index = DefinitionByNameMethod) or
+    (FunctionObject.Index = DomainGetMethod) or (FunctionObject.Index = DomainHasMethod) then
   begin
     if Length(Args) <> 1 then
       RaiseScriptError('ArgumentError', 1063, 'Wrong argument count for getDefinitionByName.');
@@ -12538,14 +17248,419 @@ begin
       DefinitionName := #0 + DefinitionName
     else
       DefinitionName[I] := #0;
-    if FDefinitions.TryGetValue(DefinitionName, DefinitionScript) then
+    var SearchScripts := True;
+    if FunctionObject.Index <> DefinitionByNameMethod then
     begin
+      var DomainClass := FNative.Props['flash.system' + #0 + 'ApplicationDomain'].Obj;
+      if (ThisObject = nil) or (ThisObject.ClassObject <> DomainClass) then
+        RaiseScriptError('TypeError', 1004, 'Incompatible ApplicationDomain receiver.');
+      var Current := DomainClass.Props[#0 + 'currentDomain'].Obj;
+      SearchScripts := False;
+      for var Depth := 1 to 128 do
+      begin
+        if ThisObject = Current then
+        begin
+          SearchScripts := True;
+          Break;
+        end;
+        var Domain := ThisObject;
+        var Content: TAVM2Value;
+        if (FDisplay <> nil) and Domain.Props.TryGetValue(#1 + 'content', Content) and
+          (Content.Obj <> nil) and (Content.Obj.DisplayData <> nil) then
+        begin
+          if not Domain.Props.ContainsKey(#1 + 'indexedDefinitions') then
+          begin
+            FDisplay.ReadLoadedDefinitions(Content.Obj.DisplayData,
+              procedure(Code: TBytes)
+              begin
+                LoadABC(-1 - FModules.Count, Code, True, Domain, Content.Obj);
+              end);
+            Domain.Props.Add(#1 + 'indexedDefinitions', TAVM2Value.Num(1, a2Boolean));
+          end;
+        end;
+        var Entry: TAVM2Value;
+        if Domain.Props.TryGetValue(#1 + 'definition:' + DefinitionName, Entry) then
+        begin
+          if FunctionObject.Index = DomainHasMethod then
+            Exit(TAVM2Value.Num(1, a2Boolean));
+          DefinitionScript := Entry.Obj;
+          Initialize(DefinitionScript);
+          Exit(PropertyValue(DefinitionScript, [DefinitionName]));
+        end;
+        ThisObject := Domain.Props[#0 + 'parentDomain'].Obj;
+        if ThisObject = nil then
+          Break;
+      end;
+    end;
+    if SearchScripts and not FDefinitions.ContainsKey(DefinitionName) and
+      not FNative.Props.ContainsKey(DefinitionName) and (FDisplay <> nil) and
+      not FLoaderInfo.Props.ContainsKey(#1 + 'indexedLazyDefinitions') then
+    begin
+      FLoaderInfo.Props.Add(#1 + 'indexedLazyDefinitions', TAVM2Value.Num(1, a2Boolean));
+      FDisplay.ReadLazyDefinitions(
+        procedure(Tag: Integer; Code: TBytes)
+        begin
+          LoadABC(Tag, Code, True);
+        end);
+    end;
+    var ScriptDefinitionFound := SearchScripts and
+      FindDefinition(DefinitionName, FunctionObject.Script, DefinitionScript);
+    if not ScriptDefinitionFound and SearchScripts and (FDisplay <> nil) then
+    begin
+      var Alias := FDisplay.DefinitionAlias(DefinitionName);
+      if Alias <> '' then
+      begin
+        ScriptDefinitionFound := FindDefinition(Alias, FunctionObject.Script, DefinitionScript);
+        if ScriptDefinitionFound then
+          DefinitionName := Alias;
+      end;
+    end;
+    if ScriptDefinitionFound then
+    begin
+      if FunctionObject.Index = DomainHasMethod then
+        Exit(TAVM2Value.Num(1, a2Boolean));
       Initialize(DefinitionScript);
       Exit(PropertyValue(DefinitionScript, [DefinitionName]));
     end;
     if FNative.Props.TryGetValue(DefinitionName, Result) then
+    begin
+      if FunctionObject.Index = DomainHasMethod then
+        Result := TAVM2Value.Num(1, a2Boolean);
       Exit;
+    end;
+    if FunctionObject.Index = DomainHasMethod then
+      Exit(TAVM2Value.Num(0, a2Boolean));
     RaiseScriptError('ReferenceError', 1065, 'Definition ' + CoerceText(Args[0]) + ' is not defined.');
+  end;
+  if FunctionObject.Index = GetObjectsUnderPointMethod then
+    Exit(ObjectsUnderPoint(ThisObject, Args));
+  if (FunctionObject.Index = SpriteStartDragMethod) or (FunctionObject.Index = SpriteStopDragMethod) then
+  begin
+    if (ThisObject = nil) or not (ThisObject.DisplayKind in [adSprite, adMovieClip]) then
+      RaiseScriptError('TypeError', 1004, 'Method was invoked on an incompatible object.');
+    if (FDisplay <> nil) and (ThisObject.DisplayData <> nil) then
+      if FunctionObject.Index = SpriteStopDragMethod then
+        FDisplay.StopDrag(ThisObject.DisplayData)
+      else
+      begin
+        var Bounds: TArray<Double>;
+        if Length(Args) > 1 then
+        begin
+          var Rectangle := RectangleArgument(Args[1]);
+          if Rectangle <> nil then
+          begin
+            var Field := ReadNativeRectangle(Rectangle);
+            Bounds := [Field.X, Field.Y, Field.Right, Field.Bottom];
+          end;
+        end;
+        FDisplay.StartDrag(ThisObject.DisplayData, (Length(Args) > 0) and Truth(Args[0]), Bounds);
+      end;
+    Exit;
+  end;
+  if (FunctionObject.Index = MovieClipNextFrameMethod) or (FunctionObject.Index = MovieClipPrevFrameMethod) then
+  begin
+    if Length(Args) <> 0 then
+      RaiseScriptError('ArgumentError', 1063, 'Frame step does not take arguments.');
+    if (ThisObject = nil) or (ThisObject.DisplayKind <> adMovieClip) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible MovieClip receiver.');
+    if FDisplay <> nil then
+      FDisplay.StepFrame(ThisObject.DisplayData, 1 - 2 * Ord(FunctionObject.Index = MovieClipPrevFrameMethod));
+    Exit;
+  end;
+  if FunctionObject.Index = SharedObjectCloseMethod then
+  begin
+    if (ThisObject = nil) or not ClassHasType(ThisObject.ClassObject, FSharedObjectClass) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible SharedObject receiver.');
+    SharedObjectCall(asFlush, ThisObject, nil);
+    Exit;
+  end;
+  if (FunctionObject.Index >= Matrix3DIdentityMethod) and (FunctionObject.Index <= Matrix3DDeltaTransformVectorMethod) then
+    Exit(Matrix3DCall(FunctionObject.Index, ThisObject, Args));
+  if FunctionObject.Index = RemoveChildrenMethod then
+  begin
+    if (ThisObject = nil) or not ClassHasType(ThisObject.ClassObject,
+      FNative.Props['flash.display' + #0 + 'DisplayObjectContainer'].Obj) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible DisplayObjectContainer receiver.');
+    if Length(Args) > 2 then
+      RaiseScriptError('ArgumentError', 1063, 'Wrong argument count for removeChildren.');
+    var First := 0;
+    var Last := High(Integer);
+    if Length(Args) > 0 then
+      First := Integer(IntBits(CoerceNumber(Args[0])));
+    if Length(Args) > 1 then
+      Last := Integer(IntBits(CoerceNumber(Args[1])));
+    var Count := 0;
+    if ThisObject.DisplayChildren <> nil then
+      Count := ThisObject.DisplayChildren.Count;
+    if (Count = 0) and (First = 0) and (Last = High(Integer)) then
+      Exit;
+    if Last = High(Integer) then
+      Last := Count - 1;
+    if (First < 0) or (Last < First) or (Last >= Count) then
+      RaiseScriptError('RangeError', 2006, 'The supplied index is out of bounds.');
+    var Removed: TArray<TAVM2Object>;
+    SetLength(Removed, Last - First + 1);
+    for I := 0 to High(Removed) do
+      Removed[I] := ThisObject.DisplayChildren[First + I];
+    for var Child in Removed do
+      if Child.DisplayParent = ThisObject then
+        DisplayCall(adRemoveChild, ThisObject, [TAVM2Value.Ref(Child)]);
+    Exit;
+  end;
+  if FunctionObject.Index = DescribeTypeJSONMethod then
+  begin
+    if Length(Args) <> 2 then
+      RaiseScriptError('ArgumentError', 1063, 'describeTypeJSON requires a value and flags.');
+    Exit(DescribeTypeJSON(Args[0], IntBits(CoerceNumber(Args[1]))));
+  end;
+  if FunctionObject.Index = DescribeTypeMethod then
+  begin
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'describeType requires a value.');
+    Exit(DescribeType(Args[0]));
+  end;
+  if FunctionObject.Index = JSONStringifyMethod then
+  begin
+    if Length(Args) = 0 then
+      Exit(Default(TAVM2Value));
+    Exit(StringifyJSON(Args[0]));
+  end;
+  if FunctionObject.Index = NamespaceToStringMethod then
+  begin
+    if (ThisObject = nil) or not ThisObject.HasNamespaceURI then
+      RaiseScriptError('TypeError', 1004, 'Incompatible Namespace receiver.');
+    Exit(TAVM2Value.Str(ThisObject.NamespaceURI));
+  end;
+  if FunctionObject.Index = QNameToStringMethod then
+  begin
+    if (ThisObject = nil) or (ThisObject.ClassObject <> FQNameClass) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible QName receiver.');
+    var URI := ThisObject.Props[#0 + 'uri'];
+    var local := ThisObject.Props[#0 + 'localName'].Text;
+    if URI.Kind = a2Null then
+      Exit(TAVM2Value.Str('*::' + local));
+    if URI.Text <> '' then
+      local := URI.Text + '::' + local;
+    Exit(TAVM2Value.Str(local));
+  end;
+  if FunctionObject.Index = JSONParseMethod then
+  begin
+    if Length(Args) = 0 then
+      RaiseScriptError('ArgumentError', 1063, 'JSON.parse requires text.');
+    Exit(ParseJSON(CoerceText(Args[0])));
+  end;
+  if FunctionObject.Index = ErrorStackTraceMethod then
+  begin
+    if (ThisObject = nil) or not ThisObject.NativeError then
+      RaiseScriptError('TypeError', 1004, 'Incompatible Error receiver.');
+    var StackTrace: TAVM2Value;
+    if not ThisObject.Props.TryGetValue(#1 + 'stackTrace', StackTrace) then
+      Exit(TAVM2Value.Ref(nil));
+    Exit(TAVM2Value.Str(AsText(Receiver) + StackTrace.Text));
+  end;
+  if FunctionObject.Index = StageInvalidateMethod then
+  begin
+    if ThisObject <> FStage then
+      RaiseScriptError('TypeError', 1004, 'Incompatible Stage receiver.');
+    FStage.Props.AddOrSetValue(#1 + 'renderPending', TAVM2Value.Num(1, a2Boolean));
+    Exit;
+  end;
+  if (FunctionObject.Index <= CurrencySafeSymbolMethod) and (FunctionObject.Index >= CurrencyFormatMethod) then
+  begin
+    if (ThisObject = nil) or (ThisObject.ClassObject = nil) or
+      (ThisObject.ClassObject.DisplayName <> 'flash.globalization.CurrencyFormatter') then
+      RaiseScriptError('TypeError', 1004, 'Incompatible CurrencyFormatter receiver.');
+    if Length(Args) = 0 then
+      RaiseScriptError('ArgumentError', 1063, 'A currency value or code is required.');
+    if FunctionObject.Index = CurrencySetMethod then
+    begin
+      if Length(Args) <> 2 then
+        RaiseScriptError('ArgumentError', 1063, 'A currency code and symbol are required.');
+      ThisObject.Props[#0 + 'currencyISOCode'] := TAVM2Value.Str(CoerceText(Args[0]));
+      ThisObject.Props[#0 + 'currencySymbol'] := TAVM2Value.Str(CoerceText(Args[1]));
+      Exit;
+    end;
+    if FunctionObject.Index = CurrencySafeSymbolMethod then
+      Exit(TAVM2Value.Num(Ord(SameText(CoerceText(Args[0]), ThisObject.Props[#0 + 'currencyISOCode'].Text)), a2Boolean));
+    var Settings := TFormatSettings.Invariant;
+    try
+      Settings := TFormatSettings.Create(ThisObject.Props[#0 + 'actualLocaleIDName'].Text);
+    except
+      on E: EArgumentException do
+        Settings := TFormatSettings.Invariant;
+    end;
+    if (Length(Args) > 1) and Truth(Args[1]) then
+      Settings.CurrencyString := ThisObject.Props[#0 + 'currencySymbol'].Text
+    else
+      Settings.CurrencyString := ThisObject.Props[#0 + 'currencyISOCode'].Text;
+    if not Truth(ThisObject.Props[#0 + 'useGrouping']) then
+      Settings.ThousandSeparator := #0;
+    var Digits := EnsureRange(Integer(IntBits(CoerceNumber(ThisObject.Props[#0 + 'fractionalDigits']))), 0, 20);
+    Exit(TAVM2Value.Str(FloatToStrF(CoerceNumber(Args[0]), ffCurrency, 18, Digits, Settings)));
+  end;
+  if (FunctionObject.Index <= FormatNumberMethod) and (FunctionObject.Index >= FormatUintMethod) then
+  begin
+    if (ThisObject = nil) or (ThisObject.ClassObject = nil) or
+      (ThisObject.ClassObject.DisplayName <> 'flash.globalization.NumberFormatter') then
+      RaiseScriptError('TypeError', 1004, 'Incompatible NumberFormatter receiver.');
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'Formatting requires one number.');
+    var Value := CoerceNumber(Args[0]);
+    var Digits := 0;
+    case FunctionObject.Index of
+      FormatIntMethod:
+        Value := Integer(IntBits(Value));
+      FormatUintMethod:
+        Value := IntBits(Value);
+      FormatNumberMethod:
+        Digits := EnsureRange(Integer(IntBits(CoerceNumber(ThisObject.Props[#0 + 'fractionalDigits']))), 0, 20);
+    end;
+    var Settings := TFormatSettings.Invariant;
+    var Separator := CoerceText(ThisObject.Props[#0 + 'decimalSeparator']);
+    if Separator <> '' then
+      Settings.DecimalSeparator := Separator[1];
+    Separator := CoerceText(ThisObject.Props[#0 + 'groupingSeparator']);
+    if Separator <> '' then
+      Settings.ThousandSeparator := Separator[1];
+    var Pattern: string := '0';
+    if Truth(ThisObject.Props[#0 + 'useGrouping']) then
+      Pattern := '#,0';
+    if Digits > 0 then
+      if Truth(ThisObject.Props[#0 + 'trailingZeros']) then
+        Pattern := Pattern + '.' + StringOfChar('0', Digits)
+      else
+        Pattern := Pattern + '.' + StringOfChar('#', Digits);
+    Exit(TAVM2Value.Str(FormatFloat(Pattern, Value, Settings)));
+  end;
+  if (FunctionObject.Index <= XMLSocketConnectMethod) and (FunctionObject.Index >= XMLSocketErrorMethod) then
+  begin
+    if (ThisObject = nil) or not ClassHasType(ThisObject.ClassObject,
+      FNative.Props['flash.net' + #0 + 'XMLSocket'].Obj) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible XMLSocket receiver.');
+    case FunctionObject.Index of
+      XMLSocketConnectMethod:
+        begin
+          if Length(Args) <> 2 then
+            RaiseScriptError('ArgumentError', 1063, 'XMLSocket.connect requires a host and port.');
+          CoerceText(Args[0]);
+          var Port := Integer(IntBits(CoerceNumber(Args[1])));
+          if (Port < 1) or (Port > 65535) then
+            RaiseScriptError('ArgumentError', 2004, 'Invalid XMLSocket port.');
+          if ThisObject.Props.ContainsKey(#1 + 'xmlSocketTimer') then
+            RemoveTimer(Trunc(ThisObject.Props[#1 + 'xmlSocketTimer'].Number));
+          // Offline movies cannot open sockets. Report the failure on the guest event queue.
+          var Callback := NewObject(a2Function, True);
+          Callback.Index := XMLSocketErrorMethod;
+          Callback.BoundReceiver := TAVM2Value.Ref(ThisObject);
+          ThisObject.Props.AddOrSetValue(#1 + 'xmlSocketTimer',
+            TAVM2Value.Num(AddTimer(nil, Callback, 1, True, nil), a2Int));
+        end;
+      XMLSocketCloseMethod:
+        if ThisObject.Props.ContainsKey(#1 + 'xmlSocketTimer') then
+        begin
+          RemoveTimer(Trunc(ThisObject.Props[#1 + 'xmlSocketTimer'].Number));
+          ThisObject.Props.Remove(#1 + 'xmlSocketTimer');
+        end;
+      XMLSocketSendMethod:
+        RaiseScriptError('flash.errors' + #0 + 'IOError', 2002, 'The socket is not connected.');
+      XMLSocketErrorMethod:
+        begin
+          ThisObject.Props.Remove(#1 + 'xmlSocketTimer');
+          var EventClass := FNative.Props['flash.events' + #0 + 'SecurityErrorEvent'].Obj;
+          var ErrorEvent := HostEventObject(EventClass, 'securityError', False, False);
+          ErrorEvent.Props.Add(#0 + 'text', TAVM2Value.Str('XMLSocket network access is unavailable.'));
+          ErrorEvent.Props.Add(#0 + 'errorID', TAVM2Value.Num(2048, a2Int));
+          DispatchEventTo(ThisObject, ErrorEvent, False);
+        end;
+    end;
+    Exit;
+  end;
+  if (FunctionObject.Index >= LegacyXMLRemoveMethod) and (FunctionObject.Index <= LegacyXMLParseMethod) then
+  begin
+    var NodeClass := FNative.Props['flash.xml' + #0 + 'XMLNode'].Obj;
+    if (ThisObject = nil) or not ClassHasType(ThisObject.ClassObject, NodeClass) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible XMLNode receiver.');
+    if (FunctionObject.Index <> LegacyXMLRemoveMethod) and (Length(Args) = 0) then
+      RaiseScriptError('ArgumentError', 1063, 'An XML argument is required.');
+    case FunctionObject.Index of
+      LegacyXMLParseMethod:
+        begin
+          if not ThisObject.Props.ContainsKey(#0 + 'ignoreWhite') then
+            RaiseScriptError('TypeError', 1004, 'Incompatible XMLDocument receiver.');
+          ParseLegacyXML(ThisObject, CoerceText(Args[0]));
+        end;
+      LegacyXMLAppendMethod:
+        begin
+          var Child := CoerceValue(Args[0], atClass, NodeClass, 'flash.xml.XMLNode').Obj;
+          if Child = nil then
+            RaiseScriptError('TypeError', 2007, 'XMLNode must be non-null.');
+          AppendLegacyXML(ThisObject, Child);
+        end;
+      LegacyXMLRemoveMethod:
+        RemoveLegacyXML(ThisObject);
+    end;
+    Exit;
+  end;
+  if FunctionObject.Index = GraphicsTrianglesMethod then
+  begin
+    DrawTriangles(ThisObject, Args);
+    Exit;
+  end;
+  if FunctionObject.Index = GraphicsGradientMethod then
+  begin
+    DrawGradient(ThisObject, Args);
+    Exit;
+  end;
+  if FunctionObject.Index = SoundMixerStopAllMethod then
+  begin
+    if FDisplay <> nil then
+      FDisplay.StopAllSounds;
+    FSoundChannels.Clear;
+    Exit;
+  end;
+  if FunctionObject.Index = RegisterClassAliasMethod then
+  begin
+    if Length(Args) <> 2 then
+      RaiseScriptError('ArgumentError', 1063, 'registerClassAlias requires a name and a class.');
+    var Alias := CoerceText(Args[0]);
+    var GuestClass := Args[1].Obj;
+    if (GuestClass = nil) or (GuestClass.Kind <> a2Class) or (Alias = '') or (Length(Alias) > 1024) then
+      RaiseScriptError('ArgumentError', 2004, 'Invalid AMF class alias.');
+    var AliasKey := #1 + 'amfAlias';
+    var OldAlias: TAVM2Value;
+    if GuestClass.Props.TryGetValue(AliasKey, OldAlias) then
+      FNative.Props.Remove(AliasKey + #0 + OldAlias.Text);
+    GuestClass.Props.AddOrSetValue(AliasKey, TAVM2Value.Str(Alias));
+    FNative.Props.AddOrSetValue(AliasKey + #0 + Alias, TAVM2Value.Ref(GuestClass));
+    Exit;
+  end;
+  if FunctionObject.Index = ByteArrayWriteObjectMethod then
+  begin
+    if (ThisObject = nil) or (ThisObject.ByteArrayData = nil) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible ByteArray receiver.');
+    if Length(Args) <> 1 then
+      RaiseScriptError('ArgumentError', 1063, 'writeObject requires one argument.');
+    if CoerceNumber(ReadProperty(Receiver, [#0 + 'objectEncoding'], False)) <> 3 then
+      RaiseScriptError('flash.errors' + #0 + 'IOError', 2173, 'Unsupported ByteArray object encoding.');
+    WriteAMF3(ThisObject.ByteArrayData, Args[0]);
+    Exit;
+  end;
+  if FunctionObject.Index = ByteArrayReadObjectMethod then
+  begin
+    if (ThisObject = nil) or (ThisObject.ByteArrayData = nil) then
+      RaiseScriptError('TypeError', 1004, 'Incompatible ByteArray receiver.');
+    if Length(Args) <> 0 then
+      RaiseScriptError('ArgumentError', 1063, 'Wrong argument count for ByteArray.readObject.');
+    if CoerceNumber(ReadProperty(Receiver, [#0 + 'objectEncoding'], False)) <> 3 then
+      RaiseScriptError('flash.errors' + #0 + 'IOError', 2173, 'Unsupported ByteArray object encoding.');
+    Exit(ReadAMF3(ThisObject.ByteArrayData));
+  end;
+  if FunctionObject.Index = SecurityAllowDomainMethod then
+  begin
+    for var Domain in Args do
+      CoerceText(Domain);
+    // Each movie has its own runtime; the resource host does not grant remote scripting.
+    Exit;
   end;
   if FunctionObject.Index = SecurityLoadPolicyFileMethod then
   begin
@@ -12721,6 +17836,10 @@ var
         Current := Pending[Cursor];
         Inc(Cursor);
         Opcode := Body.Code[Current];
+        if (Opcode = $57) and not HasActivation then
+          raise EAVM2Error.Create('AVM2 newactivation requires NEED_ACTIVATION');
+        if Opcode in [$06, $07] then
+          raise EAVM2Error.CreateFmt('AVM2 opcode $%.2x at byte %d is not implemented', [Opcode, Current]);
         if (Opcode >= $0C) and (Opcode <= $1A) then
         begin
           Code.Position := Current + 1;
@@ -12763,21 +17882,28 @@ begin
     Result[Offset] := Result[Offset] or InstructionStart;
     Op := Code.U8;
     case Op of
-      $02, $03, $09, $1C..$21, $23, $26..$2B, $30, $47, $48, $64, $70, $73..$76, $77, $81..$85, $87..$89, $90, $91, $93, $95, $96, $97, $A0..$B1, $B3, $B4, $C0, $C1, $C5..$C7, $D0..$D7:
+      $02, $03, $09, $1C..$21, $23, $26..$2B, $30, $35..$3E, $47, $48, $50..$52, $64, $70, $73..$78, $81..$85, $87..$89, $90, $91, $93, $95, $96, $97, $A0..$B1, $B3, $B4, $C0, $C1, $C4..$C7, $D0..$D7:
         ;
-      $04, $05, $08, $2C..$2F, $31, $40..$42, $49, $53, $55, $56, $58, $5D..$63, $66, $67, $68, $6A, $6C..$6F, $80, $86, $92, $94, $B2, $C2, $C3, $F0, $F1:
+      $04, $05, $08, $2C..$2F, $31, $40..$42, $49, $53, $55, $56, $58, $59, $5D..$63, $66, $67, $68, $6A, $6C..$6F, $80, $86, $92, $94, $B2, $C2, $C3, $F0, $F1:
         Code.U30;
       $25:
         Code.U32; // Some compilers sign-extend negative short immediates.
         $24, $65:
         Code.U8;
+      $06, $07:
+        begin
+          // Keep the framing of default XML namespace instructions in dead code.
+          if Op = $06 then
+            Code.U30;
+          RequiresReachabilityCheck := True;
+        end;
       $57:
         if not HasActivation then
-          raise EAVM2Error.Create('AVM2 newactivation requires NEED_ACTIVATION');
+          RequiresReachabilityCheck := True;
       $5A:
         if Code.U30 >= Length(Body.Exceptions) then
           raise EAVM2Error.Create('AVM2 newcatch index outside exception table');
-      $32, $45, $46, $4A, $4C, $4E, $4F:
+      $32, $43..$46, $4A, $4C, $4E, $4F:
         begin
           Code.U30;
           Code.U30;
@@ -13285,6 +18411,26 @@ end;
 {$I AVM2.Box2D.Methods.inc}
 {$ENDIF}
 
+function TAVM2Runtime.DomainMemoryAt(Address, Width: Integer): TAVM2ByteArray;
+begin
+  var Domain := FNative.Props['flash.system' + #0 + 'ApplicationDomain'].Obj.Props[#0 + 'currentDomain'].Obj;
+  var Memory: TAVM2Value;
+  Domain.Props.TryGetValue(#0 + 'domainMemory', Memory);
+  if (Memory.Obj = nil) or (Memory.Obj.ByteArrayData = nil) or
+    (Memory.Obj.ByteArrayData.Size < DomainMemoryMinimum) then
+  begin
+    if not Domain.Props.TryGetValue(#1 + 'defaultMemory', Memory) then
+    begin
+      Memory := TAVM2Value.Ref(Construct(FByteArrayClass, nil));
+      ResizeByteArray(Memory.Obj.ByteArrayData, DomainMemoryMinimum);
+      Domain.Props.Add(#1 + 'defaultMemory', Memory);
+    end;
+  end;
+  Result := Memory.Obj.ByteArrayData;
+  if (Address < 0) or (Address > Result.Size - Width) then
+    RaiseScriptError('RangeError', 1506, 'The specified range is invalid.');
+end;
+
 function TAVM2Runtime.Execute(Module: TAVM2Module; MethodIndex: Integer; const Receiver: TAVM2Value; Script, OwnerClass: TAVM2Object; const Outer: TArray<TAVM2Value>; const Args: array of TAVM2Value; CurrentFunction: TAVM2Object): TAVM2Value;
 type
   TFrameCells = array[0..4095] of TAVM2Value;
@@ -13519,9 +18665,39 @@ var
     if Result <> nil then
       Exit;
     Field := Module.ABC.Multinames[Index];
-    if not (Field.Kind in [$1B, $1C]) then
+    if not (Field.Kind in [$0F..$12, $1B, $1C]) then
       Exit(Names(Module, Index));
-    KeyValue := Pop;
+    if Field.Kind in [$11, $12, $1B, $1C] then
+    begin
+      KeyValue := Pop;
+      if (KeyValue.Obj <> nil) and (KeyValue.Obj.ClassObject = FQNameClass) then
+      begin
+        if Field.Kind in [$11, $12] then
+          Pop;
+        RuntimeName := KeyValue.Obj.Props[#0 + 'localName'].Text;
+        if Field.Kind in [$12, $1C] then
+          RuntimeName := '@' + RuntimeName;
+        var URI := KeyValue.Obj.Props[#0 + 'uri'].Text;
+        Result := [URI + #0 + RuntimeName];
+        Exit;
+      end;
+    end;
+    if Field.Kind in [$0F..$12] then
+    begin
+      if Field.Kind in [$11, $12] then
+        RuntimeName := CoerceText(KeyValue)
+      else
+        RuntimeName := Module.ABC.Strings[Field.Name];
+      var Namespace := Pop;
+      if (Namespace.Obj = nil) or not Namespace.Obj.HasNamespaceURI then
+        RaiseScriptError('TypeError', 1034, 'Runtime qualified name requires a Namespace.');
+      if Field.Kind in [$10, $12] then
+        RuntimeName := '@' + RuntimeName;
+      if Pos(#0, Namespace.Obj.NamespaceURI) > 0 then
+        RaiseScriptError('ArgumentError', 2004, 'Invalid runtime namespace.');
+      Result := [Namespace.Obj.NamespaceURI + #0 + RuntimeName];
+      Exit;
+    end;
     if IdentityNames and (KeyValue.Obj <> nil) and (StackTop > 0) then
     begin
       TargetObject := Stack[StackTop - 1].Obj;
@@ -13810,7 +18986,20 @@ var
         MethodValue := ReadProperty(Receiver, Keys, not Lexical);
       Proxy := nil;
       if not Lexical and (MethodValue.Kind = a2Undefined) then
+      begin
         Proxy := ProxyMethod(Receiver.Obj, 'callProperty');
+        if IsXML(Receiver.Obj) and XMLHasSimpleContent(Receiver.Obj) then
+          for Key in Keys do
+          begin
+            var StringMethod := PrimitiveTrait(FPrimitiveClasses[atString], Key);
+            if StringMethod <> pmNone then
+            begin
+              Receiver := XMLCall(axString, Receiver.Obj, nil);
+              MethodValue := TAVM2Value.Ref(FPrimitiveMethods[StringMethod]);
+              Break;
+            end;
+          end;
+      end;
       if Lexical then
         Receiver := TAVM2Value.Ref(nil);
       FunctionObject := MethodValue.Obj;
@@ -14206,6 +19395,8 @@ begin
   LocalLimit := Body.LocalCount;
   ScopeLimit := Body.ScopeLimit - Body.InitialScope;
   Scratch := @FExecutionScratch[FDepth];
+  Scratch.MethodModule := Module;
+  Scratch.MethodIndex := MethodIndex;
   if Length(Scratch.Stack) < StackLimit then
     SetLength(Scratch.Stack, StackLimit);
   if Length(Scratch.Locals) < LocalLimit then
@@ -14242,6 +19433,14 @@ begin
         if N < 0 then
           raise EAVM2Error.Create('Missing required AVM2 argument');
         Locals[I + 1] := ConstantValue(Module, Method.DefaultValues[N], Method.DefaultKinds[N]);
+      end;
+      var ParameterKind := Module.PrimitiveParameterTypes[Method.ParameterTypes[I]];
+      if ParameterKind <> atAny then
+      begin
+        var ValueKind := Locals[I + 1].Kind;
+        if (ValueKind <> PrimitiveParameterValueKinds[ParameterKind]) and
+          not ((ParameterKind = atString) and (ValueKind = a2Null)) then
+          Locals[I + 1] := CoerceValue(Locals[I + 1], ParameterKind, nil, BuiltinTypeNames[ParameterKind]);
       end;
     end;
     if Method.Flags and (NeedsArguments or NeedsRest) <> 0 then
@@ -14496,6 +19695,57 @@ begin
                   raise EAVM2Error.Create('Invalid AVM2 pushnamespace operand');
                 Push(ConstantValue(Module, N, Module.ABC.Namespaces[N].Kind));
               end;
+            $35..$3E:
+              begin
+                var Address := Integer(IntBits(CoerceNumber(Pop)));
+                var Operation := (Op - $35) mod Length(DomainMemoryWidths);
+                var Width := DomainMemoryWidths[Operation];
+                var Data := DomainMemoryAt(Address, Width);
+                var Bits: UInt64 := 0;
+                var FloatValue: Single;
+                var DoubleValue: Double;
+                if Op < $3A then
+                begin
+                  for var IByte := 0 to Width - 1 do
+                    Bits := Bits or (UInt64(Data.Buffer[Address + IByte]) shl (8 * IByte));
+                  case Operation of
+                    3:
+                      begin
+                        var Bits32 := Cardinal(Bits);
+                        Move(Bits32, FloatValue, SizeOf(FloatValue));
+                        PushNumber(FloatValue);
+                      end;
+                    4:
+                      begin
+                        Move(Bits, DoubleValue, SizeOf(DoubleValue));
+                        PushNumber(DoubleValue);
+                      end;
+                  else
+                    PushNumber(Integer(Cardinal(Bits)), a2Int);
+                  end;
+                end
+                else
+                begin
+                  var Value := CoerceNumber(Pop);
+                  case Operation of
+                    3:
+                      begin
+                        FloatValue := SWFFloat32(Value);
+                        var Bits32: Cardinal;
+                        Move(FloatValue, Bits32, SizeOf(Bits32));
+                        Bits := Bits32;
+                      end;
+                    4:
+                      Move(Value, Bits, SizeOf(Bits));
+                  else
+                    Bits := IntBits(Value);
+                  end;
+                  // Value coercion can run guest code and replace the domain buffer.
+                  Data := DomainMemoryAt(Address, Width);
+                  for var IByte := 0 to Width - 1 do
+                    Data.Buffer[Address + IByte] := Byte((Bits shr (8 * IByte)) and $FF);
+                end;
+              end;
             $40:
               begin
                 N := CheckedIndex(Length(Module.ABC.Methods));
@@ -14519,6 +19769,19 @@ begin
                 Parameters := TakeParams(Code.U30);
                 A := Pop;
                 Push(Instantiate(A.Obj, Parameters));
+              end;
+            $43:
+              RaiseScriptError('VerifyError', 1011, 'Illegal opcode callmethod in ActionScript bytecode.');
+            $44:
+              begin
+                N := CheckedIndex(Length(Module.ABC.Methods));
+                Parameters := TakeParams(Code.U30);
+                B := Pop;
+                CheckNullReceiver(B);
+                Callable := StaticMethod(Module, B.Obj, N);
+                if Callable = nil then
+                  RaiseScriptError('VerifyError', 1011, 'Invalid callstatic receiver or method.');
+                Push(Invoke(Callable, B, Parameters));
               end;
             $45, $4E:
               begin
@@ -14562,6 +19825,18 @@ begin
                 CheckNullReceiver(B, N, Name);
                 A := ReadProperty(B, NamesToTry, True);
                 Push(Instantiate(A.Obj, Parameters));
+              end;
+            $50..$52:
+              begin
+                var Bits := IntBits(CoerceNumber(Pop));
+                case Op of
+                  $50:
+                    PushNumber(-Integer(Bits and 1), a2Int);
+                  $51:
+                    PushNumber(ShortInt(Byte(Bits)), a2Int);
+                  $52:
+                    PushNumber(SmallInt(Word(Bits)), a2Int);
+                end;
               end;
             $53:
               begin
@@ -14608,6 +19883,17 @@ begin
                 Captured := Capture;
                 Obj := NewClass(Module, N, A.Obj, Script, Captured);
                 Push(TAVM2Value.Ref(Obj));
+              end;
+            $59:
+              begin
+                N := Code.U30;
+                NamesToTry := PropertyNames(N, Name);
+                var DescendantName := Module.ABC.Multinames[N];
+                if (DescendantName.Kind in [7, $0D]) and (DescendantName.NamespaceIndex = 0) and
+                  (Length(NamesToTry) = 1) then
+                  NamesToTry[0] := '*' + NamesToTry[0];
+                B := Pop;
+                Push(XMLDescendants(B.Obj, NamesToTry));
               end;
             $5A:
               begin
@@ -14740,6 +20026,13 @@ begin
                 CheckNullReceiver(A);
                 Push(A);
               end;
+            $78:
+              begin
+                A := Pop;
+                if not IsXML(A.Obj) then
+                  RaiseScriptError('TypeError', 1123, 'Filter operator is not supported on this type.');
+                Push(A);
+              end;
             $80, $86, $B2:
               begin
                 N := Code.U30;
@@ -14790,6 +20083,11 @@ begin
               begin
                 L := Integer(IntBits(CoerceNumber(Pop)));
                 PushNumber(Integer(IntBits(L + 1 - 2 * Ord(Op = $C1))), a2Int);
+              end;
+            $C4:
+              begin
+                L := Integer(IntBits(CoerceNumber(Pop)));
+                PushNumber(Integer(IntBits(-L)), a2Int);
               end;
             $95:
               begin
@@ -15035,7 +20333,7 @@ begin
   if Managed then
     S.Count(N, TemporaryObjectLimit)
   else
-    S.Count(N, ObjectLimit);
+    S.Count(N, FSessionObjectLimit);
   if S.Loading then
     List.Clear;
   for var I := 0 to N - 1 do
@@ -15246,32 +20544,42 @@ end;
 
 procedure TransferAVM2XML(S: TFlashState; O: TAVM2Object; Docs: TList<IXMLDocument>; Nodes: TList<IXMLNode>);
 
-  procedure NodePath(const Node, Root: IXMLNode; var Path: TArray<Integer>; Depth: Integer);
+  procedure NodePath(const Node, Root: IXMLNode; out Path: TArray<Integer>);
   var
-    Parent: IXMLNode;
-    Children: IXMLNodeList;
     Index: Integer;
   begin
-    if Node = Root then
-      Exit;
-    if (Node = nil) or (Depth >= 256) then
-      raise EWriteError.Create('Invalid Flash state XML node path');
-    Parent := Node.ParentNode;
-    if Parent = nil then
-      raise EWriteError.Create('Missing Flash state XML parent');
-    NodePath(Parent, Root, Path, Depth + 1);
+    Path := nil;
+    var Child := (Node.DOMNode as TODOMNode).NativeNode;
+    var RootNode := (Root.DOMNode as TODOMNode).NativeNode;
     if Node.NodeType = ntAttribute then
-      Children := Parent.AttributeNodes
-    else
-      Children := Parent.ChildNodes;
-    Index := 0;
-    while (Index < Children.Count) and (Children[Index] <> Node) do
-      Inc(Index);
-    if Index = Children.Count then
-      raise EWriteError.Create('Missing Flash state XML node');
-    if Node.NodeType = ntAttribute then
-      Index := -Index - 1;
-    Path := Path + [Index];
+    begin
+      // DOM attributes expose their owning element separately from parentNode.
+      var Attr := Node.DOMNode as IDOMAttr;
+      var Owner := Attr.ownerElement;
+      if Owner = nil then
+        raise EWriteError.Create('Missing Flash state XML attribute owner');
+      var NativeAttr := Child;
+      Child := (Owner as TODOMNode).NativeNode;
+      Index := 0;
+      while (Index < Child.Attributes.Length) and ((Child.Attributes.Item[Index] as TObject) <> (NativeAttr as TObject)) do
+        Inc(Index);
+      if Index = Child.Attributes.Length then
+        raise EWriteError.Create('Missing Flash state XML attribute');
+      Path := [-Index - 1];
+    end;
+    while (Child as TObject) <> (RootNode as TObject) do
+    begin
+      var Parent := Child.ParentNode;
+      if (Parent = nil) or (Length(Path) >= 256) then
+        raise EWriteError.Create('Invalid Flash state XML node path');
+      Index := 0;
+      while (Index < Parent.ChildNodes.Length) and ((Parent.ChildNodes.Item[Index] as TObject) <> (Child as TObject)) do
+        Inc(Index);
+      if Index = Parent.ChildNodes.Length then
+        raise EWriteError.Create('Missing Flash state XML child');
+      Path := [Index] + Path;
+      Child := Parent;
+    end;
   end;
 
 var
@@ -15359,7 +20667,7 @@ begin
       begin
         Path := nil;
         if not S.Loading then
-          NodePath(Node, Document.DocumentElement, Path, 0);
+          NodePath(Node, Document.DocumentElement, Path);
         S.ArrayOf<Integer>(Path, TFlashState.Scalar<Integer>);
         if S.Loading then
         begin
@@ -15407,6 +20715,8 @@ var
   end;
 
 begin
+  if not S.Loading and (FLastScriptClock > 0) then
+    FLoaderInfo.Props.AddOrSetValue(#1 + 'scriptClock', TAVM2Value.Num(FLastScriptClock));
   for var O in FObjects do
     Layout(O);
   for var O in FHostObjects do
@@ -15484,6 +20794,12 @@ begin
   S.Link(FFocus, TAVM2Object);
   S.Data(FMouseVisible, SizeOf(FMouseVisible));
   S.Link(FLoaderInfo, TAVM2Object);
+  if S.Loading then
+  begin
+    var Clock: TAVM2Value;
+    if FLoaderInfo.Props.TryGetValue(#1 + 'scriptClock', Clock) then
+      FLastScriptClock := Trunc(Clock.Number);
+  end;
   S.Link(FFrameLabelClass, TAVM2Object);
   S.Link(FLocalConnectionClass, TAVM2Object);
   S.Link(FStatusEventClass, TAVM2Object);
@@ -15536,6 +20852,22 @@ begin
   for var I := Low(FFrameEventTargets) to High(FFrameEventTargets) do
     S.ListOf<TAVM2Object>(FFrameEventTargets[I], StateAVM2Object);
   S.MapOf<TObject, TAVM2Object>(FDisplayObjects, StateAVM2Display, StateAVM2Object);
+  if S.Loading then
+  begin
+    InstallStartupAPIs;
+    var GraphicsClass := FNative.Props['flash.display' + #0 + 'Graphics'].Obj;
+    for var Display in FDisplayObjects.Values do
+    begin
+      var Graphics: TAVM2Value;
+      if Display.Props.TryGetValue(#0 + 'graphics', Graphics) and (Graphics.Obj <> nil) and
+        (Graphics.Obj.DisplayKind = adGraphics) and (Graphics.Obj.ClassObject = nil) then
+      begin
+        Graphics.Obj.ClassObject := GraphicsClass;
+        Graphics.Obj.Parent := ClassPrototype(GraphicsClass);
+        Graphics.Obj.DisplayName := GraphicsClass.DisplayName;
+      end;
+    end;
+  end;
 end;
 
 end.

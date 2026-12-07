@@ -47,6 +47,8 @@ type
   TComponent = record
     Id, H, V, Tq, Td, Ta, Pred, BlocksW, BlocksH: Integer;
     Decoded: Boolean;
+    Approximation: array[0..63] of ShortInt;
+    Coefficients: TArray<SmallInt>;
     Data: TBytes;
   end;
 
@@ -234,7 +236,7 @@ var
   DC, AC: array[0..3] of THuffTable;
   Comps: array[0..2] of TComponent;
   At, EndSegment, NComp, Restart, HMax, VMax, Adobe: Integer;
-  Frame, LegacyZeroPadding: Boolean;
+  Frame, Progressive, LegacyZeroPadding: Boolean;
 
   procedure Need(Count: Integer);
   begin
@@ -399,15 +401,117 @@ var
       if (Total > Int64(MaxPixels) * 4 + 3072) or (Size > High(Integer)) then
         Bad(jpegUnsupportedImageSize);
       SetLength(Comps[C].Data, Integer(Size));
+      if Progressive then
+      begin
+        SetLength(Comps[C].Coefficients, Integer(Size));
+        FillChar(Comps[C].Approximation, SizeOf(Comps[C].Approximation), $FF);
+      end;
     end;
   end;
 
   procedure Scan;
   var
     B: TBits;
+    SS, SE, Ah, Al, EOBRun: Integer;
+
+    procedure ProgressiveBlock(C, X, Y: Integer);
+    type
+      TBlock = array[0..63] of SmallInt;
+
+      PBlock = ^TBlock;
+    var
+      Coefficients: PBlock;
+      K, Run, Size, Delta, Value: Integer;
+
+      procedure Refine(Index: Integer);
+      begin
+        if (B.Bit <> 0) and (Abs(Coefficients^[Index]) and Delta = 0) then
+          if Coefficients^[Index] < 0 then
+            Dec(Coefficients^[Index], Delta)
+          else
+            Inc(Coefficients^[Index], Delta);
+      end;
+
+    begin
+      Coefficients := @Comps[C].Coefficients[(Y * Comps[C].BlocksW + X) * 64];
+      Delta := 1 shl Al;
+      if SS = 0 then
+      begin
+        if Ah = 0 then
+        begin
+          Size := Huff(B, DC[Comps[C].Td]);
+          if Size > 11 then
+            Bad;
+          Inc(Comps[C].Pred, Extend(B.Bits(Size), Size));
+          Value := Comps[C].Pred * Delta;
+          if (Value < -2048) or (Value > 2047) then
+            Bad;
+          Coefficients^[0] := Value;
+        end
+        else
+          Coefficients^[0] := Coefficients^[0] or (B.Bit shl Al);
+        Exit;
+      end;
+      K := SS;
+      if EOBRun = 0 then
+        while K <= SE do
+        begin
+          var RS := Huff(B, AC[Comps[C].Ta]);
+          Run := RS shr 4;
+          Size := RS and 15;
+          if (Size = 0) and (Run < 15) then
+          begin
+            EOBRun := (1 shl Run) + B.Bits(Run);
+            Break;
+          end;
+          if (Ah = 0) and (Size > 10) or (Ah <> 0) and (Size > 1) then
+            Bad;
+          Value := 0;
+          if Size = 0 then
+            Run := 16
+          else
+          begin
+            Value := Extend(B.Bits(Size), Size) * Delta;
+            if Abs(Value) > 2047 then
+              Bad;
+          end;
+          while K <= SE do
+          begin
+            if (Ah <> 0) and (Coefficients^[ZigZag[K]] <> 0) then
+              Refine(ZigZag[K])
+            else if Run = 0 then
+              Break
+            else
+              Dec(Run);
+            Inc(K);
+            if (Size = 0) and (Run = 0) then
+              Break;
+          end;
+          if (Run <> 0) or ((Size <> 0) and (K > SE)) then
+            Bad;
+          if Size <> 0 then
+          begin
+            Coefficients^[ZigZag[K]] := Value;
+            Inc(K);
+          end;
+        end;
+      if EOBRun > 0 then
+      begin
+        if Ah <> 0 then
+          for var Index := K to SE do
+            if Coefficients^[ZigZag[Index]] <> 0 then
+              Refine(ZigZag[Index]);
+        Dec(EOBRun);
+      end;
+    end;
 
     procedure Block(C, X, Y: Integer);
     begin
+      if Progressive then
+      begin
+        ProgressiveBlock(C, X, Y);
+        Exit;
+      end;
       var Coefficients: array[0..63] of Integer;
       FillChar(Coefficients, SizeOf(Coefficients), 0);
       var Size := Huff(B, DC[Comps[C].Td]);
@@ -465,20 +569,51 @@ var
       for var Previous := 0 to S - 1 do
         if Selected[Previous] = C then
           Bad;
-      if Comps[C].Decoded then
+      if Comps[C].Decoded and not Progressive then
         Bad;
       Selected[S] := C;
       Comps[C].Td := Spec shr 4;
       Comps[C].Ta := Spec and 15;
       Comps[C].Pred := 0;
-      if not QuantValid[Comps[C].Tq] or not DC[Comps[C].Td].Valid or not AC[Comps[C].Ta].Valid then
+      if not QuantValid[Comps[C].Tq] then
         Bad;
     end;
-    var SS := U8;
-    var SE := U8;
+    SS := U8;
+    SE := U8;
     var Approx := U8;
-    if (SS <> 0) or (SE <> 63) or (Approx <> 0) or (At <> EndSegment) then
+    Ah := Approx shr 4;
+    Al := Approx and 15;
+    EOBRun := 0;
+    if At <> EndSegment then
       Bad;
+    if Progressive then
+    begin
+      if (SS > SE) or (SE > 63) or ((SS = 0) and (SE <> 0)) or
+        ((SS <> 0) and (NS <> 1)) or (Al > 13) or ((Ah <> 0) and (Ah <> Al + 1)) then
+        Bad;
+      for var S := 0 to NS - 1 do
+      begin
+        var C := Selected[S];
+        if ((SS = 0) and (Ah = 0) and not DC[Comps[C].Td].Valid) or
+          ((SS <> 0) and not AC[Comps[C].Ta].Valid) then
+          Bad;
+        for var K := SS to SE do
+        begin
+          var Previous := Comps[C].Approximation[K];
+          if ((Ah = 0) and (Previous <> -1)) or ((Ah <> 0) and (Ah <> Previous)) then
+            Bad;
+          Comps[C].Approximation[K] := Al;
+        end;
+      end;
+    end
+    else
+    begin
+      if (SS <> 0) or (SE <> 63) or (Approx <> 0) then
+        Bad;
+      for var S := 0 to NS - 1 do
+        if not DC[Comps[Selected[S]].Td].Valid or not AC[Comps[Selected[S]].Ta].Valid then
+          Bad;
+    end;
     var McusX := (Image.Width + 8 * HMax - 1) div (8 * HMax);
     var McusY := (Image.Height + 8 * VMax - 1) div (8 * VMax);
     if NS = 1 then
@@ -497,6 +632,8 @@ var
       begin
         if (Restart > 0) and (Number > 0) and (Number mod Restart = 0) then
         begin
+          if EOBRun <> 0 then
+            Bad;
           B.Align;
           At := B.Pos;
           if Marker <> $D0 + RST then
@@ -521,6 +658,8 @@ var
     // This legacy encoder writes zero padding before the final EOI marker.
     // Only accept it after all declared blocks have been decoded.
     var FinalEOI := (B.Pos = Length(Data) - 2) and (Data[B.Pos] = $FF) and (Data[B.Pos + 1] = $D9);
+    if EOBRun <> 0 then
+      Bad;
     B.Align(LegacyZeroPadding and FinalEOI);
     At := B.Pos;
     for var S := 0 to NS - 1 do
@@ -539,6 +678,7 @@ begin
   for var C := 0 to 2 do
     Comps[C] := Default(TComponent);
   Frame := False;
+  Progressive := False;
   LegacyZeroPadding := False;
   NComp := 0;
   Restart := 0;
@@ -566,8 +706,9 @@ begin
             Bad(jpegBadMarkerLength);
           Restart := U16;
         end;
-      $C0, $C1:
+      $C0, $C1, $C2:
         begin
+          Progressive := M = $C2;
           FrameHeader;
           if At <> EndSegment then
             Bad(jpegBadMarkerLength);
@@ -596,8 +737,23 @@ begin
   if not Frame then
     Bad;
   for var C := 0 to NComp - 1 do
-    if not Comps[C].Decoded then
+    if not Comps[C].Decoded or (Progressive and (Comps[C].Approximation[0] < 0)) then
       Bad;
+  if Progressive then
+    for var C := 0 to NComp - 1 do
+    begin
+      var Stride := Comps[C].BlocksW * 8;
+      var Q := Comps[C].Tq;
+      var Coefficients: array[0..63] of Integer;
+      for var Y := 0 to Comps[C].BlocksH - 1 do
+        for var X := 0 to Comps[C].BlocksW - 1 do
+        begin
+          var BlockStart := (Y * Comps[C].BlocksW + X) * 64;
+          for var K := 0 to 63 do
+            Coefficients[K] := Comps[C].Coefficients[BlockStart + K] * Quant[Q, K];
+          Idct(Coefficients, @Comps[C].Data[Y * 8 * Stride + X * 8], Stride);
+        end;
+    end;
   Image.ColorSpace := jpegYCbCr;
   if NComp = 1 then
     Image.ColorSpace := jpegGray

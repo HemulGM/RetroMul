@@ -740,15 +740,18 @@ begin
 end;
 
 function DecodeSWF(const Data: TBytes): TBytes;
+const
+  MaxDecodedSize = 64 * 1024 * 1024;
+  SizeDiscrepancyLimit = 4096;
 var
-  Size: Cardinal;
+  Size, Capacity: Cardinal;
   Z: z_stream;
   Status: Integer;
 begin
   if (Length(Data) < 8) or (Data[1] <> Ord('W')) or (Data[2] <> Ord('S')) then
     raise ESWFError.Create('Invalid SWF signature');
   Move(Data[4], Size, 4);
-  if (Size < 12) or (Size > 64 * 1024 * 1024) then
+  if (Size < 12) or (Size > MaxDecodedSize) then
     raise ESWFError.Create('SWF exceeds 64 MiB or has an invalid size');
   case Data[0] of
     Ord('F'):
@@ -759,7 +762,8 @@ begin
       end;
     Ord('C'):
       begin
-        SetLength(Result, Size);
+        Capacity := Min(Size + SizeDiscrepancyLimit, Cardinal(MaxDecodedSize));
+        SetLength(Result, Capacity);
         Move(Data[0], Result[0], 8);
         FillChar(Z, SizeOf(Z), 0);
         if inflateInit(Z) <> Z_OK then
@@ -768,10 +772,15 @@ begin
           Z.next_in := @Data[8];
           Z.avail_in := Length(Data) - 8;
           Z.next_out := @Result[8];
-          Z.avail_out := Size - 8;
+          Z.avail_out := Capacity - 8;
           Status := inflate(Z, Z_FINISH);
-          if (Status <> Z_STREAM_END) or (Z.total_out <> Size - 8) or (Z.avail_in <> 0) then
+          // A complete, checksummed zlib stream is authoritative for small
+          // undercounts in the file header. Keep the decoded size bounded.
+          if (Status <> Z_STREAM_END) or (Z.total_out < Size - 8) then
             raise ESWFError.Create('Invalid compressed SWF stream');
+          Size := Z.total_out + 8;
+          SetLength(Result, Size);
+          Move(Size, Result[4], SizeOf(Size));
         finally
           inflateEnd(Z);
         end;

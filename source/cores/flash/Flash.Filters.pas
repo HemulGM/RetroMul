@@ -6,7 +6,11 @@ uses
   SWF.Reader, Media.Image.PixelBuffer;
 
 const
-  FlashRenderWorkLimit = 20000000;
+  {$IFDEF CPU64BITS}
+  FlashRenderWorkLimit = 576000000;
+  {$ELSE}
+  FlashRenderWorkLimit = 288000000;
+  {$ENDIF}
 
 type
   TFlashChargeWork = procedure(Count: Integer) of object;

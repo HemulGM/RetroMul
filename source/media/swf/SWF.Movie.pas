@@ -582,7 +582,11 @@ begin
     raise ESWFError.Create('Duplicate SWF sound character');
   SampleLimit := SWFMovieSoundSampleLimit;
   if UsesAVM2 then
-    SampleLimit := SampleLimit * 2;
+    {$IFDEF CPU64BITS}
+    SampleLimit := SampleLimit * 3;
+    {$ELSE}
+  SampleLimit := SampleLimit * 2;
+    {$ENDIF}
   try
     Sound := ReadSWFSound(R, SampleLimit - FSoundSamples);
   except
@@ -1032,8 +1036,10 @@ begin
       List.Add(F);
       Tags.Clear;
     end;
-    if (Tags.Count <> 0) or (List.Count <> Max(1, Count)) then
-      raise ESWFError.Create('SWF timeline frame count mismatch');
+    if Tags.Count <> 0 then
+      raise ESWFError.Create('SWF timeline has control tags after its last frame');
+    if List.Count <> Max(1, Count) then
+      Warn(Format('SWF timeline declares %d frames but contains %d', [Count, List.Count]));
     Frames := List.ToArray;
     DecodeTimelineSound(Frames);
   finally
@@ -1120,6 +1126,8 @@ begin
 end;
 
 type
+  ESWFShapeFillUnsupported = class(ESWFError);
+
   TSWFShapeGeometry = class
   private
     FEdges: TList<TSWFEdge>;
@@ -1312,7 +1320,7 @@ var
           Result.BitmapSmooth := (Self.Version >= 8) and ((Kind and 2) = 0);
         end;
     else
-      raise ESWFError.Create('Unsupported SWF fill style');
+      raise ESWFShapeFillUnsupported.CreateFmt('Unsupported SWF fill style $%.2x', [Kind]);
     end;
   end;
 
@@ -1342,21 +1350,32 @@ var
     Result.Line := Line;
   end;
 
-  procedure Styles;
+  function ReadStyles: Boolean;
   var
-    Index: Integer;
+    Index, PreviousCount: Integer;
   begin
-    FillCount := ReadShapeStyleCount(R, Version >= 2);
-    FillBase := Length(C.Fills);
-    SetLength(C.Fills, FillBase + FillCount);
-    for Index := 0 to FillCount - 1 do
-      C.Fills[FillBase + Index] := ReadFill;
+    PreviousCount := Length(C.Fills);
+    try
+      FillCount := ReadShapeStyleCount(R, Version >= 2);
+      FillBase := Length(C.Fills);
+      SetLength(C.Fills, FillBase + FillCount);
+      for Index := 0 to FillCount - 1 do
+        C.Fills[FillBase + Index] := ReadFill;
 
-    LineCount := ReadShapeStyleCount(R, Version >= 2);
-    LineBase := Length(C.Fills);
-    SetLength(C.Fills, LineBase + LineCount);
-    for Index := 0 to LineCount - 1 do
-      C.Fills[LineBase + Index] := ReadLine;
+      LineCount := ReadShapeStyleCount(R, Version >= 2);
+      LineBase := Length(C.Fills);
+      SetLength(C.Fills, LineBase + LineCount);
+      for Index := 0 to LineCount - 1 do
+        C.Fills[LineBase + Index] := ReadLine;
+    except
+      on E: ESWFShapeFillUnsupported do
+      begin
+        SetLength(C.Fills, PreviousCount);
+        Warn(Format('Shape %d: %s. Remaining shape records skipped.', [C.Id, E.Message]));
+        Exit(False);
+      end;
+    end;
+    Result := True;
   end;
 
 begin
@@ -1382,8 +1401,8 @@ begin
       LineCount := 0;
       LineBase := 0;
     end
-    else
-      Styles;
+    else if not ReadStyles then
+      Exit;
     FillBits := R.Bits(4);
     LineBits := R.Bits(4);
     X := 0;
@@ -1422,7 +1441,8 @@ begin
         if Version = 0 then
           raise ESWFError.Create('Font glyph cannot introduce styles');
         R.Align;
-        Styles;
+        if not ReadStyles then
+          Break;
         FillBits := R.Bits(4);
         LineBits := R.Bits(4);
       end;
@@ -1606,6 +1626,10 @@ begin
 end;
 
 procedure TSWFMovie.ParseMorphShape(C: TSWFCharacter; R: TSWFReader);
+const
+  EmptyMorphPayload: array[0..38] of Byte = (
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 type
   TMorphStream = record
     Reader: TSWFReader;
@@ -1777,6 +1801,18 @@ begin
     Morph.EndPathBounds := Morph.EndBounds;
   end;
   Boundary := R.U32;
+  // Some authoring tools emit a fixed-size record for a placeholder morph.
+  if (Boundary = 0) and not Advanced and (R.Remaining = 39) and
+    (C.Bounds.Left = 0) and (C.Bounds.Right = 0) and (C.Bounds.Top = 0) and
+    (C.Bounds.Bottom = 0) and (Morph.EndBounds.Rect.Left = 0) and
+    (Morph.EndBounds.Rect.Right = 0) and (Morph.EndBounds.Rect.Top = 0) and
+    (Morph.EndBounds.Rect.Bottom = 0) then
+  begin
+    var Padding := R.Bytes(R.Remaining);
+    if not CompareMem(@Padding[0], @EmptyMorphPayload[0], SizeOf(EmptyMorphPayload)) then
+      raise ESWFError.Create('Invalid SWF morph end offset');
+    Exit;
+  end;
   // Some SWF 4 exports contain padded, empty morph definitions with no offset.
   if (Boundary = 0) and (Version = 4) and
     (C.Bounds.Left = 0) and (C.Bounds.Right = 0) and (C.Bounds.Top = 0) and

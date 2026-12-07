@@ -31,7 +31,8 @@ type
     destructor Destroy; override;
     procedure TransferState(S: TFlashState);
     procedure AssignText(const Value: string);
-    procedure AssignHTML(const Value: string);
+    procedure ReplaceText(First, Last: Integer; const Value: string);
+    procedure AssignHTML(const Value: string; EnableHTML: Boolean = False);
     function HTMLText: string;
     procedure SetDefault(Data: TAVMTextFormatData; ForceUpdate: Boolean = True);
     function GetFormat(First, Last: Integer): TAVMTextFormatData;
@@ -92,10 +93,57 @@ begin
   Inc(FRevision);
   FText := Value;
   FMarkup := Value;
-  FMarkupDirty := False;
+  FMarkupDirty := True;
   FSpans.Clear;
   if Value <> '' then
     FSpans.Add(TFlashTextSpan.Create(0, Length(Value), FDefault));
+end;
+
+procedure TFlashTextDocument.ReplaceText(First, Last: Integer; const Value: string);
+begin
+  First := EnsureRange(First, 0, Length(FText));
+  Last := EnsureRange(Last, First, Length(FText));
+  if (First = Last) and (Value = '') then
+    Exit;
+
+  var Delta := Length(Value) - (Last - First);
+  if Length(FText) + Delta > 1048576 then
+    raise ESWFError.Create('Flash text length limit');
+  SplitAt(First);
+  SplitAt(Last);
+  var At := 0;
+  while (At < FSpans.Count) and (FSpans[At].First < First) do
+    Inc(At);
+  var Suffix := At;
+  while (Suffix < FSpans.Count) and (FSpans[Suffix].First < Last) do
+    Inc(Suffix);
+  var Added: TFlashTextSpan := nil;
+  if Value <> '' then
+  begin
+    if FSpans.Count - (Suffix - At) >= 65536 then
+      raise ESWFError.Create('Flash text span limit');
+    Added := TFlashTextSpan.Create(First, First + Length(Value), FormatAt(First));
+  end;
+  if Suffix > At then
+    FSpans.DeleteRange(At, Suffix - At);
+  for var I := At to FSpans.Count - 1 do
+  begin
+    Inc(FSpans[I].First, Delta);
+    Inc(FSpans[I].Last, Delta);
+  end;
+  if Added <> nil then
+  begin
+    if (At > 0) and FSpans[At - 1].Format.Matches(Added.Format) then
+    begin
+      Inc(FSpans[At - 1].Last, Length(Value));
+      Added.Free;
+    end
+    else
+      FSpans.Insert(At, Added);
+  end;
+  FText := Copy(FText, 1, First) + Value + Copy(FText, Last + 1, MaxInt);
+  FMarkupDirty := True;
+  Inc(FRevision);
 end;
 
 procedure TFlashTextDocument.Append(const Value: string; Format: TAVMTextFormatData);
@@ -160,7 +208,7 @@ begin
   end;
 end;
 
-procedure TFlashTextDocument.AssignHTML(const Value: string);
+procedure TFlashTextDocument.AssignHTML(const Value: string; EnableHTML: Boolean);
 var
   Stack: TObjectList<TAVMTextFormatData>;
   Names: TList<string>;
@@ -183,6 +231,11 @@ var
 begin
   if Length(Value) > 1048576 then
     raise ESWFError.Create('Flash HTML length limit');
+  if EnableHTML and not HTML then
+  begin
+    HTML := True;
+    FForceUpdate := True;
+  end;
   if not HTML then
   begin
     AssignText(Value);

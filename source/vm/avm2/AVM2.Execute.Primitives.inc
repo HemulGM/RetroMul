@@ -18,10 +18,10 @@
           {$IFDEF AVM2_PASS_PRIMITIVES}Exit{$ELSE}Continue{$ENDIF};
         end;
       end;
-      Obj := Find(Module, N, Script, Scratch.Scopes, Outer, ScopeTop, Op, FoundLexical);
+      NamesToTry := PropertyNames(N, Name);
+      Obj := Find(Module, N, Script, NamesToTry, Scratch.Scopes, Outer, ScopeTop, Op, FoundLexical);
       if Op = $60 then
       begin
-        NamesToTry := Names(Module, N);
         OwnField := FindStaticOwnField(Obj, N, NamesToTry, FoundLexical);
         if (OwnField <> nil) and ((OwnField.Obj = nil) or (OwnField.Obj.Kind <> a2Function)) then
         begin
@@ -194,7 +194,7 @@
     if StackTop < 2 then
       raise EAVM2Error.Create('AVM2 operand stack underflow');
     Dec(StackTop, 2);
-    Branch := Equal(Stack[StackTop], Stack[StackTop + 1], Op = $AC);
+    Branch := ScriptEqual(Stack[StackTop], Stack[StackTop + 1], Op = $AC);
     Stack[StackTop].Text := '';
     Stack[StackTop + 1].Text := '';
     PushNumber(Ord(Branch), a2Boolean);
@@ -241,8 +241,8 @@
     end
     else
     begin
-      L := AsNumber(A);
-      R := AsNumber(B);
+      L := CoerceNumber(A);
+      R := CoerceNumber(B);
       case Op of
         $A0:
           PushNumber(L + R);
@@ -308,7 +308,7 @@
       end;
       if Op in [$13, $14, $19, $1A] then
       begin
-        Branch := Equal(LeftValue^, RightValue^, Op in [$19, $1A]);
+        Branch := ScriptEqual(LeftValue^, RightValue^, Op in [$19, $1A]);
         if Op in [$14, $1A] then
           Branch := not Branch;
       end

@@ -4,9 +4,9 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Generics.Collections, System.Math,
-  SWF.Reader, SWF.Movie, SWF.Geometry, SWF.Sound, AVM1.Runtime, Flash.Text,
-  Flash.Audio, Media.Image.PixelBuffer, SWF.Video, Flash.Net, AVM2.ABC,
-  AVM2.Runtime, SWF.State;
+  System.Hash, SWF.Reader, SWF.Movie, SWF.Geometry, SWF.Sound, AVM1.Runtime,
+  Flash.Text, Flash.Audio, Media.Image.PixelBuffer, SWF.Video, Flash.Net,
+  AVM2.ABC, AVM2.Runtime, SWF.State;
 
 type
   TFlashQuality = (fqLow, fqMedium, fqHigh, fqBest, fq8x8, fq8x8Linear, fq16x16, fq16x16Linear);
@@ -15,12 +15,15 @@ type
 
   TFlashClip = class;
 
+  TFlashMovieProfile = (fmDefault, fmBattalionCommander2, fmStellarSquad, fmQuakeFlash, fmAlienAttackTeam2, fmCrushTheCastle, fmDeadZed2);
+
   TFlashLibrary = class
   public
     Movie: TSWFMovie;
     Root: TFlashClip;
     URI: string;
     SourceBytes: Integer;
+    Profile: TFlashMovieProfile;
     SourceData: TBytes;
     AVM2: TAVM2Runtime;
     ExportNames: TDictionary<string, Integer>;
@@ -275,8 +278,11 @@ type
     FMouseX, FMouseY, FLastKey: Integer;
     FMouseValid: Boolean;
     FMouseButtons: Byte;
-    FAVM2PointerPressed: TAVM2Object;
+    FAVM2PointerPressed, FAVM2PointerOver: TAVM2Object;
     FAVM2PointerDown: Boolean;
+    FNestedPointerLibrary, FKeyboardLibrary: TFlashLibrary;
+    FNestedPointerPressed, FNestedPointerOver: TAVM2Object;
+    FNestedPointerDown: Boolean;
     FFrameNumber: UInt64;
     FRender: TFlashRenderState;
     FSamplePool: array[0..3] of TFlashSampleBuffers;
@@ -294,8 +300,11 @@ type
     FFilteredPixels: Integer;
     FFilterSequence: UInt64;
     FFillHits: array[0..7] of TFlashFillHit;
-    FStrokeHits: array[0..15] of TFlashStrokeHit;
+    FStrokeHits: array[0..63] of TFlashStrokeHit;
+    FStrokeHitEdges: Integer;
+    FStrokeHitUse: UInt64;
     FQuality: TFlashQuality;
+    FClipLimit: Integer;
     FPreferBest: Boolean;
     FViewportQuad: TSWFCharacter;
     FClipRenderDepth: Integer;
@@ -310,6 +319,7 @@ type
     procedure SetQuality(Value: TFlashQuality);
     procedure InitializeAVM2(C: TFlashClip; LibraryItem: TFlashLibrary);
     procedure TransferState(S: TFlashState);
+    procedure RestoreDeadZed2State;
     procedure TransferAVM1Native(S: TFlashState; O: TAVMObject);
     procedure SetAVM2CollectionObserver(const Observer: TAVM2CollectionObserver);
     procedure SetAVM2ReclaimObserver(const Observer: TAVM2ReclaimObserver);
@@ -355,16 +365,17 @@ type
     procedure StepClip(C: TFlashClip; Advance: Boolean);
     procedure ConstructAVM2Clip(C: TFlashClip);
     procedure BroadcastAVM2FrameEvent(Phase: TAVM2FrameEvent);
-    procedure CompleteAVM2Frame;
+    procedure CompleteAVM2Frame(SeekTarget: TFlashClip = nil);
     function AVM2TimelineRoot(LibraryItem: TFlashLibrary): TFlashClip;
-    procedure RunAVM2FrameScripts;
+    procedure RunAVM2FrameScripts(SeekTarget: TFlashClip = nil);
     procedure ApplyPendingSeeks(C: TFlashClip);
     procedure ApplyAVM2Goto(C: TFlashClip);
     procedure InitializeAttachedClip(C: TFlashClip; Initial: TAVMObject);
     procedure FlushActions;
     procedure ApplyFrame(C: TFlashClip; Index: Integer; ExecuteActions: Boolean = True; Origins: TDictionary<Integer, Integer> = nil; TargetFrame: Integer = -1; ClipEnds: TDictionary<Integer, Integer> = nil; SeekRatios: TDictionary<Integer, Word> = nil; SeekBlends: TDictionary<Integer, TAVMBitmapBlend> = nil; SeekFilters: TDictionary<Integer, TSWFFilters> = nil);
     procedure SeekBack(C: TFlashClip; Index: Integer);
-    procedure RemoveClip(C: TFlashClip);
+    procedure UnlinkClip(C: TFlashClip);
+    procedure RemoveClip(C: TFlashClip; FromTimeline: Boolean = False);
     procedure Fire(C: TFlashClip; const Name: string; Flags: Cardinal = 0);
     procedure ButtonEvent(C: TFlashClip; Conditions: Word);
     procedure PlaySoundEvent(C: TFlashClip; const Event: TSWFSoundEvent);
@@ -380,12 +391,14 @@ type
     function PointInShapeFill(Shape: TSWFCharacter; X, Y: Double; DrawingClip: TFlashClip): Boolean;
     function FindStrokeHit(Shape: TSWFCharacter; const Matrix: TSWFMatrix): PFlashStrokeHit;
     function PointOnStroke(Shape: TSWFCharacter; const M: TSWFMatrix; X, Y: Double; DrawingClip: TFlashClip): Boolean;
-    function ContainsPoint(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; HitState: Boolean; IgnoreVisibility: Boolean = False; MaskGeometry: Boolean = False; MaskRoot: Boolean = False; Depth: Integer = 0): Boolean;
+    function ContainsPoint(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; HitState: Boolean; IgnoreVisibility: Boolean = False; MaskGeometry: Boolean = False; MaskRoot: Boolean = False; Depth: Integer = 0; TestChildren: Boolean = True; MatrixPrepared: Boolean = False): Boolean;
     function PointInMask(Mask: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; Depth: Integer = 0): Boolean;
     function PointChildren(C: TFlashClip; X, Y: Double; const Matrix: TSWFMatrix; HitState: Boolean; Depth: Integer = 0): TArray<TFlashClip>;
     procedure RenderStaticText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>);
     procedure Broadcast(const Name: string; Flags: Cardinal = 0);
-    function Hit(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; RequireInteractive: Boolean = True): TFlashClip;
+    function Hit(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; RequireInteractive: Boolean = True; AVM2Pick: Boolean = False): TFlashClip;
+    function PointerDisplayObject(C: TFlashClip): TAVM2Object; inline;
+    function HitClip(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; RequireInteractive, AVM2Pick: Boolean; InteractiveClip: TAVM2Object; out ButtonVisualHit, InteractiveHit: Boolean): TFlashClip;
     procedure AddDrawingEdge(C: TFlashClip; X1, Y1, X2, Y2: Double);
     procedure CloseDrawingContour(C: TFlashClip);
     procedure SetDrawingFill(C: TFlashClip; const Style: TSWFFill; Enabled: Boolean);
@@ -428,6 +441,7 @@ type
     procedure AttachBitmap(C: TFlashClip; const Args: TArray<TAVMValue>);
     procedure BeginBitmapFill(C: TFlashClip; const Args: TArray<TAVMValue>);
     procedure RenderText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>);
+    function LayoutText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>; CharacterIndex: Integer; out Bounds: TAVM2Rectangle; MeasureOnly: Boolean = False): Boolean;
   public
     Movie: TSWFMovie;
     VM: TAVM1;
@@ -454,6 +468,7 @@ type
     function DisplayBounds(O: TAVMObject; out Bounds: TSWFRect): Boolean; override;
     function ReadLibraryBitmap(const Name: string): IImagePixelBuffer; override;
     function DrawBitmapData(const Target: IImagePixelBuffer; const Source: TAVMValue; const Options: TAVMBitmapDrawOptions): Integer; override;
+    function DrawBitmapDataWithBudget(const Target: IImagePixelBuffer; const Source: TAVMValue; const Options: TAVMBitmapDrawOptions; AVM2: TAVM2Runtime): Integer;
     procedure ApplyBitmapFilter(const Dest, Source: IImagePixelBuffer; const Rect: TSWFRect; X, Y: Integer; const Filter: TSWFFilter); override;
     function BitmapFilterRect(const Rect: TSWFRect; const Filter: TSWFFilter): TSWFRect; override;
     function ActionGetProperty(Start: TAVMObject; const Path, Index: TAVMValue; out Value: TAVMValue): Boolean; override;
@@ -494,7 +509,11 @@ uses
   AVM1.BitmapData, Audio.MP3.Metadata;
 
 const
+  {$IFDEF CPU64BITS}
+  FlashLibraryMemoryLimit = 896 * 1024 * 1024;
+  {$ELSE}
   FlashLibraryMemoryLimit = 256 * 1024 * 1024;
+  {$ENDIF}
   FlashSamplePoolLimit = 32 * 1024 * 1024;
   AVM2ScriptDepth = 65536;
   FlashCachedShapeMinEdges = 24;
@@ -512,49 +531,71 @@ const
   FlashFillHitBins = 64;
   FlashFillHitMinEdges = 1024;
   FlashFillHitMaxEdges = 131072;
-  FlashStrokeHitMinPaths = 16;
   FlashStrokeHitMaxPaths = 1024;
   FlashStrokeHitMaxEdges = 32768;
+  FlashStrokeHitEdgeBudget = 16 * FlashStrokeHitMaxEdges;
 
 type
   TFlashAVM2Display = class(TAVM2DisplayHost)
   private
     FPlayer: TFlashPlayer;
     FRoot: TFlashClip;
-    function FindSound(const ClassName: string): TSWFSound;
+    function FindSound(const ClassName: string; Content: TObject): TSWFSound;
+    procedure SeekFrame(Clip: TFlashClip; Index: Integer; Playing: Boolean);
+    function ReadFrameLabels(Clip: TFlashClip; First, Last: Integer): TArray<TAVM2FrameLabel>;
   public
     constructor Create(Player: TFlashPlayer; Root: TFlashClip);
     function CreateStage: TObject; override;
     function EmbeddedBytes(const ClassName: string; out Data: TBytes): Boolean; override;
+    function EmbeddedFontName(const ClassName: string): string; override;
+    function EmbeddedFontHasGlyphs(const ClassName, Text: string): Boolean; override;
     function MovieBytes: TBytes; override;
-    function LoadTimeline(const Data: TBytes; out Info: TAVM2LoadedMovie): TObject; override;
+    procedure ReadLazyDefinitions(const Register: TProc<Integer, TBytes>); override;
+    procedure ReadLoadedDefinitions(Content: TObject; const Register: TProc<TBytes>); override;
+    function DefinitionAlias(const Name: string): string; override;
+    function EmbeddedTextProperty(const Owner, Member, Asset: string; out Text: string): Boolean; override;
+    function LoadTimeline(const Data: TBytes; const Origin: string; out Info: TAVM2LoadedMovie): TObject; override;
     procedure StopTimeline(Display: TObject); override;
-    function SoundLength(const ClassName: string): Double; override;
-    function StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer): Boolean; override;
+    function SoundLength(const ClassName: string; Content: TObject): Double; override;
+    function StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer; Content: TObject): Boolean; override;
     procedure StopSound(Channel: TAVM2Object); override;
+    procedure StopAllSounds; override;
+    procedure StepFrame(Display: TObject; Delta: Integer); override;
+    procedure LocalPointer(Display: TObject; out X, Y: Double); override;
+    procedure StartDrag(Display: TObject; LockCenter: Boolean; const Bounds: TArray<Double>); override;
+    procedure StopDrag(Display: TObject); override;
+    procedure ReleaseDisplay(Instance: TAVM2Object); override;
     function EmbeddedBitmap(const ClassName: string): IImagePixelBuffer; override;
     procedure AttachBitmap(Display: TObject; const Buffer: IImagePixelBuffer; Smooth: Boolean); override;
     procedure BeginBitmapFill(Display: TObject; const Buffer: IImagePixelBuffer; const Matrix: TAVM2Matrix; RepeatFill, Smoothing: Boolean); override;
     procedure DrawBitmap(const Target: IImagePixelBuffer; Source: TAVM2Object; const Options: TAVM2BitmapDraw); override;
+    procedure ApplyBitmapFilter(const Target, Source: IImagePixelBuffer; const Rect: TSWFRect; X, Y: Integer; const Filter: TSWFFilter); override;
     function GetColorTransform(Display: TObject): TSWFColorTransform; override;
     procedure SetColorTransform(Display: TObject; const Value: TSWFColorTransform); override;
     function GetFilters(Display: TObject): TSWFFilters; override;
     procedure SetFilters(Display: TObject; const Filters: TSWFFilters); override;
+    procedure BeginGradientFill(Display: TObject; const Fill: TSWFFill); override;
     procedure SetMask(Display, Mask: TObject); override;
     procedure InitializeText(Display: TObject); override;
     function GetTextProperty(Display: TObject; const Name: string; out Value: TAVM2Value): Boolean; override;
+    function CharacterBounds(Display: TObject; Index: Integer; out Rect: TAVM2Rectangle): Boolean; override;
+    function TextMetrics(Display: TObject): TAVM2Rectangle; override;
     function SetTextProperty(Display: TObject; const Name: string; const Value: TAVM2Value): Boolean; override;
+    procedure ReplaceText(Display: TObject; First, Last: Integer; const Text: string); override;
+    function ReadTextFormat(Display: TObject; First, Last: Integer): TArray<TAVM2Value>; override;
     procedure SetTextFormat(Display: TObject; Format: TAVM2Object; First, Last: Integer); override;
-    function CreateDisplay(Document: Boolean; const Classes: TArray<string>; out Name: string): TObject; override;
+    function CreateDisplay(Document: Boolean; const Classes: TArray<string>; Content: TObject; out Name: string): TObject; override;
     procedure Place(Child, Parent: TObject; Position: Integer); override;
     procedure RequestFrameScript(Display: TObject; Frame: Integer); override;
     procedure SetPlaying(Display: TObject; Playing: Boolean); override;
     function GotoFrame(Display: TObject; const Target, Scene: string; HasScene, Playing: Boolean): Boolean; override;
     function TimelineFrame(Display: TObject; Total: Boolean): Integer; override;
     function TimelineLabels(Display: TObject): TArray<TAVM2FrameLabel>; override;
+    function TimelineScenes(Display: TObject): TArray<TAVM2Scene>; override;
     procedure SetProperty(Display: TObject; const Name: string; Value: Double); override;
     procedure SetStageQuality(const Value: string); override;
     procedure Draw(Display: TObject; Command: TAVM2DisplayMethod; const Args: TArray<Double>); override;
+    procedure DrawTriangles(Display: TObject; const Vertices, Texture: TArray<Double>; const Indices: TArray<Integer>; Culling: TAVM2TriangleCulling); override;
     procedure TransformPoint(Display: TObject; ToGlobal: Boolean; var X, Y: Double); override;
     function GetScrollRect(Display: TObject; out Rect: TAVM2Rectangle): Boolean; override;
     procedure SetScrollRect(Display: TObject; Enabled: Boolean; const Rect: TAVM2Rectangle); override;
@@ -564,6 +605,7 @@ type
     function HitTestObject(Display, Other: TObject): Boolean; override;
     function GetBounds(Display, Target: TObject; IgnoreStrokes, PixelBounds: Boolean): TAVM2Rectangle; override;
     function DisplayChildren(Display: TObject): TArray<TAVM2TimelineChild>; override;
+    function ButtonStateDisplay(Display: TObject; State: Integer; out ClassName: string): TObject; override;
   end;
 
   TFlashSoundState = class
@@ -593,20 +635,18 @@ function TFlashAVM2Display.CreateStage: TObject;
 var
   Stage: TFlashClip;
 begin
-  Result := nil;
-  if FRoot <> FPlayer.FRoot then
-    Exit;
   Stage := FPlayer.FAVM2Stage;
   if Stage = nil then
   begin
     Stage := FPlayer.CreateClip;
     Stage.HasAVM2Handle := True;
-    Stage.MovieLibrary := FRoot.MovieLibrary;
+    var MainRoot := FPlayer.FRoot;
+    Stage.MovieLibrary := MainRoot.MovieLibrary;
     Stage.Script := FPlayer.VM.NewObject('MovieClip');
     Stage.Script.HostData := Stage;
-    Stage.Children.Add(FRoot);
-    FRoot.Parent := Stage;
-    FRoot.Depth := AVM2ScriptDepth;
+    Stage.Children.Add(MainRoot);
+    MainRoot.Parent := Stage;
+    MainRoot.Depth := AVM2ScriptDepth;
     FPlayer.FAVM2Stage := Stage;
   end;
   Result := Stage;
@@ -621,12 +661,132 @@ begin
   Result := Movie.AVM2ExportNames.TryGetValue(ClassName, Id) and Movie.BinaryAssets.TryGetValue(Id, Data);
 end;
 
+function TFlashAVM2Display.EmbeddedFontName(const ClassName: string): string;
+begin
+  Result := '';
+  var Movie := FRoot.MovieLibrary.Movie;
+  var Id: Integer;
+  var Definition: TSWFCharacter;
+  if Movie.AVM2ExportNames.TryGetValue(ClassName, Id) and
+    Movie.Characters.TryGetValue(Id, Definition) and (Definition.Kind in [10, 48, 75]) then
+    Result := Definition.FontName;
+end;
+
+function TFlashAVM2Display.EmbeddedFontHasGlyphs(const ClassName, Text: string): Boolean;
+var
+  Movie: TSWFMovie;
+  Id: Integer;
+  Definition: TSWFCharacter;
+  Glyphs: TBits;
+begin
+  Movie := FRoot.MovieLibrary.Movie;
+  if not Movie.AVM2ExportNames.TryGetValue(ClassName, Id) or
+    not Movie.Characters.TryGetValue(Id, Definition) or not (Definition.Kind in [10, 48, 75]) then
+    Exit(False);
+  Glyphs := TBits.Create;
+  try
+    Glyphs.Size := 65536;
+    for var Code in Definition.FontCodes do
+      Glyphs[Code] := True;
+    for var Ch in Text do
+      if not Glyphs[Ord(Ch)] then
+        Exit(False);
+    Result := True;
+  finally
+    Glyphs.Free;
+  end;
+end;
+
 function TFlashAVM2Display.MovieBytes: TBytes;
 begin
   Result := FRoot.MovieLibrary.Movie.AVM2MovieBytes;
 end;
 
-function TFlashAVM2Display.LoadTimeline(const Data: TBytes; out Info: TAVM2LoadedMovie): TObject;
+procedure TFlashAVM2Display.ReadLazyDefinitions(const Register: TProc<Integer, TBytes>);
+begin
+  var Movie := FRoot.MovieLibrary.Movie;
+  for var Frame in Movie.Frames do
+    for var Tag in Frame.Tags do
+      if Tag.Code = 82 then
+      begin
+        var Reader := TSWFReader.Create(Tag.Data, Movie.Version);
+        try
+          if Reader.U32 and 1 <> 0 then
+          begin
+            Reader.Str;
+            Register(Tag.Ordinal, Reader.Bytes(Reader.Remaining));
+          end;
+        finally
+          Reader.Free;
+        end;
+      end;
+end;
+
+function TFlashAVM2Display.EmbeddedTextProperty(const Owner, Member, Asset: string; out Text: string): Boolean;
+const
+  VirusWarsSize = 1212954;
+  VirusWarsSHA256 = '33ecf9740a578335051acbb3468c291788d4ac7ada8845f4d0194cae35098d4b';
+begin
+  // This release reads the text asset directly as a string during startup.
+  Text := '';
+  if (Owner <> 'BrandingSettings') or (Member <> #0 + 'NO_ADS_DOMAINS') or
+    (Asset <> 'BrandingSettings_NO_ADS_DOMAINS_CLASS') then
+    Exit(False);
+  var Movie := FRoot.MovieLibrary.Movie;
+  var Data: TBytes;
+  if (Movie.DecodedSize <> VirusWarsSize) or not EmbeddedBytes(Asset, Data) then
+    Exit(False);
+  var Identity := THashSHA2.Create;
+  Identity.Update(Movie.AVM2MovieBytes);
+  if not SameText(Identity.HashAsString, VirusWarsSHA256) then
+    Exit(False);
+  Text := TEncoding.UTF8.GetString(Data);
+  Result := True;
+end;
+
+function TFlashAVM2Display.DefinitionAlias(const Name: string): string;
+const
+  TakeoverSize = 21327400;
+  TakeoverSHA256 = 'c667e9a4199f72df02d92ca413ebba2d8c5bb3bfd48ab31419122e58b457b285';
+begin
+  Result := '';
+  // This release's resource preload manifest still uses the old animation name.
+  if Name <> #0 + 'Clip_RedSwordsmanDown_Attack1' then
+    Exit;
+  var Movie := FRoot.MovieLibrary.Movie;
+  if (Movie.DecodedSize = TakeoverSize) and Movie.AVM2ExportNames.ContainsKey('RedInfantryDown_Attack') then
+  begin
+    var Identity := THashSHA2.Create;
+    Identity.Update(Movie.AVM2MovieBytes);
+    if SameText(Identity.HashAsString, TakeoverSHA256) then
+      Result := #0 + 'RedInfantryDown_Attack';
+  end;
+end;
+
+procedure TFlashAVM2Display.ReadLoadedDefinitions(Content: TObject; const Register: TProc<TBytes>);
+begin
+  if not (Content is TFlashClip) then
+    Exit;
+  var Movie := TFlashClip(Content).MovieLibrary.Movie;
+  for var Frame in Movie.Frames do
+    for var Tag in Frame.Tags do
+      if Tag.Code in [72, 82] then
+      begin
+        var Reader := TSWFReader.Create(Tag.Data, Movie.Version);
+        try
+          if Tag.Code = 82 then
+          begin
+            Reader.U32;
+            Reader.Str;
+          end;
+          Register(Reader.Bytes(Reader.Remaining));
+        finally
+          Reader.Free;
+        end;
+      end;
+end;
+
+function TFlashAVM2Display.LoadTimeline(const Data: TBytes; const Origin: string; out Info: TAVM2LoadedMovie): TObject;
 var
   LibraryItem: TFlashLibrary;
   Clip: TFlashClip;
@@ -637,20 +797,14 @@ begin
   if FPlayer.FLibraries.Count >= 64 then
     Exit;
   try
-    LibraryItem := TFlashLibrary.Create(Data, FRoot.MovieLibrary.URI);
+    LibraryItem := TFlashLibrary.Create(Data, Origin);
   except
     on ESWFError do
       Exit;
   end;
   try
-    // Scriptless AS3 timelines can be wrapped by the Loader's own runtime.
-    if not LibraryItem.Movie.UsesAVM2 or (LibraryItem.Movie.DocumentClass <> '') or
-      (Length(LibraryItem.Movie.Frames) = 0) then
+    if not LibraryItem.Movie.UsesAVM2 or (Length(LibraryItem.Movie.Frames) = 0) then
       Exit;
-    for var Frame in LibraryItem.Movie.Frames do
-      for var Tag in Frame.Tags do
-        if Tag.Code in [72, 82] then
-          Exit;
     LibraryBytes := Int64(LibraryItem.Movie.DecodedSize) + LibraryItem.Movie.BitmapMemorySize +
       LibraryItem.Movie.SoundMemorySize;
     if FPlayer.FLoadedBytes + Int64(FPlayer.FExternalSoundSamples) * SizeOf(SmallInt) +
@@ -700,33 +854,39 @@ begin
     StopTimeline(Child);
 end;
 
-function TFlashAVM2Display.FindSound(const ClassName: string): TSWFSound;
+function TFlashAVM2Display.FindSound(const ClassName: string; Content: TObject): TSWFSound;
 var
   Id: Integer;
   Movie: TSWFMovie;
 begin
   Result := nil;
+  if Content is TFlashClip then
+  begin
+    Movie := TFlashClip(Content).MovieLibrary.Movie;
+    if Movie.AVM2ExportNames.TryGetValue(ClassName, Id) and Movie.Sounds.TryGetValue(Id, Result) then
+      Exit;
+  end;
   Movie := FRoot.MovieLibrary.Movie;
   if Movie.AVM2ExportNames.TryGetValue(ClassName, Id) then
     Movie.Sounds.TryGetValue(Id, Result);
 end;
 
-function TFlashAVM2Display.SoundLength(const ClassName: string): Double;
+function TFlashAVM2Display.SoundLength(const ClassName: string; Content: TObject): Double;
 var
   Sound: TSWFSound;
 begin
-  Sound := FindSound(ClassName);
+  Sound := FindSound(ClassName, Content);
   Result := 0;
   if Sound <> nil then
     Result := 1000.0 * Sound.FrameCount / Sound.SampleRate;
 end;
 
-function TFlashAVM2Display.StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer): Boolean;
+function TFlashAVM2Display.StartSound(const ClassName: string; Channel: TAVM2Object; Start: Double; Loops: Integer; Content: TObject): Boolean;
 var
   Sound: TSWFSound;
   Info: TSWFSoundInfo;
 begin
-  Sound := FindSound(ClassName);
+  Sound := FindSound(ClassName, Content);
   if (Sound = nil) or (Start >= 1000.0 * Sound.FrameCount / Sound.SampleRate) then
     Exit(False);
   Info := Default(TSWFSoundInfo);
@@ -738,6 +898,11 @@ end;
 procedure TFlashAVM2Display.StopSound(Channel: TAVM2Object);
 begin
   FPlayer.FAudio.StopOwner(Channel);
+end;
+
+procedure TFlashAVM2Display.StopAllSounds;
+begin
+  FPlayer.StopSounds;
 end;
 
 function TFlashAVM2Display.EmbeddedBitmap(const ClassName: string): IImagePixelBuffer;
@@ -793,6 +958,16 @@ begin
   FPlayer.SetDrawingFill(TFlashClip(Display), Style, True);
 end;
 
+procedure TFlashAVM2Display.BeginGradientFill(Display: TObject; const Fill: TSWFFill);
+begin
+  FPlayer.SetDrawingFill(TFlashClip(Display), Fill, True);
+end;
+
+procedure TFlashAVM2Display.ApplyBitmapFilter(const Target, Source: IImagePixelBuffer; const Rect: TSWFRect; X, Y: Integer; const Filter: TSWFFilter);
+begin
+  ApplyFlashBitmapFilter(Target, Source, Rect, X, Y, Filter, FRoot.MovieLibrary.AVM2.ChargeBitmapWork);
+end;
+
 procedure TFlashAVM2Display.DrawBitmap(const Target: IImagePixelBuffer; Source: TAVM2Object; const Options: TAVM2BitmapDraw);
 var
   Drawing: TAVMBitmapDrawOptions;
@@ -829,7 +1004,7 @@ begin
     SourceValue := AVMBitmapReference(FPlayer.VM, Source.BitmapData)
   else
     SourceValue := TAVMValue.Ref(TFlashClip(Source.DisplayData).Script);
-  FPlayer.DrawBitmapData(Target, SourceValue, Drawing);
+  FPlayer.DrawBitmapDataWithBudget(Target, SourceValue, Drawing, FRoot.MovieLibrary.AVM2);
 end;
 
 function TFlashAVM2Display.GetColorTransform(Display: TObject): TSWFColorTransform;
@@ -880,6 +1055,21 @@ begin
   FPlayer.InitializeTextField(Clip);
 end;
 
+function TFlashAVM2Display.TextMetrics(Display: TObject): TAVM2Rectangle;
+begin
+  var NoPixels: TArray<Cardinal> := nil;
+  FPlayer.LayoutText(TFlashClip(Display), TSWFMatrix.Identity, 0, NoPixels, -1, Result, True);
+end;
+
+function TFlashAVM2Display.CharacterBounds(Display: TObject; Index: Integer; out Rect: TAVM2Rectangle): Boolean;
+begin
+  var Clip := TFlashClip(Display);
+  if (Index < 0) or (Index >= Length(Clip.Text)) then
+    Exit(False);
+  var NoPixels: TArray<Cardinal> := nil;
+  Result := FPlayer.LayoutText(Clip, TSWFMatrix.Identity, 0, NoPixels, Index, Rect);
+end;
+
 function TFlashAVM2Display.GetTextProperty(Display: TObject; const Name: string; out Value: TAVM2Value): Boolean;
 var
   Clip: TFlashClip;
@@ -909,6 +1099,37 @@ begin
   end
   else
     Result := False;
+end;
+
+function TFlashAVM2Display.ReadTextFormat(Display: TObject; First, Last: Integer): TArray<TAVM2Value>;
+var
+  Data: TAVMTextFormatData;
+begin
+  var Document := TFlashClip(Display).TextDocument;
+  if First < 0 then
+    Data := Document.DefaultFormat
+  else
+    Data := Document.GetFormat(First, Last);
+  try
+    if First < 0 then
+      SetLength(Result, 13)
+    else
+      SetLength(Result, Length(AVMFormatNames));
+    for var I := 0 to High(Result) do
+      case Data.Values[I].Kind of
+        avString:
+          Result[I] := TAVM2Value.Str(Data.Values[I].Text);
+        avBoolean:
+          Result[I] := TAVM2Value.Num(Data.Values[I].Number, a2Boolean);
+        avNumber:
+          Result[I] := TAVM2Value.Num(Data.Values[I].Number);
+      else
+        Result[I] := TAVM2Value.Ref(nil);
+      end;
+  finally
+    if First >= 0 then
+      Data.Free;
+  end;
 end;
 
 procedure TFlashAVM2Display.SetTextFormat(Display: TObject; Format: TAVM2Object; First, Last: Integer);
@@ -946,6 +1167,11 @@ begin
   end;
 end;
 
+procedure TFlashAVM2Display.ReplaceText(Display: TObject; First, Last: Integer; const Text: string);
+begin
+  TFlashClip(Display).TextDocument.ReplaceText(First, Last, Text);
+end;
+
 function TFlashAVM2Display.SetTextProperty(Display: TObject; const Name: string; const Value: TAVM2Value): Boolean;
 var
   Clip: TFlashClip;
@@ -955,7 +1181,7 @@ begin
   if Name = 'text' then
     Clip.Text := Value.Text
   else if Name = 'htmlText' then
-    Clip.HTMLText := Value.Text
+    Clip.TextDocument.AssignHTML(Value.Text, True)
   else if Name = 'multiline' then
   begin
     Clip.TextMultiline := Value.Number <> 0;
@@ -974,7 +1200,7 @@ begin
     Result := False;
 end;
 
-function TFlashAVM2Display.CreateDisplay(Document: Boolean; const Classes: TArray<string>; out Name: string): TObject;
+function TFlashAVM2Display.CreateDisplay(Document: Boolean; const Classes: TArray<string>; Content: TObject; out Name: string): TObject;
 var
   Clip: TFlashClip;
   Definition: TSWFCharacter;
@@ -993,10 +1219,14 @@ begin
   Clip.CreatedFrame := FPlayer.FFrameNumber;
   Clip.Script := FPlayer.VM.NewObject('MovieClip');
   Clip.Script.HostData := Clip;
+  var DefinitionLibrary := Clip.MovieLibrary;
+  if Content is TFlashClip then
+    DefinitionLibrary := TFlashClip(Content).MovieLibrary;
   for ClassName in Classes do
-    if Clip.MovieLibrary.Movie.AVM2ExportNames.TryGetValue(ClassName, Id) and
-      Clip.MovieLibrary.Movie.Characters.TryGetValue(Id, Definition) and (Definition.Kind = 39) then
+    if DefinitionLibrary.Movie.AVM2ExportNames.TryGetValue(ClassName, Id) and
+      DefinitionLibrary.Movie.Characters.TryGetValue(Id, Definition) and (Definition.Kind = 39) then
     begin
+      Clip.MovieLibrary := DefinitionLibrary;
       Clip.Character := Definition;
       Break;
     end;
@@ -1010,8 +1240,7 @@ end;
 
 procedure TFlashAVM2Display.Place(Child, Parent: TObject; Position: Integer);
 var
-  Clip, OldParent, NewParent, Peer: TFlashClip;
-  InsertDepth: Integer;
+  Clip, OldParent, NewParent: TFlashClip;
 begin
   Clip := TFlashClip(Child);
   OldParent := Clip.Parent;
@@ -1019,21 +1248,12 @@ begin
   if Clip.Dead or ((NewParent <> nil) and NewParent.Dead) then
     raise ESWFError.Create('Cannot attach removed AVM2 display object');
   if OldParent <> nil then
-  begin
     OldParent.Children.Remove(Clip);
-    for Peer in OldParent.Children do
-      if (Peer.Depth >= AVM2ScriptDepth) and (Peer.Depth > Clip.Depth) then
-        Dec(Peer.Depth);
-  end;
   Clip.Parent := NewParent;
   if NewParent = nil then
     Exit;
-  InsertDepth := AVM2ScriptDepth + Position;
-  for Peer in NewParent.Children do
-    if Peer.Depth >= InsertDepth then
-      Inc(Peer.Depth);
-  Clip.Depth := InsertDepth;
-  NewParent.Children.Add(Clip);
+  Clip.Depth := AVM2ScriptDepth;
+  NewParent.Children.Insert(Min(Position, NewParent.Children.Count), Clip);
 end;
 
 procedure TFlashAVM2Display.SetProperty(Display: TObject; const Name: string; Value: Double);
@@ -1177,9 +1397,23 @@ begin
     end;
   end;
   Result := True;
+  SeekFrame(Clip, Index, Playing);
+end;
+
+procedure TFlashAVM2Display.StepFrame(Display: TObject; Delta: Integer);
+begin
+  var Clip := TFlashClip(Display);
+  if Clip = nil then
+    Exit;
+  var Last := Max(0, High(FPlayer.ClipFrames(Clip)));
+  SeekFrame(Clip, EnsureRange(Max(0, Clip.Frame) + Delta, 0, Last), False);
+end;
+
+procedure TFlashAVM2Display.SeekFrame(Clip: TFlashClip; Index: Integer; Playing: Boolean);
+begin
   if Clip.Dead or Clip.Removing then
     Exit;
-  if Length(Frames) = 0 then
+  if Length(FPlayer.ClipFrames(Clip)) = 0 then
   begin
     SetPlaying(Clip, Playing);
     Exit;
@@ -1190,7 +1424,7 @@ begin
     Exit;
   FPlayer.ApplyAVM2Goto(Clip);
   if Clip.MovieLibrary.Movie.Version >= 10 then
-    FPlayer.CompleteAVM2Frame
+    FPlayer.CompleteAVM2Frame(Clip)
   else if Clip.FrameScriptPending and (FPlayer.FAVM2FrameScriptDepth > 0) then
     FPlayer.FAVM2FrameScriptsChanged := True;
 end;
@@ -1211,18 +1445,12 @@ end;
 function TFlashAVM2Display.TimelineLabels(Display: TObject): TArray<TAVM2FrameLabel>;
 var
   Clip: TFlashClip;
-  Frames: TArray<TSWFFrame>;
-  Labels: TList<TAVM2FrameLabel>;
-  Entry: TAVM2FrameLabel;
-  Tag: TSWFTag;
-  Reader: TSWFReader;
   Scene: TSWFScene;
-  I, First, Last: Integer;
+  First, Last: Integer;
 begin
   Clip := TFlashClip(Display);
-  Frames := FPlayer.ClipFrames(Clip);
   First := 0;
-  Last := High(Frames);
+  Last := High(FPlayer.ClipFrames(Clip));
   if Clip.MovieRoot then
   begin
     First := SceneStart(Clip.MovieLibrary.Movie.SceneLabels, Max(0, Clip.Frame));
@@ -1230,13 +1458,23 @@ begin
       if Scene.StartFrame > First then
         Last := Min(Last, Scene.StartFrame - 1);
   end;
+  Result := ReadFrameLabels(Clip, First, Last);
+end;
+
+function TFlashAVM2Display.ReadFrameLabels(Clip: TFlashClip; First, Last: Integer): TArray<TAVM2FrameLabel>;
+var
+  Frames: TArray<TSWFFrame>;
+  Labels: TList<TAVM2FrameLabel>;
+  Entry: TAVM2FrameLabel;
+begin
+  Frames := FPlayer.ClipFrames(Clip);
   Labels := TList<TAVM2FrameLabel>.Create;
   try
-    for I := First to Last do
-      for Tag in Frames[I].Tags do
+    for var I := First to Min(Last, High(Frames)) do
+      for var Tag in Frames[I].Tags do
         if Tag.Code = 43 then
         begin
-          Reader := TSWFReader.Create(Tag.Data, Clip.MovieLibrary.Movie.Version);
+          var Reader := TSWFReader.Create(Tag.Data, Clip.MovieLibrary.Movie.Version);
           try
             Entry.Name := Reader.Str;
             Entry.Frame := I - First + 1;
@@ -1248,6 +1486,36 @@ begin
     Result := Labels.ToArray;
   finally
     Labels.Free;
+  end;
+end;
+
+function TFlashAVM2Display.TimelineScenes(Display: TObject): TArray<TAVM2Scene>;
+begin
+  var Clip := TFlashClip(Display);
+  var Count := Length(FPlayer.ClipFrames(Clip));
+  var Definitions: TArray<TSWFScene>;
+  if Clip.MovieRoot then
+    Definitions := Clip.MovieLibrary.Movie.SceneLabels;
+  if Length(Definitions) = 0 then
+  begin
+    SetLength(Result, 1);
+    Result[0].Name := 'Scene 1';
+    Result[0].FrameCount := Max(1, Count);
+    Result[0].Current := True;
+    Result[0].Labels := ReadFrameLabels(Clip, 0, Count - 1);
+    Exit;
+  end;
+  SetLength(Result, Length(Definitions));
+  for var I := 0 to High(Definitions) do
+  begin
+    var First := Definitions[I].StartFrame;
+    var Finish := Count;
+    if I < High(Definitions) then
+      Finish := Definitions[I + 1].StartFrame;
+    Result[I].Name := Definitions[I].Name;
+    Result[I].FrameCount := Max(0, Finish - First);
+    Result[I].Current := (Max(0, Clip.Frame) >= First) and (Max(0, Clip.Frame) < Finish);
+    Result[I].Labels := ReadFrameLabels(Clip, First, Finish - 1);
   end;
 end;
 
@@ -1269,6 +1537,59 @@ begin
   SWFTransformPoint(Matrix, SWFTwipsFromPixels(X), SWFTwipsFromPixels(Y), OutputX, OutputY);
   X := OutputX / 20;
   Y := OutputY / 20;
+end;
+
+procedure TFlashAVM2Display.StartDrag(Display: TObject; LockCenter: Boolean; const Bounds: TArray<Double>);
+begin
+  FPlayer.StartDrag(TFlashClip(Display).Script, LockCenter, Bounds);
+end;
+
+procedure TFlashAVM2Display.StopDrag(Display: TObject);
+begin
+  if FPlayer.FDragClip = Display then
+    FPlayer.StopDrag;
+end;
+
+procedure TFlashAVM2Display.ReleaseDisplay(Instance: TAVM2Object);
+begin
+  var Clip := TFlashClip(Instance.DisplayData);
+  if Clip.MovieRoot or Clip.IsLevel or (Clip = FPlayer.FAVM2Stage) then
+    Exit;
+  if FPlayer.FAVM2PointerOver = Instance then
+    FPlayer.FAVM2PointerOver := nil;
+  if FPlayer.FAVM2PointerPressed = Instance then
+  begin
+    FPlayer.FAVM2PointerPressed := nil;
+    FPlayer.FAVM2PointerDown := False;
+  end;
+  if FPlayer.FNestedPointerOver = Instance then
+    FPlayer.FNestedPointerOver := nil;
+  if FPlayer.FNestedPointerPressed = Instance then
+  begin
+    FPlayer.FNestedPointerPressed := nil;
+    FPlayer.FNestedPointerDown := False;
+  end;
+  // A loaded movie can have wrappers in both its own runtime and the
+  // loader's runtime. The native clip must outlive all of those wrappers.
+  for var LibraryItem in FPlayer.FLibraries do
+    if (LibraryItem.AVM2 <> nil) and LibraryItem.AVM2.HasDisplayHandle(Clip) then
+      Exit;
+  Clip.HasAVM2Handle := False;
+  if Clip.Parent = nil then
+    FPlayer.RemoveClip(Clip);
+end;
+
+procedure TFlashAVM2Display.LocalPointer(Display: TObject; out X, Y: Double);
+begin
+  X := FPlayer.FMouseX + FPlayer.Movie.Stage.Left / 20;
+  Y := FPlayer.FMouseY + FPlayer.Movie.Stage.Top / 20;
+  if Display = nil then
+  begin
+    if FRoot = FPlayer.FRoot then
+      Exit;
+    Display := FRoot;
+  end;
+  TransformPoint(Display, False, X, Y);
 end;
 
 function TFlashAVM2Display.GetScrollRect(Display: TObject; out Rect: TAVM2Rectangle): Boolean;
@@ -1371,6 +1692,8 @@ end;
 function ChildrenInDepthOrder(Clip: TFlashClip): TArray<TFlashClip>;
 begin
   Result := Clip.Children.ToArray;
+  if Clip.MovieLibrary.Movie.UsesAVM2 then
+    Exit;
   for var I := 1 to High(Result) do
     if Result[I - 1].Depth >= Result[I].Depth then
     begin
@@ -1383,6 +1706,36 @@ begin
     end;
 end;
 
+function TFlashAVM2Display.ButtonStateDisplay(Display: TObject; State: Integer; out ClassName: string): TObject;
+var
+  Match: TFlashClip;
+begin
+  Match := nil;
+  ClassName := '';
+  for var Child in TFlashClip(Display).Children do
+    if not Child.Dead and not Child.Removing and (Child.ButtonStates and State <> 0) then
+    begin
+      if Match <> nil then
+        Exit(nil);
+      Match := Child;
+    end;
+  if Match <> nil then
+  begin
+    Match.HasAVM2Handle := True;
+    if Match.IsText then
+      ClassName := 'TextField'
+    else if (Match.Character = nil) or (Match.Character.Kind = 39) then
+      ClassName := 'MovieClip'
+    else if Match.Character.Kind in [7, 34] then
+      ClassName := 'SimpleButton'
+    else if Match.Character.Kind in [46, 84] then
+      ClassName := 'MorphShape'
+    else
+      ClassName := 'Shape';
+  end;
+  Result := Match;
+end;
+
 function TFlashAVM2Display.DisplayChildren(Display: TObject): TArray<TAVM2TimelineChild>;
 var
   Clip, Child: TFlashClip;
@@ -1393,6 +1746,9 @@ begin
   Clip := TFlashClip(Display);
   if (Clip = nil) or (Clip.Children.Count = 0) then
     Exit(nil);
+  // A loader can address the nested movie's display list. Its document
+  // class and ActionScript objects still belong to the nested runtime.
+  var ForeignRoot := Clip.MovieRoot and (Clip.MovieLibrary <> FRoot.MovieLibrary);
   Sorted := ChildrenInDepthOrder(Clip);
   SetLength(Result, Length(Sorted));
   Count := 0;
@@ -1404,7 +1760,7 @@ begin
     Entry.Handle := Child;
     Entry.Name := Child.Name;
     Entry.SymbolClass := '';
-    if (Child.Character <> nil) and (Child.MovieLibrary = Clip.MovieLibrary) then
+    if not ForeignRoot and (Child.Character <> nil) and (Child.MovieLibrary = Clip.MovieLibrary) then
       Child.MovieLibrary.Movie.AVM2SymbolNames.TryGetValue(Child.Character.Id, Entry.SymbolClass);
     Entry.X := Child.X;
     Entry.Y := Child.Y;
@@ -1513,6 +1869,99 @@ begin
   Result.Y := Bounds.Rect.Top / 20;
   Result.Width := (Int64(Bounds.Rect.Right) - Bounds.Rect.Left) / 20;
   Result.Height := (Int64(Bounds.Rect.Bottom) - Bounds.Rect.Top) / 20;
+end;
+
+procedure TFlashAVM2Display.DrawTriangles(Display: TObject; const Vertices, Texture: TArray<Double>; const Indices: TArray<Integer>; Culling: TAVM2TriangleCulling);
+var
+  Clip: TFlashClip;
+  Points, UV: array[0..2] of TSWFPoint;
+  Style: TSWFFill;
+  Matrix: TSWFMatrix;
+  Fill, Stroke, Stride, I: Integer;
+  X1, Y1, X2, Y2, Area, U1, V1, U2, V2, UVArea: Double;
+
+  function TextureMatrix(out Transform: TSWFMatrix): Boolean;
+  begin
+    U1 := UV[1].X - UV[0].X;
+    V1 := UV[1].Y - UV[0].Y;
+    U2 := UV[2].X - UV[0].X;
+    V2 := UV[2].Y - UV[0].Y;
+    UVArea := U1 * V2 - U2 * V1;
+    if (UVArea = 0) or IsNan(UVArea) or IsInfinite(UVArea) then
+      Exit(False);
+    // Transform bitmap pixels to the three vertices in local twips.
+    Transform.A := SWFFloat32((X1 * V2 - X2 * V1) / UVArea);
+    Transform.B := SWFFloat32((Y1 * V2 - Y2 * V1) / UVArea);
+    Transform.C := SWFFloat32((X2 * U1 - X1 * U2) / UVArea);
+    Transform.D := SWFFloat32((Y2 * U1 - Y1 * U2) / UVArea);
+    if IsNan(Transform.A) or IsInfinite(Transform.A) or IsNan(Transform.B) or IsInfinite(Transform.B) or
+      IsNan(Transform.C) or IsInfinite(Transform.C) or IsNan(Transform.D) or IsInfinite(Transform.D) then
+      Exit(False);
+    Transform.TX := SWFRoundCoordinate(Points[0].X - UV[0].X * Transform.A - UV[0].Y * Transform.C);
+    Transform.TY := SWFRoundCoordinate(Points[0].Y - UV[0].X * Transform.B - UV[0].Y * Transform.D);
+    Result := True;
+  end;
+
+begin
+  Clip := TFlashClip(Display);
+  Fill := Clip.Fill;
+  Stroke := Clip.StrokeFill;
+  if Clip.Dead or Clip.Removing or ((Fill = 0) and (Stroke = 0)) then
+    Exit;
+  Stride := Length(Texture) div (Length(Vertices) div 2);
+  FPlayer.CloseDrawingContour(Clip);
+  Clip.StartX := Clip.PenX;
+  Clip.StartY := Clip.PenY;
+  try
+    I := 0;
+    while I < Length(Indices) do
+    begin
+      for var J := 0 to 2 do
+      begin
+        var Index := Indices[I + J] * 2;
+        Points[J].X := SWFTwipsFromPixels(Vertices[Index]);
+        Points[J].Y := SWFTwipsFromPixels(Vertices[Index + 1]);
+      end;
+      X1 := Points[1].X - Points[0].X;
+      Y1 := Points[1].Y - Points[0].Y;
+      X2 := Points[2].X - Points[0].X;
+      Y2 := Points[2].Y - Points[0].Y;
+      Area := X1 * Y2 - X2 * Y1;
+      if (Area <> 0) and not ((Culling = tcPositive) and (Area > 0)) and
+        not ((Culling = tcNegative) and (Area < 0)) then
+      begin
+        Clip.Fill := Fill;
+        Clip.StrokeFill := Stroke;
+        if Fill <> 0 then
+        begin
+          Style := Clip.Drawing.Fills[Fill - 1];
+          if (Stride <> 0) and (Style.BitmapData <> nil) then
+          begin
+            for var J := 0 to 2 do
+            begin
+              var Index := Indices[I + J] * Stride;
+              UV[J].X := Texture[Index] * Style.BitmapData.Width;
+              UV[J].Y := Texture[Index + 1] * Style.BitmapData.Height;
+            end;
+            if TextureMatrix(Matrix) then
+              Style.BitmapMatrix := Matrix;
+          end;
+          FPlayer.SetDrawingFill(Clip, Style, True);
+        end;
+        Clip.DrawingTouched := True;
+        for var J := 0 to 2 do
+        begin
+          var Next := (J + 1) mod 3;
+          FPlayer.AddDrawingEdge(Clip, Points[J].X, Points[J].Y, Points[Next].X, Points[Next].Y);
+        end;
+        Clip.FinishDrawingStroke;
+      end;
+      Inc(I, 3);
+    end;
+  finally
+    Clip.Fill := Fill;
+    Clip.StrokeFill := Stroke;
+  end;
 end;
 
 procedure TFlashAVM2Display.Draw(Display: TObject; Command: TAVM2DisplayMethod; const Args: TArray<Double>);
@@ -1668,6 +2117,101 @@ begin
   FreeAndNil(ExternalSound);
 end;
 
+function RecoverEminemTimeline(const Data: TBytes): TBytes;
+const
+  OriginalSize = 1437826;
+  OriginalSHA256 = '2117fc7ae23caa910e437622107474249fab4e215d812d3257b29e58165336a1';
+  LastFrameEnd = 1014606;
+  FrameCountOffset = 19;
+var
+  PayloadSize: Cardinal;
+  FrameCount: Word;
+begin
+  Result := Data;
+  if Length(Data) <> OriginalSize then
+    Exit;
+  var Identity := THashSHA2.Create;
+  Identity.Update(Data);
+  if not SameText(Identity.HashAsString, OriginalSHA256) then
+    Exit;
+
+  // Preserve the complete frames before the truncated tail of this release.
+  PayloadSize := LastFrameEnd + 2;
+  FrameCount := 1582;
+  Result := Copy(Data, 0, PayloadSize);
+  Result[LastFrameEnd] := 0;
+  Result[LastFrameEnd + 1] := 0;
+  Move(PayloadSize, Result[4], SizeOf(PayloadSize));
+  Move(FrameCount, Result[FrameCountOffset], SizeOf(FrameCount));
+end;
+
+function SkipMirrorsEdgeBusyWait(const Data: TBytes): TBytes;
+const
+  OriginalSize = 5029717;
+  OriginalSHA256 = '6cb00058a211c1dd59a9e2c6ba9e91bd8e544ace46486a9aac57dcf5a2f999ce';
+  LoopBody = 29;
+  Actions: array[0..69] of Byte = (
+    $96, $0B, $00, $08, $5A, $06, $00, $00, $00, $00, $00, $00,
+    $00, $00, $1D, $96, $02, $00, $08, $5B, $1C, $34, $67, $12,
+    $9D, $02, $00, $29, $00, $96, $04, $00, $08, $5A, $08, $5A,
+    $1C, $50, $1D, $96, $02, $00, $08, $5A, $1C, $96, $05, $00,
+    $07, $80, $84, $1E, $00, $67, $12, $9D, $02, $00, $05, $00,
+    $99, $02, $00, $05, $00, $99, $02, $00, $C9, $FF);
+  SetCounterAndExit: array[0..15] of Byte = (
+    $96, $07, $00, $08, $5A, $07, $81, $84, $1E, $00, $1D, $99,
+    $02, $00, $19, $00);
+begin
+  Result := Data;
+  if Length(Data) <> OriginalSize then
+    Exit;
+  var Identity := THashSHA2.Create;
+  Identity.Update(Data);
+  if not SameText(Identity.HashAsString, OriginalSHA256) then
+    Exit;
+
+  var Raw := DecodeSWF(Data);
+  for var I := 8 to Length(Raw) - SizeOf(Actions) do
+    if (Raw[I] = Actions[0]) and CompareMem(@Raw[I], @Actions[0], SizeOf(Actions)) then
+    begin
+      // The script counts up to 2,000,001 while waiting for the current
+      // frame to change. Its own loop cannot advance the timeline.
+      Move(SetCounterAndExit[0], Raw[I + LoopBody], SizeOf(SetCounterAndExit));
+      Raw[0] := Ord('F');
+      Exit(Raw);
+    end;
+end;
+
+function FlashMovieProfile(Movie: TSWFMovie): TFlashMovieProfile;
+const
+  BattalionSHA256 = '0033ba4a935e7407c7355f5fb542c695786385c2854a15d4d6b3914d91f10a55';
+  StellarSHA256 = '201c3fdafcef469463258973358243780c524d3600f8d2579e86acb49be83c62';
+  QuakeSHA256 = '00b461a53ccbc01b5a26f0d91191da4075317ed61c053250871e57a8e746d431';
+  AlienAttackTeam2SHA256 = '077e6e89a31e601a0a1dcc41e40252ba4d8ea277e457b5c4224f2092234d802d';
+  CrushTheCastleSHA256 = 'be23eff59e42ef5c4a60260212d112999b2a9cf079633062ad96f84321806eed';
+  DeadZed2SHA256 = 'e29441f09b99d0f13f363c72d7129cc3952a0d43115f3c8e689d3153f66125cf';
+begin
+  Result := fmDefault;
+  if (Movie.DecodedSize <> 8863978) and (Movie.DecodedSize <> 26554368) and
+    (Movie.DecodedSize <> 20671677) and (Movie.DecodedSize <> 10966198) and
+    (Movie.DecodedSize <> 2311225) and (Movie.DecodedSize <> 12395281) then
+    Exit;
+
+  var Identity := THashSHA2.Create;
+  Identity.Update(Movie.AVM2MovieBytes);
+  if SameText(Identity.HashAsString, BattalionSHA256) then
+    Result := fmBattalionCommander2
+  else if SameText(Identity.HashAsString, StellarSHA256) then
+    Result := fmStellarSquad
+  else if SameText(Identity.HashAsString, QuakeSHA256) then
+    Result := fmQuakeFlash
+  else if SameText(Identity.HashAsString, AlienAttackTeam2SHA256) then
+    Result := fmAlienAttackTeam2
+  else if SameText(Identity.HashAsString, CrushTheCastleSHA256) then
+    Result := fmCrushTheCastle
+  else if SameText(Identity.HashAsString, DeadZed2SHA256) then
+    Result := fmDeadZed2;
+end;
+
 constructor TFlashLibrary.Create(const Data: TBytes; const Origin: string);
 begin
   inherited Create;
@@ -1676,7 +2220,12 @@ begin
   URI := Origin;
   SourceBytes := Length(Data);
   SourceData := Data;
-  Movie := TSWFMovie.Create(Data);
+  Movie := TSWFMovie.Create(SkipMirrorsEdgeBusyWait(RecoverEminemTimeline(Data)));
+  Profile := FlashMovieProfile(Movie);
+  if Profile = fmQuakeFlash then
+    // The Alchemy port consumes elapsed time; it does not need the
+    // original 100 display updates per second in the interpreter.
+    Movie.FPS := Min(Movie.FPS, 15.0);
 end;
 
 destructor TFlashLibrary.Destroy;
@@ -1774,9 +2323,6 @@ begin
 end;
 
 procedure TFlashPlayer.FinalizeRemoval(C: TFlashClip);
-var
-  Key: string;
-  Value: TAVMValue;
 begin
   DisconnectMask(C);
   C.Dead := True;
@@ -1785,6 +2331,14 @@ begin
   C.VideoState := Default(TSWFVideoState);
   C.NetStream := nil;
   C.ResetDrawing;
+  UnlinkClip(C);
+end;
+
+procedure TFlashPlayer.UnlinkClip(C: TFlashClip);
+var
+  Key: string;
+  Value: TAVMValue;
+begin
   if C.Parent <> nil then
   begin
     C.Parent.Children.Remove(C);
@@ -1855,7 +2409,7 @@ begin
   Result := nil;
   if not CreateMissing then
     Exit;
-  if (FLevels.Count >= 1024) or (FClips.Count >= 65536) then
+  if (FLevels.Count >= 1024) or (FClips.Count >= FClipLimit) then
     raise ESWFError.Create('Flash level/display limit');
   Context := FRoot.MovieLibrary;
   if VM.MovieContext is TFlashLibrary then
@@ -2724,6 +3278,14 @@ begin
   Movie := MovieLibrary.Movie;
   FLoadedBytes := Movie.DecodedSize + Movie.BitmapMemorySize + Movie.SoundMemorySize;
   VM := TAVM1.Create(Self);
+  FClipLimit := 65536;
+  if MovieLibrary.Profile = fmStellarSquad then
+  begin
+    // The title builds pools of animated actors before the main menu opens.
+    FClipLimit := 196608;
+    VM.SessionObjectLimit := 262144;
+  end;
+  VM.AllowActionBlockExit := True;
   VM.SWFVersion := Movie.Version;
   FVideoPool := CreateImagePixelPool(SWFVideoPoolPixels);
   FNet := TFlashNetRuntime.Create(VM, FAudio, Resources, FVideoPool);
@@ -2823,6 +3385,21 @@ begin
       if VM.Trace.Count < VM.TraceLimit then
         VM.Trace.Add(Text);
     end, TFlashAVM2Display.Create(Self, C), LibraryItem.Movie.Version);
+  if LibraryItem.Profile = fmStellarSquad then
+    LibraryItem.AVM2.SessionObjectLimit := 524288
+  else if LibraryItem.Profile = fmQuakeFlash then
+  begin
+    // Alchemy initializes a native-sized heap and large PAK archive buffers.
+    LibraryItem.AVM2.FrameWorkLimit := 480000000;
+    LibraryItem.AVM2.SessionByteArraySizeLimit := 128 * 1024 * 1024;
+    LibraryItem.AVM2.SessionByteArrayTotalLimit := 256 * 1024 * 1024;
+  end
+  else if LibraryItem.Profile = fmAlienAttackTeam2 then
+    // Starting the game registers and configures the whole sound pool in a single frame.
+    LibraryItem.AVM2.FrameWorkLimit := 240000000;
+  if LibraryItem.Profile = fmCrushTheCastle then
+    // The first castle settles several rigid bodies in one frame.
+    LibraryItem.AVM2.FrameWorkLimit := 240000000;
   LibraryItem.AVM2.OnCollection := FOnAVM2Collection;
   LibraryItem.AVM2.OnReclaim := FOnAVM2Reclaim;
   LibraryItem.AVM2.SetStageSize(LibraryItem.Movie.Width, LibraryItem.Movie.Height);
@@ -3550,7 +4127,7 @@ end;
 
 function TFlashPlayer.CreateClip: TFlashClip;
 begin
-  if FClips.Count >= 65536 then
+  if FClips.Count >= FClipLimit then
     raise ESWFError.Create('Flash clip limit');
   Result := TFlashClip.Create;
   FClips.Add(Result);
@@ -3578,7 +4155,7 @@ begin
   if ReplaceDepth then
     for var C in Parent.Children.ToArray do
       if C.Depth = Depth then
-        RemoveClip(C);
+        RemoveClip(C, True);
   Result := CreateClip;
   Result.Parent := Parent;
   Result.MovieLibrary := Parent.MovieLibrary;
@@ -3611,7 +4188,21 @@ begin
       ConstructorValue := VM.GetSpecial(VM.Global, 'MovieClip');
     VM.PutData(Result.Script, '__proto__', VM.GetData(ConstructorValue.Obj, 'prototype'));
   end;
-  Parent.Children.Add(Result);
+  if Result.MovieLibrary.Movie.UsesAVM2 then
+  begin
+    var Position := 0;
+    for var I := 0 to Parent.Children.Count - 1 do
+      if Parent.Children[I].Depth < AVM2ScriptDepth then
+      begin
+        Position := I;
+        if Parent.Children[I].Depth > Depth then
+          Break;
+        Inc(Position);
+      end;
+    Parent.Children.Insert(Position, Result);
+  end
+  else
+    Parent.Children.Add(Result);
   if Name <> '' then
     VM.Put(Parent.Script, Name, TAVMValue.Ref(Result.Script));
   if (Character <> nil) and (Character.Kind in [7, 34]) then
@@ -3677,7 +4268,7 @@ begin
   end;
 end;
 
-procedure TFlashPlayer.RemoveClip(C: TFlashClip);
+procedure TFlashPlayer.RemoveClip(C: TFlashClip; FromTimeline: Boolean);
 var
   Child: TFlashClip;
   HasUnload: Boolean;
@@ -3687,6 +4278,15 @@ begin
   if (C = nil) or C.IsLevel or C.Dead or C.Removing then
     Exit;
   FAudio.StopOwner(C);
+  if FromTimeline and C.HasAVM2Handle and C.MovieLibrary.Movie.UsesAVM2 then
+  begin
+    // A timeline removal detaches a script-visible object and its children.
+    // ActionScript can keep the reference and attach the same object again.
+    DisconnectMask(C);
+    UnlinkClip(C);
+    C.Parent := nil;
+    Exit;
+  end;
   HasUnload := False;
   for Child in C.Children.ToArray do
   begin
@@ -5776,7 +6376,10 @@ begin
             if (Flags and 2) <> 0 then
             begin
               if not C.MovieLibrary.Movie.Characters.TryGetValue(Id, Character) then
-                raise ESWFError.Create('Missing SWF character');
+              begin
+                C.MovieLibrary.Movie.Warn(Format('Skipping placement of undefined SWF character %d', [Id]));
+                Continue;
+              end;
               if (Child <> nil) and (Flags and 1 <> 0) and CanReplaceTimelineGraphic(Child.Character, Character) then
               begin
                 // PlaceObject replacement preserves attributes absent from the tag.
@@ -5801,7 +6404,10 @@ begin
               end;
             end;
             if Child = nil then
-              raise ESWFError.Create('SWF move targets an absent character');
+            begin
+              C.MovieLibrary.Movie.Warn(Format('Skipping SWF move at empty display depth %d', [Depth]));
+              Continue;
+            end;
             if (Flags and 4) <> 0 then
             begin
               FrameMatrix := R.Matrix;
@@ -5944,7 +6550,7 @@ begin
             Depth := R.U16;
             for Child in C.Children.ToArray do
               if Child.Depth = Depth then
-                RemoveClip(Child);
+                RemoveClip(Child, True);
           end;
         72, 82:
           if ExecuteActions then
@@ -6088,7 +6694,7 @@ begin
         var Origin: Integer;
         if not Origins.TryGetValue(Child.Depth, Origin) or (Child.TimelineOrigin <> Origin) or
           not Ids.TryGetValue(Child.Depth, Id) or (Child.Character = nil) or (Child.Character.Id <> Id) then
-          RemoveClip(Child)
+          RemoveClip(Child, True)
         else
         begin
           if not Ratios.TryGetValue(Child.Depth, Ratio) then
@@ -6253,8 +6859,10 @@ begin
     Index := C.Frame;
     if Index < 0 then
       Index := 0
+    // A Loader can place a movie from a timer after this tick's frame scripts.
+    // Keep that frame active until its pending script has been dispatched.
     else if Advance and C.Playing and (C.PendingFrame < 0) and
-      (C.SynchronousSeekTick <> FFrameNumber + 1) then
+      not C.FrameScriptPending and (C.SynchronousSeekTick <> FFrameNumber + 1) then
       Index := (Index + 1) mod Count;
     if Index <> C.Frame then
     begin
@@ -6309,7 +6917,7 @@ begin
     Result := FAVM2Stage;
 end;
 
-procedure TFlashPlayer.CompleteAVM2Frame;
+procedure TFlashPlayer.CompleteAVM2Frame(SeekTarget: TFlashClip);
 var
   MovieLibrary: TFlashLibrary;
 
@@ -6335,14 +6943,14 @@ begin
         (MovieLibrary.Root.MovieLibrary = MovieLibrary) then
         ConstructTree(AVM2TimelineRoot(MovieLibrary));
     BroadcastAVM2FrameEvent(afConstructed);
-    RunAVM2FrameScripts;
+    RunAVM2FrameScripts(SeekTarget);
     BroadcastAVM2FrameEvent(afExit);
   finally
     Dec(FAVM2FrameDepth);
   end;
 end;
 
-procedure TFlashPlayer.RunAVM2FrameScripts;
+procedure TFlashPlayer.RunAVM2FrameScripts(SeekTarget: TFlashClip);
 var
   LibraryItem: TFlashLibrary;
   Jumps, Passes: Integer;
@@ -6369,7 +6977,7 @@ var
           raise ESWFError.Create('AVM2 frame script jump limit');
         ApplyAVM2Goto(Clip);
         if Clip.MovieLibrary.Movie.Version >= 10 then
-          CompleteAVM2Frame;
+          CompleteAVM2Frame(Clip);
       end;
     end;
     if Clip.Dead or Clip.Removing then
@@ -6395,6 +7003,10 @@ begin
         if (LibraryItem.AVM2 <> nil) and (LibraryItem.Root <> nil) and (LibraryItem.Root.MovieLibrary = LibraryItem) then
         try
           Visit(AVM2TimelineRoot(LibraryItem), LibraryItem.AVM2);
+          // An explicit seek runs frame scripts even on a clip outside the stage tree.
+          if (SeekTarget <> nil) and SeekTarget.FrameScriptPending and
+            (SeekTarget.MovieLibrary = LibraryItem) then
+            Visit(SeekTarget, LibraryItem.AVM2);
         except
           on E: EAVM2Error do
             raise ESWFError.Create('AVM2 frame script: ' + E.Message);
@@ -6924,7 +7536,28 @@ end;
 
 function TFlashPlayer.MixAudio(Frames: Integer): TArray<SmallInt>;
 begin
-  Result := FAudio.Mix(Frames, ReadSoundTransform, UpdateSoundProgress);
+  Result := FAudio.Mix(Frames, ReadSoundTransform, UpdateSoundProgress,
+    procedure(const Accept: TProc<TObject, TArray<SmallInt>>)
+    begin
+      for var LibraryItem in FLibraries.ToArray do
+        if LibraryItem.AVM2 <> nil then
+          LibraryItem.AVM2.StreamSound(Frames,
+            procedure(Channel: TAVM2Object; Samples: TArray<SmallInt>)
+            begin
+              Accept(Channel, Samples);
+            end);
+    end);
+  if (Result = nil) or (FRoot.MovieLibrary.AVM2 = nil) then
+    Exit;
+  var Left, Right: Double;
+  FRoot.MovieLibrary.AVM2.AudioGains(Left, Right);
+  if (Left = 1) and (Right = 1) then
+    Exit;
+  for var I := 0 to Length(Result) div 2 - 1 do
+  begin
+    Result[I * 2] := Round(Result[I * 2] * Left);
+    Result[I * 2 + 1] := Round(Result[I * 2 + 1] * Right);
+  end;
 end;
 
 function HasTimelineMask(C: TFlashClip): Boolean;
@@ -6972,6 +7605,15 @@ begin
     for var I := 0 to High(Result) do
     begin
       Child := Result[I];
+      if (Child.Depth >= AVM2ScriptDepth) and C.MovieLibrary.Movie.UsesAVM2 then
+      begin
+        if Child.Maskee = nil then
+        begin
+          Result[Count] := Child;
+          Inc(Count);
+        end;
+        Continue;
+      end;
       while (ClipEnd > 0) and (Child.Depth > ClipEnd) do
       begin
         Entry := Stack.Pop;
@@ -7302,9 +7944,10 @@ var
 begin
   Result := nil;
   if not (Shape.Kind in [2, 22, 32, 83]) or (Shape.Fills = nil) or
-    (Length(Shape.StrokePaths) < FlashStrokeHitMinPaths) or
+    (Shape.StrokePaths = nil) or
     (Length(Shape.StrokePaths) > FlashStrokeHitMaxPaths) then
     Exit;
+  Inc(FStrokeHitUse);
   Replacement := @FStrokeHits[Low(FStrokeHits)];
   for var I := Low(FStrokeHits) to High(FStrokeHits) do
   begin
@@ -7312,17 +7955,18 @@ begin
     if (Cache.Paths <> nil) and (@Cache.Paths[0] = @Shape.StrokePaths[0]) and
       (@Cache.Fills[0] = @Shape.Fills[0]) and CompareMem(@Cache.Matrix, @Matrix, SizeOf(Matrix)) then
     begin
-      Cache.LastUsed := FFrameNumber;
+      Cache.LastUsed := FStrokeHitUse;
       Exit(Cache);
     end;
     if (Replacement.Paths <> nil) and ((Cache.Paths = nil) or (Cache.LastUsed < Replacement.LastUsed)) then
       Replacement := Cache;
   end;
+  Dec(FStrokeHitEdges, Replacement.EdgeCount);
   Replacement^ := Default(TFlashStrokeHit);
   Replacement.Paths := Shape.StrokePaths;
   Replacement.Fills := Shape.Fills;
   Replacement.Matrix := Matrix;
-  Replacement.LastUsed := FFrameNumber;
+  Replacement.LastUsed := FStrokeHitUse;
   SetLength(Replacement.Outlines, Length(Replacement.Paths));
   Result := Replacement;
 end;
@@ -7347,6 +7991,37 @@ var
     Result := Winding <> 0;
   end;
 
+  function MayHit(const Path: TSWFStrokePath): Boolean;
+  var
+    Line: TSWFStroke;
+    ScaleX, ScaleY, Radius, MinY, MaxY, CenterY: Double;
+  begin
+    if Length(Path.Points) < 2 then
+      Exit(False);
+    Line := Shape.Fills[Path.Fill - 1].Line;
+    ScaleX := Hypot(FrameMatrix.A, FrameMatrix.B);
+    ScaleY := Hypot(FrameMatrix.C, FrameMatrix.D);
+    if Line.NoHScale then
+      ScaleX := 1 / 20;
+    if Line.NoVScale then
+      ScaleY := 1 / 20;
+    // Cover hairlines, square caps and clipped miters before building the outline.
+    Radius := Max(0.5, (Line.Width / 2) * Hypot(ScaleX, ScaleY));
+    if Line.Join = ljMiter then
+      Radius := Radius * Max(2.0, Line.MiterLimit + 1)
+    else
+      Radius := Radius * 2;
+    MinY := Infinity;
+    MaxY := NegInfinity;
+    for var Point in Path.Points do
+    begin
+      CenterY := FrameMatrix.B * Point.X + FrameMatrix.D * Point.Y + FrameMatrix.TY;
+      MinY := Min(MinY, CenterY);
+      MaxY := Max(MaxY, CenterY);
+    end;
+    Result := not ((Y < MinY - Radius) or (Y > MaxY + Radius));
+  end;
+
   procedure Build(const Stroke: TSWFStrokePath);
   begin
     if Edges = nil then
@@ -7362,12 +8037,16 @@ var
   begin
     if Cache = nil then
     begin
+      if not MayHit(Shape.StrokePaths[Index]) then
+        Exit(False);
       Build(Shape.StrokePaths[Index]);
       Exit(Inside(Edges.List, Edges.Count));
     end;
     Outline := @Cache.Outlines[Index];
     if not Outline.Built then
     begin
+      if not MayHit(Shape.StrokePaths[Index]) then
+        Exit(False);
       Build(Shape.StrokePaths[Index]);
       Outline.MinY := Infinity;
       Outline.MaxY := NegInfinity;
@@ -7377,10 +8056,12 @@ var
         Outline.MinY := Min(Outline.MinY, Min(E.Y1, E.Y2));
         Outline.MaxY := Max(Outline.MaxY, Max(E.Y1, E.Y2));
       end;
-      if Cache.EdgeCount + Edges.Count <= FlashStrokeHitMaxEdges then
+      if (Cache.EdgeCount + Edges.Count <= FlashStrokeHitMaxEdges) and
+        (FStrokeHitEdges + Edges.Count <= FlashStrokeHitEdgeBudget) then
       begin
         Outline.Edges := Edges.ToArray;
         Inc(Cache.EdgeCount, Edges.Count);
+        Inc(FStrokeHitEdges, Edges.Count);
       end;
       Outline.Built := True;
       Exit(Inside(Edges.List, Edges.Count));
@@ -7401,8 +8082,11 @@ begin
   FrameMatrix.B := M.B / 20;
   FrameMatrix.C := M.C / 20;
   FrameMatrix.D := M.D / 20;
-  FrameMatrix.TX := M.TX / 20;
-  FrameMatrix.TY := M.TY / 20;
+  // Translation shifts the query point, so moving instances can share an outline.
+  X := X - M.TX / 20;
+  Y := Y - M.TY / 20;
+  FrameMatrix.TX := 0;
+  FrameMatrix.TY := 0;
   Cache := nil;
   if DrawingClip = nil then
     Cache := FindStrokeHit(Shape, FrameMatrix);
@@ -7411,7 +8095,7 @@ begin
     for var I := 0 to High(Shape.StrokePaths) do
       if HitPath(I) then
         Exit(True);
-    if not HasPending then
+    if not HasPending or not MayHit(Pending) then
       Exit(False);
     Build(Pending);
     Result := Inside(Edges.List, Edges.Count);
@@ -7569,6 +8253,10 @@ begin
   FillCount := Length(Shape.Fills);
   if FillCount = 0 then
     Exit(False);
+  if Shape.PathBounds.Valid and
+    ((X < Shape.PathBounds.Rect.Left) or (X > Shape.PathBounds.Rect.Right) or
+    (Y < Shape.PathBounds.Rect.Top) or (Y > Shape.PathBounds.Rect.Bottom)) then
+    Exit(False);
   Cache := nil;
   if DrawingClip = nil then
     Cache := FindFillHit(Shape);
@@ -7584,7 +8272,7 @@ begin
   Result := Inside(Allocated);
 end;
 
-function TFlashPlayer.ContainsPoint(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; HitState, IgnoreVisibility, MaskGeometry, MaskRoot: Boolean; Depth: Integer): Boolean;
+function TFlashPlayer.ContainsPoint(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; HitState, IgnoreVisibility, MaskGeometry, MaskRoot: Boolean; Depth: Integer; TestChildren, MatrixPrepared: Boolean): Boolean;
 var
   Matrix, MaskParent: TSWFMatrix;
   BitmapBounds: TSWFBounds;
@@ -7593,21 +8281,26 @@ var
   Visual: TSWFCharacter;
 begin
   Result := False;
-  if (Depth >= 256) or C.Dead or C.Removing or (not IgnoreVisibility and not C.Visible) or
-    (not MaskRoot and (C.Maskee <> nil)) then
-    Exit;
-  if C.Masker <> nil then
+  if MatrixPrepared then
+    Matrix := ParentMatrix
+  else
   begin
-    MaskParent := TSWFMatrix.Identity;
-    if C.Masker.Parent <> nil then
-      MaskParent := WorldMatrix(C.Masker.Parent);
-    if not PointInMask(C.Masker, X, Y, MaskParent, Depth + 1) then
+    if (Depth >= 256) or C.Dead or C.Removing or (not IgnoreVisibility and not C.Visible) or
+      (not MaskRoot and (C.Maskee <> nil)) then
       Exit;
+    if C.Masker <> nil then
+    begin
+      MaskParent := TSWFMatrix.Identity;
+      if C.Masker.Parent <> nil then
+        MaskParent := WorldMatrix(C.Masker.Parent);
+      if not PointInMask(C.Masker, X, Y, MaskParent, Depth + 1) then
+        Exit;
+    end;
+    Matrix := C.Matrix.ThenBy(ParentMatrix);
+    if not InScrollViewport(C, X, Y, Matrix) then
+      Exit;
+    Matrix := C.WithScrollOffset(Matrix);
   end;
-  Matrix := C.Matrix.ThenBy(ParentMatrix);
-  if not InScrollViewport(C, X, Y, Matrix) then
-    Exit;
-  Matrix := C.WithScrollOffset(Matrix);
   BitmapBounds := TSWFBounds.Empty;
   if C.AttachedBitmap <> nil then
   begin
@@ -7655,9 +8348,10 @@ begin
   if C.IsText and (LX >= C.TextLeft * 20) and (LY >= C.TextTop * 20) and
     (LX < (C.TextLeft + C.TextWidth) * 20) and (LY < (C.TextTop + C.TextHeight) * 20) then
     Exit(True);
-  for var Child in PointChildren(C, X, Y, M, HitState, Depth) do
-    if ContainsPoint(Child, X, Y, M, HitState, IgnoreVisibility, MaskGeometry, False, Depth + 1) then
-      Exit(True);
+  if TestChildren then
+    for var Child in PointChildren(C, X, Y, M, HitState, Depth) do
+      if ContainsPoint(Child, X, Y, M, HitState, IgnoreVisibility, MaskGeometry, False, Depth + 1) then
+        Exit(True);
 end;
 
 procedure TFlashPlayer.RenderStaticText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>);
@@ -7827,7 +8521,13 @@ begin
   FPressed := nil;
   FHovered := nil;
   FAVM2PointerPressed := nil;
+  FAVM2PointerOver := nil;
   FAVM2PointerDown := False;
+  FNestedPointerLibrary := nil;
+  FKeyboardLibrary := nil;
+  FNestedPointerPressed := nil;
+  FNestedPointerOver := nil;
+  FNestedPointerDown := False;
   for var C in FClips do
     C.ButtonState := 0;
 end;
@@ -7860,6 +8560,9 @@ begin
   FLastKey := Code;
   VM.BeginTick;
   Runtime := FRoot.MovieLibrary.AVM2;
+  if (FKeyboardLibrary <> nil) and (FKeyboardLibrary.Root <> nil) and
+    not FKeyboardLibrary.Root.Dead and (FKeyboardLibrary.Root.Parent <> nil) then
+    Runtime := FKeyboardLibrary.AVM2;
   if Runtime <> nil then
   begin
     CharCode := 0;
@@ -7961,71 +8664,124 @@ end;
 
 procedure TFlashPlayer.DispatchAVM2Pointer(X, Y: Integer; Valid: Boolean; Previous, Buttons: Byte);
 var
-  Runtime: TAVM2Runtime;
   Clip: TFlashClip;
-  Target: TAVM2Object;
-  StageX, StageY, LocalX, LocalY, DX, DY: Double;
-  Matrix: TSWFMatrix;
+  StageX, StageY: Double;
+  NestedLibrary: TFlashLibrary;
 
-  procedure Send(const Name: string);
+  procedure ToLocal(Display: TFlashClip; out LocalX, LocalY: Double);
   begin
-    Runtime.Mouse(Target, Name, StageX, StageY, LocalX, LocalY, (Buttons and 1) <> 0,
-      FKeys[17], FKeys[18], FKeys[16]);
+    LocalX := StageX;
+    LocalY := StageY;
+    if Display = nil then
+      Exit;
+    var Matrix: TSWFMatrix;
+    if TryPaintInverse(WorldMatrix(Display, True), Matrix) then
+    begin
+      var DX := StageX - Matrix.TX / 20;
+      var DY := StageY - Matrix.TY / 20;
+      LocalX := Matrix.A * DX + Matrix.C * DY;
+      LocalY := Matrix.B * DX + Matrix.D * DY;
+    end;
+  end;
+
+  procedure Dispatch(LibraryItem: TFlashLibrary; Target: TAVM2Object; var Hovered, Pressed: TAVM2Object; var Down: Boolean; InMovie: Boolean);
+  var
+    Runtime: TAVM2Runtime;
+    MovieX, MovieY: Double;
+
+    procedure Send(Receiver: TAVM2Object; const Name: string; Related: TAVM2Object = nil);
+    begin
+      var LocalX: Double := MovieX;
+      var LocalY: Double := MovieY;
+      if Receiver <> nil then
+        ToLocal(TFlashClip(Receiver.DisplayData), LocalX, LocalY);
+      Runtime.Mouse(Receiver, Name, MovieX, MovieY, LocalX, LocalY, (Buttons and 1) <> 0,
+        FKeys[17], FKeys[18], FKeys[16], Related);
+    end;
+
+  begin
+    Runtime := LibraryItem.AVM2;
+    if LibraryItem = FRoot.MovieLibrary then
+    begin
+      MovieX := StageX;
+      MovieY := StageY;
+    end
+    else
+      ToLocal(LibraryItem.Root, MovieX, MovieY);
+    Runtime.BeginFrame;
+    if Hovered <> Target then
+    begin
+      var OldTarget := Hovered;
+      Hovered := Target;
+      if OldTarget <> nil then
+        Send(OldTarget, 'mouseOut', Target);
+      if Target <> nil then
+        Send(Target, 'mouseOver', OldTarget);
+    end;
+    if not InMovie then
+    begin
+      Pressed := nil;
+      Down := False;
+      Exit;
+    end;
+    if not FMouseValid or (X <> FMouseX) or (Y <> FMouseY) then
+      Send(Target, 'mouseMove');
+    if (Previous and 1) = (Buttons and 1) then
+      Exit;
+    if (Buttons and 1) <> 0 then
+    begin
+      Pressed := Target;
+      Down := True;
+      Send(Target, 'mouseDown');
+    end
+    else
+    begin
+      Send(Target, 'mouseUp');
+      if Down and (Target = Pressed) then
+        Send(Target, 'click');
+      Pressed := nil;
+      Down := False;
+    end;
+  end;
+
+  function PickTarget(Runtime: TAVM2Runtime; Cursor: TFlashClip): TAVM2Object;
+  begin
+    Result := nil;
+    while (Cursor <> nil) and (Result = nil) do
+    begin
+      Result := Runtime.DisplayObjectAt(Cursor);
+      Cursor := Cursor.Parent;
+    end;
+    Result := Runtime.MouseTarget(Result);
   end;
 
 begin
-  Runtime := FRoot.MovieLibrary.AVM2;
-  if Runtime = nil then
+  if FRoot.MovieLibrary.AVM2 = nil then
     Exit;
-  if not Valid then
-  begin
-    FAVM2PointerPressed := nil;
-    FAVM2PointerDown := False;
-    Exit;
-  end;
   StageX := X + Movie.Stage.Left / 20;
   StageY := Y + Movie.Stage.Top / 20;
-  Clip := FRoot;
-  if FAVM2Stage <> nil then
+  Clip := nil;
+  if Valid then
+  begin
     Clip := FAVM2Stage;
-  Clip := Hit(Clip, StageX, StageY, TSWFMatrix.Identity, False);
-  Target := nil;
-  while (Clip <> nil) and (Target = nil) do
-  begin
-    Target := Runtime.DisplayObjectAt(Clip);
-    if Target = nil then
-      Clip := Clip.Parent;
+    if Clip = nil then
+      Clip := FRoot;
+    Clip := Hit(Clip, StageX, StageY, TSWFMatrix.Identity, False, True);
   end;
-  LocalX := StageX;
-  LocalY := StageY;
-  if (Clip <> nil) and TryPaintInverse(WorldMatrix(Clip, True), Matrix) then
-  begin
-    DX := StageX - Matrix.TX / 20;
-    DY := StageY - Matrix.TY / 20;
-    LocalX := Matrix.A * DX + Matrix.C * DY;
-    LocalY := Matrix.B * DX + Matrix.D * DY;
-  end;
-  Runtime.BeginFrame;
+  NestedLibrary := nil;
+  if (Clip <> nil) and (Clip.MovieLibrary <> FRoot.MovieLibrary) and (Clip.MovieLibrary.AVM2 <> nil) then
+    NestedLibrary := Clip.MovieLibrary;
   try
-    if not FMouseValid or (X <> FMouseX) or (Y <> FMouseY) then
-      Send('mouseMove');
-    if (Previous and 1) <> (Buttons and 1) then
-    begin
-      if (Buttons and 1) <> 0 then
-      begin
-        FAVM2PointerPressed := Target;
-        FAVM2PointerDown := True;
-        Send('mouseDown');
-      end
-      else
-      begin
-        Send('mouseUp');
-        if FAVM2PointerDown and (Target = FAVM2PointerPressed) then
-          Send('click');
-        FAVM2PointerPressed := nil;
-        FAVM2PointerDown := False;
-      end;
-    end;
+    if (FNestedPointerLibrary <> nil) and (FNestedPointerLibrary <> NestedLibrary) then
+      Dispatch(FNestedPointerLibrary, nil, FNestedPointerOver, FNestedPointerPressed, FNestedPointerDown, False);
+    FNestedPointerLibrary := NestedLibrary;
+    if (Buttons and 1 <> 0) and (Previous and 1 = 0) then
+      FKeyboardLibrary := NestedLibrary;
+    if NestedLibrary <> nil then
+      Dispatch(NestedLibrary, PickTarget(NestedLibrary.AVM2, Clip), FNestedPointerOver,
+        FNestedPointerPressed, FNestedPointerDown, True);
+    Dispatch(FRoot.MovieLibrary, PickTarget(FRoot.MovieLibrary.AVM2, Clip),
+      FAVM2PointerOver, FAVM2PointerPressed, FAVM2PointerDown, Valid);
   except
     on E: EAVM2Error do
       raise ESWFError.Create('AVM2 pointer: ' + E.Message);
@@ -8126,7 +8882,28 @@ begin
   FinishInput;
 end;
 
-function TFlashPlayer.Hit(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; RequireInteractive: Boolean): TFlashClip;
+function TFlashPlayer.Hit(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; RequireInteractive, AVM2Pick: Boolean): TFlashClip;
+begin
+  var ButtonVisualHit, InteractiveHit: Boolean;
+  var InteractiveClip: TAVM2Object := nil;
+  if AVM2Pick then
+    InteractiveClip := PointerDisplayObject(C);
+  Result := HitClip(C, X, Y, ParentMatrix, RequireInteractive, AVM2Pick, InteractiveClip,
+    ButtonVisualHit, InteractiveHit);
+end;
+
+function TFlashPlayer.PointerDisplayObject(C: TFlashClip): TAVM2Object;
+begin
+  if not C.HasAVM2Handle then
+    Exit(nil);
+  Result := nil;
+  if C.MovieLibrary.AVM2 <> nil then
+    Result := C.MovieLibrary.AVM2.DisplayObjectAt(C);
+  if (Result = nil) and (C.MovieLibrary <> FRoot.MovieLibrary) and (FRoot.MovieLibrary.AVM2 <> nil) then
+    Result := FRoot.MovieLibrary.AVM2.DisplayObjectAt(C);
+end;
+
+function TFlashPlayer.HitClip(C: TFlashClip; X, Y: Double; const ParentMatrix: TSWFMatrix; RequireInteractive, AVM2Pick: Boolean; InteractiveClip: TAVM2Object; out ButtonVisualHit, InteractiveHit: Boolean): TFlashClip;
 const
   HandlerNames: array[0..6] of string = ('onPress', 'onRelease', 'onReleaseOutside',
     'onRollOver', 'onRollOut', 'onDragOver', 'onDragOut');
@@ -8137,8 +8914,17 @@ var
   Items: TArray<TFlashClip>;
   Child: TFlashClip;
   Enabled: TAVMValue;
-  PickParentFirst: Boolean;
-  I: Integer;
+  ChildInteractive: TAVM2Object;
+  PickParentFirst, ChildButtonVisualHit, ChildInteractiveHit, DescendantVisualHit: Boolean;
+  I, LastPass: Integer;
+  HasVisualChild: Boolean;
+
+  function AllowsMouse(const PropertyName: string): Boolean;
+  begin
+    var Value: TAVM2Value;
+    Result := (InteractiveClip = nil) or not InteractiveClip.Props.TryGetValue(PropertyName, Value) or
+      (Value.Number <> 0) or (Value.Obj <> nil) or (Value.Text <> '');
+  end;
 
   function HasButtonHandlers: Boolean;
   begin
@@ -8154,6 +8940,8 @@ var
 
 begin
   Result := nil;
+  ButtonVisualHit := False;
+  InteractiveHit := False;
   if C.Dead or C.Removing or not C.Visible or (C.Maskee <> nil) then
     Exit;
   if C.Masker <> nil then
@@ -8171,10 +8959,15 @@ begin
   if (C.Character <> nil) and (C.Character.Kind in [7, 34]) then
   begin
     Enabled := VM.Get(C.Script, 'enabled');
-    if (Enabled.Kind <> avUndefined) and not Enabled.AsBoolean then
-      Exit;
-    if ContainsPoint(C, X, Y, ParentMatrix, True) then
+    if ((Enabled.Kind = avUndefined) or Enabled.AsBoolean) and
+      ContainsPoint(C, X, Y, ParentMatrix, True) and AllowsMouse(#0 + 'mouseEnabled') then
+    begin
+      InteractiveHit := InteractiveClip <> nil;
       Exit(C);
+    end;
+    // A button can draw outside its hit area. Its parent can still receive a hit there.
+    if not RequireInteractive then
+      ButtonVisualHit := ContainsPoint(C, X, Y, ParentMatrix, False);
     Exit;
   end;
   // An AVM1 movie clip with button handlers picks against its whole shape
@@ -8182,17 +8975,74 @@ begin
   PickParentFirst := RequireInteractive and not C.MovieLibrary.Movie.UsesAVM2;
   if PickParentFirst and HasButtonHandlers and ContainsPoint(C, X, Y, ParentMatrix, False) then
     Exit(C);
+  DescendantVisualHit := False;
   Items := PointChildren(C, X, Y, M, False);
-  for I := High(Items) downto 0 do
+  // Single children need no ordering. Otherwise try interactive siblings before visual siblings.
+  LastPass := Ord(AVM2Pick and (Length(Items) > 1));
+  HasVisualChild := False;
+  for var Pass := 0 to LastPass do
   begin
-    Child := Items[I];
-    Result := Hit(Child, X, Y, M, RequireInteractive);
-    if Result <> nil then
-      Exit;
+    if (Pass <> 0) and not HasVisualChild then
+      Break;
+    for I := High(Items) downto 0 do
+    begin
+      Child := Items[I];
+      ChildInteractive := nil;
+      if AVM2Pick then
+      begin
+        if Child.Dead or Child.Removing or not Child.Visible then
+          Continue;
+        ChildInteractive := PointerDisplayObject(Child);
+        if LastPass <> 0 then
+        begin
+          if ChildInteractive = nil then
+          begin
+            if Pass = 0 then
+            begin
+              HasVisualChild := True;
+              Continue;
+            end;
+          end
+          else if Pass <> 0 then
+            Continue;
+        end;
+      end;
+      Result := HitClip(Child, X, Y, M, RequireInteractive, AVM2Pick, ChildInteractive,
+        ChildButtonVisualHit, ChildInteractiveHit);
+      if Result <> nil then
+      begin
+        if (InteractiveClip = nil) or (ChildInteractiveHit and AllowsMouse(#0 + 'mouseChildren')) then
+        begin
+          InteractiveHit := ChildInteractiveHit;
+          Exit;
+        end;
+        if AllowsMouse(#0 + 'mouseEnabled') then
+        begin
+          InteractiveHit := True;
+          Exit(C);
+        end;
+        Result := nil;
+        ChildButtonVisualHit := True;
+      end;
+      DescendantVisualHit := DescendantVisualHit or ChildButtonVisualHit;
+    end;
   end;
-  if (not RequireInteractive or (not PickParentFirst and HasButtonHandlers)) and
-    ContainsPoint(C, X, Y, ParentMatrix, False) then
-    Result := C;
+  if RequireInteractive then
+  begin
+    if not PickParentFirst and HasButtonHandlers and ContainsPoint(C, X, Y, ParentMatrix, False) then
+      Result := C;
+  end
+  // The mask, viewport and world transform have already been checked above.
+  else if DescendantVisualHit or ContainsPoint(C, X, Y, M, False, False, False, False, 0, False, True) then
+  begin
+    if AllowsMouse(#0 + 'mouseEnabled') then
+    begin
+      InteractiveHit := InteractiveClip <> nil;
+      Result := C;
+    end
+    else
+      ButtonVisualHit := True;
+  end;
 end;
 
 {$IFNDEF CPUX86}
@@ -9874,6 +10724,12 @@ begin
 end;
 
 procedure TFlashPlayer.RenderText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>);
+begin
+  var Bounds: TAVM2Rectangle;
+  LayoutText(C, M, Opacity, Pixels, -1, Bounds);
+end;
+
+function TFlashPlayer.LayoutText(C: TFlashClip; const M: TSWFMatrix; Opacity: Double; var Pixels: TArray<Cardinal>; CharacterIndex: Integer; out Bounds: TAVM2Rectangle; MeasureOnly: Boolean): Boolean;
 var
   Text: string;
   Value: TAVMValue;
@@ -9965,6 +10821,8 @@ var
   end;
 
 begin
+  Result := False;
+  Bounds := Default(TAVM2Rectangle);
   Text := C.Text;
   if (C.VariableName <> '') and not C.MovieLibrary.Movie.UsesAVM2 then
   begin
@@ -10001,6 +10859,11 @@ begin
     else if Format.Values[8].Text = 'center' then
       TX := TX + Max(0.0, FreeWidth / 2);
     TY := Top + LineAscent;
+    if MeasureOnly then
+    begin
+      Bounds.Width := Max(Bounds.Width, TotalWidth / 20);
+      Bounds.Height := (Top - C.TextTop * 20 - 40 + LineHeight) / 20;
+    end;
     for I := LineStart to LineEnd - 1 do
     begin
       Format := C.TextDocument.FormatAt(I - 1);
@@ -10008,7 +10871,15 @@ begin
       Advance := WidthAt(I, Font, Scale, Ascent);
       Size := Max(0.0, Number(Format, 1, 12));
       Color := $FF000000 or (Cardinal(AVMToInt32(Number(Format, 2))) and $FFFFFF);
-      if Size > 0 then
+      if I - 1 = CharacterIndex then
+      begin
+        Bounds.X := TX / 20;
+        Bounds.Y := Top / 20;
+        Bounds.Width := Advance / 20;
+        Bounds.Height := LineHeight / 20;
+        Exit(True);
+      end;
+      if (CharacterIndex < 0) and not MeasureOnly and (Size > 0) then
       begin
         Index := GlyphIndex(Font, Ch);
         if (Font <> nil) and (Index >= 0) then
@@ -10323,6 +11194,17 @@ begin
       for Child in Items do
       begin
         Child.ApplyScrollRect;
+        if (Child.Depth >= AVM2ScriptDepth) and C.MovieLibrary.Movie.UsesAVM2 then
+        begin
+          var Coverage := FRender.Coverage;
+          try
+            FRender.Coverage := PreviousCoverage;
+            RenderClip(Child, Matrix, Opacity, Pixels);
+          finally
+            FRender.Coverage := Coverage;
+          end;
+          Continue;
+        end;
         while (ClipEnd > 0) and (Child.Depth > ClipEnd) do
         begin
           Entry := Masks.Pop;
@@ -10519,8 +11401,13 @@ begin
   SetLength(Result, Movie.Width * Movie.Height);
   for I := 0 to High(Result) do
     Result[I] := Movie.Background;
+  var RenderQuality := FQuality;
+  // This release composites dozens of layers over the entire stage. One
+  // sample per pixel keeps the title screen responsive in software.
+  if FLibraries[0].Profile = fmBattalionCommander2 then
+    RenderQuality := fqLow;
   try
-    BeginRender(Movie.Width, Movie.Height, Movie.Stage, TSWFColorTransform.Identity, False, FQuality, Previous);
+    BeginRender(Movie.Width, Movie.Height, Movie.Stage, TSWFColorTransform.Identity, False, RenderQuality, Previous);
     for Root in LevelClips do
     begin
       Root.ApplyScrollRect;
@@ -10963,6 +11850,8 @@ begin
       end;
     end;
   end;
+  // A filtered or cached layer never takes ownership of a sample buffer.
+  LayerSamples := Default(TFlashSampleBuffers);
   PreviousCoverage := FRender.Coverage;
   try
     if Layer = nil then
@@ -11194,6 +12083,11 @@ begin
 end;
 
 function TFlashPlayer.DrawBitmapData(const Target: IImagePixelBuffer; const Source: TAVMValue; const Options: TAVMBitmapDrawOptions): Integer;
+begin
+  Result := DrawBitmapDataWithBudget(Target, Source, Options, nil);
+end;
+
+function TFlashPlayer.DrawBitmapDataWithBudget(const Target: IImagePixelBuffer; const Source: TAVMValue; const Options: TAVMBitmapDrawOptions; AVM2: TAVM2Runtime): Integer;
 var
   Bitmap: IImagePixelBuffer;
   C: TFlashClip;
@@ -11205,6 +12099,15 @@ var
   Left, Top, Right, Bottom, Width, Height, X, Y, I, TX, TY, TargetWidth: Integer;
   Color, Original: Cardinal;
   Blit, IdentityColor: Boolean;
+
+  procedure ChargeWork(Count: Integer);
+  begin
+    if AVM2 <> nil then
+      AVM2.ChargeBitmapWork(Count)
+    else
+      VM.ChargeWork(Count);
+  end;
+
 begin
   C := nil;
   if Source.Obj <> nil then
@@ -11295,7 +12198,7 @@ begin
     Exit(0);
   Width := Right - Left;
   Height := Bottom - Top;
-  VM.ChargeWork(1 + (Width * Height - 1) div 32);
+  ChargeWork(1 + (Width * Height - 1) div 32);
   SetLength(Pixels, Width * Height);
   if Blit then
   begin
@@ -11364,7 +12267,7 @@ begin
         RenderClipViewport(C, Matrix, 1, Pixels);
       end;
       ResolveSamples(Pixels);
-      VM.ChargeWork(Integer(FRender.Work div 32));
+      ChargeWork(Integer(FRender.Work div 32));
     finally
       EndRender(Previous);
     end;
@@ -11701,7 +12604,7 @@ begin
     (FClipRenderDepth <> 0) or FCollectingAVM2Timeline then
     raise EStreamError.Create('Flash state requires an idle player');
   N := FClips.Count;
-  S.Count(N, 65536);
+  S.Count(N, FClipLimit);
   if S.Loading then
     for var I := 1 to N do
       FClips.Add(TFlashClip.Create);
@@ -11800,6 +12703,25 @@ begin
   S.Data(FDragConstrained, SizeOf(FDragConstrained));
   S.Data(FUpdatingDrag, SizeOf(FUpdatingDrag));
   S.Data(FDragBounds, SizeOf(FDragBounds));
+  if S.Loading and (S.Remaining = 0) then
+  begin
+    // Older snapshots stored physical insertion order. Their display order
+    // came from the numeric depth assigned to each child.
+    for var Clip in FClips do
+      if Clip.MovieLibrary.Movie.UsesAVM2 and (Clip.Children.Count > 1) then
+        Clip.Children.Sort(TComparer<TFlashClip>.Construct(
+          function(const A, B: TFlashClip): Integer
+          begin
+            Result := CompareValue(A.Depth, B.Depth);
+          end));
+  end
+  else
+  begin
+    var OrderVersion: Byte := 1;
+    S.Data(OrderVersion, SizeOf(OrderVersion));
+    if OrderVersion <> 1 then
+      raise EReadError.Create('Unknown Flash display order format');
+  end;
   if FRoot = nil then
     raise EReadError.Create('Flash state has no root clip');
 end;
@@ -11838,6 +12760,48 @@ begin
   end;
 end;
 
+procedure TFlashPlayer.RestoreDeadZed2State;
+const
+  FontStart = '<font color="#ffffff">';
+  FontEnd = '</font>';
+begin
+  var Runtime := FRoot.MovieLibrary.AVM2;
+  Runtime.RestoreDeadZed2Camera;
+  Runtime.BeginFrame;
+  for var Clip in FClips.ToArray do
+  begin
+    // Restore queued scripts that hid the zombies' off-stage hit regions.
+    if not Clip.Dead and Clip.Visible and (Clip.Name = 'hitRegionMask') and (Clip.Parent <> nil) then
+    begin
+      var Zombie := Clip.Parent;
+      if Zombie.FrameScriptPending and (Zombie.Frame = 1) then
+      begin
+        var Instance := Runtime.DisplayObjectAt(Zombie);
+        if (Instance <> nil) and (Instance.ClassObject <> nil) and
+          StartsStr('Enemies_Zombie', Instance.ClassObject.DisplayName) then
+        begin
+          Zombie.FrameScriptPending := False;
+          Runtime.RunFrameScript(Zombie, Zombie.Frame);
+        end;
+      end;
+    end;
+    if Clip.IsText and (Clip.FTextDocument <> nil) and not Clip.FTextDocument.HTML then
+    begin
+      // Only repair the numeric HUD labels saved as literal HTML by older versions.
+      var Markup := Clip.Text;
+      if (Length(Markup) <= 64) and StartsStr(FontStart, Markup) and EndsStr(FontEnd, Markup) then
+      begin
+        var Counter := Copy(Markup, Length(FontStart) + 1, Length(Markup) - Length(FontStart) - Length(FontEnd));
+        if EndsStr('%', Counter) then
+          Delete(Counter, Length(Counter), 1);
+        var Number: Integer;
+        if TryStrToInt(Counter, Number) then
+          Clip.FTextDocument.AssignHTML(Markup, True);
+      end;
+    end;
+  end;
+end;
+
 procedure TFlashPlayer.LoadState(const State: TBytes; const Progress: TFlashStateProgress);
 var
   Stream: TBytesStream;
@@ -11856,6 +12820,8 @@ begin
       try
         TransferState(S);
         S.Finish;
+        if FRoot.MovieLibrary.Profile = fmDeadZed2 then
+          RestoreDeadZed2State;
       finally
         S.Free;
       end;

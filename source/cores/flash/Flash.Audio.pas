@@ -19,6 +19,8 @@ type
 
   TFlashSoundProgress = procedure(Client: TObject; Position: UInt32; Finished: Boolean) of object;
 
+  TFlashSoundStream = reference to procedure(const Accept: TProc<TObject, TArray<SmallInt>>);
+
   TFlashSoundVoice = record
     Sound: TSWFSound;
     Owner, Client: TObject;
@@ -44,7 +46,7 @@ type
     procedure Clear;
     procedure TransferState(S: TFlashState);
     procedure VisitClients(const Visit: TProc<TObject>);
-    function Mix(Frames: Integer; ReadTransform: TFlashSoundTransformReader = nil; Progress: TFlashSoundProgress = nil): TArray<SmallInt>;
+    function Mix(Frames: Integer; ReadTransform: TFlashSoundTransformReader = nil; Progress: TFlashSoundProgress = nil; const Stream: TFlashSoundStream = nil): TArray<SmallInt>;
   end;
 
 implementation
@@ -233,7 +235,7 @@ begin
   Right := Right + (Integer(B.RightGain) - Right) * Age div Span;
 end;
 
-function TFlashAudio.Mix(Frames: Integer; ReadTransform: TFlashSoundTransformReader; Progress: TFlashSoundProgress): TArray<SmallInt>;
+function TFlashAudio.Mix(Frames: Integer; ReadTransform: TFlashSoundTransformReader; Progress: TFlashSoundProgress; const Stream: TFlashSoundStream): TArray<SmallInt>;
 const
   Knee = 30000.0;
   Headroom = 32766.0 - Knee;
@@ -250,9 +252,10 @@ begin
   Result := nil;
   if (Frames < 0) or (Frames > SWFSoundRate) then
     raise EArgumentOutOfRangeException.Create('Flash audio batch size');
-  if (Frames = 0) or (FVoices.Count = 0) then
+  if Frames = 0 then
     Exit;
-  SetLength(Accum, Frames * 2);
+  if FVoices.Count <> 0 then
+    SetLength(Accum, Frames * 2);
   I := 0;
   while I < FVoices.Count do
   begin
@@ -323,6 +326,26 @@ begin
       Progress(Voice.Client, Position, Voice.Loops = 0);
     end;
   end;
+  if Assigned(Stream) then
+    Stream(
+      procedure(Owner: TObject; Samples: TArray<SmallInt>)
+      begin
+        if Accum = nil then
+          SetLength(Accum, Frames * 2);
+        var Gain := TFlashSoundTransform.Identity;
+        if Assigned(ReadTransform) then
+          Gain := ReadTransform(Owner);
+        var Volume := Gain.Volume / 10000.0;
+        for var Sample := 0 to Min(Frames, Length(Samples) div 2) - 1 do
+        begin
+          var Left := Samples[Sample * 2];
+          var Right := Samples[Sample * 2 + 1];
+          Accum[Sample * 2] := Accum[Sample * 2] + (Double(Left) * Gain.LL + Double(Right) * Gain.LR) * Volume;
+          Accum[Sample * 2 + 1] := Accum[Sample * 2 + 1] + (Double(Left) * Gain.RL + Double(Right) * Gain.RR) * Volume;
+        end;
+      end);
+  if Accum = nil then
+    Exit;
   SetLength(Buffer, Frames * 2);
   for I := 0 to Frames - 1 do
   begin

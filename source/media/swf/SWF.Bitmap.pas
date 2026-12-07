@@ -9,8 +9,17 @@ type
   ESWFBitmapUnsupported = class(ESWFError);
 
 const
+  {$IFDEF CPU64BITS}
+  SWFBitmapPixelLimit = 24 * 1024 * 1024;
+  {$ELSE}
   SWFBitmapPixelLimit = 16 * 1024 * 1024;
-  SWFMovieBitmapPixelLimit = 32 * 1024 * 1024;
+  {$ENDIF}
+  // Timelines commonly contain many individually small, predecoded bitmaps.
+  {$IFDEF CPU64BITS}
+  SWFMovieBitmapPixelLimit = 192 * 1024 * 1024;
+  {$ELSE}
+  SWFMovieBitmapPixelLimit = 64 * 1024 * 1024;
+  {$ENDIF}
 
 function DecodeSWFLossless(Reader: TSWFReader; HasAlpha: Boolean; MaxPixels: Integer): TRasterImage;
 
@@ -286,7 +295,7 @@ begin
   if IsMarker(Encoded, 0, $D8) or (IsMarker(Encoded, 0, $D9) and IsMarker(Encoded, 2, $D8)) then
   begin
     Encoded := RepairJPEG(Encoded, Header);
-    if (Header <> 0) and not (Header in [$C0, $C1]) then
+    if (Header <> 0) and not (Header in [$C0, $C1, $C2]) then
       raise ESWFBitmapUnsupported.Create('Unsupported SWF JPEG frame coding');
     try
       Result := DecodeJPEG(Encoded, MaxPixels);

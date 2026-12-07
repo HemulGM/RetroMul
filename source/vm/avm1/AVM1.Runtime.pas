@@ -204,9 +204,11 @@ type
   TAVM1 = class
   private
     FObjects: TObjectList<TAVMObject>;
+    FSessionObjectLimit: Integer;
     FPropertyCalls: TList<TAVMPropertyCall>;
     FHost: TAVMHost;
     FDepth, FBlockDepth, FBudget: Integer;
+    FAllowActionBlockExit: Boolean;
     FTraceLimit: Integer;
     FRNG: Cardinal;
     FSWFVersion: Byte;
@@ -269,6 +271,7 @@ type
     procedure ApplyBitmapFilter(const Dest, Source: IImagePixelBuffer; const Rect: TSWFRect; X, Y: Integer; const Filter: TSWFFilter);
     function BitmapFilterRect(const Rect: TSWFRect; const Filter: TSWFFilter): TSWFRect;
     procedure ChargeWork(Count: Integer);
+    property AllowActionBlockExit: Boolean read FAllowActionBlockExit write FAllowActionBlockExit;
     function FindOwnKey(O: TAVMObject; const Name: string; out Key: string; IgnoreCase: Boolean = False): Boolean;
     function HasProperty(O: TAVMObject; const Name: string): Boolean;
     function HasOwnProperty(O: TAVMObject; const Name: string): Boolean;
@@ -311,6 +314,7 @@ type
     function Enumerate(O: TAVMObject): TArray<string>;
     function DeleteMember(O: TAVMObject; const Name: string): Boolean;
     property SWFVersion: Byte read FSWFVersion write FSWFVersion;
+    property SessionObjectLimit: Integer read FSessionObjectLimit write FSessionObjectLimit;
     property TraceLimit: Integer read FTraceLimit write SetTraceLimit;
   end;
 
@@ -1044,6 +1048,7 @@ begin
   FSWFVersion := 7;
   FTraceLimit := 4096;
   FHost := Host;
+  FSessionObjectLimit := 100000;
   FObjects := TObjectList<TAVMObject>.Create;
   FPropertyCalls := TList<TAVMPropertyCall>.Create;
   FPending := TList<TAVMPendingCall>.Create;
@@ -1222,8 +1227,8 @@ end;
 
 function TAVM1.NewObject(const ClassName: string): TAVMObject;
 begin
-  if FObjects.Count >= 100000 then
-    raise ESWFError.Create('AVM1 session object limit (100000)');
+  if FObjects.Count >= FSessionObjectLimit then
+    raise ESWFError.CreateFmt('AVM1 session object limit (%d)', [FSessionObjectLimit]);
   Result := TAVMObject.Create;
   Result.ClassName := ClassName;
   Result.Prototype := FObjectPrototype;
@@ -3972,12 +3977,21 @@ begin
               begin
                 Inc(Finish, Offset);
                 if Finish < 0 then
+                begin
+                  // Packaged films sometimes mark a block's end with this jump.
+                  if FAllowActionBlockExit and (Op = $99) then
+                    Exit;
                   raise ESWFError.Create('AVM1 branch before action data');
+                end;
               { Forward branches past this block's end are implicit returns.
                 Compilers use them to skip a catch body. }
               end;
             end;
-          $9A:
+          $89:
+            R.U8; // Legacy strict-compilation marker.
+            $FC:
+            ; // Reserved extension action. Its bounded payload was already read.
+            $9A:
             begin
               Index := R.U8;
               B := Pop;
@@ -4096,7 +4110,7 @@ begin
     FPixelPool := CreateImagePixelPool(32 * 1024 * 1024);
   S.RegisterBitmapPool(FPixelPool);
   N := FObjects.Count;
-  S.Count(N, 100000);
+  S.Count(N, FSessionObjectLimit);
   if S.Loading then
   begin
     FObjects.Clear;

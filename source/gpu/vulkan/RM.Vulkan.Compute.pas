@@ -8,8 +8,8 @@
 interface
 
 uses
-  System.SysUtils, System.Diagnostics, System.SyncObjs, RM.Vulkan.PipelineState,
-  RM.Vulkan.Bindings, RM.Vulkan.Loader;
+  System.Classes, System.SysUtils, System.Diagnostics, System.SyncObjs,
+  RM.Vulkan.PipelineState, RM.Vulkan.Bindings, RM.Vulkan.Loader;
 
 type
   TVulkanComputeFeatures = record
@@ -81,13 +81,11 @@ type
     FSampled: Boolean;
     FPushSize: Cardinal;
   public
-    constructor Create(Owner: TVulkanCompute; const Code: array of Cardinal; Buffers: Integer; PushSize: Cardinal; const Spec: array of Cardinal; Sets: Integer = 1; const EntryPoint: AnsiString = 'main'; Images: Integer = 0; Sampled: Boolean = False
-    );
+    constructor Create(Owner: TVulkanCompute; const Code: array of Cardinal; Buffers: Integer; PushSize: Cardinal; const Spec: array of Cardinal; Sets: Integer = 1; const EntryPoint: AnsiString = 'main'; Images: Integer = 0; Sampled: Boolean = False);
     destructor Destroy; override;
     // Not while a command buffer using the set is pending.
     procedure Bind(Binding: Integer; Buffer: TVulkanBuffer; Offset: UInt64 = 0; Size: UInt64 = VK_WHOLE_SIZE); overload;
-    procedure Bind(SetIndex, Binding: Integer; Buffer: TVulkanBuffer; Offset: UInt64 = 0; Size: UInt64 = VK_WHOLE_SIZE
-    ); overload;
+    procedure Bind(SetIndex, Binding: Integer; Buffer: TVulkanBuffer; Offset: UInt64 = 0; Size: UInt64 = VK_WHOLE_SIZE); overload;
     procedure BindImage(SetIndex, Index: Integer; View: VkImageView);
     procedure BindSampled(SetIndex, Index: Integer; View: VkImageView; Sampler: VkSampler);
     property Pipeline: VkPipeline read FPipeline;
@@ -96,7 +94,71 @@ type
     property ActiveSet: Integer read FActive write FActive;
   end;
 
+  TVulkanCommands = class;
+
+  // One producer hands over sealed command packets. The worker retires the
+  // packets in queue order before the producer can reuse their storage.
+  TVulkanCommandWorker = class(TThread)
+  private
+    const
+      QueueSlots = 4;
+  private
+    FLock: TObject;
+    FQueue: array[0..QueueSlots - 1] of TVulkanCommands;
+    FHead, FCount: Integer;
+    FError: string;
+    procedure Enqueue(Commands: TVulkanCommands);
+    function Submitted(Commands: TVulkanCommands): Boolean;
+    function WaitSubmission(Commands: TVulkanCommands): string;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Drain;
+  end;
+
+  PVulkanStorageDraw = ^TVulkanStorageDraw;
+
+  TVulkanStorageDraw = record
+    RenderPass: VkRenderPass;
+    Framebuffer: VkFramebuffer;
+    Pipeline: VkPipeline;
+    Layout: VkPipelineLayout;
+    Descriptors: VkDescriptorSet;
+    Width, Height, Vertices: Cardinal;
+    Left, Top: Integer;
+    IndirectBuffer: VkBuffer;
+    IndirectOffset: VkDeviceSize;
+    IndexBuffer: VkBuffer;
+    IndexOffset: VkDeviceSize;
+  end;
+
   TVulkanCommands = class
+  private
+    type
+      TOpKind = (ocBarrier, ocUpdate, ocCopy, ocFill, ocDispatch, ocDispatchIndirect, ocStorageDraw, ocStorageDrawBatch, ocTimestamp, ocImageInit, ocImageCopy, ocClearAttachments);
+
+      TOp = record
+        Kind: TOpKind;
+        DataOffset, DataSize: Integer;
+        X, Y, Z, W: Cardinal;
+        case Integer of
+          0:
+            (Source, Dest: VkBuffer;
+            Offset, Size: VkDeviceSize);
+          1:
+            (Pipeline: VkPipeline;
+            Layout: VkPipelineLayout;
+            Descriptors: VkDescriptorSet);
+          2:
+            (StorageDraw: TVulkanStorageDraw);
+          3:
+            (Image: VkImage;
+            ImageBuffer: VkBuffer);
+      end;
+
+      POp = ^TOp;
   private
     FOwner: TVulkanCompute;
     FHandle: VkCommandBuffer;
@@ -106,13 +168,34 @@ type
     FQueries: VkQueryPool;
     FQueryCount: Cardinal;
     FRecording, FPending: Boolean;
-    FBound: TVulkanKernel;
-    FBoundSet: Integer;
+    FBound: VkPipeline;
+    FBoundSet: VkDescriptorSet;
     FSpin: Int64;
+    FWorker: TVulkanCommandWorker;
+    FQueued, FDeferred: Boolean;
+    FSubmitError: string;
+    FTimeline: VkSemaphore;
+    FTimelineValue: UInt64;
+    FOps: TArray<TOp>;
+    FPayload: TBytes;
+    FOpCount, FPayloadSize: Integer;
+    function GetHandle: VkCommandBuffer;
+    function AddOp(Kind: TOpKind): POp;
+    function AddPayload(const Data; Size: Cardinal): Integer;
+    procedure BeginRecording;
+    procedure RecordDispatch(Pipeline: VkPipeline; Layout: VkPipelineLayout; Descriptors: VkDescriptorSet; X, Y, Z: Cardinal; Push: Pointer; Size: Cardinal);
+    procedure RecordBarrier(SourceStage, SourceAccess, DestStage, DestAccess: Cardinal);
+    procedure RecordStorageBatch(Draws: PVulkanStorageDraw; Count: Cardinal; Push: Pointer; Size: Cardinal);
+    procedure RecordInitTransferImage(Image: VkImage; Aspect: Cardinal);
+    procedure RecordCopyTransferImage(Buffer: VkBuffer; Image: VkImage; Region: PVkBufferImageCopy; ToImage: Boolean);
+    procedure RecordClearAttachments(RenderPass: VkRenderPass; Framebuffer: VkFramebuffer; const Area: VkRect2D; Attachments: PVkClearAttachment; Count: Cardinal);
+    procedure ExecutePacket(Timeline: VkSemaphore; Value: UInt64);
+    procedure SubmitRecorded(Timeline: VkSemaphore; Value: UInt64);
+    procedure CheckSubmission;
   public
-    constructor Create(Owner: TVulkanCompute; Timestamps: Cardinal = 0; DedicatedPool: Boolean = False);
+    constructor Create(Owner: TVulkanCompute; Timestamps: Cardinal = 0; DedicatedPool: Boolean = False; Worker: TVulkanCommandWorker = nil);
     destructor Destroy; override;
-    procedure Start;
+    procedure Start(DeferRecording: Boolean = True);
     procedure Dispatch(Kernel: TVulkanKernel; X, Y, Z: Cardinal); reintroduce; overload;
     procedure Dispatch(Kernel: TVulkanKernel; X, Y, Z: Cardinal; const Push; Size: Cardinal); reintroduce; overload;
     procedure DispatchIndirect(Kernel: TVulkanKernel; Args: TVulkanBuffer; Offset: UInt64; const Push; Size: Cardinal);
@@ -125,6 +208,12 @@ type
     // Shader and transfer writes are visible to later shaders, transfers and the host.
     procedure FullBarrier;
     procedure Timestamp(Index: Cardinal);
+    procedure InitTransferImage(Image: VkImage; Aspect: Cardinal);
+    procedure CopyTransferImage(Buffer: TVulkanBuffer; Image: VkImage; const Region: VkBufferImageCopy; ToImage: Boolean);
+    procedure ClearAttachments(RenderPass: VkRenderPass; Framebuffer: VkFramebuffer; const Area: VkRect2D; const Attachments: array of VkClearAttachment);
+    procedure DrawStorage(const Draw: TVulkanStorageDraw; const Push; Size: Cardinal);
+    // All draws share a render pass, framebuffer and render area. Push data has a fixed stride.
+    procedure DrawStorageBatch(Draws: PVulkanStorageDraw; Count: Cardinal; const Pushes; Size: Cardinal);
     procedure Submit; overload;
     // Also signals Timeline to Value when it completes.
     procedure Submit(Timeline: VkSemaphore; Value: UInt64); overload;
@@ -133,7 +222,7 @@ type
     procedure Run;
     // Nanoseconds between two timestamps of the last completed submission.
     function Elapsed(First, Last: Cardinal): Double;
-    property Handle: VkCommandBuffer read FHandle;
+    property Handle: VkCommandBuffer read GetHandle;
     property Recording: Boolean read FRecording;
     property Pending: Boolean read FPending;
     // Wait polls the fence this long before it blocks.
@@ -171,8 +260,7 @@ type
     function HasExtension(const Name: AnsiString): Boolean;
   public
     // Graphics: the queue also renders (a family with graphics and compute).
-    constructor Create(const DeviceName: string = ''; Validation: Boolean = False; Graphics: Boolean = False; MaxAPIVersion: Cardinal = VK_API_VERSION_1_2
-    );
+    constructor Create(const DeviceName: string = ''; Validation: Boolean = False; Graphics: Boolean = False; MaxAPIVersion: Cardinal = VK_API_VERSION_1_2);
     {$IFDEF MSWINDOWS}
     constructor CreateForWin32Interop(AdapterLUID: UInt64; Validation: Boolean = False; Graphics: Boolean = False);
     property Win32Interop: Boolean read FWin32Interop;
@@ -181,15 +269,14 @@ type
     destructor Destroy; override;
     // A memory type index with all Required flags, trying each preference in order; -1 if none.
     function FindMemory(TypeBits, Required: Cardinal; const Preferred: array of Cardinal): Integer;
-    function CreateBuffer(Size: UInt64; Kind: TVulkanBufferKind; Usage: Cardinal = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT
-    ): TVulkanBuffer;
+    function CreateBuffer(Size: UInt64; Kind: TVulkanBufferKind; Usage: Cardinal = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT): TVulkanBuffer;
+    function CreatePipelineCache(const InitialData: TBytes): VkPipelineCache;
     procedure InitPipelineCache(const InitialData: TBytes);
-    function PipelineCacheData: TBytes;
+    function PipelineCacheData: TBytes; overload;
+    function PipelineCacheData(Cache: VkPipelineCache): TBytes; overload;
     function CreateShaderModule(const Code: array of Cardinal): VkShaderModule;
-    function CreateKernel(const Code: array of Cardinal; Buffers: Integer; PushSize: Cardinal = 0; const EntryPoint: AnsiString = 'main'
-    ): TVulkanKernel; overload;
-    function CreateKernel(const Code: array of Cardinal; Buffers: Integer; PushSize: Cardinal; const Spec: array of Cardinal; Sets: Integer = 1; const EntryPoint: AnsiString = 'main'
-    ): TVulkanKernel; overload;
+    function CreateKernel(const Code: array of Cardinal; Buffers: Integer; PushSize: Cardinal = 0; const EntryPoint: AnsiString = 'main'): TVulkanKernel; overload;
+    function CreateKernel(const Code: array of Cardinal; Buffers: Integer; PushSize: Cardinal; const Spec: array of Cardinal; Sets: Integer = 1; const EntryPoint: AnsiString = 'main'): TVulkanKernel; overload;
     function CreateCommands(Timestamps: Cardinal = 0; DedicatedPool: Boolean = False): TVulkanCommands;
     function CreateTimeline(Initial: UInt64 = 0): VkSemaphore;
     procedure DestroyTimeline(Semaphore: VkSemaphore);
@@ -293,9 +380,10 @@ begin
   inherited;
 end;
 
-procedure TVulkanCompute.InitPipelineCache(const InitialData: TBytes);
+function TVulkanCompute.CreatePipelineCache(const InitialData: TBytes): VkPipelineCache;
 begin
-  if (FPipelineCache <> 0) or not Assigned(FAPI.vkCreatePipelineCache) or
+  Result := 0;
+  if not Assigned(FAPI.vkCreatePipelineCache) or
     not Assigned(FAPI.vkGetPipelineCacheData) or not Assigned(FAPI.vkDestroyPipelineCache) then
     Exit;
   var Info := Default(VkPipelineCacheCreateInfo);
@@ -310,27 +398,40 @@ begin
     begin
       Info.initialDataSize := Length(InitialData);
       Info.pInitialData := Pointer(InitialData);
-      if FAPI.vkCreatePipelineCache(FDevice, @Info, nil, @FPipelineCache) = VK_SUCCESS then
+      if FAPI.vkCreatePipelineCache(FDevice, @Info, nil, @Result) = VK_SUCCESS then
         Exit;
       Info.initialDataSize := 0;
       Info.pInitialData := nil;
     end;
   end;
-  if FAPI.vkCreatePipelineCache(FDevice, @Info, nil, @FPipelineCache) <> VK_SUCCESS then
-    FPipelineCache := 0;
+  if FAPI.vkCreatePipelineCache(FDevice, @Info, nil, @Result) <> VK_SUCCESS then
+    Result := 0;
+end;
+
+procedure TVulkanCompute.InitPipelineCache(const InitialData: TBytes);
+begin
+  if FPipelineCache = 0 then
+    FPipelineCache := CreatePipelineCache(InitialData);
 end;
 
 function TVulkanCompute.PipelineCacheData: TBytes;
 begin
   Result := nil;
-  if (FPipelineCache = 0) or not FPipelineCacheDirty then
+  if FPipelineCacheDirty then
+    Result := PipelineCacheData(FPipelineCache);
+end;
+
+function TVulkanCompute.PipelineCacheData(Cache: VkPipelineCache): TBytes;
+begin
+  Result := nil;
+  if Cache = 0 then
     Exit;
   var Size: NativeUInt := 0;
-  if (FAPI.vkGetPipelineCacheData(FDevice, FPipelineCache, @Size, nil) <> VK_SUCCESS) or
+  if (FAPI.vkGetPipelineCacheData(FDevice, Cache, @Size, nil) <> VK_SUCCESS) or
     (Size < 32) or (Size > 32 * 1024 * 1024) then
     Exit;
   SetLength(Result, Integer(Size));
-  if FAPI.vkGetPipelineCacheData(FDevice, FPipelineCache, @Size, Pointer(Result)) <> VK_SUCCESS then
+  if FAPI.vkGetPipelineCacheData(FDevice, Cache, @Size, Pointer(Result)) <> VK_SUCCESS then
     Exit(nil);
   SetLength(Result, Integer(Size));
 end;
@@ -470,8 +571,7 @@ begin
   if FAPI.vkEnumerateDeviceExtensionProperties(FPhysicalDevice, nil, @Count, nil) <> VK_SUCCESS then
     Exit(False);
   SetLength(List, Count);
-  if (Count > 0) and (FAPI.vkEnumerateDeviceExtensionProperties(FPhysicalDevice, nil, @Count, @List[0]) <>
-    VK_SUCCESS) then
+  if (Count > 0) and (FAPI.vkEnumerateDeviceExtensionProperties(FPhysicalDevice, nil, @Count, @List[0]) <> VK_SUCCESS) then
     Exit(False);
   for var I := 0 to Integer(Count) - 1 do
     if AnsiString(PAnsiChar(@List[I].extensionName[0])) = Name then
@@ -1161,9 +1261,125 @@ begin
   FOwner.API.vkUpdateDescriptorSets(FOwner.Device, 1, @Write, 0, nil);
 end;
 
+{ TVulkanCommandWorker }
+
+constructor TVulkanCommandWorker.Create;
+begin
+  FLock := TObject.Create;
+  inherited Create(False);
+end;
+
+destructor TVulkanCommandWorker.Destroy;
+begin
+  if FLock <> nil then
+  begin
+    TMonitor.Enter(FLock);
+    try
+      Terminate;
+      TMonitor.PulseAll(FLock);
+    finally
+      TMonitor.Exit(FLock);
+    end;
+  end;
+  inherited;
+  FLock.Free;
+end;
+
+procedure TVulkanCommandWorker.Enqueue(Commands: TVulkanCommands);
+begin
+  TMonitor.Enter(FLock);
+  try
+    while (FCount = QueueSlots) and (FError = '') do
+      TMonitor.Wait(FLock, High(Cardinal));
+    if FError <> '' then
+      raise EVulkanError.Create(FError);
+    Commands.FQueued := True;
+    FQueue[(FHead + FCount) mod QueueSlots] := Commands;
+    Inc(FCount);
+    TMonitor.PulseAll(FLock);
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TVulkanCommandWorker.Submitted(Commands: TVulkanCommands): Boolean;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := not Commands.FQueued;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TVulkanCommandWorker.WaitSubmission(Commands: TVulkanCommands): string;
+begin
+  TMonitor.Enter(FLock);
+  try
+    while Commands.FQueued do
+      TMonitor.Wait(FLock, High(Cardinal));
+    Result := Commands.FSubmitError;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+procedure TVulkanCommandWorker.Drain;
+begin
+  TMonitor.Enter(FLock);
+  try
+    while FCount <> 0 do
+      TMonitor.Wait(FLock, High(Cardinal));
+    if FError <> '' then
+      raise EVulkanError.Create(FError);
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+procedure TVulkanCommandWorker.Execute;
+var
+  Commands: TVulkanCommands;
+  Failure: string;
+begin
+  while True do
+  begin
+    TMonitor.Enter(FLock);
+    try
+      while (FCount = 0) and not Terminated do
+        TMonitor.Wait(FLock, High(Cardinal));
+      if FCount = 0 then
+        Exit;
+      Commands := FQueue[FHead];
+      Failure := FError;
+    finally
+      TMonitor.Exit(FLock);
+    end;
+    if Failure = '' then
+    try
+      Commands.ExecutePacket(Commands.FTimeline, Commands.FTimelineValue);
+    except
+      on E: Exception do
+        Failure := E.ClassName + ': ' + E.Message;
+    end;
+    TMonitor.Enter(FLock);
+    try
+      FError := Failure;
+      Commands.FSubmitError := Failure;
+      Commands.FQueued := False;
+      FQueue[FHead] := nil;
+      FHead := (FHead + 1) mod QueueSlots;
+      Dec(FCount);
+      TMonitor.PulseAll(FLock);
+    finally
+      TMonitor.Exit(FLock);
+    end;
+  end;
+end;
+
 { TVulkanCommands }
 
-constructor TVulkanCommands.Create(Owner: TVulkanCompute; Timestamps: Cardinal; DedicatedPool: Boolean);
+constructor TVulkanCommands.Create(Owner: TVulkanCompute; Timestamps: Cardinal; DedicatedPool: Boolean; Worker: TVulkanCommandWorker);
 var
   Allocate: VkCommandBufferAllocateInfo;
   FenceInfo: VkFenceCreateInfo;
@@ -1174,7 +1390,8 @@ begin
   var API := Owner.API;
   Allocate := Default(VkCommandBufferAllocateInfo);
   Allocate.sType := VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  if DedicatedPool then
+  FWorker := Worker;
+  if DedicatedPool or (Worker <> nil) then
   begin
     var Info := Default(VkCommandPoolCreateInfo);
     Info.sType := VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1208,7 +1425,7 @@ begin
   if FOwner <> nil then
   begin
     var API := FOwner.API;
-    if FPending then
+    if FPending and ((FWorker = nil) or (FWorker.WaitSubmission(Self) = '')) then
       API.vkWaitForFences(FOwner.Device, 1, @FFence, 1, UInt64($FFFFFFFFFFFFFFFF));
     if FQueries <> 0 then
       API.vkDestroyQueryPool(FOwner.Device, FQueries, nil);
@@ -1222,18 +1439,71 @@ begin
   inherited;
 end;
 
-procedure TVulkanCommands.Start;
-var
-  Info: VkCommandBufferBeginInfo;
+function TVulkanCommands.GetHandle: VkCommandBuffer;
+begin
+  if FDeferred then
+    raise EVulkanError.Create('Raw Vulkan commands cannot be recorded in a worker packet.');
+  Result := FHandle;
+end;
+
+function TVulkanCommands.AddOp(Kind: TOpKind): POp;
+begin
+  if FOpCount = Length(FOps) then
+  begin
+    if FOpCount = 0 then
+      SetLength(FOps, 128)
+    else
+      SetLength(FOps, FOpCount * 2);
+  end;
+  Result := @FOps[FOpCount];
+  Inc(FOpCount);
+  Result^.Kind := Kind;
+end;
+
+function TVulkanCommands.AddPayload(const Data; Size: Cardinal): Integer;
+begin
+  Result := 0;
+  if Size = 0 then
+    Exit;
+  Result := (FPayloadSize + 7) and not 7;
+  FPayloadSize := Result + Integer(Size);
+  if FPayloadSize > Length(FPayload) then
+  begin
+    var Capacity := Length(FPayload) * 2;
+    if Capacity < FPayloadSize then
+      Capacity := FPayloadSize;
+    if Capacity < 16384 then
+      Capacity := 16384;
+    SetLength(FPayload, Capacity);
+  end;
+  Move(Data, FPayload[Result], Size);
+end;
+
+procedure TVulkanCommands.Start(DeferRecording: Boolean);
 begin
   if FPending then
     Wait;
+  FDeferred := DeferRecording and (FWorker <> nil);
+  if FDeferred then
+  begin
+    FOpCount := 0;
+    FPayloadSize := 0;
+  end
+  else
+    BeginRecording;
+  FRecording := True;
+end;
+
+procedure TVulkanCommands.BeginRecording;
+var
+  Info: VkCommandBufferBeginInfo;
+begin
   Info := Default(VkCommandBufferBeginInfo);
   Info.sType := VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   Info.flags := VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   CheckVulkan(FOwner.API.vkBeginCommandBuffer(FHandle, @Info), 'vkBeginCommandBuffer');
-  FRecording := True;
-  FBound := nil;
+  FBound := 0;
+  FBoundSet := 0;
   if FQueryCount > 0 then
     FOwner.API.vkCmdResetQueryPool(FHandle, FQueries, 0, FQueryCount);
 end;
@@ -1245,21 +1515,39 @@ end;
 
 procedure TVulkanCommands.Dispatch(Kernel: TVulkanKernel; X, Y, Z: Cardinal; const Push; Size: Cardinal);
 begin
-  var API := FOwner.API;
-  if FBound <> Kernel then
+  var Descriptors := Kernel.FSets[Kernel.FActive];
+  if not FDeferred then
   begin
-    API.vkCmdBindPipeline(FHandle, VK_PIPELINE_BIND_POINT_COMPUTE, Kernel.FPipeline);
-    FBoundSet := -1;
-    FBound := Kernel;
+    RecordDispatch(Kernel.FPipeline, Kernel.FLayout, Descriptors, X, Y, Z, @Push, Size);
+    Exit;
   end;
-  if (FBoundSet <> Kernel.FActive) and (Kernel.FSets[Kernel.FActive] <> 0) then
+  var Op := AddOp(ocDispatch);
+  Op^.Pipeline := Kernel.FPipeline;
+  Op^.Layout := Kernel.FLayout;
+  Op^.Descriptors := Descriptors;
+  Op^.X := X;
+  Op^.Y := Y;
+  Op^.Z := Z;
+  Op^.DataOffset := AddPayload(Push, Size);
+  Op^.DataSize := Size;
+end;
+
+procedure TVulkanCommands.RecordDispatch(Pipeline: VkPipeline; Layout: VkPipelineLayout; Descriptors: VkDescriptorSet; X, Y, Z: Cardinal; Push: Pointer; Size: Cardinal);
+begin
+  var API := FOwner.API;
+  if FBound <> Pipeline then
   begin
-    API.vkCmdBindDescriptorSets(FHandle, VK_PIPELINE_BIND_POINT_COMPUTE, Kernel.FLayout, 0, 1,
-      @Kernel.FSets[Kernel.FActive], 0, nil);
-    FBoundSet := Kernel.FActive;
+    API.vkCmdBindPipeline(FHandle, VK_PIPELINE_BIND_POINT_COMPUTE, Pipeline);
+    FBoundSet := 0;
+    FBound := Pipeline;
+  end;
+  if (FBoundSet <> Descriptors) and (Descriptors <> 0) then
+  begin
+    API.vkCmdBindDescriptorSets(FHandle, VK_PIPELINE_BIND_POINT_COMPUTE, Layout, 0, 1, @Descriptors, 0, nil);
+    FBoundSet := Descriptors;
   end;
   if Size > 0 then
-    API.vkCmdPushConstants(FHandle, Kernel.FLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, Size, @Push);
+    API.vkCmdPushConstants(FHandle, Layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, Size, Push);
   if (X > 0) and (Y > 0) and (Z > 0) then
     API.vkCmdDispatch(FHandle, X, Y, Z);
 end;
@@ -1267,7 +1555,14 @@ end;
 procedure TVulkanCommands.DispatchIndirect(Kernel: TVulkanKernel; Args: TVulkanBuffer; Offset: UInt64; const Push; Size: Cardinal);
 begin
   Dispatch(Kernel, 0, 0, 0, Push, Size);
-  FOwner.API.vkCmdDispatchIndirect(FHandle, Args.Handle, Offset);
+  if not FDeferred then
+    FOwner.API.vkCmdDispatchIndirect(FHandle, Args.Handle, Offset)
+  else
+  begin
+    var Op := AddOp(ocDispatchIndirect);
+    Op^.Source := Args.Handle;
+    Op^.Offset := Offset;
+  end;
 end;
 
 procedure TVulkanCommands.Copy(Source, Dest: TVulkanBuffer; SourceOffset, DestOffset, Size: UInt64);
@@ -1279,26 +1574,71 @@ begin
   Region.srcOffset := SourceOffset;
   Region.dstOffset := DestOffset;
   Region.size := Size;
-  FOwner.API.vkCmdCopyBuffer(FHandle, Source.Handle, Dest.Handle, 1, @Region);
+  if not FDeferred then
+    FOwner.API.vkCmdCopyBuffer(FHandle, Source.Handle, Dest.Handle, 1, @Region)
+  else
+    Copy(Source, Dest, [Region]);
 end;
 
 procedure TVulkanCommands.Copy(Source, Dest: TVulkanBuffer; const Regions: array of VkBufferCopy);
 begin
-  if Length(Regions) <> 0 then
-    FOwner.API.vkCmdCopyBuffer(FHandle, Source.Handle, Dest.Handle, Length(Regions), @Regions[0]);
+  if Length(Regions) = 0 then
+    Exit;
+  if not FDeferred then
+    FOwner.API.vkCmdCopyBuffer(FHandle, Source.Handle, Dest.Handle, Length(Regions), @Regions[0])
+  else
+  begin
+    var Op := AddOp(ocCopy);
+    Op^.Source := Source.Handle;
+    Op^.Dest := Dest.Handle;
+    Op^.DataOffset := AddPayload(Regions[0], Length(Regions) * SizeOf(VkBufferCopy));
+    Op^.X := Length(Regions);
+  end;
 end;
 
 procedure TVulkanCommands.Fill(Buffer: TVulkanBuffer; Offset, Size: UInt64; Value: Cardinal);
 begin
-  FOwner.API.vkCmdFillBuffer(FHandle, Buffer.Handle, Offset, Size, Value);
+  if not FDeferred then
+    FOwner.API.vkCmdFillBuffer(FHandle, Buffer.Handle, Offset, Size, Value)
+  else
+  begin
+    var Op := AddOp(ocFill);
+    Op^.Dest := Buffer.Handle;
+    Op^.Offset := Offset;
+    Op^.Size := Size;
+    Op^.X := Value;
+  end;
 end;
 
 procedure TVulkanCommands.Update(Buffer: TVulkanBuffer; Offset: UInt64; const Data; Size: Cardinal);
 begin
-  FOwner.API.vkCmdUpdateBuffer(FHandle, Buffer.Handle, Offset, Size, @Data);
+  if not FDeferred then
+    FOwner.API.vkCmdUpdateBuffer(FHandle, Buffer.Handle, Offset, Size, @Data)
+  else
+  begin
+    var Op := AddOp(ocUpdate);
+    Op^.Dest := Buffer.Handle;
+    Op^.Offset := Offset;
+    Op^.DataOffset := AddPayload(Data, Size);
+    Op^.DataSize := Size;
+  end;
 end;
 
 procedure TVulkanCommands.Barrier(SourceStage, SourceAccess, DestStage, DestAccess: Cardinal);
+begin
+  if not FDeferred then
+    RecordBarrier(SourceStage, SourceAccess, DestStage, DestAccess)
+  else
+  begin
+    var Op := AddOp(ocBarrier);
+    Op^.X := SourceStage;
+    Op^.Y := SourceAccess;
+    Op^.Z := DestStage;
+    Op^.W := DestAccess;
+  end;
+end;
+
+procedure TVulkanCommands.RecordBarrier(SourceStage, SourceAccess, DestStage, DestAccess: Cardinal);
 var
   B: VkMemoryBarrier;
 begin
@@ -1320,8 +1660,212 @@ end;
 
 procedure TVulkanCommands.Timestamp(Index: Cardinal);
 begin
-  if Index < FQueryCount then
-    FOwner.API.vkCmdWriteTimestamp(FHandle, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, FQueries, Index);
+  if Index >= FQueryCount then
+    Exit;
+  if not FDeferred then
+    FOwner.API.vkCmdWriteTimestamp(FHandle, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, FQueries, Index)
+  else
+    AddOp(ocTimestamp)^.X := Index;
+end;
+
+procedure TVulkanCommands.DrawStorage(const Draw: TVulkanStorageDraw; const Push; Size: Cardinal);
+begin
+  if not FDeferred then
+    RecordStorageBatch(@Draw, 1, @Push, Size)
+  else
+  begin
+    var Op := AddOp(ocStorageDraw);
+    Op^.StorageDraw := Draw;
+    Op^.DataOffset := AddPayload(Push, Size);
+    Op^.DataSize := Size;
+  end;
+end;
+
+procedure TVulkanCommands.DrawStorageBatch(Draws: PVulkanStorageDraw; Count: Cardinal; const Pushes; Size: Cardinal);
+begin
+  if Count = 0 then
+    Exit;
+  if not FDeferred then
+    RecordStorageBatch(Draws, Count, @Pushes, Size)
+  else
+  begin
+    var Op := AddOp(ocStorageDrawBatch);
+    Op^.X := Count;
+    Op^.Y := AddPayload(Draws^, Count * SizeOf(TVulkanStorageDraw));
+    Op^.DataOffset := AddPayload(Pushes, Op^.X * Size);
+    Op^.DataSize := Size;
+  end;
+end;
+
+procedure TVulkanCommands.RecordStorageBatch(Draws: PVulkanStorageDraw; Count: Cardinal; Push: Pointer; Size: Cardinal);
+begin
+  var API := FOwner.API;
+  var Pass := Default(VkRenderPassBeginInfo);
+  Pass.sType := VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  Pass.renderPass := Draws^.RenderPass;
+  Pass.framebuffer := Draws^.Framebuffer;
+  Pass.renderArea.offset.x := Draws^.Left;
+  Pass.renderArea.offset.y := Draws^.Top;
+  Pass.renderArea.extent.width := Draws^.Width;
+  Pass.renderArea.extent.height := Draws^.Height;
+  API.vkCmdBeginRenderPass(FHandle, @Pass, VK_SUBPASS_CONTENTS_INLINE);
+  var Pipeline: VkPipeline := 0;
+  for var Index := 1 to Count do
+  begin
+    if Pipeline <> Draws^.Pipeline then
+    begin
+      Pipeline := Draws^.Pipeline;
+      API.vkCmdBindPipeline(FHandle, VK_PIPELINE_BIND_POINT_GRAPHICS, Pipeline);
+    end;
+    API.vkCmdBindDescriptorSets(FHandle, VK_PIPELINE_BIND_POINT_GRAPHICS, Draws^.Layout, 0, 1, @Draws^.Descriptors, 0, nil);
+    if Size <> 0 then
+      API.vkCmdPushConstants(FHandle, Draws^.Layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, Size, Push);
+    if Draws^.IndexBuffer <> 0 then
+    begin
+      API.vkCmdBindIndexBuffer(FHandle, Draws^.IndexBuffer, Draws^.IndexOffset, VK_INDEX_TYPE_UINT32);
+      if Draws^.IndirectBuffer <> 0 then
+        API.vkCmdDrawIndexedIndirect(FHandle, Draws^.IndirectBuffer, Draws^.IndirectOffset, 1, 0)
+      else
+        API.vkCmdDrawIndexed(FHandle, Draws^.Vertices, 1, 0, 0, 0);
+    end
+    else if Draws^.IndirectBuffer <> 0 then
+      API.vkCmdDrawIndirect(FHandle, Draws^.IndirectBuffer, Draws^.IndirectOffset, 1, 0)
+    else
+      API.vkCmdDraw(FHandle, Draws^.Vertices, 1, 0, 0);
+    Inc(Draws);
+    Push := PByte(Push) + Size;
+  end;
+  API.vkCmdEndRenderPass(FHandle);
+end;
+
+procedure TVulkanCommands.RecordInitTransferImage(Image: VkImage; Aspect: Cardinal);
+begin
+  var Transition := Default(VkImageMemoryBarrier);
+  Transition.sType := VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  Transition.oldLayout := VK_IMAGE_LAYOUT_UNDEFINED;
+  Transition.newLayout := VK_IMAGE_LAYOUT_GENERAL;
+  Transition.srcQueueFamilyIndex := VK_QUEUE_FAMILY_IGNORED;
+  Transition.dstQueueFamilyIndex := VK_QUEUE_FAMILY_IGNORED;
+  Transition.dstAccessMask := VK_ACCESS_TRANSFER_WRITE_BIT;
+  Transition.image := Image;
+  Transition.subresourceRange.aspectMask := Aspect;
+  Transition.subresourceRange.levelCount := 1;
+  Transition.subresourceRange.layerCount := 1;
+  FOwner.API.vkCmdPipelineBarrier(FHandle, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    0, 0, nil, 0, nil, 1, @Transition);
+end;
+
+procedure TVulkanCommands.InitTransferImage(Image: VkImage; Aspect: Cardinal);
+begin
+  if not FDeferred then
+    RecordInitTransferImage(Image, Aspect)
+  else
+  begin
+    var Op := AddOp(ocImageInit);
+    Op^.Image := Image;
+    Op^.X := Aspect;
+  end;
+end;
+
+procedure TVulkanCommands.RecordCopyTransferImage(Buffer: VkBuffer; Image: VkImage; Region: PVkBufferImageCopy; ToImage: Boolean);
+begin
+  if ToImage then
+    FOwner.API.vkCmdCopyBufferToImage(FHandle, Buffer, Image, VK_IMAGE_LAYOUT_GENERAL, 1, Region)
+  else
+    FOwner.API.vkCmdCopyImageToBuffer(FHandle, Image, VK_IMAGE_LAYOUT_GENERAL, Buffer, 1, Region);
+end;
+
+procedure TVulkanCommands.CopyTransferImage(Buffer: TVulkanBuffer; Image: VkImage; const Region: VkBufferImageCopy; ToImage: Boolean);
+begin
+  if not FDeferred then
+    RecordCopyTransferImage(Buffer.Handle, Image, @Region, ToImage)
+  else
+  begin
+    var Op := AddOp(ocImageCopy);
+    Op^.Image := Image;
+    Op^.ImageBuffer := Buffer.Handle;
+    Op^.X := Ord(ToImage);
+    Op^.DataOffset := AddPayload(Region, SizeOf(Region));
+  end;
+end;
+
+procedure TVulkanCommands.RecordClearAttachments(RenderPass: VkRenderPass; Framebuffer: VkFramebuffer; const Area: VkRect2D; Attachments: PVkClearAttachment; Count: Cardinal);
+begin
+  var Pass := Default(VkRenderPassBeginInfo);
+  Pass.sType := VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  Pass.renderPass := RenderPass;
+  Pass.framebuffer := Framebuffer;
+  Pass.renderArea := Area;
+  var Rect := Default(VkClearRect);
+  Rect.rect := Area;
+  Rect.layerCount := 1;
+  FOwner.API.vkCmdBeginRenderPass(FHandle, @Pass, VK_SUBPASS_CONTENTS_INLINE);
+  FOwner.API.vkCmdClearAttachments(FHandle, Count, Attachments, 1, @Rect);
+  FOwner.API.vkCmdEndRenderPass(FHandle);
+end;
+
+procedure TVulkanCommands.ClearAttachments(RenderPass: VkRenderPass; Framebuffer: VkFramebuffer; const Area: VkRect2D; const Attachments: array of VkClearAttachment);
+begin
+  if Length(Attachments) = 0 then
+    Exit;
+  if not FDeferred then
+    RecordClearAttachments(RenderPass, Framebuffer, Area, @Attachments[0], Length(Attachments))
+  else
+  begin
+    var Op := AddOp(ocClearAttachments);
+    Op^.StorageDraw.RenderPass := RenderPass;
+    Op^.StorageDraw.Framebuffer := Framebuffer;
+    Op^.DataOffset := AddPayload(Area, SizeOf(Area));
+    Op^.Y := AddPayload(Attachments[0], Length(Attachments) * SizeOf(VkClearAttachment));
+    Op^.X := Length(Attachments);
+  end;
+end;
+
+procedure TVulkanCommands.ExecutePacket(Timeline: VkSemaphore; Value: UInt64);
+begin
+  if not FDeferred then
+  begin
+    SubmitRecorded(Timeline, Value);
+    Exit;
+  end;
+  BeginRecording;
+  var API := FOwner.API;
+  var Payload := PByte(FPayload);
+  for var Index := 0 to FOpCount - 1 do
+  begin
+    var Op: POp := @FOps[Index];
+    case Op^.Kind of
+      ocBarrier:
+        RecordBarrier(Op^.X, Op^.Y, Op^.Z, Op^.W);
+      ocUpdate:
+        API.vkCmdUpdateBuffer(FHandle, Op^.Dest, Op^.Offset, Op^.DataSize, Payload + Op^.DataOffset);
+      ocCopy:
+        API.vkCmdCopyBuffer(FHandle, Op^.Source, Op^.Dest, Op^.X, PVkBufferCopy(Payload + Op^.DataOffset));
+      ocFill:
+        API.vkCmdFillBuffer(FHandle, Op^.Dest, Op^.Offset, Op^.Size, Op^.X);
+      ocDispatch:
+        RecordDispatch(Op^.Pipeline, Op^.Layout, Op^.Descriptors,
+          Op^.X, Op^.Y, Op^.Z, Payload + Op^.DataOffset, Op^.DataSize);
+      ocDispatchIndirect:
+        API.vkCmdDispatchIndirect(FHandle, Op^.Source, Op^.Offset);
+      ocImageInit:
+        RecordInitTransferImage(Op^.Image, Op^.X);
+      ocImageCopy:
+        RecordCopyTransferImage(Op^.ImageBuffer, Op^.Image,
+          PVkBufferImageCopy(Payload + Op^.DataOffset), Op^.X <> 0);
+      ocClearAttachments:
+        RecordClearAttachments(Op^.StorageDraw.RenderPass, Op^.StorageDraw.Framebuffer,
+          PVkRect2D(Payload + Op^.DataOffset)^, PVkClearAttachment(Payload + Op^.Y), Op^.X);
+      ocStorageDraw:
+        RecordStorageBatch(@Op^.StorageDraw, 1, Payload + Op^.DataOffset, Op^.DataSize);
+      ocStorageDrawBatch:
+        RecordStorageBatch(PVulkanStorageDraw(Payload + Op^.Y), Op^.X,
+          Payload + Op^.DataOffset, Op^.DataSize);
+      ocTimestamp:
+        API.vkCmdWriteTimestamp(FHandle, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, FQueries, Op^.X);
+    end;
+  end;
+  SubmitRecorded(Timeline, Value);
 end;
 
 procedure TVulkanCommands.Submit;
@@ -1330,14 +1874,28 @@ begin
 end;
 
 procedure TVulkanCommands.Submit(Timeline: VkSemaphore; Value: UInt64);
+begin
+  if not FRecording then
+    raise EVulkanError.Create('Submit without Start.');
+  FRecording := False;
+  if FWorker = nil then
+    SubmitRecorded(Timeline, Value)
+  else
+  begin
+    FTimeline := Timeline;
+    FTimelineValue := Value;
+    FSubmitError := '';
+    FWorker.Enqueue(Self);
+  end;
+  FPending := True;
+end;
+
+procedure TVulkanCommands.SubmitRecorded(Timeline: VkSemaphore; Value: UInt64);
 var
   Info: VkSubmitInfo;
   TimelineInfo: VkTimelineSemaphoreSubmitInfo;
 begin
-  if not FRecording then
-    raise EVulkanError.Create('Submit without Start.');
   CheckVulkan(FOwner.API.vkEndCommandBuffer(FHandle), 'vkEndCommandBuffer');
-  FRecording := False;
   Info := Default(VkSubmitInfo);
   Info.sType := VK_STRUCTURE_TYPE_SUBMIT_INFO;
   Info.commandBufferCount := 1;
@@ -1353,13 +1911,25 @@ begin
     Info.pSignalSemaphores := @Timeline;
   end;
   FOwner.SubmitToQueue(Info, FFence);
-  FPending := True;
+end;
+
+procedure TVulkanCommands.CheckSubmission;
+begin
+  if FWorker = nil then
+    Exit;
+  var Failure := FWorker.WaitSubmission(Self);
+  if Failure <> '' then
+  begin
+    FPending := False;
+    raise EVulkanError.Create(Failure);
+  end;
 end;
 
 procedure TVulkanCommands.Wait;
 begin
   if not FPending then
     Exit;
+  CheckSubmission;
   // A blocking wait can take milliseconds to wake up; short batches finish sooner.
   if FSpin > 0 then
   begin
@@ -1377,6 +1947,9 @@ function TVulkanCommands.Done: Boolean;
 begin
   if not FPending then
     Exit(True);
+  if (FWorker <> nil) and not FWorker.Submitted(Self) then
+    Exit(False);
+  CheckSubmission;
   var R := FOwner.API.vkGetFenceStatus(FOwner.Device, FFence);
   if R = VK_NOT_READY then
     Exit(False);
@@ -1387,7 +1960,20 @@ end;
 
 procedure TVulkanCommands.Run;
 begin
-  Submit;
+  if FWorker = nil then
+    Submit
+  else
+  begin
+    if not FRecording then
+      raise EVulkanError.Create('Submit without Start.');
+    // Readback already needs a fence. Execute its packet here after all
+    // earlier asynchronous packets have reached the same Vulkan queue.
+    FRecording := False;
+    FWorker.Drain;
+    FSubmitError := '';
+    ExecutePacket(0, 0);
+    FPending := True;
+  end;
   Wait;
 end;
 

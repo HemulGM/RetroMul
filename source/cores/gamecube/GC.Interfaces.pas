@@ -5,7 +5,20 @@ interface
 uses
   System.Classes, System.SysUtils, GC.Disc, Core.Snapshots;
 
+const
+  GameCubeRAMPageShift = 12;
+
 type
+  PGameCubeRAMVersions = ^TGameCubeRAMVersions;
+
+  TGameCubeRAMVersions = record
+    Pages: TArray<UInt64>;
+    Global: UInt64;
+    procedure MarkPage(Address: Cardinal); inline;
+    procedure MarkRange(Address, Count: Cardinal);
+    function TextureVersion(Address, Count: Cardinal): UInt64;
+  end;
+
   TGameCubeRAMRange = record
     First, Limit: Cardinal;
     function Intersects(Address, Count: Cardinal): Boolean; inline;
@@ -201,6 +214,46 @@ const
   WaveBirdActiveState = $02000000;
   WaveBirdMaxId = $3FF;
   DanceMatAnalogReport = $8080FFFF;
+
+procedure TGameCubeRAMVersions.MarkPage(Address: Cardinal);
+begin
+  var Page := Address shr GameCubeRAMPageShift;
+  if Pages[Page] <> 0 then
+    Inc(Pages[Page]);
+end;
+
+procedure TGameCubeRAMVersions.MarkRange(Address, Count: Cardinal);
+begin
+  if Count = 0 then
+    Exit;
+  var First := Address shr GameCubeRAMPageShift;
+  var Last := Cardinal((UInt64(Address) + Count - 1) shr GameCubeRAMPageShift);
+  if First >= Cardinal(Length(Pages)) then
+    Exit;
+  if Last >= Cardinal(Length(Pages)) then
+    Last := High(Pages);
+  // Some DSP operations expose all of MEM1. Invalidate those in constant time.
+  if Last - First >= Cardinal(Length(Pages)) div 2 then
+    Inc(Global)
+  else
+    for var Page := First to Last do
+      if Pages[Page] <> 0 then
+        Inc(Pages[Page]);
+end;
+
+function TGameCubeRAMVersions.TextureVersion(Address, Count: Cardinal): UInt64;
+begin
+  Result := Global;
+  var First := Address shr GameCubeRAMPageShift;
+  var Last := (Address + Count - 1) shr GameCubeRAMPageShift;
+  // Each covered counter only grows. Their sum changes on any covered write.
+  for var Page := First to Last do
+  begin
+    if Pages[Page] = 0 then
+      Pages[Page] := 1;
+    Inc(Result, Pages[Page]);
+  end;
+end;
 
 function TGameCubeRAMRange.Intersects(Address, Count: Cardinal): Boolean;
 begin

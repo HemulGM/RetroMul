@@ -1,4 +1,4 @@
-﻿procedure ReadIndirectSamples(X, Y, Fragment: Integer; var Samples: TIndirectSamples);
+procedure ReadIndirectSamples(X, Y, Fragment: Integer; var Samples: TIndirectSamples);
 begin
   for var I := 0 to 3 do
     if Draws[0].IndirectReadMask and (Cardinal(1) shl I) <> 0 then
@@ -7,8 +7,18 @@ begin
       var UV := Integer2(0);
       if Draws[0].IndirectMode = 1 then
         UV := ReadPointUV(Stage, X, Y, Fragment);
-      Samples[I] := SampleFixed(Stage, ArithmeticShiftRight(UV.X, Stage.StepS),
-        ArithmeticShiftRight(UV.Y, Stage.StepT));
+      if ComputeGeometry then
+      begin
+        UV := Integer2(ArithmeticShiftRight(UV.X, Stage.OriginS shr 8 and 15),
+          ArithmeticShiftRight(UV.Y, Stage.OriginS shr 12 and 15));
+        if ComputeGeometryMip and (Stage.Flags and GeometryLOD <> 0) then
+          Samples[I] := SampleGeometryMip(Stage, UV, GeometryFilter(Stage, X, Y, Fragment))
+        else
+          Samples[I] := SampleFixed(Stage, UV.X, UV.Y);
+      end
+      else
+        Samples[I] := SampleFixed(Stage, ArithmeticShiftRight(UV.X, Stage.StepS),
+          ArithmeticShiftRight(UV.Y, Stage.StepT));
     end;
 end;
 

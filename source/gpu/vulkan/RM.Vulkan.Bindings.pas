@@ -17,6 +17,7 @@ const
   VK_QUEUE_GRAPHICS_BIT = $00000001;
   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = $00000001;
   VK_IMAGE_TYPE_2D = 1;
+  VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT = $00000008;
   VK_IMAGE_VIEW_TYPE_2D = 1;
   VK_FORMAT_B8G8R8A8_UNORM = 44;
   VK_IMAGE_TILING_OPTIMAL = 0;
@@ -72,6 +73,7 @@ const
   VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES = 1000071001;
   VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO = 1000072001;
   VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14;
+  VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO = 1000147000;
   VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR = 1000073000;
   VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR = 1000073002;
   VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO = 1000127001;
@@ -749,6 +751,13 @@ type
   VkSharingMode = Integer;
 
   VkImageLayout = Integer;
+
+  VkImageFormatListCreateInfo = record
+    sType: VkStructureType;
+    pNext: Pointer;
+    viewFormatCount: Cardinal;
+    pViewFormats: ^VkFormat;
+  end;
 
   VkImageCreateInfo = record
     sType: VkStructureType;
@@ -1466,6 +1475,14 @@ type
 
   PFN_vkCmdDraw = procedure(commandBuffer: VkCommandBuffer; vertexCount: Cardinal; instanceCount: Cardinal; firstVertex: Cardinal; firstInstance: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
 
+  PFN_vkCmdBindIndexBuffer = procedure(commandBuffer: VkCommandBuffer; buffer: VkBuffer; offset: VkDeviceSize; indexType: Integer); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
+  PFN_vkCmdDrawIndexed = procedure(commandBuffer: VkCommandBuffer; indexCount, instanceCount, firstIndex: Cardinal; vertexOffset: Integer; firstInstance: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
+  PFN_vkCmdDrawIndexedIndirect = procedure(commandBuffer: VkCommandBuffer; buffer: VkBuffer; offset: VkDeviceSize; drawCount, stride: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
+  PFN_vkCmdDrawIndirect = procedure(commandBuffer: VkCommandBuffer; buffer: VkBuffer; offset: VkDeviceSize; drawCount, stride: Cardinal); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
+
   PFN_vkCreateFence = function(device: VkDevice; pCreateInfo: PVkFenceCreateInfo; pAllocator: Pointer; pFence: PVkFence): VkResult; {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
 
   PFN_vkDestroyFence = procedure(device: VkDevice; fence: VkFence; pAllocator: Pointer); {$IFDEF MSWINDOWS}stdcall{$ELSE} cdecl{$ENDIF};
@@ -1521,7 +1538,10 @@ const
   VK_BUFFER_USAGE_TRANSFER_DST_BIT = $00000002;
   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = $00000010;
   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = $00000020;
+  VK_BUFFER_USAGE_INDEX_BUFFER_BIT = $00000040;
   VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = $00000100;
+  VK_INDEX_TYPE_UINT32 = 1;
+  VK_ACCESS_INDEX_READ_BIT = $00000002;
   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 6;
   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
   VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = $00000001;

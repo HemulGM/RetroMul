@@ -21,7 +21,8 @@ type
     FMemory: TBytes;
     FRAMBase: PByte;
     {$IFDEF MSWINDOWS}
-    FPendingXFB: TGameCubeRAMRange;
+    FPendingMemoryCopy: TGameCubeRAMRange;
+    FRAMVersions: TGameCubeRAMVersions;
     {$ENDIF}
     FLockedCache: array[0..16383] of Byte;
     FVideo: TGameCubeVideo;
@@ -36,6 +37,10 @@ type
     FMIProtection, FMIMask, FMICause: Word;
     FMIAddress: Cardinal;
     procedure AccessRAM(Address, Count: Cardinal); inline;
+    {$IFDEF MSWINDOWS}
+    procedure AccessExternalRAM(Address, Count: Cardinal);
+    procedure ResolveScanoutMemory(const Layout: TGameCubeScanout);
+    {$ENDIF}
     function IsLockedCache(Address, Count: Cardinal): Boolean;
     procedure CheckRAMProtection(Offset, Count: Cardinal; Writing: Boolean);
     function ReadMI(Offset: Cardinal): Word;
@@ -49,6 +54,7 @@ type
     procedure CopyFromDisc(Address, Count: Cardinal; DiscOffset: Int64);
     function CallApploader(Address: Cardinal; const Args: array of Cardinal; const CheckCancelled: TProc): Cardinal;
     procedure InitializeLowMemory;
+    function RunBatches(Instructions: Integer; StopAtVideoField: Boolean): Integer;
   public
     procedure SerializeState(State: TStateArchive);
     constructor Create(Image: TStream; VulkanTextures: Boolean = False; NativeCPU: Boolean = False; const ShaderStorage: IStorage = nil);
@@ -59,8 +65,14 @@ type
     {$ENDIF}
     function VulkanTextureDecodes: UInt64;
     function VulkanPointDraws: UInt64;
+    function VulkanEFBTextureHits: UInt64;
+    function VulkanGeometryDraws: UInt64;
+    function VulkanHardwareDraws: UInt64;
+    function VulkanVertexDraws: UInt64;
+    function VulkanXFDraws: UInt64;
     procedure Boot(const CheckCancelled: TProc = nil);
     procedure Run(Instructions: Integer);
+    function RunToVideoField(MaxInstructions: Integer): Integer;
     procedure UpdatePad(Port: Integer; const State: TGameCubePadState; Device: TGameCubeControllerKind = TGameCubeControllerKind.Pad);
     procedure UpdateKeyboard(Port: Integer; const Keys: TGameCubeKeyboardKeys);
     procedure ResetMotorSample;
@@ -133,25 +145,50 @@ begin
   var BeforeRAM: TGameCubeRAMAccess := nil;
   {$IFDEF MSWINDOWS}
   if VulkanTextures then
-    BeforeRAM := AccessRAM;
+  begin
+    SetLength(FRAMVersions.Pages, GC_MEM1_SIZE shr GameCubeRAMPageShift);
+    BeforeRAM := AccessExternalRAM;
+  end;
   {$ENDIF}
   FDrive := TGameCubeDiscInterface.Create(FDisc, FMemory, BeforeRAM);
   FDSP := TGameCubeDSP.Create(FMemory, BeforeRAM);
   FDSP.DiscAudio := FDrive.ReadAudio;
   FEXI := TGameCubeEXI.Create(FMemory, BeforeRAM);
-  FGX := TGameCubeGX.Create(FMemory, VulkanTextures, ShaderStorage);
+  var ShaderTitle := '';
+  if VulkanTextures and (ShaderStorage <> nil) then
+    ShaderTitle := Format('%s:%d:%d', [FDisc.GameId, FDisc.DiscNumber, FDisc.Revision]);
+  FGX := TGameCubeGX.Create(FMemory, VulkanTextures, ShaderStorage, ShaderTitle);
+  {$IFDEF MSWINDOWS}
+  if VulkanTextures then
+  begin
+    FCPU.SetNativeRAMBarrier(@FPendingMemoryCopy);
+    FCPU.SetNativeRAMVersions(@FRAMVersions.Pages[0]);
+    FGX.ConfigureDisplay(nil, @FPendingMemoryCopy, @FRAMVersions);
+  end;
+  {$ENDIF}
 end;
 
 {$IFDEF MSWINDOWS}
 procedure TGameCubeMachine.ConfigureDisplay(const Display: IGameCubeDisplayDevice);
 begin
-  if Display <> nil then
-  begin
-    FCPU.SetNativeRAMBarrier(@FPendingXFB);
-    FGX.ConfigureDisplay(Display, @FPendingXFB);
-  end
+  if FRAMVersions.Pages <> nil then
+    FGX.ConfigureDisplay(Display, @FPendingMemoryCopy, @FRAMVersions)
   else
-    FGX.ConfigureDisplay(nil);
+    FGX.ConfigureDisplay(Display, @FPendingMemoryCopy);
+end;
+
+procedure TGameCubeMachine.ResolveScanoutMemory(const Layout: TGameCubeScanout);
+begin
+  if FPendingMemoryCopy.Limit = 0 then
+    Exit;
+  var Offset := (Layout.XOffset and not 1) * 2;
+  var RowBytes := (Layout.Width + (Layout.XOffset and 1)) * 2;
+  for var Y := 0 to Layout.Height - 1 do
+  begin
+    AccessRAM(Layout.RowAddress(Y) + Offset, RowBytes);
+    if FPendingMemoryCopy.Limit = 0 then
+      Break;
+  end;
 end;
 
 function TGameCubeMachine.BuildDisplayFrame(const Layout: TGameCubeScanout; out Fallback: TGameCubeXFBFrame): TVulkanBuffer;
@@ -160,7 +197,7 @@ begin
   Result := FGX.BuildDisplayFrame(Layout);
   if Result <> nil then
   begin
-    FGX.ResolveXFB;
+    ResolveScanoutMemory(Layout);
     Fallback := TGameCubeXFBFrame.Capture(FMemory, Layout);
   end;
 end;
@@ -171,9 +208,34 @@ begin
   Result := FGX.VulkanTextureDecodes;
 end;
 
+function TGameCubeMachine.VulkanEFBTextureHits: UInt64;
+begin
+  Result := FGX.VulkanEFBTextureHits;
+end;
+
 function TGameCubeMachine.VulkanPointDraws: UInt64;
 begin
   Result := FGX.VulkanPointDraws;
+end;
+
+function TGameCubeMachine.VulkanGeometryDraws: UInt64;
+begin
+  Result := FGX.VulkanGeometryDraws;
+end;
+
+function TGameCubeMachine.VulkanHardwareDraws: UInt64;
+begin
+  Result := FGX.VulkanHardwareDraws;
+end;
+
+function TGameCubeMachine.VulkanVertexDraws: UInt64;
+begin
+  Result := FGX.VulkanVertexDraws;
+end;
+
+function TGameCubeMachine.VulkanXFDraws: UInt64;
+begin
+  Result := FGX.VulkanXFDraws;
 end;
 
 destructor TGameCubeMachine.Destroy;
@@ -221,6 +283,13 @@ begin
   var Second := CPURamOffset(Address + FirstCount, SecondCount, True);
   CheckRAMProtection(First, FirstCount, True);
   CheckRAMProtection(Second, SecondCount, True);
+  {$IFDEF MSWINDOWS}
+  if FRAMVersions.Pages <> nil then
+  begin
+    FRAMVersions.MarkRange(First, FirstCount);
+    FRAMVersions.MarkRange(Second, SecondCount);
+  end;
+  {$ENDIF}
   for var Index := 0 to FirstCount - 1 do
     FMemory[First + Index] := Byte(Value shr (8 * (Count - 1 - Index)));
   for var Index := 0 to SecondCount - 1 do
@@ -256,10 +325,20 @@ end;
 procedure TGameCubeMachine.AccessRAM(Address, Count: Cardinal);
 begin
   {$IFDEF MSWINDOWS}
-  if FPendingXFB.Intersects(Address, Count) then
-    FGX.ResolveXFB;
+  if FPendingMemoryCopy.Intersects(Address, Count) then
+    FGX.AccessRAM(Address, Count);
   {$ENDIF}
 end;
+
+{$IFDEF MSWINDOWS}
+procedure TGameCubeMachine.AccessExternalRAM(Address, Count: Cardinal);
+begin
+  if FGX <> nil then
+    FGX.SynchronizeFifo;
+  AccessRAM(Address, Count);
+  FRAMVersions.MarkRange(Address, Count);
+end;
+{$ENDIF}
 
 procedure TGameCubeMachine.CheckRAMProtection(Offset, Count: Cardinal; Writing: Boolean);
 begin
@@ -334,6 +413,7 @@ end;
 
 procedure TGameCubeMachine.TransferLockedCache(MemoryAddress, CacheAddress, Count: Cardinal; Load: Boolean);
 begin
+  FGX.SynchronizeFifo;
   if not IsLockedCache(CacheAddress, Count) then
     Exit;
   var Ram := RamOffset(MemoryAddress, Count);
@@ -342,21 +422,30 @@ begin
   if Load then
     Move(FMemory[Ram], FLockedCache[Cache], Count)
   else
+  begin
+    {$IFDEF MSWINDOWS}
+    if FRAMVersions.Pages <> nil then
+      FRAMVersions.MarkRange(Ram, Count);
+    {$ENDIF}
     Move(FLockedCache[Cache], FMemory[Ram], Count);
+  end;
 end;
 
 function TGameCubeMachine.IsStableRAMWord(Address: Cardinal): Boolean;
 begin
+  FGX.SynchronizeFifo;
   Result := (Address and 3 = 0) and (Address and $7FFFFFFF <= GC_MEM1_SIZE - 4) and
     (FMIProtection = $FF);
   {$IFDEF MSWINDOWS}
-  Result := Result and not FPendingXFB.Intersects(Address and $7FFFFFFF, 4);
+  Result := Result and not FPendingMemoryCopy.Intersects(Address and $7FFFFFFF, 4);
   {$ENDIF}
 end;
 
 function TGameCubeMachine.GetNativeRAM(out Size: Cardinal): PByte;
 begin
-  if FMIProtection <> $FF then
+  // The interpreter can run cached, register-only instructions in parallel.
+  // Native blocks require direct ownership of MEM1 for their entire run.
+  if (FMIProtection <> $FF) or not FGX.TrySynchronizeFifo(True) then
     Exit(inherited GetNativeRAM(Size));
   Size := GC_MEM1_SIZE;
   Result := FRAMBase;
@@ -367,9 +456,11 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset < GC_MEM1_SIZE) and (FMIProtection = $FF) then
   begin
+    FGX.SynchronizeFifoRead(FastOffset, 1);
     AccessRAM(FastOffset, 1);
     Exit((FRAMBase + FastOffset)^);
   end;
+  FGX.SynchronizeFifo;
   if IsLockedCache(Address, 1) then
     Exit(FLockedCache[Address - LockedCacheBase]);
   var Offset := CPURamOffset(Address, 1, False);
@@ -382,9 +473,11 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset <= GC_MEM1_SIZE - 2) and (FMIProtection = $FF) and (Address and 1 = 0) then
   begin
+    FGX.SynchronizeFifoRead(FastOffset, 2);
     AccessRAM(FastOffset, 2);
     Exit(Swap(PWord(FRAMBase + FastOffset)^));
   end;
+  FGX.SynchronizeFifo;
   Address := MMIOAddress(Address);
   if (Address >= CPBase) and (Address < CPBase + $80) then
     Exit(FGX.ReadCP(Address - CPBase));
@@ -416,9 +509,11 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset <= GC_MEM1_SIZE - 4) and (FMIProtection = $FF) and (Address and 3 = 0) then
   begin
+    FGX.SynchronizeFifoRead(FastOffset, 4);
     AccessRAM(FastOffset, 4);
     Exit(SwapWordBytes(PCardinal(FRAMBase + FastOffset)^));
   end;
+  FGX.SynchronizeFifo;
   if (Address and EFBAddressMask = EFBPhysicalBase) or (Address and EFBAddressMask = EFBUncachedBase) then
     Exit(FGX.ReadEFB(Address));
   Address := MMIOAddress(Address);
@@ -463,7 +558,12 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset < GC_MEM1_SIZE) and (FMIProtection = $FF) then
   begin
+    FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 1);
+    {$IFDEF MSWINDOWS}
+    if FRAMVersions.Pages <> nil then
+      FRAMVersions.MarkPage(FastOffset);
+    {$ENDIF}
     (FRAMBase + FastOffset)^ := Value;
     Exit;
   end;
@@ -472,6 +572,7 @@ begin
     FGX.WritePipe(Value, 1);
     Exit;
   end;
+  FGX.SynchronizeFifo;
   if IsLockedCache(Address, 1) then
   begin
     FLockedCache[Address - LockedCacheBase] := Value;
@@ -479,6 +580,10 @@ begin
   end;
   var Offset := CPURamOffset(Address, 1, True);
   CheckRAMProtection(Offset, 1, True);
+  {$IFDEF MSWINDOWS}
+  if FRAMVersions.Pages <> nil then
+    FRAMVersions.MarkPage(Offset);
+  {$ENDIF}
   FMemory[Offset] := Value;
 end;
 
@@ -487,7 +592,12 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset <= GC_MEM1_SIZE - 2) and (FMIProtection = $FF) and (Address and 1 = 0) then
   begin
+    FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 2);
+    {$IFDEF MSWINDOWS}
+    if FRAMVersions.Pages <> nil then
+      FRAMVersions.MarkPage(FastOffset);
+    {$ENDIF}
     PWord(FRAMBase + FastOffset)^ := Swap(Value);
     Exit;
   end;
@@ -497,6 +607,7 @@ begin
     FGX.WritePipe(Value, 2);
     Exit;
   end;
+  FGX.SynchronizeFifo;
   if (Address >= CPBase) and (Address < CPBase + $80) then
   begin
     FGX.WriteCP(Address - CPBase, Value);
@@ -536,6 +647,10 @@ begin
   end;
   var Offset := CPURamOffset(Address, 2, True);
   CheckRAMProtection(Offset, 2, True);
+  {$IFDEF MSWINDOWS}
+  if FRAMVersions.Pages <> nil then
+    FRAMVersions.MarkPage(Offset);
+  {$ENDIF}
   FMemory[Offset] := Byte(Value shr 8);
   FMemory[Offset + 1] := Byte(Value);
 end;
@@ -545,7 +660,12 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset <= GC_MEM1_SIZE - 4) and (FMIProtection = $FF) and (Address and 3 = 0) then
   begin
+    FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 4);
+    {$IFDEF MSWINDOWS}
+    if FRAMVersions.Pages <> nil then
+      FRAMVersions.MarkPage(FastOffset);
+    {$ENDIF}
     PCardinal(FRAMBase + FastOffset)^ := SwapWordBytes(Value);
     Exit;
   end;
@@ -560,6 +680,7 @@ begin
     FGX.WritePipe(Value, 4);
     Exit;
   end;
+  FGX.SynchronizeFifo;
   if ((Address >= CPBase) and (Address <= CPBase + $7C)) or
     ((Address >= PEBase) and (Address <= PEBase + $7C)) or
     ((Address >= VideoBase) and (Address <= VideoBase + $7C)) or
@@ -620,6 +741,10 @@ begin
       end;
       var Offset := CPURamOffset(Address, 4, True);
       CheckRAMProtection(Offset, 4, True);
+      {$IFDEF MSWINDOWS}
+      if FRAMVersions.Pages <> nil then
+        FRAMVersions.MarkPage(Offset);
+      {$ENDIF}
       FMemory[Offset] := Byte(Value shr 24);
       FMemory[Offset + 1] := Byte(Value shr 16);
       FMemory[Offset + 2] := Byte(Value shr 8);
@@ -632,6 +757,10 @@ procedure TGameCubeMachine.CopyFromDisc(Address, Count: Cardinal; DiscOffset: In
 begin
   var Offset := RamOffset(Address, Count);
   AccessRAM(Offset, Count);
+  {$IFDEF MSWINDOWS}
+  if FRAMVersions.Pages <> nil then
+    FRAMVersions.MarkRange(Offset, Count);
+  {$ENDIF}
   FDisc.ReadInto(DiscOffset, FMemory[Offset], Integer(Count));
 end;
 
@@ -672,8 +801,12 @@ begin
     FCPU.Step;
     Inc(Instructions);
     if Instructions and $7F = 0 then
+    begin
+      FGX.SynchronizeFifo;
       FDrive.Advance(FCPU.Ticks);
+    end;
   end;
+  FGX.SynchronizeFifo;
   Result := FCPU.Registers[3];
 end;
 
@@ -697,6 +830,9 @@ begin
   // The direct boot runs the apploader in the floating-point environment provided by the IPL.
   FCPU.EnableFloatingPoint;
   FillChar(FLockedCache, SizeOf(FLockedCache), 0);
+  {$IFDEF MSWINDOWS}
+  Inc(FRAMVersions.Global);
+  {$ENDIF}
   FillChar(FMemory[0], Length(FMemory), 0);
   InitializeLowMemory;
   var Entry: Cardinal;
@@ -733,13 +869,25 @@ end;
 
 procedure TGameCubeMachine.Run(Instructions: Integer);
 begin
-  while Instructions > 0 do
+  RunBatches(Instructions, False);
+end;
+
+function TGameCubeMachine.RunToVideoField(MaxInstructions: Integer): Integer;
+begin
+  Result := RunBatches(MaxInstructions, True);
+end;
+
+function TGameCubeMachine.RunBatches(Instructions: Integer; StopAtVideoField: Boolean): Integer;
+begin
+  Result := 0;
+  while Result < Instructions do
   begin
-    var Batch := Instructions;
+    var Batch := Instructions - Result;
     if Batch > 128 then
       Batch := 128;
     FCPU.ExternalInterrupt := ProcessorInterrupts and FPIMask <> 0;
     FCPU.RunBatch(Batch);
+    FGX.SynchronizeFifo;
     FDrive.Advance(FCPU.Ticks);
     FDSP.Advance(FCPU.Ticks);
     FEXI.Advance(FCPU.Ticks);
@@ -758,7 +906,9 @@ begin
     end;
     if FSerial.NextPollAt <= Clock then
       FSerial.PollUntil(Clock);
-    Dec(Instructions, Batch);
+    Inc(Result, Batch);
+    if StopAtVideoField and (FVideo.FrameNumber <> PreviousFrame) then
+      Exit;
   end;
 end;
 
@@ -784,14 +934,18 @@ end;
 
 function TGameCubeMachine.Scanout(out Width, Height: Integer; out Pixels: TArray<TAlphaColor>): Boolean;
 begin
+  FGX.SynchronizeFifo;
   {$IFDEF MSWINDOWS}
-  FGX.ResolveXFB;
+  var Layout: TGameCubeScanout;
+  if (FPendingMemoryCopy.Limit <> 0) and FVideo.DescribeScanout(Length(FMemory), Layout) then
+    ResolveScanoutMemory(Layout);
   {$ENDIF}
   Result := FVideo.Scanout(FMemory, Width, Height, Pixels);
 end;
 
 function TGameCubeMachine.ReadAchievementMemory(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
 begin
+  FGX.SynchronizeFifo;
   if (Buffer = nil) or (Address >= GC_MEM1_SIZE) then
     Exit(0);
   Result := GC_MEM1_SIZE - Address;
@@ -806,8 +960,9 @@ end;
 
 procedure TGameCubeMachine.SerializeState(State: TStateArchive);
 begin
+  FGX.SynchronizeFifo;
   {$IFDEF MSWINDOWS}
-  FGX.ResolveXFB;
+  FGX.ResolveMemoryCopy;
   {$ENDIF}
   State.Field(FLockedCache, SizeOf(FLockedCache));
   State.Field(FBootEntry, SizeOf(FBootEntry));
@@ -819,6 +974,10 @@ begin
   State.Field(FMIMask, SizeOf(FMIMask));
   State.Field(FMICause, SizeOf(FMICause));
   State.Field(FMIAddress, SizeOf(FMIAddress));
+  {$IFDEF MSWINDOWS}
+  if State.Loading then
+    Inc(FRAMVersions.Global);
+  {$ENDIF}
   State.Field(FMemory[0], Length(FMemory));
   FCPU.SerializeState(State);
   FVideo.SerializeState(State);

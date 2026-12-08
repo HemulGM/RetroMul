@@ -12,7 +12,7 @@ function ResolveMBM(const Path: string; const Data: TBytes): TBytes;
 implementation
 
 uses
-  System.IOUtils, System.Math, Audio.Binary, Audio.Decoder, HW.Sound.OPLL,
+  System.Classes, System.Math, Audio.Binary, Audio.Decoder, HW.Sound.OPLL,
   HW.Sound.Y8950, HW.Sound.YM2149;
 
 const
@@ -77,24 +77,65 @@ begin
   Result := Trim(TEncoding.ASCII.GetString(Data, Start, Count));
 end;
 
+function ReadMBMKit(const Path: string): TBytes;
+begin
+  Result := nil;
+  try
+    var Stream := TFileStream.Create(Path, fmOpenRead or fmShareDenyNone);
+    try
+      var Size := Stream.Size;
+      if (Size <= SampleHeaderSize) or (Size > SampleHeaderSize + $40000) then
+        Exit;
+      SetLength(Result, Integer(Size));
+      Stream.ReadBuffer(Result[0], Length(Result));
+    finally
+      Stream.Free;
+    end;
+  except
+    on E: EStreamError do
+      Result := nil;
+    on E: EReadError do
+      Result := nil;
+  end;
+end;
+
+function FindMBMKit(const Path: string): TBytes;
+begin
+  Result := ReadMBMKit(Path);
+  if Length(Result) <> 0 then
+    Exit;
+
+  var Directory := ExtractFilePath(Path);
+  var FileName := ExtractFileName(Path);
+  var Search: TSearchRec;
+  if FindFirst(Directory + '*', faAnyFile, Search) <> 0 then
+    Exit;
+  try
+    repeat
+      if ((Search.Attr and faDirectory) <> 0) or (Search.Name = FileName) or
+        not SameText(Search.Name, FileName) then
+        Continue;
+      Result := ReadMBMKit(Directory + Search.Name);
+      if Length(Result) <> 0 then
+        Exit;
+    until FindNext(Search) <> 0;
+  finally
+    FindClose(Search);
+  end;
+end;
+
 function ResolveMBM(const Path: string; const Data: TBytes): TBytes;
 begin
   RequireBytes(Data, 0, HeaderSize);
   var At := Ord(Data[0] = $FF);
   var Name := MBMText(Data, At + 320, 8);
-  var KitPath := '';
-  if (Name <> '') and not SameText(Name, 'NONE') and not Name.Contains('\') and
-    not Name.Contains('/') and not Name.Contains(':') and not Name.Contains('.') then
-    KitPath := TPath.Combine(ExtractFilePath(Path), Name + '.MBK');
-  if (KitPath = '') or not TFile.Exists(KitPath) then
-    KitPath := ChangeFileExt(Path, '.MBK');
   var Kit: TBytes := nil;
-  if TFile.Exists(KitPath) then
-  begin
-    if TFile.GetSize(KitPath) > $40000 + SampleHeaderSize then
-      raise EArgumentException.Create('MoonBlaster sample kit exceeds Y8950 sample RAM');
-    Kit := TFile.ReadAllBytes(KitPath);
-  end;
+  if (Name <> '') and not SameText(Name, 'NONE') and not Name.Contains('\') and
+    not Name.Contains('/') and not Name.Contains(':') and not Name.Contains('.') and
+    not Name.Contains(#0) then
+    Kit := FindMBMKit(ExtractFilePath(Path) + Name + '.MBK');
+  if Length(Kit) = 0 then
+    Kit := FindMBMKit(ChangeFileExt(Path, '.MBK'));
   SetLength(Result, 8 + Length(Data) + Length(Kit));
   Move(AnsiString('MBMK')[1], Result[0], 4);
   var Size := Cardinal(Length(Data));

@@ -44,6 +44,9 @@ type
       InstructionCacheInvalidate = $0800;
       InvalidInstructionTag = High(Cardinal);
       NativeHotVisits = 8;
+      NativeMinimumInstructions = 6;
+      NativeMaxLines = 4;
+      InstructionLineWords = 8;
   private
     type
       TInstructionLine = record
@@ -54,6 +57,11 @@ type
       PInstructionLine = ^TInstructionLine;
 
       TNativeBlock = record
+        Lines: array[0..NativeMaxLines - 2] of record
+          Generation: PUInt64;
+          Expected: UInt64;
+        end;
+        LineCount: Byte;
         Code: Pointer;
         Count, Visits: Byte;
         IsLoop: Boolean;
@@ -84,12 +92,14 @@ type
     FExternalInterrupt: Boolean;
     FInstructionCache: array[0..127, 0..7] of TInstructionLine;
     FInstructionLRU: array[0..127] of Byte;
+    FInstructionGeneration: array[0..127, 0..7] of UInt64;
     FLastInstructionLine: PInstructionLine;
     FNative: TJitAsm;
     FNativeCache: PNativeCache;
     FLastNativeLine: PNativeLine;
     FNativeRAMSize, FNativeBudget: Cardinal;
     FNativeRAMBarrier: PGameCubeRAMRange;
+    FNativeRAMVersions: PUInt64;
     procedure ClearNativeCode;
     procedure CompileNativeBlock(WordIndex: Integer; Block: PNativeBlock);
     function RunNativeBlock(Remaining: Integer; Block: PNativeBlock): Integer;
@@ -98,6 +108,7 @@ type
     procedure InvalidateInstructionLine(Address: Cardinal);
     function FetchInstruction(Address: Cardinal): Cardinal; inline;
     function FetchCachedInstruction(Address, Tag: Cardinal): Cardinal;
+    function FindCachedInstructionWay(Tag: Cardinal): Integer;
     function PeekCachedInstruction(Address: Cardinal; out Instruction: Cardinal): Boolean;
     function SkipIdleLoop(Instructions: Integer): Integer;
     function ReadQuantizedBits(Address, Kind: Cardinal; Scale: Integer): UInt64;
@@ -125,6 +136,7 @@ type
     procedure Step;
     procedure RunBatch(Instructions: Integer);
     procedure SetNativeRAMBarrier(Barrier: PGameCubeRAMRange);
+    procedure SetNativeRAMVersions(Versions: PUInt64);
     function LockedCacheEnabled: Boolean;
     function TryTranslateData(Address, PhysicalRAMSize: Cardinal; Writing: Boolean; out PhysicalAddress: Cardinal): Boolean;
     property Registers[Index: Integer]: Cardinal read GetRegister write SetRegister;
@@ -274,6 +286,8 @@ begin
     if FInstructionCache[CacheSet, Way].Tag = Tag then
     begin
       FInstructionCache[CacheSet, Way].Tag := InvalidInstructionTag;
+      if FNativeCache <> nil then
+        Inc(FInstructionGeneration[CacheSet, Way]);
       Break;
     end;
 end;
@@ -319,7 +333,10 @@ begin
       Line^.Words[Index] := FBus.Read32(Tag + Cardinal(Index * 4));
     Line^.Tag := Tag;
     if FNativeCache <> nil then
+    begin
+      Inc(FInstructionGeneration[CacheSet, Way]);
       FillChar(FNativeCache^[CacheSet, Way], SizeOf(TNativeLine), 0);
+    end;
   end;
   var Node := 1;
   for var Bit := 2 downto 0 do
@@ -336,6 +353,15 @@ begin
   Result := FLastInstructionLine^.Words[Address shr 2 and 7];
 end;
 
+function TGekko.FindCachedInstructionWay(Tag: Cardinal): Integer;
+begin
+  var CacheSet := (Tag shr 5) and $7F;
+  for var Way := 0 to 7 do
+    if FInstructionCache[CacheSet, Way].Tag = Tag then
+      Exit(Way);
+  Result := -1;
+end;
+
 function TGekko.PeekCachedInstruction(Address: Cardinal; out Instruction: Cardinal): Boolean;
 begin
   if Address and $7FFFFFFF >= $01800000 then
@@ -346,14 +372,10 @@ begin
     Instruction := FLastInstructionLine^.Words[Address shr 2 and 7];
     Exit(True);
   end;
-  var CacheSet := (Tag shr 5) and $7F;
-  for var Way := 0 to 7 do
-    if FInstructionCache[CacheSet, Way].Tag = Tag then
-    begin
-      Instruction := FInstructionCache[CacheSet, Way].Words[Address shr 2 and 7];
-      Exit(True);
-    end;
-  Result := False;
+  var Way := FindCachedInstructionWay(Tag);
+  Result := Way >= 0;
+  if Result then
+    Instruction := FInstructionCache[(Tag shr 5) and $7F, Way].Words[Address shr 2 and 7];
 end;
 
 function TGekko.LockedCacheEnabled: Boolean;
@@ -1444,7 +1466,10 @@ begin
     (FSPR[HID0] and InstructionCacheEnable <> 0) and (CurrentPC and $7FFFFFFF < $01800000) then
   begin
     var Block: PNativeBlock := @FLastNativeLine^[CurrentPC shr 2 and 7];
-    if (Block^.Code <> nil) or (Block^.Visits < NativeHotVisits) then
+    // A cold instruction stays in the interpreter without entering the compiler.
+    if (Block^.Code = nil) and (Block^.Visits < NativeHotVisits) then
+      Inc(Block^.Visits);
+    if (Block^.Code <> nil) or (Block^.Visits = NativeHotVisits) then
     begin
       Result := RunNativeBlock(Remaining, Block);
       if Result <> 0 then
@@ -1746,6 +1771,14 @@ begin
   ClearNativeCode;
 end;
 
+procedure TGekko.SetNativeRAMVersions(Versions: PUInt64);
+begin
+  if FNativeRAMVersions = Versions then
+    Exit;
+  FNativeRAMVersions := Versions;
+  ClearNativeCode;
+end;
+
 procedure TGekko.ClearNativeCode;
 begin
   FLastNativeLine := nil;
@@ -1759,6 +1792,7 @@ procedure TGekko.CompileNativeBlock(WordIndex: Integer; Block: PNativeBlock);
 const
   MemoryWidths: array[32..45] of Byte = (4, 4, 1, 1, 4, 4, 1, 1, 2, 2, 2, 2, 2, 2);
   LogicOps: array[24..29] of TJitAlu = (jaOr, jaOr, jaXor, jaXor, jaAnd, jaAnd);
+  CacheRegisters: array[0..3] of TJitReg = (jrS0, jrS1, jrS2, jrS3);
   T0: TJitOp = (Kind: okReg; Reg: jrT0);
   T1: TJitOp = (Kind: okReg; Reg: jrT1);
   T2: TJitOp = (Kind: okReg; Reg: jrT2);
@@ -1768,13 +1802,145 @@ const
 var
   AsmCode: TJitAsm;
   CR, XER, PC, LR, CTR: TJitOp;
-  SlowPaths: array[0..7] of TJitLabel;
+  SlowPaths: array[0..NativeMaxLines * InstructionLineWords - 1] of TJitLabel;
+  Instructions: array[0..High(SlowPaths)] of Cardinal;
   Count: Integer;
   LoopStart: TJitLabel;
+  GuestLocations: array[0..31] of TJitOp;
+  CachedGuests: array[0..High(CacheRegisters)] of Integer;
+  WrittenGuests: set of 0..31;
+  CachedCount: Integer;
+
+  function GuestMemory(Index: Integer): TJitOp;
+  begin
+    Result := JMem(jrSelf, NativeInt(@FRegisters[Index]) - NativeInt(Self));
+  end;
 
   function GuestReg(Index: Integer): TJitOp;
   begin
-    Result := JMem(jrSelf, NativeInt(@FRegisters[Index]) - NativeInt(Self));
+    Result := GuestLocations[Index];
+  end;
+
+  procedure CacheGuestRegisters(KeepLoopRegisters: Boolean);
+  var
+    UseCounts: array[0..31] of Integer;
+
+    procedure WriteGuest(Index: Integer);
+    begin
+      Inc(UseCounts[Index]);
+      Include(WrittenGuests, Index);
+    end;
+
+  begin
+    FillChar(UseCounts, SizeOf(UseCounts), 0);
+    WrittenGuests := [];
+    for var Index := 0 to Count - 1 do
+    begin
+      var Instruction := Instructions[Index];
+      var Op := Instruction shr 26;
+      var RT := Integer(Instruction shr 21 and 31);
+      var RA := Integer(Instruction shr 16 and 31);
+      var RB := Integer(Instruction shr 11 and 31);
+      case Op of
+        10, 11:
+          Inc(UseCounts[RA]);
+        12..15:
+          begin
+            if (Op < 14) or (RA <> 0) then
+              Inc(UseCounts[RA]);
+            WriteGuest(RT);
+          end;
+        20, 21, 24..29:
+          begin
+            Inc(UseCounts[RT]);
+            if Op = 20 then
+              Inc(UseCounts[RA]);
+            WriteGuest(RA);
+          end;
+        31:
+          case Instruction shr 1 and 1023 of
+            0, 32:
+              begin
+                Inc(UseCounts[RA]);
+                Inc(UseCounts[RB]);
+              end;
+            23, 87, 151, 215, 279, 343, 407:
+              begin
+                if RA <> 0 then
+                  Inc(UseCounts[RA]);
+                Inc(UseCounts[RB]);
+                case Instruction shr 1 and 1023 of
+                  151, 215, 407:
+                    Inc(UseCounts[RT]);
+                else
+                  WriteGuest(RT);
+                end;
+              end;
+            19, 339:
+              WriteGuest(RT);
+            467:
+              Inc(UseCounts[RT]);
+            40, 104, 266:
+              begin
+                Inc(UseCounts[RA]);
+                if Instruction shr 1 and 1023 <> 104 then
+                  Inc(UseCounts[RB]);
+                WriteGuest(RT);
+              end;
+          else
+            Inc(UseCounts[RT]);
+            if not ((Instruction shr 1 and 1023 = 922) or (Instruction shr 1 and 1023 = 954)) then
+              Inc(UseCounts[RB]);
+            WriteGuest(RA);
+          end;
+        32..45:
+          begin
+            if RA <> 0 then
+              Inc(UseCounts[RA]);
+            if Op in [36..39, 44, 45] then
+              Inc(UseCounts[RT])
+            else
+              WriteGuest(RT);
+            if Odd(Op) then
+              WriteGuest(RA);
+          end;
+      end;
+    end;
+    for var Index := 0 to High(GuestLocations) do
+      GuestLocations[Index] := GuestMemory(Index);
+    CachedCount := 0;
+    for var Reg in CacheRegisters do
+    begin
+      var Best := -1;
+      var Score := 2 - Ord(KeepLoopRegisters);
+      for var Index := 0 to High(UseCounts) do
+      begin
+        var Cost := UseCounts[Index] * (1 + Ord(KeepLoopRegisters)) - Ord(Index in WrittenGuests);
+        if Cost > Score then
+        begin
+          Score := Cost;
+          Best := Index;
+        end;
+      end;
+      if Best < 0 then
+        Break;
+      CachedGuests[CachedCount] := Best;
+      Inc(CachedCount);
+      GuestLocations[Best] := JReg(Reg);
+      AsmCode.Move(jw32, GuestLocations[Best], GuestMemory(Best));
+      UseCounts[Best] := 0;
+    end;
+  end;
+
+  procedure LeaveBlock(const Value: TJitOp);
+  begin
+    for var Slot := 0 to CachedCount - 1 do
+    begin
+      var Guest := CachedGuests[Slot];
+      if Guest in WrittenGuests then
+        AsmCode.Move(jw32, GuestMemory(Guest), GuestLocations[Guest]);
+    end;
+    AsmCode.Leave(Value);
   end;
 
   function GuestBase(Index: Integer): TJitOp;
@@ -1809,12 +1975,12 @@ var
     AsmCode.Alu(jaOr, jw32, CR, T2);
   end;
 
-  procedure EmitMemory(Op, RT, RA, Imm, Index: Integer);
+  procedure EmitMemory(Op, RT, RA, Index: Integer; const Offset: TJitOp);
   begin
     var Width := MemoryWidths[Op];
     SlowPaths[Index] := AsmCode.NewLabel;
     AsmCode.Move(jw32, Address, GuestBase(RA));
-    AsmCode.Alu(jaAdd, jw32, Address, JImm(Imm));
+    AsmCode.Alu(jaAdd, jw32, Address, Offset);
     AsmCode.Move(jw32, T1, Address);
     AsmCode.Alu(jaAnd, jw32, T1, JImm($7FFFFFFF));
     AsmCode.Branch(jcAbove, jw32, T1, JImm(FNativeRAMSize - Width), SlowPaths[Index]);
@@ -1830,25 +1996,56 @@ var
       AsmCode.Branch(jcAbove, jw32, T0, JMem(jrT2, 0), SlowPaths[Index]);
       AsmCode.Bind(Disjoint);
     end;
+    if (FNativeRAMVersions <> nil) and (Op in [36..39, 44, 45]) then
+    begin
+      // The aligned native store can only affect this page. Slow-path
+      // stores are tracked by the bus, including page crossings.
+      var Unwatched := AsmCode.NewLabel;
+      AsmCode.Move(jw32, T2, T1);
+      AsmCode.Shift(jsShr, jw32, jrT2, GameCubeRAMPageShift);
+      AsmCode.Shift(jsShl, jw32, jrT2, 3);
+      AsmCode.Move(jw64, T0, JImm(NativeInt(FNativeRAMVersions)));
+      AsmCode.Alu(jaAdd, jw64, T2, T0);
+      AsmCode.Branch(jcEq, jw64, JMem(jrT2, 0), JImm(0), Unwatched);
+      AsmCode.Alu(jaAdd, jw64, JMem(jrT2, 0), JImm(1));
+      AsmCode.Bind(Unwatched);
+    end;
     AsmCode.Alu(jaAdd, jw64, T1, JCtx);
     if Op in [36..39, 44, 45] then
     begin
       AsmCode.Move(jw32, T0, GuestReg(RT));
-      for var ByteIndex := Width - 1 downto 0 do
-      begin
-        AsmCode.Move(jw8, JMem(jrT1, ByteIndex), T0);
-        if ByteIndex <> 0 then
-          AsmCode.Shift(jsShr, jw32, jrT0, 8);
+      case Width of
+        4:
+          begin
+            AsmCode.ByteSwap32(jrT0);
+            AsmCode.Move(jw32, JMem(jrT1, 0), T0);
+          end;
+        2:
+          begin
+            AsmCode.Move(jw8, JMem(jrT1, 1), T0);
+            AsmCode.Shift(jsShr, jw32, jrT0, 8);
+            AsmCode.Move(jw8, JMem(jrT1, 0), T0);
+          end;
+        1:
+          AsmCode.Move(jw8, JMem(jrT1, 0), T0);
       end;
     end
     else
     begin
-      AsmCode.Move(jw8, T0, JMem(jrT1, 0));
-      for var ByteIndex := 1 to Width - 1 do
+      if Width = 4 then
       begin
-        AsmCode.Move(jw8, T2, JMem(jrT1, ByteIndex));
-        AsmCode.Shift(jsShl, jw32, jrT0, 8);
-        AsmCode.Alu(jaOr, jw32, T0, T2);
+        AsmCode.Move(jw32, T0, JMem(jrT1, 0));
+        AsmCode.ByteSwap32(jrT0);
+      end
+      else
+      begin
+        AsmCode.Move(jw8, T0, JMem(jrT1, 0));
+        if Width = 2 then
+        begin
+          AsmCode.Move(jw8, T2, JMem(jrT1, 1));
+          AsmCode.Shift(jsShl, jw32, jrT0, 8);
+          AsmCode.Alu(jaOr, jw32, T0, T2);
+        end;
       end;
       if Op in [42, 43] then
       begin
@@ -1870,12 +2067,20 @@ var
     AsmCode.Alu(jaSub, jw32, PC, T0);
     if Advance <> 0 then
       AsmCode.Alu(jaAdd, jw32, Retired, JImm(Advance));
-    AsmCode.Leave(Retired);
+    LeaveBlock(Retired);
   end;
 
   procedure EmitBranch(Instruction: Cardinal; Op, BO, BI, Index: Integer);
   begin
     // The dispatcher adds the retired instructions to PC, including this branch.
+    if Op = 19 then
+    begin
+      if Instruction shr 1 and 1023 = 16 then
+        AsmCode.Move(jw32, Address, LR)
+      else
+        AsmCode.Move(jw32, Address, CTR);
+      AsmCode.Alu(jaAnd, jw32, Address, JImm(-4));
+    end;
     if Instruction and 1 <> 0 then
     begin
       AsmCode.Move(jw32, T0, PC);
@@ -1884,7 +2089,7 @@ var
     end;
     var FallThrough := AsmCode.NewLabel;
     var Target: Cardinal;
-    if Op = 16 then
+    if Op <> 18 then
     begin
       Target := SignedField(Instruction and $FFFC, 16);
       if BO and 4 = 0 then
@@ -1916,29 +2121,204 @@ var
       LeaveLoop(Count);
       Exit;
     end;
-    if Instruction and 2 = 0 then
+    if Op = 19 then
+    begin
+      AsmCode.Alu(jaSub, jw32, Address, JImm((Index + 1) * 4));
+      AsmCode.Move(jw32, PC, Address);
+    end
+    else if Instruction and 2 = 0 then
       AsmCode.Alu(jaAdd, jw32, PC, JImm(Integer(Target - 4)))
     else
       AsmCode.Move(jw32, PC, JImm(Integer(Target - Cardinal((Index + 1) * 4))));
     AsmCode.Bind(FallThrough);
   end;
 
-begin
-  Count := 0;
-  for var Index := WordIndex to 7 do
+  function IsNative(Instruction: Cardinal): Boolean;
   begin
-    var Op := FLastInstructionLine^.Words[Index] shr 26;
-    if not (Op in [10..16, 18, 20, 21, 24..29, 32..45]) then
+    var Op := Instruction shr 26;
+    var XO := Instruction shr 1 and 1023;
+    case Op of
+      10..16, 18, 20, 21, 24..29, 32..45:
+        Result := True;
+      19:
+        Result := (XO = 16) or (XO = 528);
+      31:
+        case XO of
+          0, 19, 28, 32, 40, 60, 104, 124, 266, 284, 316, 412, 444, 476, 922, 954:
+            Result := True;
+          23, 87, 151, 215, 279, 343, 407:
+            Result := True;
+          339, 467:
+            Result := ((Instruction shr 11 and 31) = 0) and
+              ((Instruction shr 16 and 31) in [1, 8, 9]) and (Instruction and 1 = 0);
+        else
+          Result := False;
+        end;
+    else
+      Result := False;
+    end;
+  end;
+
+  procedure EmitExtended(Instruction: Cardinal; RT, RA, Index: Integer);
+  begin
+    var RB := Integer(Instruction shr 11 and 31);
+    var XO := Integer(Instruction shr 1 and 1023);
+    case XO of
+      0:
+        begin
+          AsmCode.Move(jw32, T0, GuestReg(RA));
+          EmitCompare(RT shr 2, T0, GuestReg(RB), jcLt);
+        end;
+      32:
+        begin
+          AsmCode.Move(jw32, T0, GuestReg(RA));
+          EmitCompare(RT shr 2, T0, GuestReg(RB), jcBelow);
+        end;
+      23:
+        EmitMemory(32, RT, RA, Index, GuestReg(RB));
+      87:
+        EmitMemory(34, RT, RA, Index, GuestReg(RB));
+      151:
+        EmitMemory(36, RT, RA, Index, GuestReg(RB));
+      215:
+        EmitMemory(38, RT, RA, Index, GuestReg(RB));
+      279:
+        EmitMemory(40, RT, RA, Index, GuestReg(RB));
+      343:
+        EmitMemory(42, RT, RA, Index, GuestReg(RB));
+      407:
+        EmitMemory(44, RT, RA, Index, GuestReg(RB));
+      19:
+        begin
+          AsmCode.Move(jw32, T0, CR);
+          AsmCode.Move(jw32, GuestReg(RT), T0);
+          if Instruction and 1 <> 0 then
+            EmitCompare(0, T0, JImm(0), jcLt);
+        end;
+      339, 467:
+        begin
+          var Special := XER;
+          case RA of
+            8:
+              Special := LR;
+            9:
+              Special := CTR;
+          end;
+          if XO = 339 then
+          begin
+            AsmCode.Move(jw32, T0, Special);
+            AsmCode.Move(jw32, GuestReg(RT), T0);
+          end
+          else
+          begin
+            AsmCode.Move(jw32, T0, GuestReg(RT));
+            AsmCode.Move(jw32, Special, T0);
+          end;
+        end;
+      40, 104, 266:
+        begin
+          case XO of
+            40:
+              begin
+                AsmCode.Move(jw32, T0, GuestReg(RB));
+                AsmCode.Alu(jaSub, jw32, T0, GuestReg(RA));
+              end;
+            104:
+              begin
+                AsmCode.Move(jw32, T0, JImm(0));
+                AsmCode.Alu(jaSub, jw32, T0, GuestReg(RA));
+              end;
+            266:
+              begin
+                AsmCode.Move(jw32, T0, GuestReg(RA));
+                AsmCode.Alu(jaAdd, jw32, T0, GuestReg(RB));
+              end;
+          end;
+          AsmCode.Move(jw32, GuestReg(RT), T0);
+          if Instruction and 1 <> 0 then
+            EmitCompare(0, T0, JImm(0), jcLt);
+        end;
+    else
+      AsmCode.Move(jw32, T0, GuestReg(RT));
+      if (XO = 922) or (XO = 954) then
+      begin
+        var Shift := 16 + 8 * Ord(XO = 954);
+        AsmCode.Shift(jsShl, jw32, jrT0, Shift);
+        AsmCode.Shift(jsSar, jw32, jrT0, Shift);
+      end
+      else
+      begin
+        AsmCode.Move(jw32, T1, GuestReg(RB));
+        if (XO = 60) or (XO = 412) then
+          AsmCode.Alu(jaXor, jw32, T1, JImm(-1));
+        case XO of
+          28, 60, 476:
+            AsmCode.Alu(jaAnd, jw32, T0, T1);
+          124, 412, 444:
+            AsmCode.Alu(jaOr, jw32, T0, T1);
+          284, 316:
+            AsmCode.Alu(jaXor, jw32, T0, T1);
+        end;
+        if (XO = 124) or (XO = 284) or (XO = 476) then
+          AsmCode.Alu(jaXor, jw32, T0, JImm(-1));
+      end;
+      AsmCode.Move(jw32, GuestReg(RA), T0);
+      if Instruction and 1 <> 0 then
+        EmitCompare(0, T0, JImm(0), jcLt);
+    end;
+  end;
+
+begin
+  // A native block may cross resident I-cache lines. Never fetch ahead from RAM:
+  // a store in the block can change the bytes a later cache miss would observe.
+  Count := 0;
+  var Candidate := Default(TNativeBlock);
+  var Line := FLastInstructionLine;
+  var WordInLine := WordIndex;
+  while True do
+  begin
+    if WordInLine = InstructionLineWords then
+    begin
+      if Candidate.LineCount = Length(Candidate.Lines) then
+        Break;
+      var NextPC := FPC + Cardinal(Count * 4);
+      if NextPC and $7FFFFFFF >= $01800000 then
+        Break;
+      var Tag := NextPC and $7FFFFFE0;
+      var Way := FindCachedInstructionWay(Tag);
+      if Way < 0 then
+        Break;
+      var CacheSet := (Tag shr 5) and $7F;
+      Line := @FInstructionCache[CacheSet, Way];
+      if not IsNative(Line^.Words[0]) then
+        Break;
+      var Generation: PUInt64 := @FInstructionGeneration[CacheSet, Way];
+      Candidate.Lines[Candidate.LineCount].Generation := Generation;
+      Candidate.Lines[Candidate.LineCount].Expected := Generation^;
+      Inc(Candidate.LineCount);
+      WordInLine := 0;
+    end;
+    var Instruction := Line^.Words[WordInLine];
+    if not IsNative(Instruction) then
       Break;
+    Instructions[Count] := Instruction;
     Inc(Count);
-    if Op in [16, 18] then
+    Inc(WordInLine);
+    if Instruction shr 26 in [16, 18, 19] then
       Break;
   end;
   if Count < 2 then
     Exit;
-
+  var EndInstruction := Instructions[Count - 1];
+  var EndOp := EndInstruction shr 26;
+  var IsLoop := (EndInstruction and 2 = 0) and
+    (((EndOp = 16) and (Integer(SignedField(EndInstruction and $FFFC, 16)) = -4 * (Count - 1))) or
+    ((EndOp = 18) and (Integer(SignedField(EndInstruction and $03FFFFFC, 26)) = -4 * (Count - 1))));
+  // Tiny one-shot fragments cost more to dispatch than interpreting them.
+  if not IsLoop and (Count < NativeMinimumInstructions) then
+    Exit;
   AsmCode := FNative;
-  if not AsmCode.Room(4096) then
+  if not AsmCode.Room(8192) then
   begin
     AsmCode.Reset;
     FillChar(FNativeCache^, SizeOf(TNativeCache), 0);
@@ -1952,11 +2332,8 @@ begin
   LR := JMem(jrSelf, NativeInt(@FLR) - NativeInt(Self));
   CTR := JMem(jrSelf, NativeInt(@FCTR) - NativeInt(Self));
   LoopStart := -1;
-  var EndInstruction := FLastInstructionLine^.Words[WordIndex + Count - 1];
-  var EndOp := EndInstruction shr 26;
-  if (EndInstruction and 2 = 0) and
-    (((EndOp = 16) and (Integer(SignedField(EndInstruction and $FFFC, 16)) = -4 * (Count - 1))) or
-    ((EndOp = 18) and (Integer(SignedField(EndInstruction and $03FFFFFC, 26)) = -4 * (Count - 1)))) then
+  CacheGuestRegisters(IsLoop);
+  if IsLoop then
   begin
     LoopStart := AsmCode.NewLabel;
     AsmCode.Move(jw32, Retired, JImm(0));
@@ -1966,7 +2343,7 @@ begin
   FillChar(SlowPaths, SizeOf(SlowPaths), $FF);
   for var Index := 0 to Count - 1 do
   begin
-    var Instruction := FLastInstructionLine^.Words[WordIndex + Index];
+    var Instruction := Instructions[Index];
     var Op := Integer(Instruction shr 26);
     var RT := Integer(Instruction shr 21 and 31);
     var RA := Integer(Instruction shr 16 and 31);
@@ -1998,7 +2375,7 @@ begin
           AsmCode.Alu(jaAdd, jw32, T0, JImm(Imm));
           AsmCode.Move(jw32, GuestReg(RT), T0);
         end;
-      16, 18:
+      16, 18, 19:
         EmitBranch(Instruction, Op, RT, RA, Index);
       20, 21:
         begin
@@ -2034,12 +2411,14 @@ begin
           if Op >= 28 then
             EmitCompare(0, T0, JImm(0), jcLt);
         end;
+      31:
+        EmitExtended(Instruction, RT, RA, Index);
       32..45:
-        EmitMemory(Op, RT, RA, Imm, Index);
+        EmitMemory(Op, RT, RA, Index, JImm(Imm));
     end;
   end;
   if LoopStart < 0 then
-    AsmCode.Leave(JImm(Count));
+    LeaveBlock(JImm(Count));
   for var Index := 0 to Count - 1 do
     if SlowPaths[Index] >= 0 then
     begin
@@ -2047,31 +2426,29 @@ begin
       if LoopStart >= 0 then
         LeaveLoop(Index)
       else
-        AsmCode.Leave(JImm(Index));
+        LeaveBlock(JImm(Index));
     end;
   AsmCode.Flush;
-  Block^.Code := Code;
-  Block^.Count := Count;
-  Block^.IsLoop := LoopStart >= 0;
+  Candidate.Code := Code;
+  Candidate.Count := Count;
+  Candidate.IsLoop := IsLoop;
+  Block^ := Candidate;
 end;
 
 function TGekko.RunNativeBlock(Remaining: Integer; Block: PNativeBlock): Integer;
 begin
   Result := 0;
-  if Block^.Code = nil then
-  begin
-    Inc(Block^.Visits);
-    if Block^.Visits <> NativeHotVisits then
-      Exit;
-  end;
+  if Block^.Code <> nil then
+    for var Index := 0 to Integer(Block^.LineCount) - 1 do
+      if Block^.Lines[Index].Generation^ <> Block^.Lines[Index].Expected then
+      begin
+        Block^ := Default(TNativeBlock);
+        Exit;
+      end;
   var Size: Cardinal;
   var RAM := FBus.GetNativeRAM(Size);
   if (RAM = nil) or (Size < 4) then
-  begin
-    if Block^.Code = nil then
-      Dec(Block^.Visits);
     Exit;
-  end;
   if FNativeRAMSize <> Size then
   begin
     // The memory bounds baked into existing blocks no longer apply.
@@ -2082,7 +2459,7 @@ begin
   end;
   if Block^.Code = nil then
   begin
-    Block^.Visits := NativeHotVisits;
+    Block^.Visits := NativeHotVisits + 1;
     CompileNativeBlock(FPC shr 2 and 7, Block);
     if Block^.Code = nil then
       Exit;
@@ -2096,7 +2473,18 @@ begin
     if TicksToDeadline < FNativeBudget then
       FNativeBudget := Cardinal(TicksToDeadline);
   end;
+  var StartPC := FPC;
   Result := FNative.Invoke(Block^.Code, NativeUInt(Self), NativeUInt(RAM), 0, 0);
+  // Retire I-cache accesses in guest order. Guarded native memory can exit
+  // before the first instruction on a later line, leaving its PLRU untouched.
+  var Offset := InstructionLineWords - Integer(StartPC shr 2 and 7);
+  for var Index := 1 to Block^.LineCount do
+  begin
+    if Result <= Offset then
+      Break;
+    FetchInstruction(StartPC + Cardinal(Offset * 4));
+    Inc(Offset, InstructionLineWords);
+  end;
   Inc(FTicks, Result);
   Inc(FPC, Cardinal(Result * 4));
 end;

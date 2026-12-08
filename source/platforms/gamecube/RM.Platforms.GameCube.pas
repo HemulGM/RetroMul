@@ -195,7 +195,7 @@ begin
   if GameCubeVulkanTexturesSupported then
     Context.AddBoolean('CheckGameCubeVulkanTextures', 'GameCube graphics acceleration (Vulkan)',
       'Use Vulkan to decode large CMPR, I4, I8, IA8, RGB565 and RGB5A3 textures and accelerate supported GX draws. Reopen the image to apply.',
-      'Hardware', GCVulkanTexturesKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
+      'Hardware', GCVulkanTexturesKey, GCDefaultVulkanTextures).ApplyMode := TSettingsApplyMode.OnNextLoad;
   if GameCubeNativeCPUSupported then
     Context.AddBoolean('CheckGameCubeNativeCPU', GCNativeCPULabel, GCNativeCPUHint,
       'Hardware', GCNativeCPUKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;

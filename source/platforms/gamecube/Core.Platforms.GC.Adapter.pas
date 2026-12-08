@@ -20,6 +20,11 @@ const
   GCMemoryCardSection = 'MemoryCards';
   GCMemoryCardKeys: array[0..1] of string = ('SlotA', 'SlotB');
   GCVulkanTexturesKey = 'VulkanTextures';
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+  GCDefaultVulkanTextures = True;
+  {$ELSE}
+  GCDefaultVulkanTextures = False;
+  {$ENDIF}
   GCNativeCPUKey = 'NativeCPU';
   GCNativeCPULabel = 'GameCube CPU recompiler (experimental)';
   GCNativeCPUHint = 'Compile frequently executed GameCube CPU instructions. Performance varies by game. Reopen the image to apply.';
@@ -193,6 +198,9 @@ function GameCubeKeyboardPortMask(const Ports: TCoreInputPorts): Byte;
 implementation
 
 uses
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+  RM.Vulkan.Loader,
+  {$ENDIF}
   System.UITypes, System.Math, System.Diagnostics, System.IOUtils, System.Hash,
   Core.SavePaths, GC.Audio;
 
@@ -202,7 +210,7 @@ const
   ButtonBits: array[TEmulatorButton] of Word = ($0008, $0004, $0001, $0002,
     $0100, $0200, 0, $1000, $0040, $0400, $0800, $0020, $0010);
   CPUClock = 486000000;
-  SliceInstructions = 8192;
+  MaxSliceInstructions = 262144;
   RumbleSampleInterval = 8;
 
 function GameCubeKeyboardPortMask(const Ports: TCoreInputPorts): Byte;
@@ -322,7 +330,7 @@ begin
     if SameText(SlotName, MicrophoneSlots[Slot]) then
       FMicrophoneSlot := Slot;
   FRumble := Ini.ReadBool('Peripherals', 'Rumble', True);
-  FVulkanTextures := Ini.ReadBool('Hardware', GCVulkanTexturesKey, False);
+  FVulkanTextures := Ini.ReadBool('Hardware', GCVulkanTexturesKey, GCDefaultVulkanTextures);
   FNativeCPU := Ini.ReadBool('Hardware', GCNativeCPUKey, False);
   FVideoMode := TGameCubeVideoMode.Automatic;
   var Name := Ini.ReadString('Hardware', 'VideoMode', 'auto');
@@ -595,7 +603,16 @@ constructor TGameCubeDisplayDevice.Create(AdapterLUID: UInt64);
 begin
   inherited Create;
   FGate := TCriticalSection.Create;
+  {$IFDEF CPUX64}
+  try
+    FCompute := TVulkanCompute.CreateForWin32Interop(AdapterLUID, False, True);
+  except
+    on E: EVulkanError do
+      FCompute := TVulkanCompute.CreateForWin32Interop(AdapterLUID);
+  end;
+  {$ELSE}
   FCompute := TVulkanCompute.CreateForWin32Interop(AdapterLUID);
+  {$ENDIF}
 end;
 
 destructor TGameCubeDisplayDevice.Destroy;
@@ -888,13 +905,13 @@ begin
         NextRumble := Elapsed + RumbleSampleInterval;
       end;
       var PreviousFrame := Machine.Video.FrameNumber;
-      Machine.Run(SliceInstructions);
+      var Executed := Machine.RunToVideoField(MaxSliceInstructions);
       if PreviousFrame <> Machine.Video.FrameNumber then
       begin
         AchievementFrame(ReadAchievementMemory);
         PresentVideoField(Machine);
       end;
-      Deadline := Deadline + SliceInstructions / CPUClock;
+      Deadline := Deadline + Executed / CPUClock;
       var Remaining := Deadline - Clock.Elapsed.TotalSeconds;
       if Remaining > 0.002 then
         Sleep(1)

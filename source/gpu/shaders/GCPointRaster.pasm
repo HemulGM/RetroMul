@@ -1,4 +1,9 @@
 type
+  TVerifiedUV = record
+    Key: Cardinal;
+    UV: Integer2;
+  end;
+  TVerifiedUVs = array[0..1] of TVerifiedUV;
   TColors = array[0..15] of Integer3;
   TAlphas = array[0..7] of Integer;
   TPointStage = record
@@ -61,10 +66,27 @@ const
   DynamicRaster: Cardinal = $1000000;
   DynamicMip: Cardinal = $2000000;
   PackedCoords: Cardinal = $4000000;
+  GeometryLOD: Cardinal = $8000000;
+  GeometryMinLinear: Cardinal = $10000000;
+  GeometryNearestMip: Cardinal = $20000000;
+  GeometryModifiedLOD: Cardinal = $40000000;
   FilterLinear: Cardinal = $100;
   FilterOffsetShift = 9;
   EFBWidth = 640;
   EFBHeight = 528;
+// Matches TPacketTriangle in GC.Raster. Each used texture coordinate follows the
+// 40-word header as three consecutive (S,T,Q) triples, in vertex order.
+  GeometryEdgeWords = 4;
+  GeometryBoundsOffset = 12;
+  GeometryInvAreaOffset = 16;
+  GeometryWeightOffset = 18;
+  GeometryZOffset = 21;
+  GeometryColorOffset = 24;
+  GeometryDepthOffset = 30;
+  GeometryVertexOffset = 38;
+  GeometryTexCoordOffset = 44;
+  GeometrySampleCenter = 9;
+
 {$I GCPointMode.pasm}
 
 var
@@ -80,6 +102,7 @@ var
 
 {$I GCPointDispatch.pasm}
 {$I GCPointDepth.pasm}
+{$I GCPointGeometry.pasm}
 
 function Expand5(Value: Cardinal): Cardinal;
 begin
@@ -219,6 +242,8 @@ end;
 
 function ReadPointUV(Stage: TPointStage; X, Y, Fragment: Integer): Integer2;
 begin
+  if ComputeGeometry then
+    Exit(GeometryUV(Stage, X, Y, Fragment));
   var Params := ReadPointParams();
   var S := 0;
   var T := 0;
@@ -409,7 +434,150 @@ begin
   Result := ClampTev(Value, Op);
 end;
 
+function SampleGeometryMip(Stage: TPointStage; UV: Integer2; Entry: Cardinal): Cardinal;
+begin
+  var Level := Integer(Entry and 15);
+  var Format := Stage.Flags shr TextureFormatShift and 15;
+  var TileWidth := TextureTileWidth(Format);
+  var TileHeight := if (Format = 0) or (Format = 8) or (Format = 14) then 8 else 4;
+  var TileWords := if Format = 6 then 16 else 8;
+  for var Mip := 1 to Level do
+  begin
+    Stage.Source := Stage.Source + Cardinal(((Stage.Height + TileHeight - 1) div TileHeight) * Stage.TilesPerRow * TileWords);
+    Stage.Width := Max(1, Stage.Width shr 1);
+    Stage.Height := Max(1, Stage.Height shr 1);
+    Stage.TilesPerRow := (Stage.Width + TileWidth - 1) div TileWidth;
+  end;
+  Stage.Flags := (Stage.Flags and not LinearFilter) or (if Entry and FilterLinear <> 0 then LinearFilter else 0);
+  Stage.WrapModes := (Stage.WrapModes and 15) or ((Entry and $FF) shl MipLevelShift);
+  Result := SampleMip(Stage, UV.X, UV.Y);
+end;
+
 {$I GCPointIndirect.pasm}
+
+function GeometryIndirectUV(X, Y, Triangle, LastStage: Integer): Integer2;
+begin
+  var Samples := Default(TIndirectSamples);
+  ReadIndirectSamples(X, Y, Triangle, Samples);
+  Result := Integer2(0);
+  for var Index := 0 to LastStage do
+  begin
+    var UV := Integer2(0);
+    if Draws[0].IndirectMode = 1 then
+      UV := ReadPointUV(Draws[0].Stages[Index], X, Y, Triangle);
+    var Bump: Cardinal := 0;
+    Result := IndirectUV(Index, UV, Result, Samples, Bump);
+  end;
+end;
+
+function SampleGeometry(Stage: TPointStage; UV: Integer2; X, Y, Triangle, Index: Integer): Cardinal;
+begin
+  if not ComputeGeometryMip or (Stage.Flags and GeometryLOD = 0) then
+    Exit(SampleFixed(Stage, UV.X, UV.Y));
+  var Entry: Cardinal;
+  if ComputeIndirect and (Stage.Flags and GeometryModifiedLOD <> 0) then
+  begin
+    var QuadX := X and not 1;
+    var QuadY := Y and not 1;
+    var Start := Integer2(0);
+    var Across := Integer2(0);
+    var Below := Integer2(0);
+    // Keep the offset-map sampler at one call site for the three footprint taps.
+    for var Tap := 0 to 2 do
+    begin
+      var Point := GeometryIndirectUV(QuadX + (Tap and 1), QuadY + (Tap shr 1), Triangle, Index);
+      case Tap of
+        0: Start := Point;
+        1: Across := Point - Start;
+        2: Below := Point - Start;
+      end;
+    end;
+    var S: Integer;
+    var T: Integer;
+    if Stage.WrapModes and $80000000 <> 0 then
+    begin
+      S := Abs(Across.X) + Abs(Below.X);
+      T := Abs(Across.Y) + Abs(Below.Y);
+    end
+    else
+    begin
+      S := Max(Abs(Across.X), Abs(Below.X));
+      T := Max(Abs(Across.Y), Abs(Below.Y));
+    end;
+    Entry := GeometryLODEntry(Stage, Single(Max(S, T)) * 0.0078125);
+  end
+  else
+    Entry := GeometryFilter(Stage, X, Y, Triangle);
+  Result := SampleGeometryMip(Stage, UV, Entry);
+end;
+
+function DecodeTextureDepth(Reference, Texel, Control, Bias: Cardinal): Cardinal;
+begin
+  case Control shr 2 and 3 of
+    0: Texel := Texel shr 24;
+    1: Texel := Texel shr 16;
+  end;
+  Result := (Reference + Texel + Bias) and $FFFFFF;
+end;
+
+function GeometryTexturedDepth(X, Y, Triangle: Integer; Texel, Control, Bias: Cardinal): Cardinal;
+begin
+  var Reference: Cardinal := 0;
+  if Control and 3 = 1 then
+    Reference := GeometryDepthSample(X and not 1, Y and not 1, Triangle, True, True);
+  Result := DecodeTextureDepth(Reference, Texel, Control, Bias);
+end;
+
+function GeometryQuadFog(X, Y, Triangle: Integer): Cardinal;
+begin
+  var Params := ReadPointParams();
+  var QuadX := X and not 1;
+  var QuadY := Y and not 1;
+  var Coverage := 0;
+  for var Pixel := 0 to 3 do
+    if GeometryCovers(QuadX + (Pixel and 1), QuadY + (Pixel shr 1), Triangle) then
+      Coverage := Coverage or (1 shl Pixel);
+
+  var Selected := 0;
+  // Four samples use the center; three use the sample adjoining the other two.
+  case Coverage of
+    2, 6, 10, 11: Selected := 1;
+    4, 12, 13: Selected := 2;
+    8, 14: Selected := 3;
+  end;
+  var Center := Coverage = 15;
+  var SampleX := QuadX + (Selected and 1);
+  var SampleY := QuadY + (Selected shr 1);
+  var Depth: Cardinal;
+  if not ComputeGeometryFogZ then
+    Depth := GeometryDepthSample(SampleX, SampleY, Triangle, Center, True)
+  else
+  begin
+    var Reference: Cardinal := 0;
+    if Params.ZTextureControl and 3 = 1 then
+      Reference := GeometryDepthSample(QuadX, QuadY, Triangle, True, True);
+    var StageIndex := Integer(Params.ZTextureControl shr 4) - 1;
+    if (StageIndex < 0) or (ComputeIndirect and (Draws[PointDrawIndex()].IndirectMode = 2)) then
+      Depth := DecodeTextureDepth(Reference, 0, Params.ZTextureControl, Params.ZTextureBias)
+    else
+    begin
+      Depth := $FFFFFF;
+      var Stage := Draws[PointDrawIndex()].Stages[StageIndex];
+      for var Tap := 0 to 3 do
+        if Coverage and (1 shl Tap) <> 0 then
+        begin
+          var PX := QuadX + (Tap and 1);
+          var PY := QuadY + (Tap shr 1);
+          var UV := ReadPointUV(Stage, PX, PY, Triangle);
+          if ComputeIndirect and (Draws[PointDrawIndex()].IndirectMode = 1) then
+            UV := GeometryIndirectUV(PX, PY, Triangle, StageIndex);
+          var Texel := SampleGeometry(Stage, UV, PX, PY, Triangle, StageIndex);
+          Depth := Min(Depth, DecodeTextureDepth(Reference, Texel, Params.ZTextureControl, Params.ZTextureBias));
+        end;
+    end;
+  end;
+  Result := GeometryFogWeight(Depth, SampleX * 16 + GeometrySampleCenter + (if Center then 8 else 0));
+end;
 
 function Shade(X, Y, Fragment: Integer; out ZTexel: Cardinal): Cardinal;
 begin
@@ -429,259 +597,17 @@ begin
   var Indirect := ComputeIndirect;
   if Indirect then
     ReadIndirectSamples(X, Y, Fragment, IndirectSamples);
-  for var I := 0 to Params.StageCount - 1 do
-  begin
-    var Stage := Draws[PointDrawIndex()].Stages[I];
-    var ColorOp := Stage.ColorOp;
-    var AlphaOp := Stage.AlphaOp;
-    var Flags := Stage.Flags;
-    var Konst := Stage.Konst;
-    var UV := Integer2(0);
-    var Bump: Cardinal := 0;
-    if Indirect then
-    begin
-      if Draws[PointDrawIndex()].IndirectMode = 1 then
-        UV := ReadPointUV(Stage, X, Y, Fragment);
-      UV := IndirectUV(I, UV, Previous, IndirectSamples, Bump);
-      Previous := UV;
-    end;
-    if (Flags and UseTexture <> 0) or (I = ZStage) then
-    begin
-      var Texel: Cardinal := $FFFFFFFF;
-      if ComputeIndirect and (Draws[PointDrawIndex()].IndirectMode = 2) then
-        Texel := 0
-      else if Flags and ReadTexture <> 0 then
-      begin
-        if not Indirect then
-          UV := ReadPointUV(Stage, X, Y, Fragment);
-        if ComputeDynamicMip and (Flags and DynamicMip <> 0) then
-          Texel := SampleDynamicMip(Stage, UV.X, UV.Y, X, Y)
-        else if ComputeFixedMip and (Stage.WrapModes shr MipLevelShift <> 0) then
-          Texel := SampleMip(Stage, UV.X, UV.Y)
-        else
-          Texel := SampleFixed(Stage, UV.X, UV.Y);
-      end;
-      if I = ZStage then
-        ZTexel := Texel;
-      if Flags and UseTexture <> 0 then
-      begin
-        var Swap := Flags shr TextureSwapShift and $FF;
-        var Alpha := TexelChannel(Texel, Swap shr 6);
-        Colors[8] := Integer3(TexelChannel(Texel, Swap shr 4 and 3),
-          TexelChannel(Texel, Swap shr 2 and 3), TexelChannel(Texel, Swap and 3));
-        Colors[9] := Integer3(Alpha);
-        Alphas[4] := Alpha;
-      end;
-    end;
-    if Flags and UseRaster <> 0 then
-    begin
-      var Raster := Stage.Raster;
-      if Flags and DynamicRaster <> 0 then
-      begin
-        var Selector := Raster shr 8;
-        var Swap := Raster and $FF;
-        case Selector of
-          0: Raster := Cardinal(Coordinates[Fragment + Draws[PointDrawIndex()].Color0Offset]);
-          1: Raster := Cardinal(Coordinates[Fragment + Draws[PointDrawIndex()].Color1Offset]);
-          5: Raster := Bump * $01010101;
-          6: Raster := (Bump or (Bump shr 5)) * $01010101;
-        else
-          Raster := 0;
-        end;
-        Raster := Cardinal(TexelChannel(Raster, Swap shr 4 and 3)) or
-          (Cardinal(TexelChannel(Raster, Swap shr 2 and 3)) shl 8) or
-          (Cardinal(TexelChannel(Raster, Swap and 3)) shl 16) or (Cardinal(TexelChannel(Raster, Swap shr 6)) shl 24);
-      end;
-      var Alpha := Integer(Raster shr 24);
-      Colors[10] := Integer3(Integer(Raster and 255), Integer(Raster shr 8 and 255), Integer(Raster shr 16 and 255));
-      Colors[11] := Integer3(Alpha);
-      Alphas[5] := Alpha;
-    end;
-    if Flags and KonstColor <> 0 then
-      Colors[14] := Integer3(Integer(Konst and 255), Integer(Konst shr 8 and 255), Integer(Konst shr 16 and 255));
-    if Flags and KonstAlpha <> 0 then
-      Alphas[6] := Integer(Konst shr 24);
-
-    ColorDest := Integer(ColorOp shr 22 and 3) * 2;
-    AlphaDest := Integer(AlphaOp shr 22 and 3);
-    var AlphaUsesColor := (Flags and WriteAlpha <> 0) and (AlphaOp and $30000 = $30000) and
-      (AlphaOp and $300000 <> $300000);
-    var AlphaPass := 0;
-    if AlphaUsesColor then
-      AlphaPass := ComparePacked(Colors[ColorOp shr 12 and 15], Colors[ColorOp shr 8 and 15],
-        AlphaOp shr 20 and 3, AlphaOp);
-    if Flags and WriteColor <> 0 then
-    begin
-      var Color := Colors[ColorOp and 15];
-      if Flags and MoveColor = 0 then
-        Color := Combine(Colors[ColorOp shr 12 and 15], Colors[ColorOp shr 8 and 15],
-          Colors[ColorOp shr 4 and 15], Color, ColorOp)
-      else if ColorOp and $80000 <> 0 then
-        Color := Clamp(Color, Integer3(0), Integer3(255));
-      Colors[ColorDest] := Color;
-    end;
-    if Flags and WriteAlpha <> 0 then
-    begin
-      var Alpha := Alphas[AlphaOp shr 4 and 7];
-      if AlphaUsesColor then
-        Alpha := ClampTev(Integer3(Alpha + (Alphas[AlphaOp shr 7 and 7] and $FF) * AlphaPass), AlphaOp).X
-      else if Flags and MoveAlpha = 0 then
-        Alpha := Combine(Integer3(Alphas[AlphaOp shr 13 and 7]), Integer3(Alphas[AlphaOp shr 10 and 7]),
-          Integer3(Alphas[AlphaOp shr 7 and 7]), Integer3(Alpha), AlphaOp).X
-      else if AlphaOp and $80000 <> 0 then
-        Alpha := Clamp(Alpha, 0, 255);
-      Alphas[AlphaDest] := Alpha;
-      Colors[AlphaDest * 2 + 1] := Integer3(Alpha);
-    end;
-  end;
+  var HasTextureWeights := False;
+  var TextureWeights := Default(TGeometryWeights);
+  var VerifiedUVs := Default(TVerifiedUVs);
+  var VerifiedRaster := Cardinal2(0);
+  var VerifiedRasterMask: Cardinal := 0;
+{$I GCTEVProgram.pasm}
   var RGB := Cardinal3(Colors[ColorDest] and Integer3(255));
   Result := RGB.X or (RGB.Y shl 8) or (RGB.Z shl 16) or (Cardinal(Alphas[AlphaDest] and 255) shl 24);
 end;
 
-function ComparePixel(L, R, Rule: Cardinal): Boolean;
-begin
-  case Rule of
-    0: Result := False;
-    1: Result := L < R;
-    2: Result := L = R;
-    3: Result := L <= R;
-    4: Result := L > R;
-    5: Result := L <> R;
-    6: Result := L >= R;
-  else
-    Result := True;
-  end;
-end;
-
-function PassesAlphaTest(Alpha, Op: Cardinal): Boolean;
-begin
-  var A := ComparePixel(Alpha, Op and $FF, Op shr 16 and 7);
-  var B := ComparePixel(Alpha, Op shr 8 and $FF, Op shr 19 and 7);
-  case Op shr 22 and 3 of
-    0: Result := A and B;
-    1: Result := A or B;
-    2: Result := A <> B;
-  else
-    Result := A = B;
-  end;
-end;
-
-function EncodeZ16(Depth, Format: Cardinal): Cardinal;
-begin
-  if (Format < 1) or (Format > 3) then
-    Exit(Depth shr 8);
-  var Limit := 12;
-  if Format = 1 then
-    Limit := 3;
-  if Format = 2 then
-    Limit := 7;
-  var Bits := 15 - Integer(Format);
-  var Exponent := 0;
-  while (Exponent < Limit) and ((Depth and (Cardinal($800000) shr Exponent)) <> 0) do
-    Exponent := Exponent + 1;
-  var Shift := 24 - Exponent - Bits;
-  if Exponent < Limit then
-    Shift := Shift - 1;
-  Result := (Cardinal(Exponent) shl Bits) or (Depth shr Shift and Cardinal((1 shl Bits) - 1));
-end;
-
-function DecodeZ16(Code, Format: Cardinal): Cardinal;
-begin
-  if (Format < 1) or (Format > 3) then
-    Exit(Code shl 8 or Code shr 8);
-  var Limit := 12;
-  if Format = 1 then
-    Limit := 3;
-  if Format = 2 then
-    Limit := 7;
-  var Bits := 15 - Integer(Format);
-  var Exponent := Min(Integer(Code shr Bits), Limit);
-  var Shift := 24 - Exponent - Bits;
-  if Exponent < Limit then
-    Shift := Shift - 1;
-  var Prefix := (Cardinal($FFFFFF) shl (24 - Exponent)) and Cardinal($FFFFFF);
-  Result := Prefix or ((Code and Cardinal((1 shl Bits) - 1)) shl Shift);
-end;
-
-function UnpackEFBColor(Color, Format: Cardinal): Cardinal;
-begin
-  case Format of
-    1:
-      begin
-        Color := (Color and $FC0000) or (Color shr 2 and $FC00) or (Color shr 4 and $FC) or
-          ((Color and $3F) shl 26);
-        Result := Color or (Color shr 6 and $03030303);
-      end;
-    2:
-      begin
-        Color := Color and $F8FCF8;
-        Result := $FF000000 or Color or (Color shr 5 and $070007) or (Color shr 6 and $000300);
-      end;
-  else
-    Result := Color or $FF000000;
-  end;
-end;
-
-function PackEFBColor(Color, Format: Cardinal): Cardinal;
-begin
-  case Format of
-    1: Result := (Color and $FC0000) or (Color shl 2 and $3F000) or (Color shl 4 and $FC0) or (Color shr 26);
-    2: Result := Color and $F8FCF8;
-  else
-    Result := Color and $FFFFFF;
-  end;
-end;
-
-function BlendFactor(Rule, Other, SourceAlpha, DestAlpha: Integer): Integer;
-begin
-  case Rule of
-    0: Result := 0;
-    1: Result := 255;
-    2: Result := Other;
-    3: Result := 255 - Other;
-    4: Result := SourceAlpha;
-    5: Result := 255 - SourceAlpha;
-    6: Result := DestAlpha;
-  else
-    Result := 255 - DestAlpha;
-  end;
-end;
-
-function BlendColor(Source, Dest, Op: Cardinal): Cardinal;
-begin
-  Result := 0;
-  if Op and 1 = 0 then
-  begin
-    var Rules := Op shr 12;
-    if Rules and 1 <> 0 then
-      Result := Source and Dest;
-    if Rules and 2 <> 0 then
-      Result := Result or (Source and not Dest);
-    if Rules and 4 <> 0 then
-      Result := Result or (not Source and Dest);
-    if Rules and 8 <> 0 then
-      Result := Result or not (Source or Dest);
-    Exit;
-  end;
-  var SourceAlpha := Integer(Source shr 24);
-  var DestAlpha := Integer(Dest shr 24);
-  for var Index := 0 to 3 do
-  begin
-    var Shift := Index * 8;
-    var S := Integer(Source shr Shift and $FF);
-    var D := Integer(Dest shr Shift and $FF);
-    var Value: Integer;
-    if Op and $800 <> 0 then
-      Value := Max(0, D - S)
-    else
-    begin
-      var SF := BlendFactor(Integer(Op shr 8 and 7), D, SourceAlpha, DestAlpha);
-      var DF := BlendFactor(Integer(Op shr 5 and 7), S, SourceAlpha, DestAlpha);
-      Value := Min(255, (S * (SF + (SF shr 7)) + D * (DF + (DF shr 7))) shr 8);
-    end;
-    Result := Result or (Cardinal(Value) shl Shift);
-  end;
-end;
+{$I GCEFBPixelOps.pasm}
 
 function BlendFog(Color, FogColor, Weight: Cardinal): Cardinal;
 begin
@@ -691,14 +617,19 @@ begin
   Result := (Color and $FF000000) or RB or G;
 end;
 
+{$I GCPointEFB.pasm}
+
 procedure StoreEFB(X, Y, Fragment: Integer);
 begin
   var Params := ReadPointParams();
   var Address := Y * EFBWidth + X;
   var DepthAddress := EFBWidth * EFBHeight + Address;
   var WriteDepth := Params.DepthMode and 17 = 17;
+  var DepthWritten := False;
   var StoredDepth := Params.StoredDepth;
   var TexturedDepth := Params.ZTextureControl <> 0;
+  if ComputeGeometry then
+    TexturedDepth := TexturedDepth and (Params.DepthMode and 1 <> 0) and (Params.EarlyDepth = 0);
   if (Params.DepthMode and 1 <> 0) and not TexturedDepth then
   begin
     var Rule := Params.DepthMode shr 1 and 7;
@@ -706,10 +637,12 @@ begin
       Exit;
     var CompareDepth := Params.CompareDepth;
     var PlaneDepth := (Params.DivisorLow or Params.DivisorHigh) <> 0;
-    var VaryingDepth := PlaneDepth or (Params.FragmentDepthOffset <> 0);
+    var VaryingDepth := ComputeGeometry or PlaneDepth or (Params.FragmentDepthOffset <> 0);
     if VaryingDepth then
     begin
-      if PlaneDepth then
+      if ComputeGeometry then
+        StoredDepth := GeometryDepth(X, Y, Fragment)
+      else if PlaneDepth then
         StoredDepth := InterpolatePlaneDepth(X - Params.Left, Y - Params.Top)
       else
         StoredDepth := Cardinal(Coordinates[PointCoordinateBase() + Integer(Params.FragmentDepthOffset) - 1 + Fragment]);
@@ -719,7 +652,7 @@ begin
     end;
     if Rule <> 7 then
     begin
-      var OldDepth := Framebuffer[DepthAddress] and $FFFFFF;
+      var OldDepth := ReadEFBDepth(DepthAddress) and $FFFFFF;
       if Params.PixelFormat = 2 then
         OldDepth := EncodeZ16(OldDepth, Params.DepthFormat);
       if not ComparePixel(CompareDepth, OldDepth, Rule) then
@@ -728,31 +661,42 @@ begin
     if WriteDepth and VaryingDepth and (Params.PixelFormat = 2) then
       StoredDepth := DecodeZ16(CompareDepth, Params.DepthFormat);
     if WriteDepth and (Params.EarlyDepth <> 0) then
-      Framebuffer[DepthAddress] := StoredDepth;
+    begin
+      WriteEFBDepth(DepthAddress, StoredDepth);
+      DepthWritten := True;
+    end;
   end;
   var Color: Cardinal := 0;
   var ZTexel: Cardinal := 0;
   if Params.StageCount <> 0 then
   begin
-    Color := Shade(X, Y, PointCoordinateBase() + Fragment * Draws[PointDrawIndex()].FragmentStride, ZTexel);
+    var ShadeInput := Fragment;
+    if not ComputeGeometry then
+      ShadeInput := PointCoordinateBase() + Fragment * Draws[PointDrawIndex()].FragmentStride;
+    Color := Shade(X, Y, ShadeInput, ZTexel);
     if not PassesAlphaTest(Color shr 24, Params.AlphaTest) then
+    begin
+      if ComputeResidentEFB and DepthWritten then
+        MarkEFBDepth(X, Y);
       Exit;
+    end;
   end;
   if TexturedDepth then
   begin
     // Late depth uses the raw TEV texture after the alpha test. Z add reads one reference per quad.
-    var Reference: Cardinal := 0;
-    if Params.ZTextureControl and 3 = 1 then
-      if Params.FragmentDepthOffset = 0 then
-        Reference := Params.StoredDepth
-      else
-        Reference := Cardinal(Coordinates[PointCoordinateBase() + Integer(Params.FragmentDepthOffset) - 1 +
-          PointQuad(Params, X, Y)]);
-    case Params.ZTextureControl shr 2 and 3 of
-      0: ZTexel := ZTexel shr 24;
-      1: ZTexel := ZTexel shr 16;
+    if ComputeGeometry then
+      StoredDepth := GeometryTexturedDepth(X, Y, Fragment, ZTexel, Params.ZTextureControl, Params.ZTextureBias)
+    else
+    begin
+      var Reference: Cardinal := 0;
+      if Params.ZTextureControl and 3 = 1 then
+        if Params.FragmentDepthOffset = 0 then
+          Reference := Params.StoredDepth
+        else
+          Reference := Cardinal(Coordinates[PointCoordinateBase() + Integer(Params.FragmentDepthOffset) - 1 +
+            PointQuad(Params, X, Y)]);
+      StoredDepth := DecodeTextureDepth(Reference, ZTexel, Params.ZTextureControl, Params.ZTextureBias);
     end;
-    StoredDepth := (Reference + ZTexel + Params.ZTextureBias) and $FFFFFF;
     var Rule := Params.DepthMode shr 1 and 7;
     if Rule = 0 then
       Exit;
@@ -761,7 +705,7 @@ begin
       CompareDepth := EncodeZ16(StoredDepth, Params.DepthFormat);
     if Rule <> 7 then
     begin
-      var OldDepth := Framebuffer[DepthAddress] and $FFFFFF;
+      var OldDepth := ReadEFBDepth(DepthAddress) and $FFFFFF;
       if Params.PixelFormat = 2 then
         OldDepth := EncodeZ16(OldDepth, Params.DepthFormat);
       if not ComparePixel(CompareDepth, OldDepth, Rule) then
@@ -779,13 +723,22 @@ begin
     AtomicOr(Framebuffer[BoundsY + (Y shr 6)], Cardinal(1) shl (Y shr 1 and 31));
   end;
   if WriteDepth and (Params.EarlyDepth = 0) then
-    Framebuffer[DepthAddress] := StoredDepth;
+  begin
+    WriteEFBDepth(DepthAddress, StoredDepth);
+    DepthWritten := True;
+  end;
 
   if Params.ColorMask = 0 then
+  begin
+    if ComputeResidentEFB and DepthWritten then
+      MarkEFBDepth(X, Y);
     Exit;
-  var Old := Framebuffer[Address];
+  end;
+  var Old := ReadEFBColor(X, Y, Address);
   var Weight := Params.FogWeight;
-  if Params.FogOffset <> 0 then
+  if ComputeGeometryFog then
+    Weight := GeometryQuadFog(X, Y, Fragment)
+  else if Params.FogOffset <> 0 then
     Weight := Cardinal(Coordinates[PointCoordinateBase() + Integer(Params.FogOffset) - 1 + PointQuad(Params, X, Y)]);
   if Weight <> 0 then
     Color := BlendFog(Color, Params.FogColor, Weight);
@@ -799,29 +752,8 @@ begin
     Color := Color - (Color shr 6 and $030303) + Cardinal(Threshold) * $010101;
   end;
   Color := PackEFBColor(Color, Params.PixelFormat);
-  Framebuffer[Address] := (Old and not Params.ColorMask) or (Color and Params.ColorMask);
+  // Share the color write with the depth marker while the pixel is still interlocked.
+  WriteEFBColor(X, Y, Address, (Old and not Params.ColorMask) or (Color and Params.ColorMask), DepthWritten);
 end;
 
-[Vulkan11, LocalSize(16, 8, 1)]
-procedure Main;
-begin
-  var Params := ReadPointParams();
-  var X := Integer(GlobalInvocationID.X);
-  var Y := Integer(GlobalInvocationID.Y);
-  if (X < Params.Width) and (Y < Params.Height) then
-  begin
-    var Span := Draws[PointDrawIndex()].Spans[Y];
-    if (X >= Span.First) and (X <= Span.Last) then
-    begin
-      var Fragment := Span.FragmentOffset + X - Span.First;
-      if (Params.ColorMask <> 0) or (Params.StageCount = 0) or (Params.ZTextureControl <> 0) then
-        StoreEFB(X + Params.Left, Y + Params.Top, Fragment)
-      else
-      begin
-        var ZTexel: Cardinal;
-        WritePointColor(Fragment, Shade(X + Params.Left, Y + Params.Top,
-          Fragment * Draws[PointDrawIndex()].FragmentStride, ZTexel));
-      end;
-    end;
-  end;
-end;
+{$I GCPointMain.pasm}

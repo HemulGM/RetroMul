@@ -2,6 +2,10 @@
 
 interface
 
+{$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+  {$DEFINE GC_PARALLEL_RASTER}
+{$ENDIF}
+
 uses
   Core.Storage.Types, System.SysUtils, Core.Snapshots, GC.Interfaces,
   GC.GX.VulkanTextures{$IFDEF MSWINDOWS}, GC.Video, RM.Vulkan.Compute{$ENDIF};
@@ -25,6 +29,34 @@ type
     TexCoords: TGXTexCoords;
     Color, Color1: Cardinal;
   end;
+
+  TGXXFVector = record
+    X, Y, Z: Single;
+  end;
+
+  // CPU fetch decodes the FIFO format. XF consumes this packed word layout.
+  TGXRawVertex = packed record
+    Position: TGXXFVector;
+    Normals: array[0..2] of TGXXFVector;
+    TexCoords: TGXTexCoords;
+    Colors: array[0..1] of Cardinal;
+    PositionMatrix: Integer;
+    TextureMatrices: array[0..7] of Byte;
+  end;
+
+  TGXXFRegisters = array[0..GXXFRegisterCount - 1] of Cardinal;
+
+  PGXXFRegisters = ^TGXXFRegisters;
+
+  TGXViewport = array[0..5] of Single;
+
+  PGXViewport = ^TGXViewport;
+
+  TGXClipBounds = record
+    MinX, MinY, MaxX, MaxY: Double;
+  end;
+
+  PGXClipBounds = ^TGXClipBounds;
 
   TGXTextureLevel = record
     Base: Cardinal;
@@ -158,8 +190,27 @@ type
       TEFBTileRect = record
         Left, Top, Right, Bottom: Integer;
       end;
+
+      TTriangle = record
+        A, B, C: TGXRasterVertex;
+        ApplyCull: Boolean;
+      end;
+
+      {$IFDEF GC_PARALLEL_RASTER}
+      TPixelBounds = record
+        Left, Top, Right, Bottom: Integer;
+      end;
+      {$ENDIF}
   private
     const
+      {$IFDEF GC_PARALLEL_RASTER}
+      MaxRasterBands = 4;
+      {$ENDIF}
+      MaxBatchTriangles = 4096;
+      SmallBatchTriangles = 128;
+      SmallBatchMinTriangles = 4;
+      SmallBatchMinPixelWork = 1024;
+      SmallBatchMaxTEVStages = 5;
       EFBTileWidth = 32;
       EFBTileHeight = 16;
       EFBTilesWide = GXMaxDrawWidth div EFBTileWidth;
@@ -171,7 +222,7 @@ type
     FRAM: TBytes;
     FColor, FDepth: TArray<Cardinal>;
     // The low two bits mark host writes. The next two mark device writes to the same planes.
-    FSoftwareEFBRead: Boolean;
+    FSoftwareEFBRead, FSmallBatchEFB: Boolean;
     FEFBTiles: array[0..EFBTilesHigh - 1, 0..EFBTilesWide - 1] of Byte;
     FEFBRegions: TArray<TGXVulkanEFBRegion>;
     FTLUT: TBytes;
@@ -200,20 +251,43 @@ type
     FDepthTextureStage: Integer;
     FDepthTextureBias: Cardinal;
     FFog: TGXFogState;
-    FFogQuads: TArray<TGXFogQuad>;
+    FFogQuads: array[0..GXMaxDrawWidth div 2 - 1] of TGXFogQuad;
     FInitialColorInputs: TGXTevColorInputs;
     FInitialAlphaInputs: TGXTevAlphaInputs;
     FCMPRPalettes: array[0..255] of TGXCMPRPalette;
     FCMPRBlocks: array[0..511] of TGXCMPRBlock;
     FDecodedTextures: TGXVulkanTextureCache;
+    FPrimitive: UInt64;
     {$IFDEF MSWINDOWS}
-    FPendingXFB: PGameCubeRAMRange;
+    FPendingMemoryCopy: PGameCubeRAMRange;
+    FRAMVersions: PGameCubeRAMVersions;
+    FDeferredTextureSource: Boolean;
     {$ENDIF}
     FBoundingBox: TGXVulkanBoundingBox;
     FTrackBounds: Boolean;
     FTexturesPrepared, FPreferDeviceEFB, FNeedsTextureFilters: Boolean;
     FPointPixels: TArray<Cardinal>;
     FPointCoords: TArray<Integer>;
+    FCollectTriangles, FBandTracksTiles, FBatchSmallDraws: Boolean;
+    FTriangleCount: Integer;
+    FTriangles: TArray<TTriangle>;
+    {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY)}
+    FGeometryPacket: TArray<Integer>;
+    {$ENDIF}
+    FCollectBands: Boolean;
+    {$IFDEF GC_PARALLEL_RASTER}
+    FTriangleBounds: TArray<TPixelBounds>;
+    FBands: array[0..MaxRasterBands - 1] of TGXRaster;
+    constructor CreateBand;
+    procedure BindBand(const Source: TGXRaster);
+    {$ENDIF}
+    procedure FlushTriangles(const BP: array of Cardinal);
+    function DrawGeometry(const BP: array of Cardinal; const ClipVertices: TArray<TGXRasterVertex> = nil; Primitive: Integer = 0; TriangleCount: Integer = 0; Viewport: PGXViewport = nil; ClipBounds: PGXClipBounds = nil; const RawVertices: TArray<TGXRawVertex> = nil; Registers: PGXXFRegisters = nil): Boolean;
+    function DrawBands(const BP: array of Cardinal): Boolean;
+    procedure DrawRows(const A, B, C: TGXRasterVertex; const BP: array of Cardinal; ApplyCull: Boolean; FirstRow, LastRow, FirstColumn, LastColumn: Integer);
+    {$IFDEF MSWINDOWS}
+    procedure ResolveTextureSource;
+    {$ENDIF}
     function CMPRPalette(Address: Cardinal): PGXCMPRPalette;
     function CMPRBlock(Address: Cardinal): PGXCMPRBlock;
     function SampleCMPRRow(Block0, Block1: Cardinal; X0, X1, Y, Weight: Integer): Cardinal; inline;
@@ -230,7 +304,7 @@ type
     function FogWeight(Depth: Cardinal; SampleX: Integer): Integer;
     procedure PrepareTev(const BP: array of Cardinal);
     procedure PrepareDecodedTextures;
-    function PreparePointDraw(const A, B, C: TGXRasterVertex; AX, AY, BX, BY, CX, CY: Integer; const Bounds: TGXVulkanPointBounds; out Draw: TGXVulkanPointDraw; var FragmentStages: array of Integer; const Filters: TGXTextureFilters; VariableFilters: TGXSamplerSet; AllowMip: Boolean; var FilterSamplers: array of Integer; out FilterSlots: Integer): Boolean;
+    function PreparePointDraw(const A, B, C: TGXRasterVertex; AX, AY, BX, BY, CX, CY: Integer; const Bounds: TGXVulkanPointBounds; out Draw: TGXVulkanPointDraw; var FragmentStages: array of Integer; const Filters: TGXTextureFilters; VariableFilters: TGXSamplerSet; AllowMip: Boolean; var FilterSamplers: array of Integer; out FilterSlots: Integer; Geometry: Boolean = False): Boolean;
     procedure FindTevInputs;
     function Shade(const TexCoords: TGXTexCoords; Color, Color1: Cardinal; const Filters: TGXTextureFilters; Indirect: PGXIndirectCoords = nil): Cardinal;
     procedure InvalidateDeviceEFB;
@@ -248,32 +322,54 @@ type
     procedure CopyTexture(X, Y, Width, Height: Integer; Destination, Stride, Flags: Cardinal; const BP: array of Cardinal);
   public
     procedure SerializeState(State: TStateArchive; PixelFormat: Cardinal = 0);
-    constructor Create(const RAM: TBytes; VulkanTextures: Boolean = False; const ShaderStorage: IStorage = nil);
+    constructor Create(const RAM: TBytes; VulkanTextures: Boolean = False; const ShaderStorage: IStorage = nil; const ShaderTitle: string = '');
     destructor Destroy; override;
     {$IFDEF MSWINDOWS}
-    procedure ConfigureDisplay(const Display: IGameCubeDisplayDevice; PendingXFB: PGameCubeRAMRange = nil);
-    procedure ResolveXFB;
+    procedure ConfigureDisplay(const Display: IGameCubeDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil);
+    procedure ResolveMemoryCopy;
     function BuildDisplayFrame(const Layout: TGameCubeScanout): TVulkanBuffer;
     {$ENDIF}
     procedure AccessRAM(Address, Count: Cardinal); inline;
+    procedure NoteRAMWrite(Address, Count: Cardinal); inline;
     function VulkanTextureDecodes: UInt64;
     function VulkanPointDraws: UInt64;
+    function VulkanEFBTextureHits: UInt64;
+    function VulkanGeometryDraws: UInt64;
+    function VulkanHardwareDraws: UInt64;
+    function VulkanIndexedDraws: UInt64;
+    function VulkanSpecializedTevDraws: UInt64;
+    function VulkanRenderPasses: UInt64;
+    function VulkanAttachmentDraws: UInt64;
+    function VulkanAttachmentBlendDraws: UInt64;
+    function VulkanVertexDraws: UInt64;
+    function VulkanXFDraws: UInt64;
     procedure Reset(WarmShaders: Boolean = True);
     function ReadEFB(X, Y: Cardinal; Depth: Boolean; PixelFormat, AlphaMode: Cardinal; DepthFormat: Cardinal = 0): Cardinal;
     procedure WriteEFB(X, Y: Cardinal; Depth: Boolean; Value, PixelFormat, ZMode, BlendMode, DestAlpha, AlphaTest: Cardinal; DepthFormat: Cardinal = 0);
-    procedure LoadTLUT(Source, Target: Cardinal);
+    function TLUTUploadRange(Source, Target: Cardinal; out Address, Offset, Count: Cardinal): Boolean;
+    procedure LoadTLUT(Source, Target: Cardinal; Snapshot: PByte = nil);
     procedure WriteKonst(Index, Value: Cardinal);
     procedure CopyBuffer(const BP: array of Cardinal);
+    procedure SetTextureMemoryScope(Active: Boolean);
     procedure WriteBoundingBox(Pair: Integer; Value: Cardinal);
     function ReadBoundingBox(Index: Integer): Word;
     procedure BeginDraw(const BP: array of Cardinal);
+    procedure BeginPrimitive(const BP: array of Cardinal; ExpectedTriangles: Integer = MaxInt; BatchSmallDraws: Boolean = False);
+    procedure EndPrimitive(const BP: array of Cardinal);
+    // End a display-list batch before changing BP or exposing GX memory to the CPU.
+    procedure FlushSmallDraws(const BP: array of Cardinal);
+    function CanSetupVertices(TriangleCount: Integer; const Viewport: TGXViewport; FullXF: Boolean = False): Boolean;
+    function CanTransformVertices(TriangleCount, Stages, VertexCount: Integer; const Registers: TGXXFRegisters): Boolean;
+    function DrawXFPrimitive(const Vertices: TArray<TGXRawVertex>; const Registers: TGXXFRegisters; const BP: array of Cardinal; Primitive, TriangleCount: Integer; const Viewport: TGXViewport): Boolean;
+    function DrawHardwarePrimitive(const Vertices: TArray<TGXRasterVertex>; const BP: array of Cardinal; Primitive, TriangleCount: Integer; const Viewport: TGXViewport; const ClipBounds: TGXClipBounds): Boolean;
     procedure DrawTriangle(const A, B, C: TGXRasterVertex; const BP: array of Cardinal; ApplyCull: Boolean = True);
   end;
 
 implementation
 
 uses
-  System.Classes, System.Math;
+  System.Classes, System.Math{$IFDEF GC_PARALLEL_RASTER}, System.Threading
+  {$ENDIF};
 
 const
   EFBWidth = 640;
@@ -397,7 +493,7 @@ begin
   Result := Prefix or ((Code and Cardinal(MantissaMask)) shl Shift);
 end;
 
-constructor TGXRaster.Create(const RAM: TBytes; VulkanTextures: Boolean; const ShaderStorage: IStorage);
+constructor TGXRaster.Create(const RAM: TBytes; VulkanTextures: Boolean; const ShaderStorage: IStorage; const ShaderTitle: string);
 begin
   inherited Create;
   FRAM := RAM;
@@ -406,33 +502,70 @@ begin
   SetLength(FTLUT, 512 * 1024);
   if VulkanTextures and GameCubeVulkanTexturesSupported then
   begin
-    FDecodedTextures := TGXVulkanTextureCache.Create(ShaderStorage);
+    FDecodedTextures := TGXVulkanTextureCache.Create(ShaderStorage, ShaderTitle);
     // Alternating dirty tiles give the maximum number of disjoint runs on a row.
     SetLength(FEFBRegions, 2 * GXMaxDrawHeight * ((EFBTilesWide + 1) div 2));
   end;
   Reset(False);
 end;
 
+{$IFDEF GC_PARALLEL_RASTER}
+constructor TGXRaster.CreateBand;
+begin
+  inherited Create;
+end;
+{$ENDIF}
+
 destructor TGXRaster.Destroy;
 begin
+  {$IFDEF GC_PARALLEL_RASTER}
+  for var Band in FBands do
+    Band.Free;
+  {$ENDIF}
   FDecodedTextures.Free;
   inherited;
 end;
 
 {$IFDEF MSWINDOWS}
-procedure TGXRaster.ConfigureDisplay(const Display: IGameCubeDisplayDevice; PendingXFB: PGameCubeRAMRange);
+procedure TGXRaster.ConfigureDisplay(const Display: IGameCubeDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange; RAMVersions: PGameCubeRAMVersions);
 begin
   if FDecodedTextures <> nil then
   begin
-    FPendingXFB := PendingXFB;
-    FDecodedTextures.ConfigureDisplay(Display, PendingXFB);
+    FPendingMemoryCopy := PendingMemoryCopy;
+    FRAMVersions := RAMVersions;
+    FDecodedTextures.ConfigureDisplay(Display, PendingMemoryCopy, RAMVersions);
   end;
 end;
 
-procedure TGXRaster.ResolveXFB;
+procedure TGXRaster.ResolveTextureSource;
 begin
-  if (FPendingXFB <> nil) and (FPendingXFB^.Limit <> 0) then
-    FDecodedTextures.ResolveXFB;
+  if not FDeferredTextureSource then
+    Exit;
+  FDeferredTextureSource := False;
+  var Checked := 0;
+  for var Index := 0 to FSamplerCount - 1 do
+  begin
+    if not FStages[Index].Enabled then
+      Continue;
+    var UnitIndex := FStages[Index].UnitIndex;
+    var Mask := 1 shl UnitIndex;
+    if Checked and Mask <> 0 then
+      Continue;
+    Checked := Checked or Mask;
+    var Texture: ^TGXTexture := @FTextures[UnitIndex];
+    if Texture.TileHeight = 0 then
+      Continue;
+    var Last: ^TGXTextureLevel := @Texture.Levels[Texture.LastLevel];
+    var TileRows := (Last.Height + Texture.TileHeight - 1) div Texture.TileHeight;
+    var Base := Texture.Levels[0].Base;
+    AccessRAM(Base, Last.Base - Base + Cardinal(Last.TilesPerRow * TileRows * Texture.TileBytes));
+  end;
+end;
+
+procedure TGXRaster.ResolveMemoryCopy;
+begin
+  if (FPendingMemoryCopy <> nil) and (FPendingMemoryCopy^.Limit <> 0) then
+    FDecodedTextures.ResolveMemoryCopy;
 end;
 
 function TGXRaster.BuildDisplayFrame(const Layout: TGameCubeScanout): TVulkanBuffer;
@@ -446,8 +579,16 @@ end;
 procedure TGXRaster.AccessRAM(Address, Count: Cardinal);
 begin
   {$IFDEF MSWINDOWS}
-  if (FPendingXFB <> nil) and FPendingXFB^.Intersects(Address, Count) then
-    FDecodedTextures.ResolveXFB;
+  if (FPendingMemoryCopy <> nil) and FPendingMemoryCopy^.Intersects(Address, Count) then
+    FDecodedTextures.ResolveMemoryCopy(Address, Count);
+  {$ENDIF}
+end;
+
+procedure TGXRaster.NoteRAMWrite(Address, Count: Cardinal);
+begin
+  {$IFDEF MSWINDOWS}
+  if FRAMVersions <> nil then
+    FRAMVersions^.MarkRange(Address, Count);
   {$ENDIF}
 end;
 
@@ -458,6 +599,13 @@ begin
     Result := FDecodedTextures.DecodeCount;
 end;
 
+function TGXRaster.VulkanEFBTextureHits: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.ResidentEFBTextureHits;
+end;
+
 function TGXRaster.VulkanPointDraws: UInt64;
 begin
   Result := 0;
@@ -465,14 +613,80 @@ begin
     Result := FDecodedTextures.DrawCount;
 end;
 
+function TGXRaster.VulkanGeometryDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.GeometryDrawCount;
+end;
+
+function TGXRaster.VulkanHardwareDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.RasterDrawCount;
+end;
+
+function TGXRaster.VulkanSpecializedTevDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.SpecializedTevDrawCount;
+end;
+
+function TGXRaster.VulkanIndexedDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.IndexedDrawCount;
+end;
+
+function TGXRaster.VulkanRenderPasses: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.RenderPassCount;
+end;
+
+function TGXRaster.VulkanAttachmentDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.AttachmentDrawCount;
+end;
+
+function TGXRaster.VulkanAttachmentBlendDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.AttachmentBlendCount;
+end;
+
+function TGXRaster.VulkanVertexDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.RasterSetupCount;
+end;
+
+function TGXRaster.VulkanXFDraws: UInt64;
+begin
+  Result := 0;
+  if FDecodedTextures <> nil then
+    Result := FDecodedTextures.FullXFDrawCount;
+end;
+
 procedure TGXRaster.InvalidateDeviceEFB;
 begin
+  if FDecodedTextures <> nil then
+    FDecodedTextures.InvalidateTextureMemory;
   {$IFDEF MSWINDOWS}
   if FDecodedTextures <> nil then
-    FDecodedTextures.DiscardXFB;
+    FDecodedTextures.ResetDeviceCopies;
   {$ENDIF}
   FPreferDeviceEFB := False;
   FSoftwareEFBRead := False;
+  FSmallBatchEFB := False;
   FillChar(FEFBTiles, SizeOf(FEFBTiles), EFBColorPlane or EFBDepthPlane);
 end;
 
@@ -570,17 +784,21 @@ end;
 
 procedure TGXRaster.ResolveEFB(const Tiles: TEFBTileRect; Planes: Byte; SoftwareDraw: Boolean);
 const
-  ReadbackMargin = 3;
+  DefaultReadbackMargin = 3;
+  PackedReadbackMargin = 5;
 begin
   if FDecodedTextures = nil then
     Exit;
   var ReadTiles := Tiles;
-  if SoftwareDraw and FSoftwareEFBRead then
+  if SoftwareDraw and (FSoftwareEFBRead or FSmallBatchEFB) then
   begin
     if not HasEFBTiles(Tiles, Planes shl EFBDevicePlaneShift) then
       Exit;
-    // A series of software draws may reuse nearby tiles. Start looking ahead
-    // after a readback from the same set of device writes.
+    // Adjacent software draws often reuse nearby tiles. After a small GPU
+    // batch, read them together on the first overlapping software draw.
+    var ReadbackMargin := DefaultReadbackMargin;
+    if FDecodedTextures.UsesPackedEFBReadback then
+      ReadbackMargin := PackedReadbackMargin;
     ReadTiles.Left := Max(Tiles.Left - ReadbackMargin, 0);
     ReadTiles.Top := Max(Tiles.Top - ReadbackMargin, 0);
     ReadTiles.Right := Min(Tiles.Right + ReadbackMargin, EFBTilesWide - 1);
@@ -593,7 +811,10 @@ begin
   FDecodedTextures.DownloadEFB(Transfer);
   MarkEFBTiles(ReadTiles, DevicePlanes, 0);
   if SoftwareDraw then
+  begin
     FSoftwareEFBRead := True;
+    FSmallBatchEFB := False;
+  end;
 end;
 
 procedure TGXRaster.ChangeEFBOnCPU(const Tiles: TEFBTileRect; Planes: Byte);
@@ -606,6 +827,9 @@ end;
 
 procedure TGXRaster.Reset(WarmShaders: Boolean);
 begin
+  FCollectTriangles := False;
+  FBatchSmallDraws := False;
+  FTriangleCount := 0;
   FillChar(FColor[0], Length(FColor) * SizeOf(Cardinal), 0);
   FillChar(FTLUT[0], Length(FTLUT), 0);
   FillChar(FDepth[0], Length(FDepth) * SizeOf(Cardinal), $FF);
@@ -770,7 +994,9 @@ begin
       Exit;
     end;
   end;
-  AccessRAM(Destination, Cardinal(Rows - 1) * Stride + Cardinal(Pairs * 4));
+  var RAMBytes := Cardinal(Rows - 1) * Stride + Cardinal(Pairs * 4);
+  AccessRAM(Destination, RAMBytes);
+  NoteRAMWrite(Destination, RAMBytes);
   ResolveEFB(Tiles, EFBColorPlane);
   for var Row := 0 to Rows - 1 do
   begin
@@ -877,7 +1103,6 @@ begin
   var TilesY := (Height + BlockH * Step - 1) div (BlockH * Step);
   if UInt64(Destination) + UInt64(TilesY - 1) * Stride + Cardinal(TilesX * BlockSize) > UInt64(Length(FRAM)) then
     raise EGameCubeGX.Create('GameCube EFB texture copy exceeds MEM1');
-  AccessRAM(Destination, Cardinal(TilesY - 1) * Stride + Cardinal(TilesX * BlockSize));
   // Include padded texels and, for the depth path, each extra filter tap.
   var SampleRight := X + (TilesX * BlockW - 1) * Step;
   var SampleTop := Y;
@@ -888,8 +1113,33 @@ begin
     SampleTop := EnsureRange(Y - Ord(Filter), Top, Bottom);
     SampleBottom := EnsureRange(SampleBottom + Step - 1 + Ord(Filter), Top, Bottom);
   end;
-  ResolveEFB(EFBTileRect(X, SampleTop, Min(SampleRight, EFBWidth - 1),
-      Min(SampleBottom, EFBHeight - 1)), EFBColorPlane shl Ord(CopyDepth));
+  var Tiles := EFBTileRect(X, SampleTop, Min(SampleRight, EFBWidth - 1), Min(SampleBottom, EFBHeight - 1));
+  if not CopyDepth and (TilesX * TilesY * BlockW * BlockH >= 4096) and MostlyDeviceEFB(Tiles, EFBColorPlane) then
+  begin
+    var Blit := Default(TGXVulkanEFBBlit);
+    Blit.Mode := 2;
+    Blit.X := X;
+    Blit.Y := Y;
+    Blit.Width := TilesX * BlockSize div SizeOf(Cardinal);
+    Blit.Height := TilesY;
+    Blit.PixelFormat := PixelFormat;
+    Blit.TextureFormat := Format;
+    Blit.TextureStep := Step;
+    Blit.TextureLuma := Ord(Flags and $8000 <> 0);
+    Blit.BlockWidth := BlockW;
+    Blit.BlockHeight := BlockH;
+    Blit.BlockWords := BlockSize div SizeOf(Cardinal);
+    var Transfer := PrepareEFBTransfer(Tiles, EFBColorPlane);
+    if FDecodedTextures.CopyTexture(Blit, Transfer, FRAM, Destination, Stride) then
+    begin
+      MarkEFBTiles(Tiles, EFBColorPlane, 0);
+      Exit;
+    end;
+  end;
+  var RAMBytes := Cardinal(TilesY - 1) * Stride + Cardinal(TilesX * BlockSize);
+  AccessRAM(Destination, RAMBytes);
+  NoteRAMWrite(Destination, RAMBytes);
+  ResolveEFB(Tiles, EFBColorPlane shl Ord(CopyDepth));
   for var TileY := 0 to TilesY - 1 do
     for var TileX := 0 to TilesX - 1 do
     begin
@@ -982,6 +1232,12 @@ begin
   Result := FBoundingBox[Index];
 end;
 
+procedure TGXRaster.SetTextureMemoryScope(Active: Boolean);
+begin
+  if FDecodedTextures <> nil then
+    FDecodedTextures.SetTextureMemoryScope(Active);
+end;
+
 procedure TGXRaster.CopyBuffer(const BP: array of Cardinal);
 begin
   var X := Integer(BP[$49] and $3FF);
@@ -997,6 +1253,8 @@ begin
     FTrackBounds := False;
   if Stride <> 0 then
   begin
+    if FDecodedTextures <> nil then
+      FDecodedTextures.InvalidateTextureMemory;
     if Flags and $4000 <> 0 then
       CopyDisplay(X, Y, Width, Height, Destination, Stride, Flags, BP)
     else
@@ -1495,17 +1753,26 @@ begin
     ((Color shr ChannelShift[Table shr 6] and $FF) shl 24);
 end;
 
-procedure TGXRaster.LoadTLUT(Source, Target: Cardinal);
+function TGXRaster.TLUTUploadRange(Source, Target: Cardinal; out Address, Offset, Count: Cardinal): Boolean;
 begin
-  var Address := (Source and $1FFFFF) shl 5;
-  var Offset := (Target and $3FF) shl 9;
-  var Count := (Target shr 10 and $7FF) shl 5;
-  if (Count <> 0) and (UInt64(Address) + Count <= UInt64(Length(FRAM))) and
-    (UInt64(Offset) + Count <= UInt64(Length(FTLUT))) then
+  Address := (Source and $1FFFFF) shl 5;
+  Offset := (Target and $3FF) shl 9;
+  Count := (Target shr 10 and $7FF) shl 5;
+  Result := (Count <> 0) and (UInt64(Address) + Count <= UInt64(Length(FRAM))) and
+    (UInt64(Offset) + Count <= UInt64(Length(FTLUT)));
+end;
+
+procedure TGXRaster.LoadTLUT(Source, Target: Cardinal; Snapshot: PByte);
+begin
+  var Address, Offset, Count: Cardinal;
+  if not TLUTUploadRange(Source, Target, Address, Offset, Count) then
+    Exit;
+  if Snapshot = nil then
   begin
     AccessRAM(Address, Count);
-    Move(FRAM[Address], FTLUT[Offset], Count);
+    Snapshot := @FRAM[Address];
   end;
+  Move(Snapshot^, FTLUT[Offset], Count);
 end;
 
 function CompareTest(L, R: Cardinal; Rule: Integer): Boolean; inline;
@@ -1739,8 +2006,6 @@ begin
     for var Index := 0 to 9 do
       FFog.Range[Index + 1] := Word(BP[$E9 + Index div 2] shr ((Index and 1) * 12) and $FFF);
   end;
-  if Length(FFogQuads) = 0 then
-    SetLength(FFogQuads, EFBWidth div 2);
 end;
 
 function TGXRaster.FogWeight(Depth: Cardinal; SampleX: Integer): Integer;
@@ -1907,6 +2172,9 @@ const
   end;
 
 begin
+  {$IFDEF MSWINDOWS}
+  FDeferredTextureSource := False;
+  {$ENDIF}
   FUsedTexCoords := 0;
   FUsesColor0 := False;
   FUsesColor1 := False;
@@ -2017,19 +2285,29 @@ begin
       Height := Max(1, Height shr 1);
     end;
     {$IFDEF MSWINDOWS}
-    // Texture sampling and upload both read MEM1. Resolve an overlapping
-    // display copy once for this primitive, including any mip it may sample.
-    AccessRAM(TextureBase, Base - TextureBase);
+    var Bytes := Base - TextureBase;
+    // The device can sample a packed EFB copy without first materializing MEM1.
+    // Indirect and fog/depth preparation can read texels on the CPU.
+    if (FPendingMemoryCopy <> nil) and FPendingMemoryCopy^.Intersects(TextureBase, Bytes) then
+      if not FIndirectActive and (FDepthTextureOp = 0) and (FFog.Mode = 0) and
+        FDecodedTextures.CanUseTextureCopy(TextureBase, Bytes) then
+        FDeferredTextureSource := True
+      else
+        AccessRAM(TextureBase, Bytes);
     {$ENDIF}
     FNeedsTextureFilters := FNeedsTextureFilters or (Texture.LastLevel <> 0) or
       (Texture.MagnifyLinear <> Texture.MinifyLinear);
   end;
   PrepareTev(BP);
   FTexturesPrepared := False;
+  Inc(FPrimitive);
 end;
 
 procedure TGXRaster.PrepareDecodedTextures;
 begin
+  {$IFDEF MSWINDOWS}
+  ResolveTextureSource;
+  {$ENDIF}
   FTexturesPrepared := True;
   var Prepared := 0;
   for var Index := 0 to FSamplerCount - 1 do
@@ -2196,8 +2474,7 @@ end;
 
 function BuildAxisSamples(APixel, BPixel, CPixel: Integer; A, B, C: Single; Scale, First, Count: Integer; Center: Integer; var Values: array of Integer; Offset: Integer): Boolean;
 begin
-  if not ((Abs(Double(A) * Scale) < 8192) and (Abs(Double(B) * Scale) < 8192) and
-    (Abs(Double(C) * Scale) < 8192)) then
+  if not ((Abs(Double(A) * Scale) < 8192) and (Abs(Double(B) * Scale) < 8192) and (Abs(Double(C) * Scale) < 8192)) then
     Exit(False);
   var Slope: Double := 0;
   if Abs(BPixel - APixel) < Abs(CPixel - APixel) then
@@ -2229,13 +2506,13 @@ begin
   Result := True;
 end;
 
-function TGXRaster.PreparePointDraw(const A, B, C: TGXRasterVertex; AX, AY, BX, BY, CX, CY: Integer; const Bounds: TGXVulkanPointBounds; out Draw: TGXVulkanPointDraw; var FragmentStages: array of Integer; const Filters: TGXTextureFilters; VariableFilters: TGXSamplerSet; AllowMip: Boolean; var FilterSamplers: array of Integer; out FilterSlots: Integer): Boolean;
+function TGXRaster.PreparePointDraw(const A, B, C: TGXRasterVertex; AX, AY, BX, BY, CX, CY: Integer; const Bounds: TGXVulkanPointBounds; out Draw: TGXVulkanPointDraw; var FragmentStages: array of Integer; const Filters: TGXTextureFilters; VariableFilters: TGXSamplerSet; AllowMip: Boolean; var FilterSamplers: array of Integer; out FilterSlots: Integer; Geometry: Boolean): Boolean;
 begin
   FilterSlots := 0;
   var FilterSlot: array[0..GXTextureStages - 1] of Integer;
   FillChar(FilterSlot, SizeOf(FilterSlot), $FF);
-  var VaryingColor0 := FUsesColor0 and ((A.Color <> B.Color) or (A.Color <> C.Color));
-  var VaryingColor1 := FUsesColor1 and ((A.Color1 <> B.Color1) or (A.Color1 <> C.Color1));
+  var VaryingColor0 := FUsesColor0 and (Geometry or (A.Color <> B.Color) or (A.Color <> C.Color));
+  var VaryingColor1 := FUsesColor1 and (Geometry or (A.Color1 <> B.Color1) or (A.Color1 <> C.Color1));
   var AffineWeight := (A.W = B.W) and (A.W = C.W) and (A.W > 1.0E-10) and (A.W < 1.0E10);
   var WholePixels := ((AX or AY or BX or BY or CX or CY) and (GXSubpixel - 1)) = 0;
 
@@ -2344,7 +2621,7 @@ begin
     begin
       if not (Texture.Format in [0..6, 8..10, 14]) then
         Exit(False);
-      if (Texture.LastLevel <> 0) or (Texture.MagnifyLinear <> Texture.MinifyLinear) then
+      if not Geometry and ((Texture.LastLevel <> 0) or (Texture.MagnifyLinear <> Texture.MinifyLinear)) then
       begin
         if not AllowMip then
           Exit(False);
@@ -2358,7 +2635,13 @@ begin
     end;
     var Coord := Stage.CoordIndex;
     var AxisReady := False;
-    if not FIndirectActive and AffineWeight and (A.TexCoords[Coord].Q = 1) and (B.TexCoords[Coord].Q = 1) and (C.TexCoords[Coord].Q = 1) then
+    if Geometry then
+    begin
+      PointStage.OriginS := Coord or (Integer(Stage.ShiftS) shl 8) or (Integer(Stage.ShiftT) shl 12);
+      PointStage.StepS := Stage.ScaleS;
+      PointStage.StepT := Stage.ScaleT;
+    end
+    else if not FIndirectActive and AffineWeight and (A.TexCoords[Coord].Q = 1) and (B.TexCoords[Coord].Q = 1) and (C.TexCoords[Coord].Q = 1) then
     begin
       AxisReady := WholePixels and not Filter.Linear and
         (PointTextureAxis(AX div GXSubpixel, BX div GXSubpixel, CX div GXSubpixel, Double(A.TexCoords[Coord].S) * Stage.ScaleS,
@@ -2393,7 +2676,7 @@ begin
         end;
       end;
     end;
-    if not AxisReady and (not FIndirectActive or (FTextureGenerators <> 0)) then
+    if not Geometry and not AxisReady and (not FIndirectActive or (FTextureGenerators <> 0)) then
     begin
       // Projective coordinates are resolved with the same arithmetic as software shading.
       var Offset := FragmentOffsets[Coord];
@@ -2415,6 +2698,28 @@ begin
     PointStage.WrapModes := Cardinal(Texture.WrapS) or (Cardinal(Texture.WrapT) shl 2) or
       (Cardinal(Filter.Level) shl GXPointMipLevelShift) or (Cardinal(Filter.Fraction) shl GXPointMipFractionShift);
     PointStage.Flags := PointStage.Flags or Cardinal(GXPointReadTexture) or (Cardinal(Texture.Format) shl GXPointTextureFormatShift);
+    if Geometry and ((Texture.LastLevel <> 0) or (Texture.MinifyLinear <> Texture.MagnifyLinear)) then
+    begin
+      if FIndirectActive and (Index < FStageCount) then
+      begin
+        var Command := FIndirectCommands[Index];
+        if (Command and $80000 = 0) and (Command and $17E600 <> 0) then
+          PointStage.Flags := PointStage.Flags or GXPointGeometryModifiedLOD;
+      end;
+      var Last: ^TGXTextureLevel := @Texture.Levels[Texture.LastLevel];
+      if not Last.SourceInRange then
+        Exit(False);
+      var TileRows := (Last.Height + Texture.TileHeight - 1) div Texture.TileHeight;
+      PointStage.OriginT := Integer(Last.Base - Texture.Levels[0].Base) + Last.TilesPerRow * TileRows * Texture.TileBytes;
+      PointStage.Flags := PointStage.Flags or GXPointGeometryLOD;
+      if Texture.MinifyLinear then
+        PointStage.Flags := PointStage.Flags or GXPointGeometryMinLinear;
+      if Texture.MipFilter = mfNearest then
+        PointStage.Flags := PointStage.Flags or GXPointGeometryNearestMip;
+      PointStage.WrapModes := (PointStage.WrapModes and 15) or (Cardinal(Texture.LastLevel) shl 4) or
+        (Cardinal(Texture.MinLOD) shl 8) or (Cardinal(Texture.MaxLOD) shl 16) or
+        (Cardinal(Texture.LODBias and $7F) shl 24) or (Cardinal(Ord(Texture.DiagonalLOD)) shl 31);
+    end;
     var Level: ^TGXTextureLevel := @Texture.Levels[Filter.Level];
     if dynamic then
     begin
@@ -3092,13 +3397,35 @@ procedure TGXRaster.WriteEFB(X, Y: Cardinal; Depth: Boolean; Value, PixelFormat,
 begin
   if (X >= EFBWidth) or (Y >= EFBHeight) then
     Exit;
-  var Index := Y * EFBWidth + X;
+  var Mask: Cardinal := 0;
   if Depth then
   begin
     if ZMode and $10 = 0 then
       Exit;
+  end
+  else
+  begin
+    if not CompareTest(Value shr 24, AlphaTest and $FF, AlphaTest shr 8 and 7) then
+      Exit;
+    Mask := EFBColorMask(BlendMode, PixelFormat);
+    if Mask = 0 then
+      Exit;
+  end;
+
+  var Tile := EFBTileRect(X, Y, X, Y);
+  var Plane := EFBColorPlane shl Ord(Depth);
+  // A CPU-dirty tile may contain other pending pokes and stays with the host.
+  if (FDecodedTextures <> nil) and not HasEFBTiles(Tile, Plane) and
+    FDecodedTextures.PokeEFB(X, Y, Depth, Value, PixelFormat, Mask, ZMode, BlendMode, DestAlpha, DepthFormat) then
+  begin
+    MarkEFBTiles(Tile, 0, Plane shl EFBDevicePlaneShift);
+    Exit;
+  end;
+
+  var Index := Y * EFBWidth + X;
+  if Depth then
+  begin
     var CompareValue := Value and DepthMask;
-    var Tile := EFBTileRect(X, Y, X, Y);
     ResolveEFB(Tile, EFBDepthPlane);
     var OldDepth := FDepth[Index] and DepthMask;
     if PixelFormat = 2 then
@@ -3116,12 +3443,7 @@ begin
     end;
     Exit;
   end;
-  if not CompareTest(Value shr 24, AlphaTest and $FF, AlphaTest shr 8 and 7) then
-    Exit;
-  var Mask := EFBColorMask(BlendMode, PixelFormat);
-  if Mask = 0 then
-    Exit;
-  ChangeEFBOnCPU(EFBTileRect(X, Y, X, Y), EFBColorPlane);
+  ChangeEFBOnCPU(Tile, EFBColorPlane);
   var Old := FColor[Index];
   Value := ColorBlend(Value, UnpackEFBColor(Old, PixelFormat), BlendMode);
   if DestAlpha and $100 <> 0 then
@@ -3297,10 +3619,976 @@ asm
 end;
 {$ENDIF}
 
+procedure TGXRaster.BeginPrimitive(const BP: array of Cardinal; ExpectedTriangles: Integer; BatchSmallDraws: Boolean);
+begin
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY)}
+  var Stages := Integer(BP[0] shr 10 and 15) + 1;
+  // Large five-stage draws can use the direct raster setup. Retire the
+  // pending triangles before they submit their own packet.
+  BatchSmallDraws := BatchSmallDraws and (Stages <= SmallBatchMaxTEVStages) and
+    ((Stages < 5) or (ExpectedTriangles < GXGeometryMinTriangles)) and
+    (FDecodedTextures <> nil) and FDecodedTextures.AcceptsGeometry;
+  if FBatchSmallDraws then
+  begin
+    if BatchSmallDraws then
+      Exit;
+    FlushSmallDraws(BP);
+  end;
+  {$ELSE}
+  BatchSmallDraws := False;
+  {$ENDIF}
+  BeginDraw(BP);
+  FBatchSmallDraws := BatchSmallDraws;
+  FTriangleCount := 0;
+  FCollectBands := False;
+  {$IFDEF GC_PARALLEL_RASTER}
+  // Leave device-resident draws in submission order on the Vulkan path.
+  FCollectBands := (TThread.ProcessorCount >= 4) and ((FUsedTexCoords <> 0) or (FStageCount >= 4)) and
+    ((FDecodedTextures = nil) or ((FStageCount >= 8) and not FPreferDeviceEFB));
+  {$ENDIF}
+  FCollectTriangles := FCollectBands;
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY)}
+  FCollectTriangles := FCollectTriangles or FBatchSmallDraws or
+    ((ExpectedTriangles >= GXGeometryMinTriangles) and (FDecodedTextures <> nil) and FDecodedTextures.AcceptsGeometry);
+  {$IFDEF GC_DISABLE_GEOMETRY_EFFECTS}
+  FCollectTriangles := FCollectBands or (FCollectTriangles and (FFog.Mode = 0) and
+    not FIndirectActive and (FDepthTextureOp = 0));
+  {$ENDIF}
+  {$ENDIF}
+end;
+
+procedure TGXRaster.EndPrimitive(const BP: array of Cardinal);
+begin
+  if FBatchSmallDraws then
+    Exit;
+  FCollectTriangles := False;
+  FlushTriangles(BP);
+end;
+
+procedure TGXRaster.FlushSmallDraws(const BP: array of Cardinal);
+begin
+  if not FBatchSmallDraws then
+    Exit;
+  FCollectTriangles := False;
+  try
+    FlushTriangles(BP);
+  finally
+    FBatchSmallDraws := False;
+  end;
+end;
+
+procedure TGXRaster.FlushTriangles(const BP: array of Cardinal);
+begin
+  if (FTriangleCount > 0) and not DrawGeometry(BP) and not (FCollectBands and DrawBands(BP)) then
+    for var Index := 0 to FTriangleCount - 1 do
+    begin
+      var Triangle: ^TTriangle := @FTriangles[Index];
+      DrawRows(Triangle.A, Triangle.B, Triangle.C, BP, Triangle.ApplyCull, 0, EFBHeight - 1, 0, EFBWidth - 1);
+    end;
+  FTriangleCount := 0;
+end;
+
+function TGXRaster.CanSetupVertices(TriangleCount: Integer; const Viewport: TGXViewport; FullXF: Boolean): Boolean;
+begin
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY) and not Defined(GC_DISABLE_HARDWARE_RASTER)}
+  Result := (TriangleCount >= GXGeometryMinTriangles) and (TriangleCount <= MaxBatchTriangles) and
+    (FDecodedTextures <> nil) and ((FullXF and FDecodedTextures.AcceptsFullXF) or
+    (not FullXF and (FStageCount >= 5) and FDecodedTextures.AcceptsRasterSetup)) and
+    (Abs(Double(Viewport[0])) + Abs(Double(Viewport[3]) - GXViewportOffset) <= 1024) and
+    (Abs(Double(Viewport[1])) + Abs(Double(Viewport[4]) - GXViewportOffset) <= 1024) and
+    (Abs(Double(Viewport[2])) + Abs(Double(Viewport[5])) < 1000000000);
+  {$ELSE}
+  Result := False;
+  {$ENDIF}
+end;
+
+function TGXRaster.CanTransformVertices(TriangleCount, Stages, VertexCount: Integer; const Registers: TGXXFRegisters): Boolean;
+{$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY) and not Defined(GC_DISABLE_HARDWARE_RASTER) and not Defined(GC_DISABLE_FULL_XF)}
+const
+  LightMask = $783C; // XF channel control light enables, low and high nibbles.
+
+  function UsesLights(Control: Cardinal): Boolean; inline;
+  begin
+    Result := (Control and 2 <> 0) and (Control and LightMask <> 0);
+  end;
+{$ENDIF}
+
+
+
+begin
+  Result := False;
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY) and not Defined(GC_DISABLE_HARDWARE_RASTER) and not Defined(GC_DISABLE_FULL_XF)}
+  if (TriangleCount < GXGeometryMinTriangles) or (TriangleCount > MaxBatchTriangles) or
+    (FDecodedTextures = nil) or not FDecodedTextures.AcceptsFullXF then
+    Exit;
+  if (Stages >= 8) or ((Stages >= 5) and (TriangleCount >= 20)) then
+    Exit(True);
+
+  // For lighter materials, use the amount of vertex work to amortize
+  // uploading XF state and dispatching transform, clip and compaction.
+  var Channels := Registers[$1009] and 3;
+  var Lit := (Channels <> 0) and (UsesLights(Registers[$100E]) or UsesLights(Registers[$1010]) or
+    ((Channels > 1) and (UsesLights(Registers[$100F]) or UsesLights(Registers[$1011]))));
+  var Generators := Registers[$103F] and 15;
+  Result := ((VertexCount >= 24) and Lit) or
+    ((VertexCount >= 48) and (Generators >= 2)) or ((Stages >= 4) and (VertexCount >= 64));
+  {$ENDIF}
+end;
+
+function FullXFTevAlphaIsOpaque(const Draw: TGXVulkanPointDraw; StageCount: Integer; const Vertices: TArray<TGXRawVertex>; const Registers: TGXXFRegisters): Boolean;
+var
+  RasterOpacity: array[0..1] of ShortInt;
+
+  function RasterAlphaIsOpaque(Channel: Integer): Boolean;
+  begin
+    if RasterOpacity[Channel] <> 0 then
+      Exit(RasterOpacity[Channel] > 0);
+    RasterOpacity[Channel] := -1;
+    if Integer(Registers[$1009] and 3) > Channel then
+    begin
+      var Control := Registers[$1010 + Channel];
+      // The unlit alpha channel selects the XF material or the vertex byte.
+      if Control and 2 <> 0 then
+        Exit(False);
+      if Control and 1 = 0 then
+      begin
+        Result := Registers[$100C + Channel] and $FF = $FF;
+        if Result then
+          RasterOpacity[Channel] := 1;
+        Exit;
+      end;
+    end;
+    for var Index := 0 to High(Vertices) do
+      if Vertices[Index].Colors[Channel] shr 24 <> $FF then
+        Exit(False);
+    RasterOpacity[Channel] := 1;
+    Result := True;
+  end;
+
+begin
+  // Only moves are tracked. An unproven TEV operation or texture alpha
+  // invalidates its destination until another stage overwrites it.
+  var Opaque: array[0..7] of Boolean;
+  for var Index := 0 to High(Opaque) do
+    Opaque[Index] := Draw.InitialAlphas[Index] = $FF;
+  RasterOpacity[0] := 0;
+  RasterOpacity[1] := 0;
+  var Dest := 0;
+  for var Index := 0 to StageCount - 1 do
+  begin
+    var Stage := Draw.Stages[Index];
+    var Flags := Stage.Flags;
+    if Flags and GXPointUseTexture <> 0 then
+      Opaque[4] := False;
+    if Flags and GXPointUseRaster <> 0 then
+    begin
+      if Flags and GXPointDynamicRaster = 0 then
+        Opaque[5] := Stage.Raster shr 24 = $FF
+      else
+      begin
+        var Selector := Stage.Raster shr 8;
+        // A flat alpha byte is invariant under clipping and interpolation.
+        Opaque[5] := (Selector <= 1) and (Stage.Raster shr 6 and 3 = 3) and RasterAlphaIsOpaque(Integer(Selector));
+      end;
+    end;
+    if Flags and GXPointKonstAlpha <> 0 then
+      Opaque[6] := Stage.Konst shr 24 = $FF;
+    var AlphaOp := Stage.AlphaOp;
+    Dest := AlphaOp shr 22 and 3;
+    if Flags and GXPointWriteAlpha <> 0 then
+      Opaque[Dest] := (Flags and GXPointMoveAlpha <> 0) and
+        ((AlphaOp and $30000 <> $30000) or (AlphaOp and $300000 = $300000)) and
+        Opaque[AlphaOp shr 4 and 7];
+  end;
+  Result := (StageCount <> 0) and Opaque[Dest];
+end;
+
+function TGXRaster.DrawXFPrimitive(const Vertices: TArray<TGXRawVertex>; const Registers: TGXXFRegisters; const BP: array of Cardinal; Primitive, TriangleCount: Integer; const Viewport: TGXViewport): Boolean;
+begin
+  Result := DrawGeometry(BP, nil, Primitive, TriangleCount, @Viewport, nil, Vertices, @Registers);
+end;
+
+function TGXRaster.DrawHardwarePrimitive(const Vertices: TArray<TGXRasterVertex>; const BP: array of Cardinal; Primitive, TriangleCount: Integer; const Viewport: TGXViewport; const ClipBounds: TGXClipBounds): Boolean;
+begin
+  Result := DrawGeometry(BP, Vertices, Primitive, TriangleCount, @Viewport, @ClipBounds);
+end;
+
+{$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_DISABLE_GEOMETRY)}
+function TGXRaster.DrawGeometry(const BP: array of Cardinal; const ClipVertices: TArray<TGXRasterVertex>; Primitive, TriangleCount: Integer; Viewport: PGXViewport; ClipBounds: PGXClipBounds; const RawVertices: TArray<TGXRawVertex>; Registers: PGXXFRegisters): Boolean;
+const
+  TilesX = EFBWidth div GXGeometryTileWidth;
+  TilesY = EFBHeight div GXGeometryTileHeight;
+  TileCount = TilesX * TilesY;
+  TileHeaderWords = 3;
+type
+  TTile = record
+    Count, Next: Integer;
+  end;
+
+  TPacketHeader = packed record
+    Tiles, FogMode, FogMagnitude, FogShift: Integer;
+    FogScale, FogOffset: Double;
+    FogCenter: Integer;
+    FogRange: array[0..10] of Integer;
+  end;
+
+  TPacketEdge = packed record
+    Origin, StepX, StepY, Minimum: Integer;
+  end;
+  // This is the word layout consumed by GCPointGeometry.pasm.
+
+  TPacketTriangle = packed record
+    Edges: array[0..2] of TPacketEdge;
+    Left, Top, Right, Bottom: Integer;
+    InvArea: Double;
+    W, Z: array[0..2] of Single;
+    Color, Color1: array[0..2] of Cardinal;
+    DepthNumerator, DepthStepB, DepthStepC, DepthDivisor: Int64;
+    AX, AY, BX, BY, CX, CY: Integer;
+  end;
+const
+  TriangleHeaderWords = SizeOf(TPacketTriangle) div SizeOf(Integer);
+var
+  Bins: array[0..TileCount - 1] of TTile;
+  ActiveTiles: array[0..TileCount - 1] of Integer;
+  Draw: TGXVulkanPointDraw;
+  ReadPlanes, WritePlanes: Byte;
+  FragmentStages: array[0..7] of Integer;
+  FilterSamplers: array[0..GXTevStages - 1] of Integer;
+  FilterSlots: Integer;
+  Filters: TGXTextureFilters;
+
+  function PackEdge(out Edge: TPacketEdge; AX, AY, BX, BY, Winding: Integer; out Bound: Int64): Boolean;
+  begin
+    var DX := Int64(BX - AX) * Winding;
+    var DY := Int64(BY - AY) * Winding;
+    var Origin := DX * (AY - GXSampleCenter) - DY * (AX - GXSampleCenter);
+    Bound := Abs(Origin) + Abs(DY) * (GXSubpixel * (EFBWidth + 1)) +
+      Abs(DX) * (GXSubpixel * (EFBHeight + 1));
+    Result := Bound <= MaxInt;
+    if Result then
+    begin
+      Edge.Origin := Integer(Origin);
+      Edge.StepX := Integer(DY * GXSubpixel);
+      Edge.StepY := Integer(-DX * GXSubpixel);
+      Edge.Minimum := Ord(not ((DY > 0) or ((DY = 0) and (DX < 0))));
+    end;
+  end;
+
+  procedure PackCoordinates(const A, B, C: TGXRasterVertex; Offset: Integer);
+  begin
+    var Mask := FUsedTexCoords;
+    var Index := 0;
+    while Mask <> 0 do
+    begin
+      if Mask and 1 <> 0 then
+      begin
+        Move(A.TexCoords[Index], FGeometryPacket[Offset], SizeOf(TGXTexCoord));
+        Move(B.TexCoords[Index], FGeometryPacket[Offset + 3], SizeOf(TGXTexCoord));
+        Move(C.TexCoords[Index], FGeometryPacket[Offset + 6], SizeOf(TGXTexCoord));
+        Inc(Offset, 9);
+      end;
+      Mask := Mask shr 1;
+      Inc(Index);
+    end;
+  end;
+
+  procedure PrepareWrite(ColorMask, DepthMode: Cardinal; out EFBWrite: TGXVulkanEFBWrite; const Tiles: TEFBTileRect);
+  begin
+    EFBWrite := Default(TGXVulkanEFBWrite);
+    EFBWrite.State.ColorMask := ColorMask;
+    EFBWrite.State.PixelFormat := BP[$43] and 7;
+    EFBWrite.State.BlendMode := BP[$41];
+    EFBWrite.State.DestAlpha := BP[$42];
+    EFBWrite.State.AlphaTest := BP[$F3];
+    EFBWrite.State.DepthMode := DepthMode;
+    EFBWrite.State.DepthFormat := BP[$43] shr 3 and 7;
+    EFBWrite.State.TrackBounds := Ord(FTrackBounds);
+    EFBWrite.State.EarlyDepth := Ord(BP[$43] and $40 <> 0);
+    if FFog.Mode <> 0 then
+      EFBWrite.State.FogColor := FFog.Color;
+    if FDepthTextureOp <> 0 then
+    begin
+      EFBWrite.State.ZTextureControl := Cardinal(FDepthTextureOp) or (Cardinal(FDepthTextureFormat) shl 2) or
+        (Cardinal(FDepthTextureStage + 1) shl 4);
+      EFBWrite.State.ZTextureBias := FDepthTextureBias;
+    end;
+    EFBWrite.Upload := PrepareEFBTransfer(Tiles, ReadPlanes);
+  end;
+
+  procedure WritePacketHeader;
+  begin
+    var PacketHeader := Default(TPacketHeader);
+    if FFog.Mode <> 0 then
+    begin
+      PacketHeader.FogMode := Integer(FFog.Mode) or (Ord(FFog.Orthographic) shl 3) or (Ord(FFog.AdjustRange) shl 4);
+      PacketHeader.FogMagnitude := FFog.Magnitude;
+      PacketHeader.FogShift := FFog.Shift;
+      PacketHeader.FogScale := FFog.Scale;
+      PacketHeader.FogOffset := FFog.Offset;
+      PacketHeader.FogCenter := FFog.Center;
+      if FFog.AdjustRange then
+        for var Index := 0 to High(PacketHeader.FogRange) do
+          PacketHeader.FogRange[Index] := FFog.Range[Index];
+    end;
+    Move(PacketHeader, FGeometryPacket[0], SizeOf(PacketHeader));
+  end;
+
+begin
+  Result := False;
+  var FullXF := RawVertices <> nil;
+  var GPUSetup := (ClipVertices <> nil) or FullXF;
+  if GPUSetup then
+  begin
+    if (Viewport = nil) or not CanSetupVertices(TriangleCount, Viewport^, FullXF) then
+      Exit;
+    if FullXF then
+    begin
+      if (Registers = nil) or not CanTransformVertices(TriangleCount, FStageCount, Length(RawVertices), Registers^) then
+        Exit;
+    end
+    else if ClipBounds = nil then
+      Exit;
+  end
+  else
+    TriangleCount := FTriangleCount;
+  if ((TriangleCount < GXGeometryMinTriangles) and not FBatchSmallDraws) or
+    (TriangleCount <= 0) or (FDecodedTextures = nil) or not FDecodedTextures.AcceptsGeometry then
+    Exit;
+  {$IFDEF GC_DISABLE_GEOMETRY_EFFECTS}
+  if (FFog.Mode <> 0) or FIndirectActive or (FDepthTextureOp <> 0) then
+    Exit;
+  {$ENDIF}
+  var PixelFormat := BP[$43] and 7;
+  var BlendMode := BP[$41];
+  var ColorMask := EFBColorMask(BlendMode, PixelFormat);
+  var DepthMode := BP[$40];
+  WritePlanes := (Ord(ColorMask <> 0) * EFBColorPlane) or (Ord(DepthMode and 17 = 17) * EFBDepthPlane);
+  ReadPlanes := WritePlanes or (Ord((DepthMode and 1 <> 0) and
+    ((DepthMode shr 1 and 7) in [1..6])) * EFBDepthPlane);
+  // The earlier geometry path intentionally left plain depth-only draws to the point path.
+  if (ColorMask = 0) and ((FDepthTextureOp = 0) or
+    ((DepthMode and 16 = 0) and not FTrackBounds)) then
+    Exit;
+  var Scissor := Rect(0, 0, EFBWidth - 1, EFBHeight - 1);
+  if BP[$21] <> 0 then
+  begin
+    var XOffset := Integer(BP[$59] and $1FF) * 2;
+    var YOffset := Integer(BP[$59] shr 10 and $1FF) * 2;
+    Scissor.Left := Max(0, Integer(BP[$20] shr 12 and $7FF) - XOffset);
+    Scissor.Right := Min(EFBWidth - 1, Integer(BP[$21] shr 12 and $7FF) - XOffset);
+    Scissor.Top := Max(0, Integer(BP[$20] and $7FF) - YOffset);
+    Scissor.Bottom := Min(EFBHeight - 1, Integer(BP[$21] and $7FF) - YOffset);
+  end;
+  var Bounds := Default(TGXVulkanPointBounds);
+  Bounds.StageCount := FStageCount;
+  Bounds.SampleCenter := GXSampleCenter;
+  FillChar(Filters, SizeOf(Filters), 0);
+  var First: ^TGXRasterVertex;
+  var EmptyVertex := Default(TGXRasterVertex);
+  if FullXF then
+    First := @EmptyVertex
+  else if GPUSetup then
+    First := @ClipVertices[0]
+  else
+    First := @FTriangles[0].A;
+  if not PreparePointDraw(First^, First^, First^, 0, 0, 0, 0, 0, 0, Bounds, Draw, FragmentStages,
+    Filters, [], False, FilterSamplers, FilterSlots, True) then
+    Exit;
+  var CoordinateCount := 0;
+  var CoordinateOffsets: array[0..7] of Integer;
+  for var Index := 0 to High(CoordinateOffsets) do
+    if FUsedTexCoords and (1 shl Index) <> 0 then
+    begin
+      CoordinateOffsets[Index] := CoordinateCount;
+      Inc(CoordinateCount);
+    end;
+  for var Index := 0 to FSamplerCount - 1 do
+    if (Draw.Stages[Index].Flags and GXPointReadTexture <> 0) or
+      (FIndirectActive and (FTextureGenerators <> 0) and (Index < FStageCount)) then
+    begin
+      var Stage: ^TGXVulkanPointStage := @Draw.Stages[Index];
+      Stage.OriginS := CoordinateOffsets[Stage.OriginS and 7] or (Stage.OriginS and not 7);
+    end;
+  Draw.FragmentStride := 0;
+
+  var TriangleWords := TriangleHeaderWords + CoordinateCount * 9;
+  var TriangleStart := SizeOf(TPacketHeader) div SizeOf(Integer);
+  if GPUSetup then
+  begin
+    // Input words 20..32 describe the command. The first 20 feed the fragment shader.
+    const SetupHeaderWords = 33;
+    var WordCount: Integer;
+    var XOffset := Double(Viewport^[3]) - GXViewportOffset;
+    var YOffset := Double(Viewport^[4]) - GXViewportOffset;
+    var Limits: TGXClipBounds;
+    var SourcePrimitiveCount := TriangleCount;
+    var Margin := 1;
+    if FullXF then
+    begin
+      WordCount := GXXFInputHeaderWords + (SizeOf(TGXXFRegisters) + Length(RawVertices) * SizeOf(TGXRawVertex)) div SizeOf(Integer);
+      if Primitive in [$A8, $B0, $B8] then
+      begin
+        SourcePrimitiveCount := TriangleCount div 2;
+        var Radius := Integer(BP[$22] and $FF);
+        if Primitive = $B8 then
+          Radius := Integer(BP[$22] shr 8 and $FF);
+        Inc(Margin, (Radius + 11) div 12);
+      end;
+      var MaxRecords := SourcePrimitiveCount * GXClipFanSlots;
+      if (TriangleStart + MaxRecords * (TriangleWords + 3) + SourcePrimitiveCount > GXDrawIndirectOffset) or
+        (Length(RawVertices) * (SizeOf(TGXRasterVertex) div SizeOf(Integer)) > GXMaxDrawCoordinateCount) then
+        Exit;
+      Limits.MinX := -1;
+      Limits.MinY := -1;
+      Limits.MaxX := 1;
+      Limits.MaxY := 1;
+    end
+    else
+    begin
+      WordCount := SetupHeaderWords + Length(ClipVertices) * (SizeOf(TGXRasterVertex) div SizeOf(Integer));
+      Limits := ClipBounds^;
+    end;
+    if (WordCount > GXMaxDrawCoordinateCount) or (TriangleStart + TriangleCount * TriangleWords > GXMaxDrawCoordinateCount) then
+      Exit;
+    var X0 := Limits.MinX * Viewport^[0] + XOffset;
+    var X1 := Limits.MaxX * Viewport^[0] + XOffset;
+    var Y0 := Limits.MinY * Viewport^[1] + YOffset;
+    var Y1 := Limits.MaxY * Viewport^[1] + YOffset;
+    // Keep ownership conservative across CPU bounds and the device's single-precision projection.
+    Scissor.Left := Max(Scissor.Left, Floor(Min(X0, X1)) - Margin);
+    Scissor.Right := Min(Scissor.Right, Ceil(Max(X0, X1)) + Margin);
+    Scissor.Top := Max(Scissor.Top, Floor(Min(Y0, Y1)) - Margin);
+    Scissor.Bottom := Min(Scissor.Bottom, Ceil(Max(Y0, Y1)) + Margin);
+    if (Scissor.Left > Scissor.Right) or (Scissor.Top > Scissor.Bottom) then
+      Exit(True);
+    // Small packets need enough shading work to amortize a setup dispatch.
+    var ScreenArea := (Scissor.Right - Scissor.Left + 1) * (Scissor.Bottom - Scissor.Top + 1);
+    if (FStageCount < 8) and (ScreenArea < 4096) then
+      Exit;
+    if Length(FGeometryPacket) < WordCount then
+      SetLength(FGeometryPacket, WordCount);
+    WritePacketHeader;
+    FGeometryPacket[0] := TriangleWords;
+    FGeometryPacket[20] := SourcePrimitiveCount;
+    FGeometryPacket[21] := Primitive;
+    FGeometryPacket[22] := Integer(BP[0] shr 14 and 3);
+    FGeometryPacket[23] := Ord((FFog.Mode <> 0) or (DepthMode and 1 <> 0));
+    Move(Viewport^, FGeometryPacket[24], SizeOf(TGXViewport));
+    FGeometryPacket[30] := Scissor.Left or (Scissor.Top shl 16);
+    FGeometryPacket[31] := Scissor.Right or (Scissor.Bottom shl 16);
+    FGeometryPacket[32] := Integer(FUsedTexCoords);
+    if FullXF then
+    begin
+      FGeometryPacket[GXXFInputVertexCountWord] := Length(RawVertices);
+      FGeometryPacket[34] := Integer(BP[$22]);
+      FGeometryPacket[35] := 0;
+      FGeometryPacket[36] := 0;
+      for var Coord := 0 to 7 do
+      begin
+        if BP[$30 + Coord * 2] and $40000 <> 0 then
+          FGeometryPacket[35] := FGeometryPacket[35] or (1 shl Coord);
+        if BP[$30 + Coord * 2] and $80000 <> 0 then
+          FGeometryPacket[36] := FGeometryPacket[36] or (1 shl Coord);
+      end;
+      Move(Registers^, FGeometryPacket[GXXFInputHeaderWords], SizeOf(TGXXFRegisters));
+      var RawStart := GXXFInputHeaderWords + SizeOf(TGXXFRegisters) div SizeOf(Integer);
+      Move(RawVertices[0], FGeometryPacket[RawStart], Length(RawVertices) * SizeOf(TGXRawVertex));
+    end
+    else
+      Move(ClipVertices[0], FGeometryPacket[SetupHeaderWords], Length(ClipVertices) * SizeOf(TGXRasterVertex));
+
+    Bounds.Left := Scissor.Left;
+    Bounds.Top := Scissor.Top;
+    Bounds.Width := Scissor.Right - Scissor.Left + 1;
+    Bounds.Height := Scissor.Bottom - Scissor.Top + 1;
+    var SetupWrite: TGXVulkanEFBWrite;
+    var SetupTiles := EFBTileRect(Bounds.Left, Bounds.Top,
+      Bounds.Left + Bounds.Width - 1, Bounds.Top + Bounds.Height - 1);
+    PrepareWrite(ColorMask, DepthMode, SetupWrite, SetupTiles);
+    // GX expands the two factors to 256 and 0 when source alpha is 255.
+    // In that case the attachment can replace color exactly, including RGBA6 dithering.
+    if FullXF and (Primitive in [$80, $88, $90, $98, $A0]) and
+      (SetupWrite.State.BlendMode and GXBlendFactorsAndEquation = GXBlendSourceAlphaReplace) and
+      FDecodedTextures.AcceptsAttachmentEFB then
+      SetupWrite.OpaqueSource := FullXFTevAlphaIsOpaque(Draw, Bounds.StageCount, RawVertices, Registers^);
+    Result := FDecodedTextures.DrawPoints(FRAM, Draw, Bounds, 1, FGeometryPacket, FPointPixels, @SetupWrite,
+      WordCount, FTLUT, FPrimitive, 0, FFog.Mode <> 0, SourcePrimitiveCount * 3, True, Length(RawVertices));
+    if Result then
+      MarkEFBTiles(SetupTiles, ReadPlanes, WritePlanes shl EFBDevicePlaneShift);
+    Exit;
+  end;
+
+  var TriangleEnd := TriangleStart;
+  var ListStart := TriangleStart + FTriangleCount * TriangleWords;
+  if ListStart >= GXMaxDrawCoordinateCount then
+    Exit;
+  if Length(FGeometryPacket) < ListStart then
+    SetLength(FGeometryPacket, ListStart);
+  var TotalReferences := 0;
+  var PixelWork := 0;
+  var GroupCount := 0;
+  var Cull := BP[0] shr 14 and 3;
+  var Left := EFBWidth;
+  var Top := EFBHeight;
+  var Right := -1;
+  var Bottom := -1;
+  for var Index := 0 to FTriangleCount - 1 do
+  begin
+    var Triangle: ^TTriangle := @FTriangles[Index];
+    var A: ^TGXRasterVertex := @Triangle.A;
+    var B: ^TGXRasterVertex := @Triangle.B;
+    var C: ^TGXRasterVertex := @Triangle.C;
+    if (A.W = 0) or (B.W = 0) or (C.W = 0) or
+      not ((Abs(A.X) + Abs(A.Y) + Abs(B.X) + Abs(B.Y) + Abs(C.X) + Abs(C.Y)) < 1000000) then
+      Continue;
+    var AX := Round(A.X * GXSubpixel);
+    var AY := Round(A.Y * GXSubpixel);
+    var BX := Round(B.X * GXSubpixel);
+    var BY := Round(B.Y * GXSubpixel);
+    var CX := Round(C.X * GXSubpixel);
+    var CY := Round(C.Y * GXSubpixel);
+    var Area := (CX - AX) * (BY - AY) - (CY - AY) * (BX - AX);
+    if (Area = 0) or (Triangle.ApplyCull and
+      ((Cull = 3) or ((Cull = 1) and (Area > 0)) or ((Cull = 2) and (Area < 0)))) then
+      Continue;
+    var X0 := Max(Scissor.Left, Floor(Min(A.X, Min(B.X, C.X))));
+    var X1 := Min(Scissor.Right, Ceil(Max(A.X, Max(B.X, C.X))));
+    var Y0 := Max(Scissor.Top, Floor(Min(A.Y, Min(B.Y, C.Y))));
+    var Y1 := Min(Scissor.Bottom, Ceil(Max(A.Y, Max(B.Y, C.Y))));
+    if (X0 > X1) or (Y0 > Y1) then
+      Continue;
+    var Packet: ^TPacketTriangle := @FGeometryPacket[TriangleEnd];
+    var Winding := 1 - 2 * Ord(Area < 0);
+    var BoundA, BoundB, BoundC: Int64;
+    if not (PackEdge(Packet.Edges[0], Integer(BX), Integer(BY), Integer(CX), Integer(CY), Winding, BoundA) and
+      PackEdge(Packet.Edges[1], Integer(CX), Integer(CY), Integer(AX), Integer(AY), Winding, BoundB) and
+      PackEdge(Packet.Edges[2], Integer(AX), Integer(AY), Integer(BX), Integer(BY), Winding, BoundC)) then
+      Exit;
+    Packet.Left := X0;
+    Packet.Top := Y0;
+    Packet.Right := X1;
+    Packet.Bottom := Y1;
+    Packet.InvArea := 1 / Abs(Area);
+    Packet.W[0] := A.W;
+    Packet.W[1] := B.W;
+    Packet.W[2] := C.W;
+    Packet.Z[0] := A.Z;
+    Packet.Z[1] := B.Z;
+    Packet.Z[2] := C.Z;
+    Packet.Color[0] := A.Color;
+    Packet.Color[1] := B.Color;
+    Packet.Color[2] := C.Color;
+    Packet.Color1[0] := A.Color1;
+    Packet.Color1[1] := B.Color1;
+    Packet.Color1[2] := C.Color1;
+    var Plane := Default(TGXDepthPlane);
+    if (DepthMode and 1 <> 0) or (FFog.Mode <> 0) then
+      PrepareDepthPlane(A.Z, B.Z, C.Z, Abs(Area), BoundB, BoundC, Plane);
+    Packet.DepthNumerator := Plane.Numerator;
+    Packet.DepthStepB := Plane.FixedStepB;
+    Packet.DepthStepC := Plane.FixedStepC;
+    Packet.DepthDivisor := Plane.Divisor;
+    Packet.AX := Integer(AX);
+    Packet.AY := Integer(AY);
+    Packet.BX := Integer(BX);
+    Packet.BY := Integer(BY);
+    Packet.CX := Integer(CX);
+    Packet.CY := Integer(CY);
+    PackCoordinates(A^, B^, C^, TriangleEnd + TriangleHeaderWords);
+    Inc(TriangleEnd, TriangleWords);
+    Inc(PixelWork, (X1 - X0 + 1) * (Y1 - Y0 + 1));
+    Left := Min(Left, X0);
+    Right := Max(Right, X1);
+    Top := Min(Top, Y0);
+    Bottom := Max(Bottom, Y1);
+  end;
+  if TriangleEnd = TriangleStart then
+    Exit(True);
+
+  // Small materials need enough pixel work to amortize a separate packet dispatch.
+  var MinimumWork := 12 * 1024;
+  if FBatchSmallDraws then
+    MinimumWork := SmallBatchMinPixelWork;
+  var BelowWorkThreshold := (FBatchSmallDraws or (FStageCount < 5)) and (PixelWork < MinimumWork);
+  var Tiles := EFBTileRect(Left, Top, Right, Bottom);
+  if FBatchSmallDraws then
+  begin
+    // Even a single small triangle can otherwise force a fence and a device
+    // readback. Keep the existing size cutoffs for host-owned EFB tiles.
+    if (BelowWorkThreshold or (TriangleCount < SmallBatchMinTriangles)) and
+      not HasEFBTiles(Tiles, ReadPlanes shl EFBDevicePlaneShift) then
+      Exit;
+  end
+  else if BelowWorkThreshold then
+    Exit;
+  // The lists contain triangle offsets in the original submission order.
+  Bounds.Left := Left;
+  Bounds.Top := Top;
+  Bounds.Width := Right - Left + 1;
+  Bounds.Height := Bottom - Top + 1;
+  var EFBWrite: TGXVulkanEFBWrite;
+  PrepareWrite(ColorMask, DepthMode, EFBWrite, Tiles);
+  WritePacketHeader;
+  {$IFNDEF GC_DISABLE_HARDWARE_RASTER}
+  if ((FStageCount >= 8) or ((FStageCount >= 5) and (PixelWork >= 12 * 1024))) and
+    FDecodedTextures.AcceptsRaster then
+  begin
+    FGeometryPacket[0] := TriangleWords;
+    var Vertices := (TriangleEnd - TriangleStart) div TriangleWords * 3;
+    var HardwareDraw: TGXVulkanPointDraw;
+    Move(Draw, HardwareDraw, NativeUInt(@Draw.Spans[0]) - NativeUInt(@Draw));
+    HardwareDraw.AxisCount := 0;
+    if FDecodedTextures.DrawPoints(FRAM, HardwareDraw, Bounds, 1, FGeometryPacket, FPointPixels, @EFBWrite,
+      TriangleEnd, FTLUT, FPrimitive, 0, FFog.Mode <> 0, Vertices) then
+    begin
+      MarkEFBTiles(Tiles, ReadPlanes, WritePlanes shl EFBDevicePlaneShift);
+      Exit(True);
+    end;
+  end;
+  {$ENDIF}
+
+  FillChar(Bins, SizeOf(Bins), 0);
+  var Offset := TriangleStart;
+  while Offset < TriangleEnd do
+  begin
+    var Packet: ^TPacketTriangle := @FGeometryPacket[Offset];
+    for var TileY := Packet.Top div GXGeometryTileHeight to Packet.Bottom div GXGeometryTileHeight do
+      for var TileX := Packet.Left div GXGeometryTileWidth to Packet.Right div GXGeometryTileWidth do
+      begin
+        var Tile := TileY * TilesX + TileX;
+        if Bins[Tile].Count = 0 then
+        begin
+          ActiveTiles[GroupCount] := Tile;
+          Inc(GroupCount);
+        end;
+        Inc(Bins[Tile].Count);
+        Inc(TotalReferences);
+      end;
+    if TotalReferences + GroupCount * TileHeaderWords > GXMaxDrawCoordinateCount - TriangleEnd then
+      Exit;
+    Inc(Offset, TriangleWords);
+  end;
+  FGeometryPacket[0] := TriangleEnd;
+  ListStart := TriangleEnd + GroupCount * TileHeaderWords;
+  if Length(FGeometryPacket) < ListStart + TotalReferences then
+    SetLength(FGeometryPacket, ListStart + TotalReferences);
+  var Next := ListStart;
+  for var Index := 0 to GroupCount - 1 do
+  begin
+    var Tile := ActiveTiles[Index];
+    var Header := TriangleEnd + Index * TileHeaderWords;
+    FGeometryPacket[Header] := ((Tile div TilesX * GXGeometryTileHeight) shl 16) or
+      (Tile mod TilesX * GXGeometryTileWidth);
+    FGeometryPacket[Header + 1] := Next;
+    Bins[Tile].Next := Next;
+    Inc(Next, Bins[Tile].Count);
+    FGeometryPacket[Header + 2] := Next;
+  end;
+  Offset := TriangleStart;
+  while Offset < TriangleEnd do
+  begin
+    var Packet: ^TPacketTriangle := @FGeometryPacket[Offset];
+    for var TileY := Packet.Top div GXGeometryTileHeight to Packet.Bottom div GXGeometryTileHeight do
+      for var TileX := Packet.Left div GXGeometryTileWidth to Packet.Right div GXGeometryTileWidth do
+      begin
+        var Bin: ^TTile := @Bins[TileY * TilesX + TileX];
+        FGeometryPacket[Bin.Next] := Offset;
+        Inc(Bin.Next);
+      end;
+    Inc(Offset, TriangleWords);
+  end;
+
+  if not FDecodedTextures.DrawPoints(FRAM, Draw, Bounds, 1, FGeometryPacket, FPointPixels, @EFBWrite,
+    Next, FTLUT, FPrimitive, GroupCount, FFog.Mode <> 0) then
+    Exit;
+  if FBatchSmallDraws and (WritePlanes <> 0) then
+  begin
+    // The full rectangle was synchronized for shader reads, but the tiled
+    // dispatch can only write the tiles listed in the geometry packet.
+    MarkEFBTiles(Tiles, ReadPlanes, 0);
+    FSoftwareEFBRead := False;
+    FSmallBatchEFB := True;
+    var DevicePlanes := WritePlanes shl EFBDevicePlaneShift;
+    for var Index := 0 to GroupCount - 1 do
+    begin
+      var Tile := ActiveTiles[Index];
+      var TileX := (Tile mod TilesX) div (EFBTileWidth div GXGeometryTileWidth);
+      var TileY := (Tile div TilesX) div (EFBTileHeight div GXGeometryTileHeight);
+      FEFBTiles[TileY, TileX] := FEFBTiles[TileY, TileX] or DevicePlanes;
+    end;
+  end
+  else
+    MarkEFBTiles(Tiles, ReadPlanes, WritePlanes shl EFBDevicePlaneShift);
+  Result := True;
+end;
+{$ELSE}
+
+function TGXRaster.DrawGeometry(const BP: array of Cardinal; const ClipVertices: TArray<TGXRasterVertex>; Primitive, TriangleCount: Integer; Viewport: PGXViewport; ClipBounds: PGXClipBounds; const RawVertices: TArray<TGXRawVertex>; Registers: PGXXFRegisters): Boolean;
+begin
+  Result := False;
+end;
+{$ENDIF}
+
+{$IFDEF GC_PARALLEL_RASTER}
+
+procedure TGXRaster.BindBand(const Source: TGXRaster);
+begin
+  // Guest memory and prepared material inputs are immutable until all bands finish.
+  // Color/depth are shared, but each band is the only writer to its rows.
+  FRAM := Source.FRAM;
+  FColor := Source.FColor;
+  FDepth := Source.FDepth;
+  FTLUT := Source.FTLUT;
+  FUsedTexCoords := Source.FUsedTexCoords;
+  FUsesColor0 := Source.FUsesColor0;
+  FUsesColor1 := Source.FUsesColor1;
+  FTextures := Source.FTextures;
+  FStages := Source.FStages;
+  FStageCount := Source.FStageCount;
+  FSamplerCount := Source.FSamplerCount;
+  FTextureGenerators := Source.FTextureGenerators;
+  FIndirectActive := Source.FIndirectActive;
+  FIndirectStages := Source.FIndirectStages;
+  FIndirectSamples := Source.FIndirectSamples;
+  FIndirectSampleCount := Source.FIndirectSampleCount;
+  FIndirectMatrices := Source.FIndirectMatrices;
+  FIndirectDraw := Source.FIndirectDraw;
+  FillChar(FIndirectOffsets, SizeOf(FIndirectOffsets), 0);
+  FIndirectCoordCount := Source.FIndirectCoordCount;
+  FIndirectCoordStages := Source.FIndirectCoordStages;
+  FTevStages := Source.FTevStages;
+  FTevMode := Source.FTevMode;
+  FTevSwap := Source.FTevSwap;
+  FTevAddFactor := Source.FTevAddFactor;
+  FDepthTextureOp := Source.FDepthTextureOp;
+  FDepthTextureFormat := Source.FDepthTextureFormat;
+  FDepthTextureStage := Source.FDepthTextureStage;
+  FDepthTextureBias := Source.FDepthTextureBias;
+  FFog := Source.FFog;
+  FInitialColorInputs := Source.FInitialColorInputs;
+  FInitialAlphaInputs := Source.FInitialAlphaInputs;
+  FNeedsTextureFilters := Source.FNeedsTextureFilters;
+  FTrackBounds := Source.FTrackBounds;
+  FBoundingBox := Source.FBoundingBox;
+  FBandTracksTiles := Source.FDecodedTextures <> nil;
+  if FBandTracksTiles then
+    FillChar(FEFBTiles, SizeOf(FEFBTiles), 0);
+end;
+{$ENDIF}
+
+function TGXRaster.DrawBands(const BP: array of Cardinal): Boolean;
+{$IFDEF GC_PARALLEL_RASTER}
+const
+  MinWork = 8192;
+type
+  TPixelWork = array[0..GXMaxDrawWidth] of Integer;
+var
+  RowWork, ColumnWork: TPixelWork;
+  Bands: array[0..MaxRasterBands - 1] of TPixelBounds;
+  DrawBP: array[0..255] of Cardinal;
+{$ENDIF}
+begin
+  Result := False;
+  {$IFDEF GC_PARALLEL_RASTER}
+  if FPreferDeviceEFB then
+    Exit;
+  FillChar(RowWork, SizeOf(RowWork), 0);
+  FillChar(ColumnWork, SizeOf(ColumnWork), 0);
+  var ClipLeft := 0;
+  var ClipRight := EFBWidth - 1;
+  var ClipTop := 0;
+  var ClipBottom := EFBHeight - 1;
+  if BP[$21] <> 0 then
+  begin
+    var XOffset := Integer(BP[$59] and $1FF) * 2;
+    var YOffset := Integer(BP[$59] shr 10 and $1FF) * 2;
+    ClipLeft := Max(ClipLeft, Integer(BP[$20] shr 12 and $7FF) - XOffset);
+    ClipRight := Min(ClipRight, Integer(BP[$21] shr 12 and $7FF) - XOffset);
+    ClipTop := Max(ClipTop, Integer(BP[$20] and $7FF) - YOffset);
+    ClipBottom := Min(ClipBottom, Integer(BP[$21] and $7FF) - YOffset);
+  end;
+  var FirstRow := ClipBottom + 1;
+  var LastRow := ClipTop - 1;
+  var LeftEdge := ClipRight + 1;
+  var RightEdge := ClipLeft - 1;
+  var Work: Int64 := 0;
+  if Length(FTriangleBounds) < FTriangleCount then
+    SetLength(FTriangleBounds, Length(FTriangles));
+  for var Index := 0 to FTriangleCount - 1 do
+  begin
+    FTriangleBounds[Index].Top := EFBHeight;
+    FTriangleBounds[Index].Bottom := -1;
+    var Triangle: ^TTriangle := @FTriangles[Index];
+    var A: ^TGXRasterVertex := @Triangle.A;
+    var B: ^TGXRasterVertex := @Triangle.B;
+    var C: ^TGXRasterVertex := @Triangle.C;
+    if not ((Abs(A.X) + Abs(A.Y) + Abs(B.X) + Abs(B.Y) + Abs(C.X) + Abs(C.Y)) < 1000000) then
+      Continue;
+    var Left := Max(ClipLeft, Floor(Min(A.X, Min(B.X, C.X))));
+    var Right := Min(ClipRight, Ceil(Max(A.X, Max(B.X, C.X))));
+    var Top := Max(ClipTop, Floor(Min(A.Y, Min(B.Y, C.Y))));
+    var Bottom := Min(ClipBottom, Ceil(Max(A.Y, Max(B.Y, C.Y))));
+    if (Left > Right) or (Top > Bottom) then
+      Continue;
+    var Width := Right - Left + 1;
+    var Height := Bottom - Top + 1;
+    var Area := Width * Height;
+    // Keep primitives with triangles eligible for device shading on their usual path.
+    if (FDecodedTextures <> nil) and (((Width >= 17) and (Area >= 32768)) or
+      (FIndirectActive and (Area >= 1024))) then
+      Exit;
+    FTriangleBounds[Index].Left := Left;
+    FTriangleBounds[Index].Right := Right;
+    FTriangleBounds[Index].Top := Top;
+    FTriangleBounds[Index].Bottom := Bottom;
+    FirstRow := Min(FirstRow, Top);
+    LastRow := Max(LastRow, Bottom);
+    LeftEdge := Min(LeftEdge, Left);
+    RightEdge := Max(RightEdge, Right);
+    Inc(RowWork[Top], Width);
+    Dec(RowWork[Bottom + 1], Width);
+    Inc(ColumnWork[Left], Height);
+    Dec(ColumnWork[Right + 1], Height);
+    Inc(Work, Area);
+  end;
+  var BandCount := Integer(Min(Work * FStageCount div MinWork, MaxRasterBands));
+  var SplitColumns := RightEdge - LeftEdge > 2 * (LastRow - FirstRow);
+  var First := FirstRow;
+  var Last := LastRow;
+  var PixelWork: ^TPixelWork := @RowWork;
+  if SplitColumns then
+  begin
+    First := LeftEdge;
+    Last := RightEdge;
+    PixelWork := @ColumnWork;
+  end;
+  BandCount := Min(BandCount, (Last - First + 1) div 4);
+  if BandCount < 2 then
+    Exit;
+  var Tiles := EFBTileRect(LeftEdge, FirstRow, RightEdge, LastRow);
+  var Planes := EFBColorPlane or EFBDepthPlane;
+  if FDecodedTextures <> nil then
+  begin
+    if HasEFBTiles(Tiles, Planes shl EFBDevicePlaneShift) then
+      Exit;
+    if not FTexturesPrepared and (FTevMode <> tmRaster) then
+      PrepareDecodedTextures;
+  end;
+
+  // Split by projected pixel work, using whole 2x2 quad rows.
+  var Band := 0;
+  var LineWork := 0;
+  var WorkDone: Int64 := 0;
+  var Start := First;
+  for var Position := First to Last do
+  begin
+    Inc(LineWork, PixelWork^[Position]);
+    Inc(WorkDone, LineWork);
+    if (Position <> Last) and ((Band + 1 >= BandCount) or not Odd(Position) or
+      (WorkDone * BandCount < Work * (Band + 1))) then
+      Continue;
+    if SplitColumns then
+    begin
+      Bands[Band].Left := Start;
+      Bands[Band].Right := Position;
+      Bands[Band].Top := FirstRow;
+      Bands[Band].Bottom := LastRow;
+    end
+    else
+    begin
+      Bands[Band].Left := LeftEdge;
+      Bands[Band].Right := RightEdge;
+      Bands[Band].Top := Start;
+      Bands[Band].Bottom := Position;
+    end;
+    Inc(Band);
+    Start := Position + 1;
+  end;
+  BandCount := Band;
+  if BandCount < 2 then
+    Exit;
+  for var Index := 0 to BandCount - 1 do
+  begin
+    if FBands[Index] = nil then
+      FBands[Index] := TGXRaster.CreateBand;
+    FBands[Index].BindBand(Self);
+  end;
+  Move(BP[0], DrawBP[0], SizeOf(DrawBP));
+  var ExceptionMask := GetExceptionMask;
+  var RoundMode := GetRoundMode;
+  var RenderBand: TProc<Integer> :=
+    procedure(Index: Integer)
+    begin
+      var SavedMask := GetExceptionMask;
+      var SavedRound := GetRoundMode;
+      SetExceptionMask(ExceptionMask);
+      SetRoundMode(RoundMode);
+      try
+        var Worker := FBands[Index];
+        var Bounds := Bands[Index];
+        for var Primitive := 0 to FTriangleCount - 1 do
+        begin
+          var TriangleBounds := FTriangleBounds[Primitive];
+          if (TriangleBounds.Top <= Bounds.Bottom) and (TriangleBounds.Bottom >= Bounds.Top) and
+            (TriangleBounds.Left <= Bounds.Right) and (TriangleBounds.Right >= Bounds.Left) then
+          begin
+            var Triangle: ^TTriangle := @FTriangles[Primitive];
+            Worker.DrawRows(Triangle.A, Triangle.B, Triangle.C, DrawBP, Triangle.ApplyCull,
+              Bounds.Top, Bounds.Bottom, Bounds.Left, Bounds.Right);
+          end;
+        end;
+      finally
+        SetRoundMode(SavedRound);
+        SetExceptionMask(SavedMask);
+      end;
+    end;
+  TParallel.for (0, BandCount - 1, RenderBand);
+  if FTrackBounds then
+    for var Index := 0 to BandCount - 1 do
+    begin
+      var Bounds := FBands[Index].FBoundingBox;
+      FBoundingBox[0] := Min(FBoundingBox[0], Bounds[0]);
+      FBoundingBox[1] := Max(FBoundingBox[1], Bounds[1]);
+      FBoundingBox[2] := Min(FBoundingBox[2], Bounds[2]);
+      FBoundingBox[3] := Max(FBoundingBox[3], Bounds[3]);
+    end;
+  if FDecodedTextures <> nil then
+    for var Index := 0 to BandCount - 1 do
+      for var Y := Tiles.Top to Tiles.Bottom do
+        for var X := Tiles.Left to Tiles.Right do
+          FEFBTiles[Y, X] := FEFBTiles[Y, X] or FBands[Index].FEFBTiles[Y, X];
+  Result := True;
+  {$ENDIF}
+end;
+
 procedure TGXRaster.DrawTriangle(const A, B, C: TGXRasterVertex; const BP: array of Cardinal; ApplyCull: Boolean);
+begin
+  if not FCollectTriangles then
+  begin
+    DrawRows(A, B, C, BP, ApplyCull, 0, EFBHeight - 1, 0, EFBWidth - 1);
+    Exit;
+  end;
+  var TriangleLimit := MaxBatchTriangles;
+  if FBatchSmallDraws then
+    TriangleLimit := SmallBatchTriangles;
+  if FTriangleCount = TriangleLimit then
+    FlushTriangles(BP);
+  if FTriangleCount = Length(FTriangles) then
+    SetLength(FTriangles, Max(64, FTriangleCount * 2));
+  var Triangle: ^TTriangle := @FTriangles[FTriangleCount];
+  Triangle.A := A;
+  Triangle.B := B;
+  Triangle.C := C;
+  Triangle.ApplyCull := ApplyCull;
+  Inc(FTriangleCount);
+end;
+
+procedure TGXRaster.DrawRows(const A, B, C: TGXRasterVertex; const BP: array of Cardinal; ApplyCull: Boolean; FirstRow, LastRow, FirstColumn, LastColumn: Integer);
 const
   Subpixel = GXSubpixel;
   SampleCenter = GXSampleCenter;
+  MaxEFBEmptyCheckArea = 256;
   MinIndirectBoundsArea = 1024;
   MinPackedFragments = 128;
   MinIndirectFragments = 512;
@@ -3558,6 +4846,26 @@ var
     Result := ClipSpan(EdgeU + Edges[0].Bias, StepU, First, Last) and
       ClipSpan(EdgeV + Edges[1].Bias, StepV, First, Last) and
       ClipSpan(EdgeW + Edges[2].Bias, StepW, First, Last);
+  end;
+
+  function HasCoveredSamples(Left, Top, Right, Bottom: Integer): Boolean;
+  begin
+    if Left > Right then
+      Exit(False);
+    var SampleX := Left * Subpixel + SampleCenter;
+    var StepU := Edges[0].DY * Subpixel;
+    var StepV := Edges[1].DY * Subpixel;
+    var StepW := Edges[2].DY * Subpixel;
+    for var Y := Top to Bottom do
+    begin
+      var SampleY := Y * Subpixel + SampleCenter;
+      var First := 0;
+      var Last := Right - Left;
+      if ClipEdges(SampleEdge(Edges[0], SampleX, SampleY), SampleEdge(Edges[1], SampleX, SampleY),
+        SampleEdge(Edges[2], SampleX, SampleY), StepU, StepV, StepW, First, Last) and (First <= Last) then
+        Exit(True);
+    end;
+    Result := False;
   end;
 
   function DepthAt(X, Y: Integer; InvArea: Extended): Cardinal;
@@ -4068,7 +5376,7 @@ var
     if EFBWrite <> nil then
       EFBWrite.Upload := PrepareEFBTransfer(Tiles, ReadPlanes);
     Result := FDecodedTextures.DrawPoints(FRAM, Draw, Bounds, FragmentCount, FPointCoords, FPointPixels,
-      EFBWrite, BiasCount + FogCount + FilterCount, FTLUT);
+      EFBWrite, BiasCount + FogCount + FilterCount, FTLUT, FPrimitive);
   end;
 
 begin
@@ -4153,6 +5461,9 @@ begin
   var DepthReadPlanes := Ord(TestDepth and (DepthRule in [1..6])) * EFBDepthPlane;
   var WritePlanes := ColorPlanes or (Ord(WriteDepth) * EFBDepthPlane);
   var ReadPlanes := WritePlanes or DepthReadPlanes;
+  if FBandTracksTiles then
+    MarkEFBTiles(EFBTileRect(Max(FirstColumn, Left), Max(FirstRow, Top),
+        Min(LastColumn, Right), Min(LastRow, Bottom)), 0, WritePlanes);
   var VulkanShaded := False;
   var DynamicFiltering: Boolean;
   var LargeDraw := (Width >= 17) and (Width * Height >= 32768);
@@ -4217,11 +5528,20 @@ begin
     if not HasZTexture and not DepthOnly and LargeDraw and not FIndirectActive and (Fogged or VaryingDepth) then
       VulkanShaded := TryVulkanShade(Bounds, Tiles, ReadPlanes, Draw, nil, DynamicFiltering);
   end;
+  // A subpixel triangle can touch GPU-owned tiles without covering any samples.
+  if (FDecodedTextures <> nil) and (Width * Height <= MaxEFBEmptyCheckArea) and
+    HasEFBTiles(Tiles, ReadPlanes shl EFBDevicePlaneShift) and
+    not HasCoveredSamples(Max(Left, FirstColumn), Max(Top, FirstRow),
+      Min(Right, LastColumn), Min(Bottom, LastRow)) then
+    Exit;
   if FDecodedTextures <> nil then
   begin
     ResolveEFB(Tiles, ReadPlanes, True);
     MarkEFBTiles(Tiles, 0, WritePlanes);
   end;
+  {$IFDEF MSWINDOWS}
+  ResolveTextureSource;
+  {$ENDIF}
   if not VulkanShaded and (FDecodedTextures <> nil) and not FTexturesPrepared and (FTevMode <> tmRaster) then
     PrepareDecodedTextures;
   var InterpolateColor := not VulkanShaded and FUsesColor0 and ((A.Color <> B.Color) or (A.Color <> C.Color));
@@ -4246,7 +5566,9 @@ begin
   var StartX := Left * Subpixel + SampleCenter;
   var LastOffset := Right - Left;
   var UseSpans := LastOffset >= 16;
-  for var Y := Top to Bottom do
+  // Only restrict pixel writes. Fog and texture derivatives still use the full triangle.
+  var ClipColumns := (FirstColumn > Left) or (LastColumn < Right);
+  for var Y := Max(FirstRow, Top) to Min(LastRow, Bottom) do
   begin
     var SampleY := Y * Subpixel + SampleCenter;
     var VulkanRow := 0;
@@ -4269,10 +5591,17 @@ begin
       // Each edge is linear along the scanline, so covered samples form one interval.
       else if not ClipEdges(EdgeU, EdgeV, EdgeW, StepU, StepV, StepW, First, Last) then
         Continue;
-      Inc(EdgeU, StepU * First);
-      Inc(EdgeV, StepV * First);
-      Inc(EdgeW, StepW * First);
     end;
+    if ClipColumns then
+    begin
+      First := Max(First, FirstColumn - Left);
+      Last := Min(Last, LastColumn - Left);
+      if First > Last then
+        Continue;
+    end;
+    Inc(EdgeU, StepU * First);
+    Inc(EdgeV, StepV * First);
+    Inc(EdgeW, StepW * First);
     Dec(EdgeU, StepU);
     Dec(EdgeV, StepV);
     Dec(EdgeW, StepW);
@@ -4402,9 +5731,17 @@ end;
 procedure TGXRaster.SerializeState(State: TStateArchive; PixelFormat: Cardinal);
 begin
   if State.Loading then
-    InvalidateDeviceEFB
+  begin
+    if FDecodedTextures <> nil then
+      FDecodedTextures.Synchronize;
+    InvalidateDeviceEFB;
+  end
   else
+  begin
     ResolveEFB(EFBTileRect(0, 0, EFBWidth - 1, EFBHeight - 1), EFBColorPlane or EFBDepthPlane);
+    if FDecodedTextures <> nil then
+      FDecodedTextures.Synchronize;
+  end;
   State.Field(FKonst, SizeOf(FKonst));
   var ColorBytes := Length(FColor) * SizeOf(Cardinal);
   // Keep the existing snapshot color layout. RGBA6 expands to ARGB without losing any stored bits.

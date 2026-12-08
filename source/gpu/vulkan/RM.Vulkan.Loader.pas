@@ -71,6 +71,10 @@ type
     vkCmdSetViewport: PFN_vkCmdSetViewport;
     vkCmdSetScissor: PFN_vkCmdSetScissor;
     vkCmdDraw: PFN_vkCmdDraw;
+    vkCmdDrawIndirect: PFN_vkCmdDrawIndirect;
+    vkCmdBindIndexBuffer: PFN_vkCmdBindIndexBuffer;
+    vkCmdDrawIndexed: PFN_vkCmdDrawIndexed;
+    vkCmdDrawIndexedIndirect: PFN_vkCmdDrawIndexedIndirect;
     vkCreateFence: PFN_vkCreateFence;
     vkDestroyFence: PFN_vkDestroyFence;
     vkResetFences: PFN_vkResetFences;
@@ -264,6 +268,10 @@ begin
   vkCmdSetViewport := PFN_vkCmdSetViewport(DeviceProc(Device, 'vkCmdSetViewport'));
   vkCmdSetScissor := PFN_vkCmdSetScissor(DeviceProc(Device, 'vkCmdSetScissor'));
   vkCmdDraw := PFN_vkCmdDraw(DeviceProc(Device, 'vkCmdDraw'));
+  vkCmdDrawIndirect := PFN_vkCmdDrawIndirect(DeviceProc(Device, 'vkCmdDrawIndirect'));
+  vkCmdBindIndexBuffer := PFN_vkCmdBindIndexBuffer(DeviceProc(Device, 'vkCmdBindIndexBuffer'));
+  vkCmdDrawIndexed := PFN_vkCmdDrawIndexed(DeviceProc(Device, 'vkCmdDrawIndexed'));
+  vkCmdDrawIndexedIndirect := PFN_vkCmdDrawIndexedIndirect(DeviceProc(Device, 'vkCmdDrawIndexedIndirect'));
   vkCreateFence := PFN_vkCreateFence(DeviceProc(Device, 'vkCreateFence'));
   vkDestroyFence := PFN_vkDestroyFence(DeviceProc(Device, 'vkDestroyFence'));
   vkResetFences := PFN_vkResetFences(DeviceProc(Device, 'vkResetFences'));
@@ -331,4 +339,3 @@ begin
 end;
 
 end.
-

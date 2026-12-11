@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, Saturn.Console,
-  Saturn.SMPC, Core.CD.Disc;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  Saturn.Console, Saturn.SMPC, Core.CD.Disc;
 
 type
   TSaturnWorker = class(TAchievementWorker)
@@ -28,8 +28,9 @@ type
     FInput: TEmulatorInput;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
-    procedure Publish(Console: TSaturnConsole);
+    procedure Publish(Console: TSaturnConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -187,16 +188,18 @@ begin
   end;
 end;
 
-procedure TSaturnWorker.Publish(Console: TSaturnConsole);
+procedure TSaturnWorker.Publish(Console: TSaturnConsole; Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := Console.FrameWidth;
   Frame.Height := Console.FrameHeight;
   Frame.Pixels := Copy(Console.Pixels);
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := Console.FramesPerSecond;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -328,8 +331,9 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, 'SATURN', FIdentity, Transfer, FStorage);
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -354,6 +358,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Console.Reset;
           ResetAchievements;
           ClearAudio;
@@ -362,6 +367,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           ClearAudio;
           FWake.WaitFor(10);
@@ -531,7 +537,7 @@ begin
           ClearAudio;
           AudioFailed := False;
         end;
-        Publish(Console);
+        Publish(Console, True);
         Hints.EndWork;
         PostWork := (TStopwatch.GetTimeStamp - CoreFinished) / TStopwatch.Frequency;
 

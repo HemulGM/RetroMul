@@ -52,6 +52,7 @@ type
     FPointerX, FPointerY: Integer;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError: string;
     procedure OrientFrame(var Frame: TEmulatorFrame);
   protected
@@ -376,7 +377,7 @@ var
   AudioBuffer: TSegaArcadeAudioBuffer;
   AudioFailed: Boolean;
   LastBattery: TBytes;
-  Publish: TProc;
+  Publish: TProc<Boolean>;
 
   procedure SaveBattery;
   begin
@@ -402,12 +403,14 @@ begin
   AudioFailed := False;
   AudioBuffer := Default(TSegaArcadeAudioBuffer);
   Publish :=
-    procedure
+    procedure(Running: Boolean)
     begin
       var Frame: TEmulatorFrame;
       Frame.Width := SEGA_ARCADE_WIDTH;
       Frame.Height := SEGA_ARCADE_HEIGHT;
-      Frame.FramesPerSecond := Console.FrameRate;
+      Frame.FramesPerSecond := 0;
+      if Running then
+        Frame.FramesPerSecond := FOutputRate.Sample;
       Frame.Pixels := Copy(Console.Video.Pixels);
       Frame.FrameNumber := Console.FrameNumber;
       OrientFrame(Frame);
@@ -456,9 +459,10 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, FCoreId, FIdentity, Transfer, FStorage);
               AudioBuffer.Clear(Audio);
-              Publish;
+              Publish(False);
             end
             else
             begin
@@ -490,6 +494,7 @@ begin
         FLock.Release;
         if Reset then
         begin
+          FOutputRate.Reset;
           Console.Reset;
           ResetAchievements;
           AudioBuffer.Clear(Audio);
@@ -501,6 +506,7 @@ begin
           Console.InsertCoin(2);
         if Paused then
         begin
+          FOutputRate.Reset;
           AudioBuffer.Clear(Audio);
           FWake.WaitFor(20);
           Deadline := TStopwatch.GetTimeStamp;
@@ -510,7 +516,7 @@ begin
           Console.AddPointerMotion(PointerX, PointerY);
         Console.RunFrame;
         AchievementFrame(ReadMemory);
-        Publish;
+        Publish(True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

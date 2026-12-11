@@ -1,8 +1,44 @@
-[Vulkan11, LocalSize(16, 8, 1)]
+﻿[Vulkan11, LocalSize(16, 8, 1)]
 procedure Main;
 begin
   if ComputeGeometry then
   begin
+    var Params := ReadPointParams();
+    if Params.FragmentDepthOffset <> 0 then
+    begin
+      // Setup and XF write triangle records directly. Each tile walks them
+      // in submission order, as it does for a CPU-generated tile list.
+      const HeaderWords = 20;
+      const FanSlots = 7;
+      var SetupX := Params.Left + Integer(GlobalInvocationID.X);
+      var SetupY := Params.Top + Integer(GlobalInvocationID.Y);
+      if (SetupX >= Params.Left + Params.Width) or (SetupY >= Params.Top + Params.Height) then
+        Exit;
+      var FullXF := Params.FragmentDepthOffset shr 31 <> 0;
+      var Primitives := Integer(Params.FragmentDepthOffset and $7FFFFFFF);
+      var Stride := Coordinates[0];
+      var Slots := if FullXF then FanSlots else 1;
+      var CountStart := HeaderWords + Primitives * Slots * Stride;
+      for var Primitive := 0 to Primitives - 1 do
+      begin
+        var RecordStart := HeaderWords + Primitive * Slots * Stride;
+        var Count := 0;
+        if FullXF then
+          Count := Coordinates[CountStart + Primitive]
+        else
+          if (Coordinates[RecordStart + 38] or Coordinates[RecordStart + 39] or
+            Coordinates[RecordStart + 40] or Coordinates[RecordStart + 41] or
+            Coordinates[RecordStart + 42] or Coordinates[RecordStart + 43]) <> 0 then
+            Count := 1;
+        for var Fan := 0 to Count - 1 do
+        begin
+          var Triangle := RecordStart + Fan * Stride;
+          if GeometryCovers(SetupX, SetupY, Triangle) then
+            StoreEFB(SetupX, SetupY, Triangle);
+        end;
+      end;
+      Exit;
+    end;
     // Each workgroup owns a disjoint tile. Every pixel sees triangles in GX submission order.
     var Tile := Coordinates[0] + Integer(WorkgroupID.X) * 3;
     var Position := Coordinates[Tile];
@@ -16,23 +52,5 @@ begin
     end;
     Exit;
   end;
-  var Params := ReadPointParams();
-  var X := Integer(GlobalInvocationID.X);
-  var Y := Integer(GlobalInvocationID.Y);
-  if (X < Params.Width) and (Y < Params.Height) then
-  begin
-    var Span := Draws[PointDrawIndex()].Spans[Y];
-    if (X >= Span.First) and (X <= Span.Last) then
-    begin
-      var Fragment := Span.FragmentOffset + X - Span.First;
-      if (Params.ColorMask <> 0) or (Params.StageCount = 0) or (Params.ZTextureControl <> 0) then
-        StoreEFB(X + Params.Left, Y + Params.Top, Fragment)
-      else
-      begin
-        var ZTexel: Cardinal;
-        WritePointColor(Fragment, Shade(X + Params.Left, Y + Params.Top,
-          Fragment * Draws[PointDrawIndex()].FragmentStride, ZTexel));
-      end;
-    end;
-  end;
+  DrawSpan(Integer(GlobalInvocationID.X), Integer(GlobalInvocationID.Y));
 end;

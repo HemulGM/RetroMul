@@ -51,6 +51,7 @@ type
     FEvents: TQueue<TFlashInputEvent>;
     FConfig: IEmulatorConfig;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FPaused, FReady, FStopping: Boolean;
     FError: string;
     FAudioError: string;
@@ -759,7 +760,6 @@ begin
         var Frame := Default(TEmulatorFrame);
         Frame.Width := Candidate.Movie.Width;
         Frame.Height := Candidate.Movie.Height;
-        Frame.FramesPerSecond := Candidate.Movie.FPS;
         Frame.FrameNumber := Candidate.FrameNumber;
         Frame.Pixels := TArray<TAlphaColor>(Candidate.Render);
         Candidate.OnAVM2Collection := Collection;
@@ -779,6 +779,7 @@ begin
           FPendingExternalLink := '';
           FAudioReset := True;
           InvalidateAudioLocked;
+          FOutputRate.Reset;
           FFrame := Frame;
           FReady := True;
         finally
@@ -1285,6 +1286,7 @@ begin
         end;
         if Paused and not WasPaused then
         begin
+          FOutputRate.Reset;
           FPlayer.ClearInput;
           Metrics := Default(TFlashFrameMetrics);
           OldestInput := 0;
@@ -1368,7 +1370,7 @@ begin
         if Observe then
           Inc(Metrics.AudioTicks, TStopwatch.GetTimeStamp - PhaseStarted);
         Frame.FrameNumber := FPlayer.FrameNumber;
-        Frame.FramesPerSecond := FPlayer.Movie.FPS;
+        Frame.FramesPerSecond := FOutputRate.Sample;
         FLock.Acquire;
         try
           FFrame := Frame;

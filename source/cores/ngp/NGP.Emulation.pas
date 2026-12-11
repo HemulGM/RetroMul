@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, NGP.Console,
-  NGP.Cartridge;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  NGP.Console, NGP.Cartridge;
 
 type
   TNGPWorker = class(TAchievementWorker)
@@ -26,8 +26,9 @@ type
     FInput: TEmulatorInput;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
-    procedure Publish(Console: TNGPConsole);
+    procedure Publish(Console: TNGPConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -181,16 +182,18 @@ begin
   end;
 end;
 
-procedure TNGPWorker.Publish(Console: TNGPConsole);
+procedure TNGPWorker.Publish(Console: TNGPConsole; Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := Console.FrameWidth;
   Frame.Height := Console.FrameHeight;
   Frame.Pixels := Copy(Console.Pixels);
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := Console.FramesPerSecond;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -247,8 +250,9 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, FSystemId.ToUpper, FIdentity, Transfer, FStorage);
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -273,6 +277,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Console.Reset;
           ResetAchievements;
           if Audio <> nil then
@@ -283,6 +288,7 @@ begin
 
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if Audio <> nil then
             Audio.Clear;
@@ -333,7 +339,7 @@ begin
           AudioFailed := False;
         end;
 
-        Publish(Console);
+        Publish(Console, True);
         Hints.EndWork;
         Deadline := Deadline + TStopwatch.Frequency / Rate;
         if TStopwatch.GetTimeStamp - Deadline > TStopwatch.Frequency div 10 then

@@ -53,6 +53,7 @@ type
     FCoins: array[0..1] of Boolean;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FRegions: TArray<TRect>;
     FError: string;
     procedure OrientFrame(var Frame: TEmulatorFrame);
@@ -375,7 +376,7 @@ var
   AudioBuffer: TS32AudioBuffer;
   AudioFailed: Boolean;
   LastBattery: TBytes;
-  Publish: TProc;
+  Publish: TProc<Boolean>;
 
   procedure SaveBattery;
   begin
@@ -401,12 +402,14 @@ begin
   AudioFailed := False;
   AudioBuffer := Default(TS32AudioBuffer);
   Publish :=
-    procedure
+    procedure(Running: Boolean)
     begin
       var Frame: TEmulatorFrame;
       Frame.Width := Console.FrameWidth;
       Frame.Height := S32_HEIGHT;
-      Frame.FramesPerSecond := S32_FPS;
+      Frame.FramesPerSecond := 0;
+      if Running then
+        Frame.FramesPerSecond := FOutputRate.Sample;
       Frame.Pixels := Console.ShareFramePixels;
       Frame.FrameNumber := Console.FrameNumber;
       OrientFrame(Frame);
@@ -459,9 +462,10 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, FCoreId, FIdentity, Transfer, FStorage);
               AudioBuffer.Clear(Audio);
-              Publish;
+              Publish(False);
             end
             else
             begin
@@ -489,6 +493,7 @@ begin
         FLock.Release;
         if Reset then
         begin
+          FOutputRate.Reset;
           Console.Reset;
           ResetAchievements;
           AudioBuffer.Clear(Audio);
@@ -500,6 +505,7 @@ begin
           Console.InsertCoin(2);
         if Paused then
         begin
+          FOutputRate.Reset;
           AudioBuffer.Clear(Audio);
           FWake.WaitFor(20);
           Deadline := TStopwatch.GetTimeStamp;
@@ -507,7 +513,7 @@ begin
         end;
         Console.RunFrame;
         AchievementFrame(ReadMemory);
-        Publish;
+        Publish(True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

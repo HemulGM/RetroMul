@@ -1,4 +1,4 @@
-type
+﻿type
   TVerifiedUV = record
     Key: Cardinal;
     UV: Integer2;
@@ -619,6 +619,14 @@ end;
 
 {$I GCPointEFB.pasm}
 
+procedure CountPixelMetric(Index: Integer);
+begin
+  const Base = 2 * EFBWidth * EFBHeight + (EFBWidth + 63) div 64 + (EFBHeight + 63) div 64;
+  var Count := AtomicAdd(Framebuffer[Base + Index * 2], Cardinal(1));
+  if Count = $FFFFFFFF then
+    AtomicAdd(Framebuffer[Base + Index * 2 + 1], Cardinal(1));
+end;
+
 procedure StoreEFB(X, Y, Fragment: Integer);
 begin
   var Params := ReadPointParams();
@@ -627,6 +635,11 @@ begin
   var WriteDepth := Params.DepthMode and 17 = 17;
   var DepthWritten := False;
   var StoredDepth := Params.StoredDepth;
+  var CountMetrics := Params.TrackBounds and 2 <> 0;
+  var EarlyDepth := Params.EarlyDepth <> 0;
+  var DepthPassed := True;
+  if CountMetrics and EarlyDepth then
+    CountPixelMetric(0);
   var TexturedDepth := Params.ZTextureControl <> 0;
   if ComputeGeometry then
     TexturedDepth := TexturedDepth and (Params.DepthMode and 1 <> 0) and (Params.EarlyDepth = 0);
@@ -634,7 +647,7 @@ begin
   begin
     var Rule := Params.DepthMode shr 1 and 7;
     if Rule = 0 then
-      Exit;
+      DepthPassed := False;
     var CompareDepth := Params.CompareDepth;
     var PlaneDepth := (Params.DivisorLow or Params.DivisorHigh) <> 0;
     var VaryingDepth := ComputeGeometry or PlaneDepth or (Params.FragmentDepthOffset <> 0);
@@ -650,14 +663,15 @@ begin
       if Params.PixelFormat = 2 then
         CompareDepth := EncodeZ16(StoredDepth, Params.DepthFormat);
     end;
-    if Rule <> 7 then
+    if (Rule <> 0) and (Rule <> 7) then
     begin
       var OldDepth := ReadEFBDepth(DepthAddress) and $FFFFFF;
       if Params.PixelFormat = 2 then
         OldDepth := EncodeZ16(OldDepth, Params.DepthFormat);
-      if not ComparePixel(CompareDepth, OldDepth, Rule) then
-        Exit;
+      DepthPassed := ComparePixel(CompareDepth, OldDepth, Rule);
     end;
+    if not DepthPassed and (EarlyDepth or not CountMetrics) then
+      Exit;
     if WriteDepth and VaryingDepth and (Params.PixelFormat = 2) then
       StoredDepth := DecodeZ16(CompareDepth, Params.DepthFormat);
     if WriteDepth and (Params.EarlyDepth <> 0) then
@@ -666,6 +680,8 @@ begin
       DepthWritten := True;
     end;
   end;
+  if CountMetrics and EarlyDepth then
+    CountPixelMetric(1);
   var Color: Cardinal := 0;
   var ZTexel: Cardinal := 0;
   if Params.StageCount <> 0 then
@@ -681,6 +697,10 @@ begin
       Exit;
     end;
   end;
+  if CountMetrics and not EarlyDepth then
+    CountPixelMetric(2);
+  if not DepthPassed then
+    Exit;
   if TexturedDepth then
   begin
     // Late depth uses the raw TEV texture after the alpha test. Z add reads one reference per quad.
@@ -714,7 +734,13 @@ begin
     if WriteDepth and (Params.PixelFormat = 2) then
       StoredDepth := DecodeZ16(CompareDepth, Params.DepthFormat);
   end;
-  if Params.TrackBounds <> 0 then
+  if CountMetrics then
+  begin
+    if not EarlyDepth then
+      CountPixelMetric(3);
+    CountPixelMetric(4);
+  end;
+  if Params.TrackBounds and 1 <> 0 then
   begin
     // Each bit records one pair of pixels. Reduce the two axes when the guest reads PE.
     const BoundsBase = 2 * EFBWidth * EFBHeight;
@@ -754,6 +780,27 @@ begin
   Color := PackEFBColor(Color, Params.PixelFormat);
   // Share the color write with the depth marker while the pixel is still interlocked.
   WriteEFBColor(X, Y, Address, (Old and not Params.ColorMask) or (Color and Params.ColorMask), DepthWritten);
+end;
+
+procedure DrawSpan(X, Y: Integer);
+begin
+  var Params := ReadPointParams();
+  if (X >= 0) and (Y >= 0) and (X < Params.Width) and (Y < Params.Height) then
+  begin
+    var Span := Draws[PointDrawIndex()].Spans[Y];
+    if (X >= Span.First) and (X <= Span.Last) then
+    begin
+      var Fragment := Span.FragmentOffset + X - Span.First;
+      if (Params.ColorMask <> 0) or (Params.StageCount = 0) or (Params.ZTextureControl <> 0) then
+        StoreEFB(X + Params.Left, Y + Params.Top, Fragment)
+      else
+      begin
+        var ZTexel: Cardinal;
+        WritePointColor(Fragment, Shade(X + Params.Left, Y + Params.Top,
+          Fragment * Draws[PointDrawIndex()].FragmentStride, ZTexel));
+      end;
+    end;
+  end;
 end;
 
 {$I GCPointMain.pasm}

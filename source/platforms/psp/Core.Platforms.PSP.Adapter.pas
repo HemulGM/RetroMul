@@ -450,6 +450,8 @@ begin
   var WasPaused := False;
   var ClockHost := TStopwatch.GetTimeStamp;
   var Ticks := Int64(0);
+  var VideoRate: TEmulationFrameRate;
+  var PreviousPixels: TArray<TAlphaColor>;
   while not Terminated do
   begin
     var Paused, Reset, AudioEnabled: Boolean;
@@ -469,6 +471,8 @@ begin
     if Reset then
       FVideo.Reset;
     var Changed := FVideo.Control(Input);
+    if Reset or Changed or (Paused <> WasPaused) then
+      VideoRate.Reset;
     if Reset or Changed or (Paused <> WasPaused) or (AudioEnabled <> WasEnabled) then
     begin
       if (FAudio <> nil) and not AudioFailed then
@@ -499,6 +503,8 @@ begin
     end;
     var Frame: TEmulatorFrame;
     FVideo.RunFrame(Frame);
+    Frame.FramesPerSecond := VideoRate.Sample(Pointer(Frame.Pixels) <> Pointer(PreviousPixels));
+    PreviousPixels := Frame.Pixels;
     if AudioEnabled and not AudioFailed then
     try
       if FAudio = nil then
@@ -569,7 +575,7 @@ begin
         // Without sound, guest time follows the host clock from this point.
         var ClockHost := TStopwatch.GetTimeStamp;
         var ClockGuest := FConsole.Scheduler.Now;
-        FRate.Reset(FConsole.FrameNumber, ClockHost);
+        FRate.Reset;
         while not Terminated do
         begin
           var Paused, Reset: Boolean;
@@ -609,7 +615,7 @@ begin
           begin
             ClockHost := TStopwatch.GetTimeStamp;
             ClockGuest := FConsole.Scheduler.Now;
-            FRate.Reset(FConsole.FrameNumber, ClockHost);
+            FRate.Reset;
           end;
           // A dialog can pause the worker while reconstruction runs. Re-read
           // frontend controls before advancing the just-restored machine.
@@ -640,7 +646,7 @@ begin
           FConsole.RunFrame(Frame);
           AchievementFrame(ReadAchievementMemory);
           // Frames emulated per host second, not the PSP's nominal refresh rate.
-          Frame.FramesPerSecond := FRate.Update(Frame.FrameNumber, TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+          Frame.FramesPerSecond := FRate.Sample;
           if AudioEnabled and not AudioFailed then
           try
             if FAudio = nil then

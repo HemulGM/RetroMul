@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, PCE.Console,
-  PCE.Cartridge, Core.CD.Disc;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  PCE.Console, PCE.Cartridge, Core.CD.Disc;
 
 type
   TPCEWorker = class(TAchievementWorker)
@@ -26,8 +26,9 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
-    procedure Publish(Console: TPCEConsole);
+    procedure Publish(Console: TPCEConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -190,11 +191,14 @@ begin
   end;
 end;
 
-procedure TPCEWorker.Publish(Console: TPCEConsole);
+procedure TPCEWorker.Publish(Console: TPCEConsole; Running: Boolean);
 begin
   var Frame := Console.Frame;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -265,11 +269,12 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, CoreId, IdentityData, Transfer, FStorage);
               Console.ConfigureInputPorts(InputPorts);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -293,6 +298,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -302,6 +308,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -326,7 +333,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

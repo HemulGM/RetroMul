@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, HW.Atari.Machine,
-  A5200.Controller;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  HW.Atari.Machine, A5200.Controller;
 
 type
   TAtariMachineFactory = reference to function: TAtariFrameMachine;
@@ -28,10 +28,11 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
     function GetInputPorts: TCoreInputPorts;
     procedure SetInputPorts(const Ports: TCoreInputPorts);
-    procedure Publish(Console: TAtariFrameMachine);
+    procedure Publish(Console: TAtariFrameMachine; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -210,11 +211,14 @@ begin
   end;
 end;
 
-procedure TA5200Worker.Publish(Console: TAtariFrameMachine);
+procedure TA5200Worker.Publish(Console: TAtariFrameMachine; Running: Boolean);
 begin
   var Frame := Console.Frame;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -244,7 +248,7 @@ begin
     try
       Console := FMachineFactory();
       Console.SetInputPorts(InputPorts);
-      Publish(Console); // Also expose the keymap when starting paused.
+      Publish(Console, False); // Also expose the keymap when starting paused.
       Hints := TEmulationPerformanceHints.Create(Round(1000000000.0 / Console.Rate), CoreId);
       var Format: TPCMAudioFormat;
       Format.SampleRate := 44100;
@@ -274,10 +278,11 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, CoreId, FCartridge, Transfer, FStorage, FCompatibleSnapshotHash);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -303,6 +308,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           if Audio <> nil then
@@ -311,6 +317,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -349,7 +356,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Console.Frame.FrameNumber mod 60 = 0 then
           Console.FlushMedia;
         if Enabled and not AudioFailed then

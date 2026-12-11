@@ -418,8 +418,7 @@ var
       Exit;
     HavePublished := True;
     LastPublished := Frame.FrameNumber;
-    Frame.FramesPerSecond := Rate.Update(Frame.FrameNumber,
-      TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+    Frame.FramesPerSecond := Rate.Sample;
     FLock.Acquire;
     try
       FFrame := Frame;
@@ -464,7 +463,7 @@ begin
       finally
         FLock.Release
       end;
-      Rate.Reset(Console.FrameNumber, TStopwatch.GetTimeStamp);
+      Rate.Reset;
       if FStorage.Exists(FSavePath) then
         Console.LoadBattery(FStorage.ReadBytes(FSavePath));
       Deadline := TStopwatch.GetTimeStamp;
@@ -496,6 +495,7 @@ begin
               FLock.Acquire;
               try
                 FFrame := Console.GetFrame;
+                FFrame.FramesPerSecond := 0;
                 FAvailable := True
               finally
                 FLock.Release
@@ -515,7 +515,7 @@ begin
             Deadline := TStopwatch.GetTimeStamp;
             ClockGuest := Console.GuestTick;
             HavePublished := False;
-            Rate.Reset(Console.FrameNumber, TStopwatch.GetTimeStamp);
+            Rate.Reset;
           end);
         var Inputs: TN64Pads;
         var Paused, Enabled, ResetRequested, Filtering, Recompiler: Boolean;
@@ -544,7 +544,7 @@ begin
           Deadline := TStopwatch.GetTimeStamp;
           ClockGuest := Console.GuestTick;
           HavePublished := False;
-          Rate.Reset(Console.FrameNumber, TStopwatch.GetTimeStamp)
+          Rate.Reset
         end;
 
         if Paused then
@@ -554,7 +554,7 @@ begin
             SaveBattery(Console);
             ClearAudio;
           end;
-          Rate.Reset(Console.FrameNumber, TStopwatch.GetTimeStamp);
+          Rate.Reset;
           WasPaused := True;
           FWake.WaitFor(10);
           Deadline := TStopwatch.GetTimeStamp;

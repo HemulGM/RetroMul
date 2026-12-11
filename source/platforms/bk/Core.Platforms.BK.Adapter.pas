@@ -28,7 +28,8 @@ type
       private
         FOwner: TBKCoreAdapter;
         FMachine: TBKMachine;
-        procedure Publish(Color: Boolean);
+        FOutputRate: TEmulationFrameRate;
+        procedure Publish(Color: Boolean; Running: Boolean);
         procedure Snapshot(const Name: string; Loading: Boolean);
       protected
         procedure Execute; override;
@@ -313,16 +314,18 @@ begin
   FOwner := Owner;
 end;
 
-procedure TBKCoreAdapter.TBKWorker.Publish(Color: Boolean);
+procedure TBKCoreAdapter.TBKWorker.Publish(Color: Boolean; Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := BKWidth;
   Frame.Height := BKHeight;
-  Frame.FramesPerSecond := BKFrameRate;
   Frame.FrameNumber := FMachine.FrameNumber;
   Frame.Pixels := FMachine.Render(Color);
   FOwner.FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FOwner.FFrame := Frame;
     FOwner.FAvailable := True;
   finally
@@ -418,11 +421,13 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           FMachine.Reset;
           FMachine.BootProgram;
         end;
         if ResetRequested or Loaded or (Paused and not WasPaused) then
         begin
+          FOutputRate.Reset;
           if Audio <> nil then
             Audio.Clear;
           Deadline := TStopwatch.GetTimeStamp;
@@ -434,8 +439,9 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           if ResetRequested or Loaded or not WasPaused or (Color <> WasColor) then
-            Publish(Color);
+            Publish(Color, False);
           Hints.Pause;
           WasPaused := True;
           WasColor := Color;
@@ -454,7 +460,7 @@ begin
           (Ord(TEmulatorButton.A in Buttons) shl 4) or
           (Ord(TEmulatorButton.B in Buttons) shl 5));
         FMachine.RunFrame(Samples);
-        Publish(Color);
+        Publish(Color, True);
         if AudioEnabled and not AudioFailed then
         try
           if Audio = nil then

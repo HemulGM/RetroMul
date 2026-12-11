@@ -189,9 +189,40 @@ end;
 procedure TGameCubeSettings.Configuration(Context: TSettingsPageBuilder);
 begin
   Context.Heading('GroupGameCubeSystem', 'System');
+  Context.AddPath('PathGameCubeIPL', 'GameCube IPL (experimental)',
+    'Optional descrambled 2 MiB console boot ROM. An empty path boots the disc directly.',
+    'Hardware', GCIPLPathKey, '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceGameCubeVideoMode', GCVideoMode, GCVideoModeHint, 'Hardware', 'VideoMode',
     SettingChoices(['Auto', 'NTSC', 'PAL'], ['auto', 'ntsc', 'pal']), 'auto', True).ApplyMode :=
     TSettingsApplyMode.OnNextLoad;
+  Context.AddPath('PathGameCubeDSPROM', 'GameCube DSP instruction ROM (experimental)',
+    '8 KiB big-endian instruction ROM for DSP LLE. Select both DSP files to enable it.',
+    'Hardware', GCDSPROMKey, '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddPath('PathGameCubeDSPCoef', 'GameCube DSP coefficient ROM (experimental)',
+    '4 KiB big-endian coefficient ROM for DSP LLE.',
+    'Hardware', GCDSPCoefKey, '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  if GameCubeNativeCPUSupported then
+    Context.AddBoolean('CheckGameCubeDSPRecompiler', 'GameCube DSP LLE recompiler (experimental)',
+      'Compile supported DSP instructions. Requires both DSP ROM files.',
+      'Hardware', GCDSPRecompilerKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddBoolean('CheckGameCubeDSPThread', 'GameCube DSP LLE thread (experimental)',
+    'Run DSP LLE on a separate thread. Requires both DSP ROM files.',
+    'Hardware', GCDSPThreadKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddInteger('RowGameCubeJoyBusPort', 'Game Boy Advance link port',
+    'Connect a Game Boy Advance to GameCube controller port 1–4. Zero disables the link.',
+    'Hardware', GCJoyBusPortKey, 0, 4).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddPath('PathGameCubeJoyBusROM', 'Linked Game Boy Advance cartridge',
+    'Use the built-in GBA core with this cartridge. Leave empty to accept a local TCP JoyBus client.',
+    'Hardware', GCJoyBusROMKey, '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddPath('PathGameCubeJoyBusBIOS', 'Linked Game Boy Advance BIOS',
+    'Optional 16 KiB BIOS used by the built-in GBA core.',
+    'Hardware', GCJoyBusBIOSKey, '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddText('EditGameCubeBroadbandPeer', 'GameCube Broadband Adapter peer',
+    'Enter listen to host a tunnel, a host address to join, or tapserver: followed by the TAP server address. Leave empty to disable the adapter.',
+    'Hardware', GCBroadbandPeerKey, '', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddInteger('RowGameCubeBroadbandPort', 'Broadband Adapter TCP port',
+    'Use the same port on both RetroMul instances.', 'Hardware', GCBroadbandPortKey,
+    GCBroadbandDefaultPort, 65535).ApplyMode := TSettingsApplyMode.OnNextLoad;
   if GameCubeVulkanTexturesSupported then
     Context.AddBoolean('CheckGameCubeVulkanTextures', 'GameCube graphics acceleration (Vulkan)',
       'Use Vulkan to decode large CMPR, I4, I8, IA8, RGB565 and RGB5A3 textures and accelerate supported GX draws. Reopen the image to apply.',
@@ -199,6 +230,9 @@ begin
   if GameCubeNativeCPUSupported then
     Context.AddBoolean('CheckGameCubeNativeCPU', GCNativeCPULabel, GCNativeCPUHint,
       'Hardware', GCNativeCPUKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddBoolean('CheckGameCubeCachedCPU', 'GameCube cached interpreter',
+    'Reuse decoded Gekko instructions in the interpreter, including when a native block falls back to it.',
+    'Hardware', GCCachedCPUKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddBoolean('CheckGameCubeMemoryCardA', GCMemoryCardA, GCMemoryCardHint,
     GCMemoryCardSection, GCMemoryCardKeys[0], True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddBoolean('CheckGameCubeMemoryCardB', GCMemoryCardB, GCMemoryCardHint,
@@ -357,15 +391,11 @@ begin
   Result := nil;
   if (Context.SelectedPlatform <> '') and not SameText(Context.SelectedPlatform, GCSystemId) then
     Exit;
-  if not Context.HasExtension(['.iso', '.gcm', '.gcz']) then
+  if not Context.HasExtension(['.iso', '.gcm', '.gcz', '.ciso', '.wia', '.rvz']) then
     Exit;
-  var Header := Context.Prefix($20);
-  if Context.HasExtension(['.gcz']) then
-  begin
-    if not TGameCubeDisc.RecognizeGCZ(Header) then
-      Exit;
-  end
-  else if not TGameCubeDisc.RecognizeHeader(Header) then
+  var Header := Context.Prefix($4C);
+  if not (TGameCubeDisc.RecognizeHeader(Header) or
+    TGameCubeDisc.RecognizeContainer(Header, ExtractFileExt(Context.SourceName))) then
     Exit;
   Result := TCoreMatch.Create(GCCoreId,
     function: IEmulationCore
@@ -444,10 +474,10 @@ end;
 
 function HashGameCubeAchievementMedia(const Input: TStream; const FileName: string; out Digest: string): Boolean;
 begin
-  if not SameText(ExtractFileExt(FileName), '.gcz') then
-    Exit(TryHashRAGameCube(Input, Digest));
   try
-    var Decoded := TGameCubeDisc.OpenGCZ(Input);
+    var Decoded := TGameCubeDisc.OpenContainer(Input);
+    if Decoded = nil then
+      Exit(TryHashRAGameCube(Input, Digest));
     try
       Result := TryHashRAGameCube(Decoded, Digest);
     finally
@@ -469,7 +499,7 @@ begin
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, GCSystemId, 'Nintendo GameCube',
     'GameCube', 'Nintendo', 'Nintendo GameCube GCN NGC', GCSystemId, [GCSystemId, 'gc', 'gcn', 'ngc'],
-    ['.iso', '.gcm', '.gcz'], GCCoreId, GCSystemId, 4);
+    ['.iso', '.gcm', '.gcz', '.ciso', '.wia', '.rvz'], GCCoreId, GCSystemId, 4);
   TPlatformRegistry.RegisterAlias('gcn', GCSystemId);
   var Registration := TEmulationCoreRegistration.Create(GCCoreId, []);
   Registration.Add(TCoreLoadStage.Stream, 1, RecognizeGameCube);
@@ -478,7 +508,7 @@ begin
   var Services := Default(TPlatformServices);
   Services.HashAchievementMedia := HashGameCubeAchievementMedia;
   RegisterPlatformServices(GCSystemId, Services);
-  RegisterPlatformAchievementMedia(GCSystemId, RAConsoleGameCube, ['.iso', '.gcm', '.gcz'], True);
+  RegisterPlatformAchievementMedia(GCSystemId, RAConsoleGameCube, ['.iso', '.gcm', '.gcz', '.ciso', '.wia', '.rvz'], True);
   RegisterPlatformPresentation(GCSystemId, GCSystemId, GameCubeIcon);
   RegisterSettingsProfile(GCCoreId, TGameCubeSettings, GCPlatformHelp);
   RegisterPlatformSettingsDevices(GCSystemId, TGameCubeSettingsDevices);

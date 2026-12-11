@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, INTV.Console,
-  INTV.STIC, INTV.ECS, INTV.KeyboardComponent, Core.Input.Keyboard,
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  INTV.Console, INTV.STIC, INTV.ECS, INTV.KeyboardComponent, Core.Input.Keyboard,
   Core.Microphone;
 
 type
@@ -31,8 +31,9 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
-    procedure Publish(Console: TIntvConsole);
+    procedure Publish(Console: TIntvConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -213,7 +214,6 @@ begin
   Result.Width := IntvScreenWidth * 2;
   Result.Height := IntvScreenHeight;
   Result.FrameNumber := Console.FrameNumber;
-  Result.FramesPerSecond := Console.FramesPerSecond;
   SetLength(Result.Pixels, Result.Width * Result.Height);
   var Pixels := Console.STIC.Pixels;
   for var Index := 0 to High(Pixels) do
@@ -225,11 +225,14 @@ begin
     Console.KeyboardComponent.Overlay(Result.Pixels);
 end;
 
-procedure TIntvWorker.Publish(Console: TIntvConsole);
+procedure TIntvWorker.Publish(Console: TIntvConsole; Running: Boolean);
 begin
   var Frame := CaptureFrame(Console);
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -324,10 +327,11 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshotHash(Path, CoreId, FIdentity, Transfer, FStorage);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -372,6 +376,7 @@ begin
           Microphone.Clear;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -381,6 +386,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -443,7 +449,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

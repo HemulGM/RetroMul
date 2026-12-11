@@ -4,7 +4,11 @@ interface
 
 uses
   System.SysUtils, System.Classes, Core.Snapshots, Core.Microphone,
-  GC.Interfaces;
+  GC.Memory.Types, GC.Broadband;
+
+const
+  GCIPLSize = 2 * 1024 * 1024;
+  GCEXIChannelCount = 3;
 
 type
   EGameCubeMemoryCard = class(EReadError);
@@ -69,13 +73,15 @@ type
         CompleteAt: UInt64;
       end;
   private
-    FChannels: array[0..2] of TChannel;
+    FChannels: array[0..GCEXIChannelCount - 1] of TChannel;
     FCards: array[0..1] of TGameCubeMemoryCard;
     FMicrophone: TGameCubeMicrophone;
     FMicrophoneSlot: TGameCubeMicrophoneSlot;
-    FMemory: TBytes;
+    FBroadband: TGameCubeBroadband;
+    FBroadbandPollAt: UInt64;
+    FMemory: TGameCubeRAM;
     FBeforeRAM: TGameCubeRAMAccess;
-    FIPLFonts: TBytes;
+    FIPLFonts, FIPLROM: TBytes;
     FSram: array[0..$43] of Byte;
     FRTCBase: Cardinal;
     FRTCBaseClock: UInt64;
@@ -85,20 +91,29 @@ type
     procedure SelectDevice(Channel: Integer; Previous, Current: Cardinal; Clock: UInt64);
     function DeviceCard(Channel: Integer): TGameCubeMemoryCard;
     function MicrophonePort(Channel: Integer): Boolean;
+    function BroadbandSelected(Channel: Integer): Boolean; inline;
     function IPLTransfer(Value: Byte; Clock: UInt64): Byte;
     function Transfer(Channel: Integer; Value: Byte; Clock: UInt64): Byte;
     procedure BeginTransfer(Channel: Integer; Clock: UInt64);
   public
-    constructor Create(const RAM: TBytes; BeforeRAM: TGameCubeRAMAccess = nil);
+    constructor Create(const RAM: TGameCubeRAM; BeforeRAM: TGameCubeRAMAccess = nil);
     destructor Destroy; override;
     procedure Reset(Clock: UInt64);
     procedure SetRTCBase(Seconds: Cardinal);
+    procedure InstallIPL(const ROM: TBytes);
+    function IPLMapped: Boolean; inline;
     procedure MountCard(Slot: Integer; const Image: TBytes; Encoding: Word = 0);
     function Card(Slot: Integer): TGameCubeMemoryCard;
     procedure MountMicrophone(Slot: TGameCubeMicrophoneSlot);
+    procedure MountBroadband(const Link: IGameCubeEthernetLink; const MAC: TGameCubeMAC);
     function MicrophoneActive: Boolean;
     procedure SetMicrophoneInput(const Source: IMicrophoneSource; Pressed: Boolean);
     procedure Advance(Clock: UInt64);
+    procedure AdvanceChannel(Channel: Integer; Clock: UInt64);
+    procedure AdvancePeripherals(Clock: UInt64);
+    function NextEvent(Clock: UInt64): UInt64;
+    function NextChannelEvent(Channel: Integer; Clock: UInt64): UInt64;
+    function NextPeripheralEvent: UInt64;
     function ReadReg(Offset: Cardinal; Clock: UInt64): Cardinal;
     procedure WriteReg(Offset, Value: Cardinal; Clock: UInt64);
     function InterruptPending: Boolean;
@@ -147,7 +162,7 @@ const
   IRQFlags = IRQDevice or IRQComplete or IRQExternal;
   IRQMasks = IRQFlags shr 1;
   CardPresent = $1000;
-  IPLROMSize = $200000;
+  IPLDisable = $2000;
   IPLJapaneseFont = $1AFF00;
   IPLWesternFont = $1FCF00;
   SRAMBase = $800000;
@@ -562,7 +577,7 @@ begin
     raise EReadError.Create('Invalid GameCube microphone state.');
 end;
 
-constructor TGameCubeEXI.Create(const RAM: TBytes; BeforeRAM: TGameCubeRAMAccess);
+constructor TGameCubeEXI.Create(const RAM: TGameCubeRAM; BeforeRAM: TGameCubeRAMAccess);
 
   procedure LoadFont(const ResourceName: string; Offset, Limit: Integer);
   begin
@@ -580,9 +595,9 @@ begin
   inherited Create;
   FMemory := RAM;
   FBeforeRAM := BeforeRAM;
-  SetLength(FIPLFonts, IPLROMSize - IPLJapaneseFont);
+  SetLength(FIPLFonts, GCIPLSize - IPLJapaneseFont);
   LoadFont('GC_FONT_JAPANESE', IPLJapaneseFont, IPLWesternFont);
-  LoadFont('GC_FONT_WESTERN', IPLWesternFont, IPLROMSize);
+  LoadFont('GC_FONT_WESTERN', IPLWesternFont, GCIPLSize);
   SetRTCBase(Cardinal(DateTimeToUnix(Now, False) - 946684800));
   FSram[6] := $FF;
   FSram[7] := $FC;
@@ -590,14 +605,30 @@ end;
 
 destructor TGameCubeEXI.Destroy;
 begin
+  FBroadband.Free;
   FMicrophone.Free;
   for var Device in FCards do
     Device.Free;
   inherited;
 end;
 
+procedure TGameCubeEXI.InstallIPL(const ROM: TBytes);
+begin
+  if (Length(ROM) <> 0) and (Length(ROM) <> GCIPLSize) then
+    raise EReadError.Create('A descrambled GameCube IPL must be exactly 2 MiB.');
+  FIPLROM := ROM;
+end;
+
+function TGameCubeEXI.IPLMapped: Boolean;
+begin
+  Result := (Length(FIPLROM) <> 0) and (FChannels[0].Status and IPLDisable = 0);
+end;
+
 procedure TGameCubeEXI.Reset(Clock: UInt64);
 begin
+  FBroadbandPollAt := Clock;
+  if FBroadband <> nil then
+    FBroadband.Reset;
   var Elapsed := UInt64(FRTCPhase) + Clock - FRTCBaseClock;
   FRTCBase := Cardinal((UInt64(FRTCBase) + Elapsed div CpuClock) and $FFFFFFFF);
   FRTCPhase := Cardinal(Elapsed mod CpuClock);
@@ -685,9 +716,23 @@ end;
 
 function TGameCubeEXI.DeviceCard(Channel: Integer): TGameCubeMemoryCard;
 begin
-  if (Channel <= High(FCards)) and (FChannels[Channel].Status and DeviceMask = $80) then
+  if (Channel <= High(FCards)) and (FChannels[Channel].Status and DeviceMask = $80) and
+    ((Channel <> 0) or not IPLMapped) then
     Exit(FCards[Channel]);
   Result := nil;
+end;
+
+procedure TGameCubeEXI.MountBroadband(const Link: IGameCubeEthernetLink; const MAC: TGameCubeMAC);
+begin
+  FreeAndNil(FBroadband);
+  FBroadbandPollAt := 0;
+  if Link <> nil then
+    FBroadband := TGameCubeBroadband.Create(Link, MAC);
+end;
+
+function TGameCubeEXI.BroadbandSelected(Channel: Integer): Boolean;
+begin
+  Result := (Channel = 0) and (FBroadband <> nil) and (FChannels[Channel].Status and DeviceMask = $200);
 end;
 
 procedure TGameCubeEXI.SelectDevice(Channel: Integer; Previous, Current: Cardinal; Clock: UInt64);
@@ -705,6 +750,8 @@ begin
   end;
   if Channel = 0 then
   begin
+    if (Current = $200) and (FBroadband <> nil) then
+      FBroadband.Select;
     if (Previous = $100) and FRTCWritePending then
     begin
       FRTCBase := (Cardinal(FSram[0]) shl 24) or (Cardinal(FSram[1]) shl 16) or
@@ -738,13 +785,15 @@ begin
     Exit;
   end;
   var Address := FIPLCommand shr 6 and $1FFFFFF;
-  if Address < IPLROMSize then
+  if Address < GCIPLSize then
   begin
     if FIPLCommand and $80000000 = 0 then
     begin
-      var Offset := (Address + FIPLCursor) and (IPLROMSize - 1);
+      var Offset := (Address + FIPLCursor) and (GCIPLSize - 1);
       Inc(FIPLCursor);
-      if Offset >= IPLJapaneseFont then
+      if (Length(FIPLROM) <> 0) and (IPLMapped or (Offset >= IPLJapaneseFont)) then
+        Result := FIPLROM[Offset]
+      else if Offset >= IPLJapaneseFont then
         Result := FIPLFonts[Offset - IPLJapaneseFont];
     end;
   end
@@ -767,13 +816,15 @@ end;
 
 function TGameCubeEXI.Transfer(Channel: Integer; Value: Byte; Clock: UInt64): Byte;
 begin
+  if (Channel = 0) and (FChannels[Channel].Status and DeviceMask = $100) then
+    Exit(IPLTransfer(Value, Clock));
+  if (Channel = 0) and IPLMapped then
+    Exit($FF);
   var Device := DeviceCard(Channel);
   if Device <> nil then
     Exit(Device.Transfer(Value, Clock));
   if MicrophonePort(Channel) and (FChannels[Channel].Status and DeviceMask = $80) then
     Exit(FMicrophone.Transfer(Value, Clock));
-  if (Channel = 0) and (FChannels[Channel].Status and DeviceMask = $100) then
-    Exit(IPLTransfer(Value, Clock));
   Result := $FF;
 end;
 
@@ -786,15 +837,20 @@ begin
   begin
     var Address := ChannelState.Address;
     var Count := ChannelState.Length;
-    if (Address < Cardinal(Length(FMemory))) and (Count <= Cardinal(Length(FMemory)) - Address) then
+    if (Address < Cardinal(FMemory.Size)) and (Count <= Cardinal(FMemory.Size) - Address) then
     begin
       if Assigned(FBeforeRAM) then
         FBeforeRAM(Address, Count);
       var Device := DeviceCard(Channel);
-      if Device <> nil then
+      if BroadbandSelected(Channel) then
+      begin
+        FBroadband.TransferDMA(@FMemory.Data[Address], Count, Direction = 1);
+        Cycles := Max(UInt64(1), UInt64(Count) * 8 * CpuClock div 32000000);
+      end
+      else if Device <> nil then
       begin
         var Writing := Direction = 1;
-        Device.TransferDMA(@FMemory[Address], Count, Writing, Clock);
+        Device.TransferDMA(@FMemory.Data[Address], Count, Writing, Clock);
         var Rate := CardDMAReadRate;
         if Writing then
           Rate := CardDMAWriteRate;
@@ -802,50 +858,109 @@ begin
       end
       else if Direction = 0 then
         for var Index := 0 to Integer(Count) - 1 do
-          FMemory[Address + Cardinal(Index)] := Transfer(Channel, $FF, Clock)
+          FMemory.Data[Address + Cardinal(Index)] := Transfer(Channel, $FF, Clock)
       else if Direction = 1 then
         for var Index := 0 to Integer(Count) - 1 do
-          Transfer(Channel, FMemory[Address + Cardinal(Index)], Clock);
+          Transfer(Channel, FMemory.Data[Address + Cardinal(Index)], Clock);
     end;
   end
   else
   begin
     var Count := Integer(ChannelState.Control shr 4 and 3) + 1;
     var Response: Cardinal := 0;
-    for var Index := 0 to Count - 1 do
+    if BroadbandSelected(Channel) then
     begin
-      var Shift := 24 - Index * 8;
-      var Tx: Byte := $FF;
       if Direction <> 0 then
-        Tx := Byte(ChannelState.Data shr Shift);
-      Response := Response or (Cardinal(Transfer(Channel, Tx, Clock)) shl Shift);
-    end;
+        FBroadband.WriteImmediate(ChannelState.Data, Count);
+      if Direction <> 1 then
+        Response := FBroadband.ReadImmediate(Count);
+      if FBroadband.InterruptPending then
+        FChannels[2].Status := FChannels[2].Status or IRQDevice;
+    end
+    else
+      for var Index := 0 to Count - 1 do
+      begin
+        var Shift := 24 - Index * 8;
+        var Tx: Byte := $FF;
+        if Direction <> 0 then
+          Tx := Byte(ChannelState.Data shr Shift);
+        Response := Response or (Cardinal(Transfer(Channel, Tx, Clock)) shl Shift);
+      end;
     if Direction <> 1 then
       ChannelState.Data := Response;
   end;
   ChannelState.CompleteAt := Clock + Cycles;
 end;
 
+function TGameCubeEXI.NextEvent(Clock: UInt64): UInt64;
+begin
+  Result := NextPeripheralEvent;
+  for var Channel := 0 to High(FChannels) do
+    Result := Min(Result, NextChannelEvent(Channel, Clock));
+end;
+
+function TGameCubeEXI.NextChannelEvent(Channel: Integer; Clock: UInt64): UInt64;
+begin
+  Result := High(UInt64);
+  if FChannels[Channel].CompleteAt <> 0 then
+    Result := FChannels[Channel].CompleteAt;
+  if (Channel <= High(FCards)) and (FCards[Channel] <> nil) then
+  begin
+    var Card := FCards[Channel];
+    if Card.FBusyUntil <> 0 then
+      Result := Min(Result, Card.FBusyUntil);
+    if Card.FIRQ and Card.FIRQEnabled and (FChannels[Channel].Status and IRQDevice = 0) then
+      Result := Min(Result, Clock + 1);
+  end;
+end;
+
+function TGameCubeEXI.NextPeripheralEvent: UInt64;
+begin
+  Result := High(UInt64);
+  if (FMicrophone <> nil) and (FMicrophone.FNextBlock <> 0) then
+    Result := Min(Result, FMicrophone.FNextBlock);
+  if FBroadband <> nil then
+    Result := Min(Result, FBroadbandPollAt);
+end;
+
 procedure TGameCubeEXI.Advance(Clock: UInt64);
 begin
+  AdvancePeripherals(Clock);
   for var Channel := 0 to High(FChannels) do
+    AdvanceChannel(Channel, Clock);
+end;
+
+procedure TGameCubeEXI.AdvancePeripherals(Clock: UInt64);
+begin
+  if FBroadband <> nil then
   begin
-    var State: PChannel := @FChannels[Channel];
-    if (State.CompleteAt <> 0) and (Clock >= State.CompleteAt) then
+    if Clock >= FBroadbandPollAt then
     begin
-      State.Control := State.Control and not Cardinal(TransferStart);
-      State.Status := State.Status or IRQComplete;
-      State.CompleteAt := 0;
+      FBroadband.Poll;
+      FBroadbandPollAt := Clock + CpuClock div 1000;
     end;
-    if (Channel <= High(FCards)) and (FCards[Channel] <> nil) and
-      FCards[Channel].InterruptPending(Clock) then
-      State.Status := State.Status or IRQDevice;
+    if FBroadband.InterruptPending then
+      FChannels[2].Status := FChannels[2].Status or IRQDevice;
   end;
   if (FMicrophone <> nil) and FMicrophone.Advance(Clock) then
   begin
     var Channel := Ord(FMicrophoneSlot) - 1;
     FChannels[Channel].Status := FChannels[Channel].Status or IRQDevice;
   end;
+end;
+
+procedure TGameCubeEXI.AdvanceChannel(Channel: Integer; Clock: UInt64);
+begin
+  var State: PChannel := @FChannels[Channel];
+  if (State.CompleteAt <> 0) and (Clock >= State.CompleteAt) then
+  begin
+    State.Control := State.Control and not Cardinal(TransferStart);
+    State.Status := State.Status or IRQComplete;
+    State.CompleteAt := 0;
+  end;
+  if (Channel <= High(FCards)) and (FCards[Channel] <> nil) and
+    FCards[Channel].InterruptPending(Clock) then
+    State.Status := State.Status or IRQDevice;
 end;
 
 function TGameCubeEXI.ReadReg(Offset: Cardinal; Clock: UInt64): Cardinal;
@@ -882,7 +997,10 @@ begin
     0:
       begin
         var Previous := State.Status and DeviceMask;
-        State.Status := (State.Status and IRQFlags and not Value) or (Value and ($23F0 or IRQMasks));
+        var ROMDisable := (State.Status or Value) and IPLDisable;
+        State.Status := (State.Status and IRQFlags and not Value) or (Value and ($03F0 or IRQMasks));
+        if Channel = 0 then
+          State.Status := State.Status or ROMDisable;
         SelectDevice(Channel, Previous, State.Status and DeviceMask, Clock);
       end;
     4:
@@ -988,6 +1106,18 @@ begin
   begin
     FreeAndNil(FMicrophone);
     FMicrophoneSlot := TGameCubeMicrophoneSlot.Disconnected;
+  end;
+  if State.Version >= 14 then
+  begin
+    var Mounted := FBroadband <> nil;
+    State.Field(Mounted, SizeOf(Mounted));
+    if Mounted <> (FBroadband <> nil) then
+      raise EReadError.Create('GameCube Broadband Adapter configuration differs from the snapshot.');
+    if Mounted then
+    begin
+      State.Field(FBroadbandPollAt, SizeOf(FBroadbandPollAt));
+      FBroadband.SerializeState(State);
+    end;
   end;
 end;
 

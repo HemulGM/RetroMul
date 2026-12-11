@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, Core.Snapshots;
+  GC.Memory.Types, System.SysUtils, Core.Snapshots;
 
 type
   EGameCubeAX = class(Exception);
@@ -14,7 +14,8 @@ type
       FrameSamples = 160;
       BusBytes = FrameSamples * 4;
   private
-    FRAM, FARAM: TBytes;
+    FRAM: TGameCubeRAM;
+    FARAM: TBytes;
     FLegacy: Boolean;
     FCompressor: Word;
     FMix: array[0..8, 0..FrameSamples - 1] of Int64;
@@ -33,7 +34,7 @@ type
     procedure Output(Surround, Stereo: Cardinal);
   public
     procedure SerializeState(State: TStateArchive);
-    constructor Create(const RAM, ARAM: TBytes);
+    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes);
     procedure Reset(Signature: Cardinal);
     procedure Execute(Address: Cardinal; Words: Word);
     class function Supports(Signature: Cardinal): Boolean; static;
@@ -53,7 +54,7 @@ begin
     (Signature = $3AD3B7AC) or (Signature = $3DAF59B9) or (Signature = $E2136399);
 end;
 
-constructor TGameCubeAX.Create(const RAM, ARAM: TBytes);
+constructor TGameCubeAX.Create(const RAM: TGameCubeRAM; const ARAM: TBytes);
 begin
   inherited Create;
   FRAM := RAM;
@@ -70,13 +71,13 @@ end;
 function TGameCubeAX.RAMAddress(Address, Count: Cardinal): Cardinal;
 begin
   Result := Address and $3FFFFFFF;
-  if UInt64(Result) + Count > UInt64(Length(FRAM)) then
+  if UInt64(Result) + Count > UInt64(FRAM.Size) then
     raise EGameCubeAX.CreateFmt('Invalid GameCube AX RAM range %.8x + %d', [Address, Count]);
 end;
 
 function TGameCubeAX.ReadWord(Address: Cardinal): Word;
 begin
-  Result := Word(FRAM[Address]) shl 8 or FRAM[Address + 1];
+  Result := Word(FRAM.Data[Address]) shl 8 or FRAM.Data[Address + 1];
 end;
 
 function TGameCubeAX.ReadAddress(Address: Cardinal): Cardinal;
@@ -86,8 +87,8 @@ end;
 
 procedure TGameCubeAX.WriteWord(Address: Cardinal; Value: Word);
 begin
-  FRAM[Address] := Byte(Value shr 8);
-  FRAM[Address + 1] := Byte(Value);
+  FRAM.Data[Address] := Byte(Value shr 8);
+  FRAM.Data[Address + 1] := Byte(Value);
 end;
 
 procedure TGameCubeAX.WriteAddress(Address, Value: Cardinal);

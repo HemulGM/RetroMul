@@ -3,71 +3,40 @@
 interface
 
 uses
-  System.Classes, System.SysUtils, GC.Disc, Core.Snapshots;
+  System.Classes, System.SysUtils, Core.Snapshots, GC.Memory.Types, GC.DVD;
 
 const
-  GameCubeRAMPageShift = 12;
+  GameCubeRAMPageShift = GC.Memory.Types.GameCubeRAMPageShift;
+  GameCubeMIPageShift = GC.Memory.Types.GameCubeMIPageShift;
+  GameCubeRAMRead = GC.Memory.Types.GameCubeRAMRead;
+  GameCubeRAMWrite = GC.Memory.Types.GameCubeRAMWrite;
 
 type
-  PGameCubeRAMVersions = ^TGameCubeRAMVersions;
+  PGameCubeRAMVersions = GC.Memory.Types.PGameCubeRAMVersions;
 
-  TGameCubeRAMVersions = record
-    Pages: TArray<UInt64>;
-    Global: UInt64;
-    procedure MarkPage(Address: Cardinal); inline;
-    procedure MarkRange(Address, Count: Cardinal);
-    function TextureVersion(Address, Count: Cardinal): UInt64;
-  end;
+  TGameCubeRAMVersions = GC.Memory.Types.TGameCubeRAMVersions;
 
-  TGameCubeRAMRange = record
-    First, Limit: Cardinal;
-    function Intersects(Address, Count: Cardinal): Boolean; inline;
-  end;
+  TGameCubeRAMRange = GC.Memory.Types.TGameCubeRAMRange;
 
-  PGameCubeRAMRange = ^TGameCubeRAMRange;
+  PGameCubeRAMRange = GC.Memory.Types.PGameCubeRAMRange;
 
-  TGameCubeRAMAccess = procedure(Address, Count: Cardinal) of object;
+  TGameCubeRAMAccess = GC.Memory.Types.TGameCubeRAMAccess;
 
-  TGameCubeDiscInterface = class
-  private
-    type
-      TDiscCommand = record
-        Opcode, Offset, Length, DMAAddress, DMALength: Cardinal;
-      end;
-  private
-    FRAM: TBytes;
-    FBeforeRAM: TGameCubeRAMAccess;
-    FDisc: TGameCubeDisc;
-    FRegs: array[0..8] of Cardinal;
-    FError: Cardinal;
-    FCommand: TDiscCommand;
-    FCommandDeadline: UInt64;
-    FStreamEnabled, FStreaming, FStopAtEnd: Boolean;
-    FStreamStart, FQueuedStart, FStreamPosition: Int64;
-    FStreamLength, FQueuedLength: Cardinal;
-    FStreamSample: Integer;
-    FStreamBlock: array[0..31] of Byte;
-    FStreamCache: array[0..$7FFF] of Byte;
-    FStreamCacheStart: Int64;
-    FStreamCacheSize: Integer;
-    FLastSample, FPreviousSample: array[0..1] of Integer;
-    procedure StartTrack;
-    procedure ReadStreamBlock;
-    procedure Fail(Code: Cardinal);
-    procedure BeginCommand(Clock: UInt64);
-    procedure Execute;
-  public
-    procedure SerializeState(State: TStateArchive);
-    constructor Create(Disc: TGameCubeDisc; const RAM: TBytes; BeforeRAM: TGameCubeRAMAccess = nil);
-    procedure Reset;
-    function ReadReg(Offset: Cardinal): Cardinal;
-    procedure WriteReg(Offset, Value: Cardinal; Clock: UInt64);
-    procedure Advance(Clock: UInt64);
-    function InterruptPending: Boolean;
-    function ReadAudio(out Left, Right: SmallInt): Boolean;
-  end;
+  TGameCubeDiscInterface = GC.DVD.TGameCubeDiscInterface;
 
   TGameCubeControllerKind = (Pad, SpeedForce, Bongos, DanceMat, Keyboard, WaveBird);
+
+  IGameCubeJoyBusDevice = interface
+    ['{CA6754A9-5F86-4A56-816C-B52D55880255}']
+    function Exchange(const Request: TBytes; ReplyBytes: Integer; Clock: UInt64): TBytes;
+  end;
+
+  IGameCubeLocalJoyBus = interface
+    ['{47EED58A-2288-4404-9398-A131AE9A6E67}']
+    procedure Advance(Clock: UInt64);
+    procedure Reset;
+    procedure SerializeState(State: TStateArchive);
+  end;
 
   TGameCubeKeyboardKeys = packed array[0..2] of Byte;
 
@@ -99,6 +68,11 @@ type
     FWaveBirdIds: array[0..3] of Word;
     FWaveBirdReceived, FWaveBirdFixed: Byte;
     FNextPollAt: UInt64;
+    FJoyBus: array[0..3] of IGameCubeJoyBusDevice;
+    FLocalJoyBus: array[0..3] of IGameCubeLocalJoyBus;
+    FJoyBusDue: UInt64;
+    FJoyBusReply: array[0..4] of Byte;
+    FJoyBusReplyCount: Byte;
     FPollInterval: Cardinal;
     FPollsLeft, FPollingPorts: Byte;
     FPendingInput: array[0..3, 0..1] of Cardinal;
@@ -114,6 +88,7 @@ type
     procedure Poll(Clock: UInt64);
     procedure PublishInput(Port: Integer);
     procedure Transfer(Clock: UInt64);
+    procedure BeginJoyBus(Port: Integer; Clock: UInt64);
     procedure SetTransferError(Flag: Cardinal);
     procedure WriteResponse(const Words: array of Cardinal; Count: Integer);
     procedure SendPadCommand(Port: Integer; Command: Cardinal; Polling: Boolean; Clock: UInt64);
@@ -140,6 +115,12 @@ type
     procedure BeginPollField(Clock: UInt64; HalfLineClocks: Cardinal);
     procedure CancelPolling;
     procedure PollUntil(Clock: UInt64);
+    procedure AdvanceTransfer(Clock: UInt64);
+    function NextTransferEvent: UInt64;
+    procedure Advance(Clock: UInt64);
+    function NextEvent: UInt64;
+    procedure ConnectJoyBus(Port: Integer; const Device: IGameCubeJoyBusDevice);
+    procedure SynchronizeJoyBus(Clock: UInt64);
     function ReadReg(Offset: Cardinal): Cardinal;
     procedure WriteReg(Offset, Value: Cardinal; Clock: UInt64);
     function InterruptPending: Boolean;
@@ -149,27 +130,10 @@ type
 implementation
 
 uses
-  System.Math, HW.Arithmetic;
+  System.Math;
 
 const
-  DiscStatus = 0;
-  DiscCover = 1;
-  DiscCommand0 = 2;
-  DiscCommand1 = 3;
-  DiscCommand2 = 4;
-  DiscDmaAddress = 5;
-  DiscDmaLength = 6;
-  DiscControl = 7;
-  DiscImmediate = 8;
-  DiscErrorFlag = $04;
-  DiscComplete = $10;
-  DiscBreak = $40;
-  DiscStatusFlags = DiscErrorFlag or DiscComplete or DiscBreak;
-  DiscStatusMasks = DiscStatusFlags shr 1;
-  DiscStart = 1;
-  DiscStreamBlockSamples = 28;
-  DiscCommandLatency = 145800; // 0.3 ms at the GameCube CPU clock.
-  DiscTicksPerByte = 486000000 div (3 * 1024 * 1024);
+  SerialCPUClock = 486000000;
   SerialPoll = 12;
   SerialControl = 13;
   SerialStatus = 14;
@@ -215,384 +179,6 @@ const
   WaveBirdMaxId = $3FF;
   DanceMatAnalogReport = $8080FFFF;
 
-procedure TGameCubeRAMVersions.MarkPage(Address: Cardinal);
-begin
-  var Page := Address shr GameCubeRAMPageShift;
-  if Pages[Page] <> 0 then
-    Inc(Pages[Page]);
-end;
-
-procedure TGameCubeRAMVersions.MarkRange(Address, Count: Cardinal);
-begin
-  if Count = 0 then
-    Exit;
-  var First := Address shr GameCubeRAMPageShift;
-  var Last := Cardinal((UInt64(Address) + Count - 1) shr GameCubeRAMPageShift);
-  if First >= Cardinal(Length(Pages)) then
-    Exit;
-  if Last >= Cardinal(Length(Pages)) then
-    Last := High(Pages);
-  // Some DSP operations expose all of MEM1. Invalidate those in constant time.
-  if Last - First >= Cardinal(Length(Pages)) div 2 then
-    Inc(Global)
-  else
-    for var Page := First to Last do
-      if Pages[Page] <> 0 then
-        Inc(Pages[Page]);
-end;
-
-function TGameCubeRAMVersions.TextureVersion(Address, Count: Cardinal): UInt64;
-begin
-  Result := Global;
-  var First := Address shr GameCubeRAMPageShift;
-  var Last := (Address + Count - 1) shr GameCubeRAMPageShift;
-  // Each covered counter only grows. Their sum changes on any covered write.
-  for var Page := First to Last do
-  begin
-    if Pages[Page] = 0 then
-      Pages[Page] := 1;
-    Inc(Result, Pages[Page]);
-  end;
-end;
-
-function TGameCubeRAMRange.Intersects(Address, Count: Cardinal): Boolean;
-begin
-  Result := (Address < Limit) and (Count <> 0) and (UInt64(Address) + Count > First);
-end;
-
-constructor TGameCubeDiscInterface.Create(Disc: TGameCubeDisc; const RAM: TBytes; BeforeRAM: TGameCubeRAMAccess);
-begin
-  inherited Create;
-  FDisc := Disc;
-  FRAM := RAM;
-  FBeforeRAM := BeforeRAM;
-end;
-
-procedure TGameCubeDiscInterface.Reset;
-begin
-  FillChar(FRegs, SizeOf(FRegs), 0);
-  FError := 0;
-  FCommandDeadline := 0;
-  FStreamEnabled := FDisc.Header[8] <> 0;
-  FStreaming := False;
-  FStopAtEnd := False;
-  FStreamStart := 0;
-  FStreamLength := 0;
-  FStreamPosition := 0;
-  FQueuedStart := 0;
-  FQueuedLength := 0;
-  FStreamSample := DiscStreamBlockSamples;
-  FStreamCacheSize := 0;
-end;
-
-function TGameCubeDiscInterface.ReadReg(Offset: Cardinal): Cardinal;
-begin
-  if Offset = $24 then
-    Exit(1);
-  Result := FRegs[Offset shr 2];
-end;
-
-procedure TGameCubeDiscInterface.WriteReg(Offset, Value: Cardinal; Clock: UInt64);
-begin
-  if Offset = $24 then
-    Exit;
-  Advance(Clock);
-  var Reg := Offset shr 2;
-  case Reg of
-    DiscStatus:
-      begin
-        FRegs[Reg] := (Value and DiscStatusMasks) or
-          (FRegs[Reg] and DiscStatusFlags and not Value);
-        if (Value and 1 <> 0) and (FCommandDeadline <> 0) then
-        begin
-          FCommandDeadline := 0;
-          FRegs[DiscControl] := FRegs[DiscControl] and not Cardinal(DiscStart);
-          FRegs[Reg] := FRegs[Reg] or DiscBreak;
-        end;
-      end;
-    DiscCover:
-      FRegs[Reg] := (Value and 2) or (FRegs[Reg] and 5 and not (Value and 4));
-    DiscDmaAddress:
-      FRegs[Reg] := Value and $03FFFFE0;
-    DiscDmaLength:
-      FRegs[Reg] := Value and $03FFFFE0;
-    DiscControl:
-      begin
-        FRegs[Reg] := (Value and 6) or (FRegs[Reg] and DiscStart);
-        if (Value and DiscStart <> 0) and (FCommandDeadline = 0) then
-          BeginCommand(Clock);
-      end;
-  else
-    FRegs[Reg] := Value;
-  end;
-end;
-
-procedure TGameCubeDiscInterface.BeginCommand(Clock: UInt64);
-begin
-  FCommand.Opcode := FRegs[DiscCommand0];
-  FCommand.Offset := FRegs[DiscCommand1];
-  FCommand.Length := FRegs[DiscCommand2];
-  FCommand.DMAAddress := FRegs[DiscDmaAddress];
-  FCommand.DMALength := FRegs[DiscDmaLength];
-  FRegs[DiscControl] := FRegs[DiscControl] or DiscStart;
-  FCommandDeadline := Clock + DiscCommandLatency;
-  if (FCommand.Opcode shr 24 = $A8) and (FCommand.Opcode and $FF <> $40) then
-    Inc(FCommandDeadline, UInt64(Min(FCommand.Length, FCommand.DMALength)) * DiscTicksPerByte);
-end;
-
-procedure TGameCubeDiscInterface.Advance(Clock: UInt64);
-begin
-  if (FCommandDeadline <> 0) and (Clock >= FCommandDeadline) then
-  begin
-    FCommandDeadline := 0;
-    Execute;
-  end;
-end;
-
-procedure TGameCubeDiscInterface.Fail(Code: Cardinal);
-begin
-  FError := Code;
-  FRegs[DiscStatus] := FRegs[DiscStatus] or DiscErrorFlag;
-end;
-
-procedure TGameCubeDiscInterface.StartTrack;
-begin
-  FStreamStart := FQueuedStart;
-  FStreamLength := FQueuedLength;
-  FStreamPosition := FStreamStart;
-  FStreamSample := DiscStreamBlockSamples;
-  FStreamCacheSize := 0;
-  FillChar(FLastSample, SizeOf(FLastSample), 0);
-  FillChar(FPreviousSample, SizeOf(FPreviousSample), 0);
-  FStreaming := FStreamLength >= SizeOf(FStreamBlock);
-end;
-
-procedure TGameCubeDiscInterface.ReadStreamBlock;
-begin
-  var Offset := FStreamPosition - FStreamCacheStart;
-  if (Offset < 0) or (Offset + SizeOf(FStreamBlock) > FStreamCacheSize) then
-  begin
-    var Available := FStreamStart + FStreamLength - FStreamPosition;
-    var Count := Integer(Min(Available, Int64(SizeOf(FStreamCache))));
-    Count := Count - Count mod SizeOf(FStreamBlock);
-    FStreamCacheSize := 0;
-    try
-      FDisc.ReadInto(FStreamPosition, FStreamCache, Count);
-    except
-      on E: EReadError do
-      begin
-        // A failed read-ahead must not discard a block the drive can still read.
-        if Count = SizeOf(FStreamBlock) then
-          raise;
-        Count := SizeOf(FStreamBlock);
-        FDisc.ReadInto(FStreamPosition, FStreamCache, Count);
-      end;
-    end;
-    FStreamCacheStart := FStreamPosition;
-    FStreamCacheSize := Count;
-    Offset := 0;
-  end;
-  Move(FStreamCache[Integer(Offset)], FStreamBlock, SizeOf(FStreamBlock));
-end;
-
-function TGameCubeDiscInterface.ReadAudio(out Left, Right: SmallInt): Boolean;
-const
-  CoefficientA: array[0..3] of Integer = (0, 60, 115, 98);
-  CoefficientB: array[0..3] of Integer = (0, 0, 52, 55);
-
-  function Decode(Channel: Integer): SmallInt;
-  begin
-    var Filter := FStreamBlock[Channel] shr 4;
-    var Scale := FStreamBlock[Channel] and 15;
-    var Nibble := Integer(FStreamBlock[4 + FStreamSample] shr (Channel * 4) and 15);
-    if Nibble >= 8 then
-      Dec(Nibble, 16);
-    var Predicted := 0;
-    if Filter < 4 then
-      Predicted := EnsureRange(ArithmeticShiftRight(FLastSample[Channel] * CoefficientA[Filter] -
-          FPreviousSample[Channel] * CoefficientB[Filter] + 32, 6), -2097152, 2097151);
-    FPreviousSample[Channel] := FLastSample[Channel];
-    FLastSample[Channel] := Predicted + ArithmeticShiftRight(Nibble * 4096, Scale) * 64;
-    Result := SmallInt(EnsureRange(ArithmeticShiftRight(FLastSample[Channel], 6), -32768, 32767));
-  end;
-
-begin
-  Left := 0;
-  Right := 0;
-  if not FStreaming then
-    Exit(False);
-  if FStreamSample = DiscStreamBlockSamples then
-  begin
-    if FStreamPosition + SizeOf(FStreamBlock) > FStreamStart + FStreamLength then
-    begin
-      if FStopAtEnd then
-      begin
-        FStreaming := False;
-        FStopAtEnd := False;
-        Exit(False);
-      end;
-      StartTrack;
-    end;
-    try
-      ReadStreamBlock;
-    except
-      on E: EReadError do
-      begin
-        FStreaming := False;
-        Exit(False);
-      end;
-    end;
-    Inc(FStreamPosition, SizeOf(FStreamBlock));
-    FStreamSample := 0;
-  end;
-  Left := Decode(0);
-  Right := Decode(1);
-  Inc(FStreamSample);
-  Result := True;
-end;
-
-procedure TGameCubeDiscInterface.Execute;
-const
-  DriveInfo: array[0..11] of Byte = (0, 0, 0, 2, $20, 6, 5, $26, $41, 0, 0, 0);
-var
-  Position: Int64;
-  Count, Subcommand: Cardinal;
-begin
-  var Command := FCommand.Opcode;
-  FRegs[DiscControl] := FRegs[DiscControl] and not Cardinal(DiscStart);
-  var Dest := FCommand.DMAAddress;
-  if Command shr 24 <> $E0 then
-    FError := 0;
-  case Command shr 24 of
-    $12:
-      begin
-        Count := Min(Cardinal($20), FCommand.DMALength);
-        if (Count < SizeOf(DriveInfo)) or (UInt64(Dest) + Count > UInt64(Length(FRAM))) then
-        begin
-          Fail($052100);
-          Exit;
-        end;
-        if Assigned(FBeforeRAM) then
-          FBeforeRAM(Dest, Count);
-        FillChar(FRAM[Dest], Count, 0);
-        Move(DriveInfo, FRAM[Dest], SizeOf(DriveInfo));
-        FRegs[DiscDmaAddress] := Dest + Count;
-        FRegs[DiscDmaLength] := FCommand.DMALength - Count;
-      end;
-    $A8:
-      begin
-        if Command and $FF = $40 then
-        begin
-          Position := 0;
-          Count := $20;
-        end
-        else
-        begin
-          Position := Int64(FCommand.Offset) shl 2;
-          Count := FCommand.Length;
-        end;
-        Count := Min(Count, FCommand.DMALength);
-        if UInt64(Dest) + Count > UInt64(Length(FRAM)) then
-        begin
-          Fail($052100);
-          Exit;
-        end;
-        try
-          if Count <> 0 then
-            if Assigned(FBeforeRAM) then
-              FBeforeRAM(Dest, Count);
-          FDisc.ReadInto(Position, FRAM[Dest], Count);
-        except
-          on E: EReadError do
-          begin
-            Fail($052100);
-            Exit;
-          end;
-        end;
-        FRegs[DiscDmaAddress] := Dest + Count;
-        FRegs[DiscDmaLength] := FCommand.DMALength - Count;
-      end;
-    $AB:
-      ;
-    $E3:
-      FStreaming := False;
-    $E0:
-      begin
-        FRegs[DiscImmediate] := FError;
-        FError := 0;
-      end;
-    $E1, $E2:
-      begin
-        if not FStreamEnabled then
-        begin
-          Fail($052001);
-          Exit;
-        end;
-        Subcommand := Command shr 16 and $FF;
-        if Command shr 24 = $E1 then
-          case Subcommand of
-            0:
-              begin
-                Position := Int64(FCommand.Offset) shl 2;
-                Count := FCommand.Length;
-                if (Position = 0) and (Count = 0) then
-                  FStopAtEnd := FStreaming
-                else if (Count < SizeOf(FStreamBlock)) or not FDisc.Contains(Position, Count) then
-                begin
-                  Fail($052100);
-                  Exit;
-                end
-                else if not FStopAtEnd then
-                begin
-                  FQueuedStart := Position;
-                  FQueuedLength := Count;
-                  if not FStreaming then
-                    StartTrack;
-                end;
-              end;
-            1:
-              begin
-                FStreaming := False;
-                FStopAtEnd := False;
-              end;
-          else
-            Fail($052401);
-            Exit;
-          end
-        else
-          case Subcommand of
-            0:
-              FRegs[DiscImmediate] := Ord(FStreaming);
-            1:
-              FRegs[DiscImmediate] := Cardinal((FStreamPosition and not Int64($7FFF)) shr 2);
-            2:
-              FRegs[DiscImmediate] := Cardinal(FStreamStart shr 2);
-            3:
-              FRegs[DiscImmediate] := FStreamLength;
-          else
-            Fail($052401);
-            Exit;
-          end;
-      end;
-    $E4:
-      begin
-        FStreamEnabled := Command and $10000 <> 0;
-        if not FStreamEnabled then
-          FStreaming := False;
-      end;
-  else
-    Fail($052000);
-    Exit;
-  end;
-  FRegs[DiscStatus] := FRegs[DiscStatus] or DiscComplete;
-end;
-
-function TGameCubeDiscInterface.InterruptPending: Boolean;
-begin
-  Result := ((FRegs[DiscStatus] and DiscStatusFlags) and
-    (FRegs[DiscStatus] shl 1)) <> 0;
-end;
-
 constructor TGameCubeSerialInterface.Create;
 begin
   inherited Create;
@@ -601,6 +187,11 @@ end;
 
 procedure TGameCubeSerialInterface.Reset;
 begin
+  FJoyBusDue := 0;
+  FJoyBusReplyCount := 0;
+  for var Device in FLocalJoyBus do
+    if Device <> nil then
+      Device.Reset;
   FillChar(FRegs, SizeOf(FRegs), 0);
   FillChar(FBuffer, SizeOf(FBuffer), 0);
   FRegs[SerialPoll] := SerialMinimumPollLines shl 16;
@@ -621,6 +212,59 @@ begin
   FMotors := 0;
   FillChar(FMotorStrength, SizeOf(FMotorStrength), 0);
   ResetMotorSample(0);
+end;
+
+procedure TGameCubeSerialInterface.ConnectJoyBus(Port: Integer; const Device: IGameCubeJoyBusDevice);
+begin
+  if (Port < Low(FJoyBus)) or (Port > High(FJoyBus)) then
+    raise EArgumentOutOfRangeException.Create('GameCube JoyBus port');
+  FJoyBus[Port] := Device;
+  Supports(Device, IGameCubeLocalJoyBus, FLocalJoyBus[Port]);
+end;
+
+procedure TGameCubeSerialInterface.SynchronizeJoyBus(Clock: UInt64);
+begin
+  for var Device in FLocalJoyBus do
+    if Device <> nil then
+      Device.Advance(Clock);
+end;
+
+function TGameCubeSerialInterface.NextEvent: UInt64;
+begin
+  Result := Min(FNextPollAt, NextTransferEvent);
+end;
+
+function TGameCubeSerialInterface.NextTransferEvent: UInt64;
+begin
+  if FJoyBusDue <> 0 then
+    Exit(FJoyBusDue);
+  Result := High(UInt64);
+end;
+
+procedure TGameCubeSerialInterface.Advance(Clock: UInt64);
+begin
+  if (FJoyBusDue <> 0) and (FJoyBusDue <= Clock) then
+    PollUntil(FJoyBusDue - 1);
+  AdvanceTransfer(Clock);
+  PollUntil(Clock);
+end;
+
+procedure TGameCubeSerialInterface.AdvanceTransfer(Clock: UInt64);
+begin
+  if (FJoyBusDue <> 0) and (FJoyBusDue <= Clock) then
+  begin
+    FJoyBusDue := 0;
+    FRegs[SerialControl] := (FRegs[SerialControl] and not Cardinal(1)) or SerialTransferComplete;
+    if FJoyBusReplyCount = 0 then
+      SetTransferError(SerialNoResponse)
+    else
+    begin
+      var First := Cardinal(0);
+      for var Index := 0 to Min(FJoyBusReplyCount, 4) - 1 do
+        First := First or (Cardinal(FJoyBusReply[Index]) shl (24 - 8 * Index));
+      WriteResponse([First, Cardinal(FJoyBusReply[4]) shl 24], FJoyBusReplyCount);
+    end;
+  end;
 end;
 
 procedure TGameCubeSerialInterface.BeginPollField(Clock: UInt64; HalfLineClocks: Cardinal);
@@ -974,7 +618,7 @@ begin
   for var Port := 0 to 3 do
   begin
     var PortMask := Byte($80 shr Port);
-    if FPollingPorts and PortMask = 0 then
+    if (FPollingPorts and PortMask = 0) or (FJoyBus[Port] <> nil) then
       Continue;
     var Command := FRegs[Port * 3];
     var Keyboard := FDevices[Port] = TGameCubeControllerKind.Keyboard;
@@ -1046,6 +690,11 @@ begin
   FPollingPorts := FPollingPorts and not Byte($80 shr Port);
   if FPollingPorts = 0 then
     CancelPolling;
+  if FJoyBus[Port] <> nil then
+  begin
+    BeginJoyBus(Port, Clock);
+    Exit;
+  end;
   FRegs[SerialControl] := (FRegs[SerialControl] and not (SerialError or 1)) or SerialTransferComplete;
   if Device = TGameCubeControllerKind.Keyboard then
   begin
@@ -1190,6 +839,40 @@ begin
   end;
 end;
 
+procedure TGameCubeSerialInterface.BeginJoyBus(Port: Integer; Clock: UInt64);
+begin
+  var Count := 1;
+  var ReplyBytes := 0;
+  case Byte(FBuffer[0] shr 24) of
+    $00, $FF:
+      ReplyBytes := 3;
+    $14:
+      ReplyBytes := 5;
+    $15:
+      begin
+        Count := 5;
+        ReplyBytes := 1;
+      end;
+  end;
+  var WriteLength := Integer(FRegs[SerialControl] shr 16 and $7F);
+  var WireReply: TBytes;
+  if (ReplyBytes <> 0) and ((WriteLength = 0) or (WriteLength >= Count)) then
+  begin
+    var Request: TBytes;
+    SetLength(Request, Count);
+    for var Index := 0 to Count - 1 do
+      Request[Index] := Byte(FBuffer[Index div 4] shr (24 - (Index and 3) * 8));
+    WireReply := FJoyBus[Port].Exchange(Request, ReplyBytes, Clock);
+  end;
+  FJoyBusReplyCount := Min(Length(WireReply), ReplyBytes);
+  if FJoyBusReplyCount <> 0 then
+    Move(WireReply[0], FJoyBusReply[0], FJoyBusReplyCount);
+  // JoyBus uses different bit periods in each direction and two stop bits.
+  FJoyBusDue := Clock + UInt64(Count * 8) * SerialCPUClock div 200000 +
+    UInt64(ReplyBytes * 8) * SerialCPUClock div 250000 + UInt64(20500) * SerialCPUClock div 1000000000;
+  FRegs[SerialControl] := FRegs[SerialControl] and not (SerialError or SerialTransferComplete);
+end;
+
 procedure TGameCubeSerialInterface.WriteReg(Offset, Value: Cardinal; Clock: UInt64);
 begin
   if Offset >= $80 then
@@ -1203,6 +886,14 @@ begin
   case Reg of
     SerialControl:
       begin
+        if FJoyBusDue <> 0 then
+          Advance(Clock);
+        if FJoyBusDue <> 0 then
+        begin
+          FRegs[Reg] := (FRegs[Reg] and not (Value and SerialTransferComplete)) and not Cardinal($48000000) or
+            (Value and $48000000);
+          Exit;
+        end;
         var Status := FRegs[Reg] and (SerialTransferComplete or SerialPollComplete or SerialError);
         Status := Status and not (Value and SerialTransferComplete);
         FRegs[Reg] := Status or (Value and $487F7F07);
@@ -1241,32 +932,6 @@ begin
     (SerialTransferComplete or SerialTransferInterrupt)) or
     (FRegs[SerialControl] and (SerialPollComplete or SerialPollInterrupt) =
     (SerialPollComplete or SerialPollInterrupt));
-end;
-
-procedure TGameCubeDiscInterface.SerializeState(State: TStateArchive);
-begin
-  State.Field(FRegs, SizeOf(FRegs));
-  State.Field(FError, SizeOf(FError));
-  State.Field(FCommand, SizeOf(FCommand));
-  State.Field(FCommandDeadline, SizeOf(FCommandDeadline));
-  State.Field(FStreamEnabled, SizeOf(FStreamEnabled));
-  State.Field(FStreaming, SizeOf(FStreaming));
-  State.Field(FStopAtEnd, SizeOf(FStopAtEnd));
-  State.Field(FStreamStart, SizeOf(FStreamStart));
-  State.Field(FQueuedStart, SizeOf(FQueuedStart));
-  State.Field(FStreamPosition, SizeOf(FStreamPosition));
-  State.Field(FStreamLength, SizeOf(FStreamLength));
-  State.Field(FQueuedLength, SizeOf(FQueuedLength));
-  State.Field(FStreamSample, SizeOf(FStreamSample));
-  State.Field(FStreamBlock, SizeOf(FStreamBlock));
-  State.Field(FLastSample, SizeOf(FLastSample));
-  State.Field(FPreviousSample, SizeOf(FPreviousSample));
-  if State.Loading then
-  begin
-    FStreamCacheSize := 0;
-    if (FStreamSample < 0) or (FStreamSample > DiscStreamBlockSamples) then
-      raise EReadError.Create('Invalid GameCube drive snapshot state.');
-  end;
 end;
 
 procedure TGameCubeSerialInterface.SerializeState(State: TStateArchive);
@@ -1375,6 +1040,29 @@ begin
     FWaveBirdReceived := 0;
     FWaveBirdFixed := 0;
   end;
+  if State.Version >= 14 then
+  begin
+    State.Field(FJoyBusDue, SizeOf(FJoyBusDue));
+    State.Field(FJoyBusReplyCount, SizeOf(FJoyBusReplyCount));
+    State.Field(FJoyBusReply, SizeOf(FJoyBusReply));
+    if FJoyBusReplyCount > Length(FJoyBusReply) then
+      raise EReadError.Create('Invalid GameCube JoyBus response length');
+  end
+  else if State.Loading then
+  begin
+    FJoyBusDue := 0;
+    FJoyBusReplyCount := 0;
+  end;
+  if State.Version >= 15 then
+    for var Device in FLocalJoyBus do
+    begin
+      var Attached := Device <> nil;
+      State.Field(Attached, SizeOf(Attached));
+      if Attached <> (Device <> nil) then
+        raise EReadError.Create('GameCube local GBA link configuration differs from the snapshot');
+      if Attached then
+        Device.SerializeState(State);
+    end;
 end;
 
 end.

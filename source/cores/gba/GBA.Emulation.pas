@@ -390,7 +390,7 @@ begin
       Format.BlockFrames := AUDIO_BLOCK_SAMPLES;
       Format.BlockCount := AUDIO_BLOCK_COUNT;
       Deadline := TStopwatch.GetTimeStamp;
-      Rate.Reset(Console.FrameNumber, Round(Deadline));
+      Rate.Reset;
       WasPaused := False;
       WasEnabled := False;
       while not Terminated do
@@ -448,7 +448,7 @@ begin
               SaveSnapshotPreview(Path, Console.Width, Console.Height, 240, @Console.Pixels[0], FStorage);
             end;
             Deadline := TStopwatch.GetTimeStamp;
-            Rate.Reset(Console.FrameNumber, Round(Deadline));
+            Rate.Reset;
           end);
         var Input: TEmulatorButtons;
         var EmulationMode: TGBAEmulationMode;
@@ -478,7 +478,7 @@ begin
           if Audio <> nil then
             Audio.Clear;
           Deadline := TStopwatch.GetTimeStamp;
-          Rate.Reset(Console.FrameNumber, Round(Deadline));
+          Rate.Reset;
         end;
 
         if Paused then
@@ -493,7 +493,7 @@ begin
           WasPaused := True;
           FWake.WaitFor(10);
           Deadline := TStopwatch.GetTimeStamp;
-          Rate.Reset(Console.FrameNumber, Round(Deadline));
+          Rate.Reset;
           Continue;
         end;
 
@@ -522,7 +522,7 @@ begin
         Frame.Width := Console.Width;
         Frame.Height := Console.Height;
         Frame.FrameNumber := Console.FrameNumber;
-        Frame.FramesPerSecond := Rate.Update(Console.FrameNumber, TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+        Frame.FramesPerSecond := Rate.Sample;
 
         // Allocate a new publication buffer: previously delivered frames remain immutable.
         Frame.Pixels := nil;

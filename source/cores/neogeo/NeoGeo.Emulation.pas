@@ -3,9 +3,9 @@
 interface
 
 uses
-  Core.InputConfig, Core.Storage, Core.Snapshots, System.SysUtils,
-  System.Classes, System.SyncObjs, Core.Emulation.Types, NeoGeo.Console,
-  NeoGeo.Cartridge, NeoGeo.Video;
+  Core.Emulation.Timing, Core.InputConfig, Core.Storage, Core.Snapshots,
+  System.SysUtils, System.Classes, System.SyncObjs, Core.Emulation.Types,
+  NeoGeo.Console, NeoGeo.Cartridge, NeoGeo.Video;
 
 const
   NG_WORKER_SAMPLE_RATE = 44100;
@@ -37,6 +37,7 @@ type
     FRequestedCardSize: Integer;
     FReplaceCard: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FAvailable: Boolean;
     FError, FAudioError, FFinalSaveError: string;
     FPendingBattery: TBytes;
@@ -448,6 +449,7 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, FCoreId, FData, Transfer, FStorage);
               Console.ConfigureInputPorts(InputPorts);
               Console.MarkBatteryDirty;
@@ -456,7 +458,7 @@ begin
               Frame.Width := Console.Width;
               Frame.Height := Console.Height;
               Frame.FrameNumber := Console.FrameNumber;
-              Frame.FramesPerSecond := Console.FramesPerSecond;
+              Frame.FramesPerSecond := 0;
               Frame.Pixels := nil;
               SetLength(Frame.Pixels, Frame.Width * Frame.Height);
               for var Y := 0 to Frame.Height - 1 do
@@ -536,6 +538,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           FrameHints.Pause;
           SaveBattery(Console, LastBattery);
           Console.Reset;
@@ -547,6 +550,7 @@ begin
 
         if Paused then
         begin
+          FOutputRate.Reset;
           FrameHints.Pause;
           if not WasPaused then
           begin
@@ -596,7 +600,6 @@ begin
         Frame.Width := Console.Width;
         Frame.Height := Console.Height;
         Frame.FrameNumber := Console.FrameNumber;
-        Frame.FramesPerSecond := Console.FramesPerSecond;
 
         // Allocate a new publication buffer: previously delivered frames remain immutable.
         Frame.Pixels := nil;
@@ -606,6 +609,7 @@ begin
 
         FLock.Acquire;
         try
+          Frame.FramesPerSecond := FOutputRate.Sample;
           FFrame := Frame;
           FAvailable := True;
         finally

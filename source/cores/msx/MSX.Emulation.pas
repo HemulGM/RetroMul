@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, MSX.Console,
-  MSX.Machine;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  MSX.Console, MSX.Machine;
 
 type
   TMSXWorker = class(TAchievementWorker)
@@ -26,10 +26,11 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
     FMouseDX, FMouseDY: Integer;
     FMouseButtons: Byte;
-    procedure Publish(Console: TMSXConsole);
+    procedure Publish(Console: TMSXConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -215,13 +216,12 @@ begin
   end;
 end;
 
-procedure TMSXWorker.Publish(Console: TMSXConsole);
+procedure TMSXWorker.Publish(Console: TMSXConsole; Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := Console.VDP.ScreenWidth;
   Frame.Height := Console.VDP.OutputHeight;
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := Console.FramesPerSecond;
   Frame.Pixels := Copy(Console.VDP.Output, 0, Frame.Width * Frame.Height);
   if (Console.Model <> MSX1) and not Console.VDP.Interlaced then
   begin
@@ -236,6 +236,9 @@ begin
   end;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -397,7 +400,7 @@ begin
               Console.Floppy.Controller.Eject(0);
               DiskSaveFiles[0] := '';
             end;
-            Publish(Console);
+            Publish(Console, False);
           end);
         FSnapshots.Process(
           procedure(const Name: string; Loading: Boolean)
@@ -412,15 +415,16 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, CoreId, FData, Transfer, FStorage);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
               SaveCoreSnapshot(Path, CoreId, FData, Transfer, FStorage);
-              Publish(Console);
+              Publish(Console, False);
               SaveSnapshotPreview(Path, FFrame.Width, FFrame.Height, FFrame.Width, @FFrame.Pixels[0], FStorage);
             end;
             Deadline := TStopwatch.GetTimeStamp;
@@ -444,6 +448,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -453,6 +458,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -478,7 +484,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

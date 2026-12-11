@@ -13,11 +13,7 @@ begin
     (GeometryEdge(X, Y, Triangle + 2 * GeometryEdgeWords) >= TriangleWord(Triangle + 11));
 end;
 
-function GeometryInt64(Index: Integer): Int64;
-begin
-  Result := Int64(UInt64(Cardinal(TriangleWord(Index))) or
-    (UInt64(Cardinal(TriangleWord(Index + 1))) shl 32));
-end;
+{$I GCGeometryDepth.pasm}
 
 function GeometrySingle(Index: Integer): Single;
 begin
@@ -26,7 +22,7 @@ end;
 
 function GeometryTextureWeights(X, Y, Triangle: Integer): TGeometryWeights;
 begin
-  var InvArea := BitsToDouble(UInt64(GeometryInt64(Triangle + GeometryInvAreaOffset)));
+  var InvArea := GeometryInverseArea(Triangle + GeometryInvAreaOffset);
   Result := Default(TGeometryWeights);
   Result.X := Double(GeometryEdge(X, Y, Triangle)) * InvArea * Double(GeometrySingle(Triangle + GeometryWeightOffset));
   Result.Y := Double(GeometryEdge(X, Y, Triangle + GeometryEdgeWords)) * InvArea * Double(GeometrySingle(Triangle + GeometryWeightOffset + 1));
@@ -96,7 +92,7 @@ begin
   var C := Cardinal(TriangleWord(Base + 2));
   if (A = B) and (A = C) then
     Exit(A);
-  var InvArea := BitsToDouble(UInt64(GeometryInt64(Triangle + GeometryInvAreaOffset)));
+  var InvArea := GeometryInverseArea(Triangle + GeometryInvAreaOffset);
   var U := Double(Single(Double(GeometryEdge(X, Y, Triangle)) * InvArea));
   var V := Double(Single(Double(GeometryEdge(X, Y, Triangle + GeometryEdgeWords)) * InvArea));
   var W := Double(Single(Double(GeometryEdge(X, Y, Triangle + 2 * GeometryEdgeWords)) * InvArea));
@@ -116,28 +112,14 @@ begin
     B := B + (TriangleWord(Triangle + 5) div 2) + (TriangleWord(Triangle + 6) div 2);
     C := C + (TriangleWord(Triangle + 9) div 2) + (TriangleWord(Triangle + 10) div 2);
   end;
-  var InvArea := BitsToDouble(UInt64(GeometryInt64(Triangle + GeometryInvAreaOffset)));
+  var InvArea := GeometryInverseArea(Triangle + GeometryInvAreaOffset);
   var A := Double(GeometrySingle(Triangle + GeometryZOffset));
   var V := Double(B) * InvArea;
   var W := Double(C) * InvArea;
   var Z := Clamp(A + V * (Double(GeometrySingle(Triangle + GeometryZOffset + 1)) - A) +
     W * (Double(GeometrySingle(Triangle + GeometryZOffset + 2)) - A), 0.0, 16777215.0);
   Result := Cardinal(RoundEven(Z));
-  if (Abs(Z - Double(Result)) < 0.499999) and (not Extrapolate or ((Abs(V) <= 1.0) and (Abs(W) <= 1.0))) then
-    Exit;
-  var Divisor := GeometryInt64(Triangle + GeometryDepthOffset + 6);
-  if Divisor = Int64(0) then
-    Exit;
-  var Numerator := GeometryInt64(Triangle + GeometryDepthOffset) + Int64(B) * GeometryInt64(Triangle + GeometryDepthOffset + 2) +
-    Int64(C) * GeometryInt64(Triangle + GeometryDepthOffset + 4);
-  if Numerator <= Int64(0) then
-    Exit(0);
-  var Integral := Numerator div Divisor;
-  var Remainder := Numerator - Integral * Divisor;
-  var Complement := Divisor - Remainder;
-  if (Remainder > Complement) or ((Remainder = Complement) and ((Integral and Int64(1)) <> Int64(0))) then
-    Integral := Integral + Int64(1);
-  Result := Cardinal(Min(Integral, Int64(16777215)));
+  Result := GeometryExactDepth(Triangle, B, C, Result, Z, V, W, Extrapolate);
 end;
 function GeometryDepth(X, Y, Triangle: Integer): Cardinal;
 begin
@@ -189,7 +171,7 @@ end;
 function GeometryFilter(Stage: TPointStage; X, Y, Triangle: Integer): Cardinal;
 begin
   var Coord := Triangle + GeometryTexCoordOffset + (Stage.OriginS and 7) * 9;
-  var InvArea := BitsToDouble(UInt64(GeometryInt64(Triangle + GeometryInvAreaOffset)));
+  var InvArea := GeometryInverseArea(Triangle + GeometryInvAreaOffset);
   var BX := Double(TriangleWord(Triangle + 5)) * InvArea;
   var CX := Double(TriangleWord(Triangle + 9)) * InvArea;
   var BY := Double(TriangleWord(Triangle + 6)) * InvArea;
@@ -261,8 +243,8 @@ function GeometryFogWeight(Depth: Cardinal; SampleX: Integer): Cardinal;
 begin
   var Header := PointCoordinateBase();
   var Mode := Coordinates[Header + 1];
-  var Scale := BitsToDouble(UInt64(Cardinal(Coordinates[Header + 4])) or (UInt64(Cardinal(Coordinates[Header + 5])) shl 32));
-  var Offset := BitsToDouble(UInt64(Cardinal(Coordinates[Header + 6])) or (UInt64(Cardinal(Coordinates[Header + 7])) shl 32));
+  var Scale := GeometryFogCoefficient(Header + 4);
+  var Offset := GeometryFogCoefficient(Header + 6);
   var EyeZ: Double := 0.0;
   if Mode and 8 <> 0 then
     EyeZ := Scale * (Double(Depth) * 0.000000059604644775390625)

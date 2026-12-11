@@ -66,10 +66,16 @@ begin
       var RecordStart := Packets[Slot].CoordinateBase + HeaderWords;
       var TriangleCount := Packets[Slot].Triangles;
       var Stride := Packets[Slot].Stride;
-      var CountStart := RecordStart + TriangleCount * FanSlots * Stride;
+      var Prepared := Packets[Slot].HeaderBase < 0;
+      var RecordStep := Stride;
+      if not Prepared then
+        RecordStep := FanSlots * Stride;
+      var CountStart := RecordStart + TriangleCount * RecordStep;
       for var Index := 0 to TriangleCount - 1 do
       begin
-        var Count := Coordinates[CountStart + Index];
+        var Count := 1;
+        if not Prepared then
+          Count := Coordinates[CountStart + Index];
         for var Fan := 0 to Count - 1 do
         begin
           var Vertex := ((Slot shl 22) + RecordStart + Fan * Stride) * 3;
@@ -78,7 +84,7 @@ begin
           IndicesAndCommands[Next + 2] := Vertex + 2;
           Next := Next + 3;
         end;
-        RecordStart := RecordStart + FanSlots * Stride;
+        RecordStart := RecordStart + RecordStep;
       end;
     end;
   end;

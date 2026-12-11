@@ -315,8 +315,7 @@ begin
   var TriedHostMicrophone := False;
   var HostMicrophone, Source: IMicrophoneSource;
   var Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
-  var StartTime := Deadline;
-  var StartFrame := FConsole.FrameNumber;
+  var OutputRate: TEmulationFrameRate;
   try
     try
       Performance := TEmulationPerformanceHints.Create(Round(1000000000.0 / FrameRate), 'Nintendo DS', True);
@@ -351,12 +350,11 @@ begin
               if Audio <> nil then
                 Audio.Clear;
               Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
-              StartTime := Deadline;
-              StartFrame := FConsole.FrameNumber;
+              OutputRate.Reset;
               var Restored: TEmulatorFrame;
               Restored.Width := 256;
               Restored.Height := 384;
-              Restored.FrameNumber := StartFrame;
+              Restored.FrameNumber := FConsole.FrameNumber;
               Restored.FramesPerSecond := 0;
               SetLength(Restored.Pixels, 256 * 384);
               Move(FConsole.Video.Pixels, Restored.Pixels[0], Length(Restored.Pixels) * 4);
@@ -407,8 +405,7 @@ begin
           if Audio <> nil then
             Audio.Clear;
           Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
-          StartTime := Deadline;
-          StartFrame := 0;
+          OutputRate.Reset;
           FLock.Acquire;
           try
             FAvailable := False;
@@ -444,8 +441,7 @@ begin
           WasPaused := True;
           FWake.WaitFor(20);
           Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
-          StartTime := Deadline;
-          StartFrame := FConsole.FrameNumber;
+          OutputRate.Reset;
           Continue;
         end;
         WasPaused := False;
@@ -468,13 +464,12 @@ begin
         Frame.Width := 256;
         Frame.Height := 384;
         Frame.FrameNumber := FConsole.FrameNumber;
-        var Now := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
-        Frame.FramesPerSecond := (Frame.FrameNumber - StartFrame) / Max(0.001, Now - StartTime);
         Frame.Pixels := nil;
         SetLength(Frame.Pixels, 256 * 384);
         Move(FConsole.Video.Pixels, Frame.Pixels[0], Length(Frame.Pixels) * 4);
         FLock.Acquire;
         try
+          Frame.FramesPerSecond := OutputRate.Sample;
           FFrame := Frame;
           FAvailable := True;
         finally
@@ -517,7 +512,7 @@ begin
           if not Performance.WaitUntil(FWake, Round(Deadline * TStopwatch.Frequency)) then
             Break;
         end;
-        Now := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
+        var Now := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
         if Deadline < Now - 0.1 then
           Deadline := Now;
       end;

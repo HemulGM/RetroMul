@@ -26,6 +26,8 @@ type
     FForceCloseOwner: TComponent;
     FForceCloseOffered: Boolean;
     FLaunchPlatform: string;
+    FFrameRateStatus: TEmulatorFrame;
+    FFrameRateTime: Int64;
     {$IFDEF ISMOBILE}
     FStartupMenuPending: Boolean;
     {$ENDIF}
@@ -51,6 +53,8 @@ type
     procedure ShowAchievementNotice(const Text: string; const Caption: string = 'RetroAchievements'; const BadgeURL: string = '');
     function RuntimeContext: TSessionRuntimeContext;
     procedure UpdateVirtualButtons;
+    procedure UpdateFrameRate(const Frame: TEmulatorFrame);
+    procedure ExpireFrameRate;
     procedure ShowFrameRate(const Frame: TEmulatorFrame);
     function PresentFrame(const Frame: TEmulatorFrame{$IFDEF MSWINDOWS}; const LoadPixels: TVulkanFrameFallback{$ENDIF}): Boolean;
     procedure EndCoreLoading;
@@ -105,7 +109,7 @@ type
 implementation
 
 uses
-  System.SyncObjs, System.UITypes, RM.Input, System.IOUtils,
+  System.SyncObjs, System.UITypes, RM.Input, System.IOUtils, System.Diagnostics,
   System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.Graphics, FMX.OpenDialog,
   Core.Storage, Core.EmulatorFactory, Core.InputConfig, Core.Platforms,
   Core.CD.Physical, RM.Gamepad, RM.FrameUpload, RM.Dialogs, RM.Styles,
@@ -1431,6 +1435,7 @@ begin
   FState.Session.Emulation := nil; // Join before replacing the session.
   FView.SyncMotionSensor;
   FState.Session.Emulation := NewEmulation;
+  FFrameRateStatus := Default(TEmulatorFrame);
   FState.Session.LastReportPlatform := NewEmulation.SystemId;
   FState.Session.PreserveOpeningAutosave := False;
   FState.Session.PendingAutosaveChoice := False;
@@ -1732,9 +1737,11 @@ begin
     var Frame: TEmulatorFrame;
     if FState.Session.Emulation.TryGetFrame(Frame) then
     begin
-      ShowFrameRate(Frame);
+      UpdateFrameRate(Frame);
       PresentFrame(Frame);
-    end;
+    end
+    else
+      ExpireFrameRate;
   except
     FView.StopOnError;
     raise;
@@ -1794,12 +1801,36 @@ begin
       ShowRetroMessage(FView, URL, TRetroDialogKind.Information);
   end;
 
-  if not FState.Session.EmulationFaulted and NewFrame then
-    ShowFrameRate(Frame);
+  if not FState.Session.EmulationFaulted then
+    if NewFrame then
+      UpdateFrameRate(Frame)
+    else
+      ExpireFrameRate;
   PollAchievements;
   PlatformSessionHandler(FState.Input.SystemId).FrameStatus(RuntimeContext);
   if NewFrame then
     Result := PresentFrame(Frame{$IFDEF MSWINDOWS}, LoadPixels{$ENDIF});
+end;
+
+procedure TSessionController.UpdateFrameRate(const Frame: TEmulatorFrame);
+begin
+  FFrameRateStatus.Width := Frame.Width;
+  FFrameRateStatus.Height := Frame.Height;
+  FFrameRateStatus.FramesPerSecond := Frame.FramesPerSecond;
+  FFrameRateTime := TStopwatch.GetTimeStamp;
+  ShowFrameRate(FFrameRateStatus);
+end;
+
+procedure TSessionController.ExpireFrameRate;
+begin
+  if FFrameRateStatus.FramesPerSecond <= 0 then
+    Exit;
+  // Allow slow producers two frame periods before clearing a stalled count.
+  var Timeout := Max(1, 2 / FFrameRateStatus.FramesPerSecond);
+  if TStopwatch.GetTimeStamp - FFrameRateTime < Timeout * TStopwatch.Frequency then
+    Exit;
+  FFrameRateStatus.FramesPerSecond := 0;
+  ShowFrameRate(FFrameRateStatus);
 end;
 
 procedure TSessionController.ShowFrameRate(const Frame: TEmulatorFrame);

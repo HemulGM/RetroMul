@@ -30,12 +30,13 @@ type
       private
         FOwner: TCPCCoreAdapter;
         FMachine: TCPCMachine;
+        FOutputRate: TEmulationFrameRate;
         FDiskLocation, FDiskSavePath: string;
         FDiskImage: TBytes;
         procedure InstallDisk(const Location: string);
         procedure SetDiscLocation(const Location: string);
         procedure TransferSnapshot(State: TStateArchive; var AchievementProgress: TBytes);
-        procedure Publish;
+        procedure Publish(Running: Boolean);
         function NewMachine(const Overlay: TBytes = nil): TCPCMachine;
         function ReadDiskOverlay(const Path: string): TBytes;
         procedure SaveDiskOverlay;
@@ -283,16 +284,18 @@ begin
   FOwner := Owner;
 end;
 
-procedure TCPCCoreAdapter.TCPCWorker.Publish;
+procedure TCPCCoreAdapter.TCPCWorker.Publish(Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := CPCWidth;
   Frame.Height := CPCHeight;
-  Frame.FramesPerSecond := CPCFrameRate;
   Frame.FrameNumber := FMachine.FrameNumber;
   Frame.Pixels := FMachine.Render;
   FOwner.FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FOwner.FFrame := Frame;
     FOwner.FAvailable := True;
   finally
@@ -428,6 +431,7 @@ begin
     end;
   if Loading then
   begin
+    FOutputRate.Reset;
     SaveDiskOverlay;
     var Previous := FMachine;
     var PreviousLocation := FDiskLocation;
@@ -541,11 +545,13 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           FMachine.Reset;
           ResetAchievements;
         end;
         if ResetRequested or Loaded or (Paused and not WasPaused) then
         begin
+          FOutputRate.Reset;
           if Audio <> nil then
             Audio.Clear;
           Deadline := TStopwatch.GetTimeStamp;
@@ -557,8 +563,9 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           if ResetRequested or Loaded or not WasPaused then
-            Publish;
+            Publish(False);
           Hints.Pause;
           WasPaused := True;
           FOwner.FWake.WaitFor(10);
@@ -571,7 +578,7 @@ begin
         FMachine.SetInput(Keys, Joy1, Joy2);
         FMachine.RunFrame(Samples);
         AchievementFrame(ReadAchievementMemory);
-        Publish;
+        Publish(True);
         if AudioEnabled and not AudioFailed then
         try
           if Audio = nil then

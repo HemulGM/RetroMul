@@ -52,6 +52,7 @@ type
     FCoins: array[0..1] of Boolean;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError: string;
     procedure OrientFrame(var Frame: TEmulatorFrame);
   protected
@@ -489,12 +490,13 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, FCoreId, FIdentity, Transfer, FStorage);
               AudioBuffer.Clear(Audio);
               var Restored: TEmulatorFrame;
               Restored.Width := CPS_WIDTH;
               Restored.Height := CPS_HEIGHT;
-              Restored.FramesPerSecond := FPS;
+              Restored.FramesPerSecond := 0;
               if C12 <> nil then
               begin
                 Restored.Pixels := Copy(C12.Video.Pixels);
@@ -543,6 +545,7 @@ begin
         FLock.Release;
         if Reset then
         begin
+          FOutputRate.Reset;
           if C12 <> nil then
             C12.Reset
           else
@@ -569,6 +572,7 @@ begin
 
         if Paused then
         begin
+          FOutputRate.Reset;
           AudioBuffer.Clear(Audio);
           FWake.WaitFor(20);
           Deadline := TStopwatch.GetTimeStamp;
@@ -578,7 +582,6 @@ begin
         var Frame: TEmulatorFrame;
         Frame.Width := CPS_WIDTH;
         Frame.Height := CPS_HEIGHT;
-        Frame.FramesPerSecond := FPS;
         if C12 <> nil then
         begin
           C12.RunFrame;
@@ -595,6 +598,7 @@ begin
         OrientFrame(Frame);
         FLock.Acquire;
         try
+          Frame.FramesPerSecond := FOutputRate.Sample;
           FFrame := Frame;
           FAvailable := True;
         finally

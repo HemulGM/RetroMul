@@ -305,8 +305,7 @@ begin
   if PrimitiveIndex = 0 then
   begin
     // Batched vertex shading uses the packet stride to read only its STQ sets.
-    if CoordinateBase <> 0 then
-      OutputWords[CoordinateBase] := InputWords[HeaderBase];
+    OutputWords[CoordinateBase] := InputWords[HeaderBase];
     for var WordIndex := 1 to HeaderWords - 1 do
       OutputWords[CoordinateBase + WordIndex] := InputWords[HeaderBase + WordIndex];
   end;

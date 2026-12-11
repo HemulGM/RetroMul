@@ -267,7 +267,8 @@ uses
 {$ENDIF}
   System.Math, System.Diagnostics, System.Hash, System.IOUtils, System.StrUtils,
   RM.Platforms.PS2, Core.SavePaths, System.Generics.Collections, PS2.ELF,
-  PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster, Core.Archive.Container, Core.ArchiveStorage;
+  PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster, Core.Archive.Container,
+  Core.ArchiveStorage;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -726,7 +727,7 @@ begin
   FClockGuest := FConsole.Scheduler.Now;
   FLock.Acquire;
   try
-    FRate.Reset(FConsole.FrameCount, TStopwatch.GetTimeStamp);
+    FRate.Reset;
   finally
     FLock.Release;
   end;
@@ -776,7 +777,7 @@ begin
   Frame.FrameNumber := Number;
   FLock.Acquire;
   try
-    Frame.FramesPerSecond := FRate.Update(Frame.FrameNumber, TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+    Frame.FramesPerSecond := FRate.Sample;
     if FDisplayAttached and (Scaled or (FQueueCount > 0)) then
     begin
       if FAvailable then

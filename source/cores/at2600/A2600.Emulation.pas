@@ -3,8 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, A2600.Console;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  A2600.Console;
 
 type
   TA2600Worker = class(TAchievementWorker)
@@ -25,10 +26,11 @@ type
     FMouseDX, FMouseDY: Integer;
     FMouseButtons: Byte;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
     function GetInputPorts: TCoreInputPorts;
     procedure SetInputPorts(const Ports: TCoreInputPorts);
-    procedure Publish(Console: TA2600Console);
+    procedure Publish(Console: TA2600Console; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -217,12 +219,15 @@ begin
   end;
 end;
 
-procedure TA2600Worker.Publish(Console: TA2600Console);
+procedure TA2600Worker.Publish(Console: TA2600Console; Running: Boolean);
 begin
   var Frame := Console.Frame;
   var Buttons := Console.SupportedButtons;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FControlButtons := Buttons;
     FAvailable := True;
@@ -257,7 +262,7 @@ begin
     try
       Console := TA2600Console.Create(FCartridge, FPAL, FMapper);
       Console.ConfigureInputPorts(GetInputPorts);
-      Publish(Console); // Also expose the keymap when starting paused.
+      Publish(Console, False); // Also expose the keymap when starting paused.
       Hints := TEmulationPerformanceHints.Create(Round(1000000000.0 / Console.Rate), FCoreId);
       var Format: TPCMAudioFormat;
       Format.SampleRate := 44100;
@@ -274,7 +279,7 @@ begin
           procedure(const Ports: TCoreInputPorts)
           begin
             Console.ConfigureInputPorts(Ports);
-            Publish(Console);
+            Publish(Console, False);
           end);
         FSnapshots.Process(
           procedure(const Name: string; Loading: Boolean)
@@ -289,10 +294,11 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, FCoreId, FCartridge, Transfer, FStorage);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -321,6 +327,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -330,6 +337,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -360,7 +368,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

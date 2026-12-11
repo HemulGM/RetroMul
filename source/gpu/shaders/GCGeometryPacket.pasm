@@ -1,10 +1,30 @@
+﻿function PacketArea(A, B, C: Integer2): TGeometryArea;
+begin
+  Result := Int64(C.X - A.X) * Int64(B.Y - A.Y) - Int64(C.Y - A.Y) * Int64(B.X - A.X);
+end;
+
+function PacketAreaSign(Area: TGeometryArea): Integer;
+begin
+  Result := if Area > Int64(0) then 1 else if Area < Int64(0) then -1 else 0;
+end;
+
+function PacketAreaMagnitude(Area: TGeometryArea): TGeometryArea;
+begin
+  Result := Abs(Area);
+end;
+
 procedure Store64(Offset: Integer; Value: UInt64);
 begin
   OutputWords[Offset] := Integer(Cardinal(Value));
   OutputWords[Offset + 1] := Integer(Cardinal(Value shr 32));
 end;
 
-function StoreEdge(Offset: Integer; A, B: Integer2; Sign: Integer): Int64;
+procedure StoreInverseArea(Offset: Integer; Area: TGeometryArea);
+begin
+  Store64(Offset, DoubleToBits(1.0d / Double(Area)));
+end;
+
+function StoreEdge(Offset: Integer; A, B: Integer2; Sign: Integer): TGeometryArea;
 begin
   var DX := Int64(B.X - A.X) * Int64(Sign);
   var DY := Int64(B.Y - A.Y) * Int64(Sign);
@@ -16,10 +36,10 @@ begin
   Result := Abs(Origin) + Abs(DY) * Int64((ScreenWidth + 1) * 16) + Abs(DX) * Int64((ScreenHeight + 1) * 16);
 end;
 
-procedure StoreDepthPlane(Offset: Integer; A, B, C: Single; Area, BoundB, BoundC: Int64);
+procedure StoreDepthPlane(Offset: Integer; A, B, C: Single; Area, BoundB, BoundC: TGeometryArea; Enabled: Boolean);
 begin
   Store64(Offset + 36, UInt64(0));
-  if InputWords[23] = 0 then
+  if not Enabled then
     Exit;
   var Origin := Double(A);
   var StepB := Double(B) - Origin;

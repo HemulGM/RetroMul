@@ -5,15 +5,16 @@ interface
 uses
   System.Classes, System.SysUtils, System.IniFiles, System.SyncObjs,
   Core.Emulation, Core.Emulation.Types, Core.Storage, Core.InputConfig,
-  Core.Snapshots, PCM.Audio, GC.Machine, GC.Video, GC.Interfaces, GC.EXI,
-  Core.Microphone, Core.Input.Keyboard{$IFDEF MSWINDOWS}, GC.GX.VulkanTextures,
-  RM.Vulkan.Compute, Core.Emulation.Vulkan{$ENDIF};
+  Core.Snapshots, PCM.Audio, GC.Machine, GC.Disc, GC.Video, GC.Interfaces,
+  GC.EXI, GC.Broadband, GC.GBA, Core.Microphone, Core.Input.Keyboard,
+  GC.GX.Backend{$IFDEF MSWINDOWS}, GC.GX.VulkanTextures, RM.Vulkan.Compute,
+  Core.Emulation.Vulkan{$ENDIF};
 
 const
   GCSystemId = 'gamecube';
   GCCoreId = 'GameCube';
   GCLaunchError = 'GameCube emulation stopped. Details: %s';
-  GCDirectImageRequired = 'Open a GameCube ISO, GCM or GCZ file directly.';
+  GCDirectImageRequired = 'Open a GameCube ISO, GCM, GCZ, CISO, WIA or RVZ file directly.';
   GCMemoryCardA = 'Memory card A';
   GCMemoryCardB = 'Memory card B';
   GCMemoryCardHint = 'Connect a virtual memory card. Reopen the image to apply.';
@@ -25,7 +26,19 @@ const
   {$ELSE}
   GCDefaultVulkanTextures = False;
   {$ENDIF}
+  GCIPLPathKey = 'IPL';
+  GCDSPROMKey = 'DSPInstructionROM';
+  GCDSPCoefKey = 'DSPCoefficientROM';
+  GCDSPRecompilerKey = 'DSPRecompiler';
+  GCDSPThreadKey = 'DSPThread';
+  GCBroadbandPeerKey = 'BroadbandPeer';
+  GCBroadbandPortKey = 'BroadbandPort';
+  GCBroadbandDefaultPort = 6590;
+  GCJoyBusPortKey = 'JoyBusPort';
+  GCJoyBusROMKey = 'JoyBusROM';
+  GCJoyBusBIOSKey = 'JoyBusBIOS';
   GCNativeCPUKey = 'NativeCPU';
+  GCCachedCPUKey = 'CachedCPU';
   GCNativeCPULabel = 'GameCube CPU recompiler (experimental)';
   GCNativeCPUHint = 'Compile frequently executed GameCube CPU instructions. Performance varies by game. Reopen the image to apply.';
   GCMicrophoneKey = 'MicrophoneSlot';
@@ -46,9 +59,13 @@ type
   TGameCubeConfig = class(TEmulatorConfigBase)
   private
     FVideoMode: TGameCubeVideoMode;
+    FIPLPath, FDSPROMPath, FDSPCoefPath: string;
+    FDSPRecompiler, FDSPThread: Boolean;
+    FBroadbandPeer, FJoyBusROMPath, FJoyBusBIOSPath: string;
+    FBroadbandPort, FJoyBusPort: Integer;
     FMicrophoneSlot: TGameCubeMicrophoneSlot;
     FCards: array[0..1] of Boolean;
-    FRumble, FVulkanTextures, FNativeCPU: Boolean;
+    FRumble, FVulkanTextures, FNativeCPU, FCachedCPU: Boolean;
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
@@ -70,13 +87,19 @@ type
     procedure SetMicrophoneButton(Pressed: Boolean);
   end;
 
-  TGameCubeCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IGameCubeControllerInput, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationRumblePorts, IEmulationLiveSettings, IEmulationAchievements, IEmulationMicrophoneInput, IGameCubeMicrophoneButton, IEmulationKeyboard{$IFDEF MSWINDOWS}, IEmulationVulkanOutput{$ENDIF})
+  TGameCubeCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IGameCubeControllerInput, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationRumblePorts, IEmulationLiveSettings, IEmulationAchievements, IEmulationMicrophoneInput, IGameCubeMicrophoneButton, IEmulationKeyboard, IEmulationDiscControl{$IFDEF MSWINDOWS}, IEmulationVulkanOutput{$ENDIF})
   private
     type
+      TMedia = record
+        Location, Name: string;
+        Disc: TGameCubeDisc;
+      end;
+
       TWorker = class(TAchievementWorker)
       private
         FOwner: TGameCubeCoreAdapter;
         FInputPortsCommand: TInputPortsCommand;
+        FOutputRate: TGameCubeFrameRate;
         FAudio: TPCMAudio;
         FAudioRate, FAudioUsed: Integer;
         FAudioFailed: Boolean;
@@ -100,6 +123,7 @@ type
         procedure PresentVideoField(Machine: TGameCubeMachine);
         procedure Snapshot(const Name: string; Loading: Boolean);
         procedure HashImage;
+        procedure ApplyMediaRequest;
       protected
         procedure Execute; override;
       public
@@ -115,18 +139,29 @@ type
     FHostKeys, FScreenKeys: THostKeyboardKeys;
     FKeyboardKeys: TGameCubeKeyboardKeys;
     FStream: TStream;
+    FMedia: TArray<TMedia>;
+    FMediaDone: TEvent;
+    FDiscIndex, FRequestedDisc: Integer;
+    FMediaRequested: Boolean;
+    FMediaError: string;
     FMachine: TGameCubeMachine;
     FWorker: TWorker;
     FLock, FLifecycle: TCriticalSection;
     FSnapshots: TSnapshotQueue;
     FSnapshotDirectory: string;
-    FImageHash: TBytes;
+    FImageHash, FIPL, FDSPROM, FDSPCoef: TBytes;
     FConfig: IEmulatorConfig;
     FSettings: TGameCubeConfig;
+    FBroadbandLink: IGameCubeEthernetLink;
+    FBroadbandMAC: TGameCubeMAC;
+    FJoyBusLink: IGameCubeJoyBusDevice;
+    FJoyBusPort: Integer;
+    FIntegratedGBA: TGameCubeLocalGBA;
+    FJoyBusROM, FJoyBusBIOS: TBytes;
     FFrame: TEmulatorFrame;
     {$IFDEF MSWINDOWS}
     FDisplay: IGameCubeDisplayDevice;
-    FDirectBuffer: TVulkanBuffer;
+    FDirectSurface: IGXDeviceFrame;
     FDirectFrameNumber: UInt64;
     FPendingXFB: TGameCubeXFBFrame;
     {$ENDIF}
@@ -135,7 +170,7 @@ type
     FStorage: IStorage;
     FCardPaths: array[0..1] of string;
     FVolatileCards: array[0..1] of Boolean;
-    FVulkanTexturesEnabled, FNativeCPUEnabled: Boolean;
+    FVulkanTexturesEnabled, FNativeCPUEnabled, FCachedCPUEnabled: Boolean;
     FAllowHostMicrophone, FMicrophoneOverridden, FMicrophoneButton: Boolean;
     FMicrophoneSource: IMicrophoneSource;
     FRumbleEnabled, FRumbleFlush: Boolean;
@@ -147,6 +182,9 @@ type
     procedure SetInputPortsLocked(const Ports: TCoreInputPorts);
     procedure RebuildKeyboardReport;
     procedure FlushCards;
+    procedure RequestDisc(Index: Integer);
+    procedure RefreshDiscIndex;
+    function ResolveMedia(Identity: UInt64): TGameCubeDisc;
     procedure ClearRumble;
     procedure PublishRumble(const Sample: TGameCubeMotorSample);
     function Text(const Key: string): string;
@@ -160,6 +198,12 @@ type
     function GetHasCoinAcceptor: Boolean;
     procedure InsertCoin1;
     procedure InsertCoin2;
+    function GetDiscCount: Integer;
+    function GetDiscName(Index: Integer): string;
+    function GetDiscIndex: Integer;
+    procedure ChangeDisc(Index: Integer);
+    procedure OpenDisc(const Location: string);
+    procedure EjectDisc;
     procedure Start;
     procedure Stop;
     procedure Pause;
@@ -198,11 +242,12 @@ function GameCubeKeyboardPortMask(const Ports: TCoreInputPorts): Byte;
 implementation
 
 uses
+  GC.DSP.LLE,
   {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
   RM.Vulkan.Loader,
   {$ENDIF}
   System.UITypes, System.Math, System.Diagnostics, System.IOUtils, System.Hash,
-  Core.SavePaths, GC.Audio;
+  Core.SavePaths, GC.Audio, GC.Broadband.Transport, GC.LinkTransport;
 
 const
   VideoModeNames: array[TGameCubeVideoMode] of string = ('auto', 'ntsc', 'pal');
@@ -210,7 +255,7 @@ const
   ButtonBits: array[TEmulatorButton] of Word = ($0008, $0004, $0001, $0002,
     $0100, $0200, 0, $1000, $0040, $0400, $0800, $0020, $0010);
   CPUClock = 486000000;
-  MaxSliceInstructions = 262144;
+  MaxSliceCycles = 262144;
   RumbleSampleInterval = 8;
 
 function GameCubeKeyboardPortMask(const Ports: TCoreInputPorts): Byte;
@@ -332,6 +377,17 @@ begin
   FRumble := Ini.ReadBool('Peripherals', 'Rumble', True);
   FVulkanTextures := Ini.ReadBool('Hardware', GCVulkanTexturesKey, GCDefaultVulkanTextures);
   FNativeCPU := Ini.ReadBool('Hardware', GCNativeCPUKey, False);
+  FCachedCPU := Ini.ReadBool('Hardware', GCCachedCPUKey, False);
+  FIPLPath := Ini.ReadString('Hardware', GCIPLPathKey, '');
+  FDSPROMPath := Ini.ReadString('Hardware', GCDSPROMKey, '');
+  FDSPCoefPath := Ini.ReadString('Hardware', GCDSPCoefKey, '');
+  FDSPRecompiler := Ini.ReadBool('Hardware', GCDSPRecompilerKey, False);
+  FDSPThread := Ini.ReadBool('Hardware', GCDSPThreadKey, False);
+  FBroadbandPeer := Trim(Ini.ReadString('Hardware', GCBroadbandPeerKey, ''));
+  FBroadbandPort := EnsureRange(Ini.ReadInteger('Hardware', GCBroadbandPortKey, GCBroadbandDefaultPort), 1, 65535);
+  FJoyBusPort := EnsureRange(Ini.ReadInteger('Hardware', GCJoyBusPortKey, 0), 0, 4);
+  FJoyBusROMPath := Ini.ReadString('Hardware', GCJoyBusROMKey, '');
+  FJoyBusBIOSPath := Ini.ReadString('Hardware', GCJoyBusBIOSKey, '');
   FVideoMode := TGameCubeVideoMode.Automatic;
   var Name := Ini.ReadString('Hardware', 'VideoMode', 'auto');
   for var Mode := Low(TGameCubeVideoMode) to High(TGameCubeVideoMode) do
@@ -345,6 +401,17 @@ begin
   Ini.WriteString('Hardware', GCMicrophoneKey, MicrophoneSlots[FMicrophoneSlot]);
   Ini.WriteBool('Hardware', GCVulkanTexturesKey, FVulkanTextures);
   Ini.WriteBool('Hardware', GCNativeCPUKey, FNativeCPU);
+  Ini.WriteBool('Hardware', GCCachedCPUKey, FCachedCPU);
+  Ini.WriteString('Hardware', GCIPLPathKey, FIPLPath);
+  Ini.WriteString('Hardware', GCDSPROMKey, FDSPROMPath);
+  Ini.WriteString('Hardware', GCDSPCoefKey, FDSPCoefPath);
+  Ini.WriteBool('Hardware', GCDSPRecompilerKey, FDSPRecompiler);
+  Ini.WriteBool('Hardware', GCDSPThreadKey, FDSPThread);
+  Ini.WriteString('Hardware', GCBroadbandPeerKey, FBroadbandPeer);
+  Ini.WriteInteger('Hardware', GCBroadbandPortKey, FBroadbandPort);
+  Ini.WriteInteger('Hardware', GCJoyBusPortKey, FJoyBusPort);
+  Ini.WriteString('Hardware', GCJoyBusROMKey, FJoyBusROMPath);
+  Ini.WriteString('Hardware', GCJoyBusBIOSKey, FJoyBusBIOSPath);
   for var Slot := 0 to 1 do
     Ini.WriteBool(GCMemoryCardSection, GCMemoryCardKeys[Slot], FCards[Slot]);
   Ini.WriteBool('Peripherals', 'Rumble', FRumble);
@@ -512,10 +579,7 @@ begin
   Frame := Default(TEmulatorFrame);
   Result := Machine.Scanout(Frame.Width, Frame.Height, Frame.Pixels);
   if Result then
-  begin
     Frame.FrameNumber := Machine.Video.FrameNumber;
-    Frame.FramesPerSecond := Machine.Video.Rate;
-  end;
 end;
 
 procedure TGameCubeCoreAdapter.TWorker.PublishFrame(const Frame: TEmulatorFrame);
@@ -557,21 +621,23 @@ begin
   begin
     Owner.FDisplay.Enter;
     try
-      Owner.FDirectBuffer := nil;
+      Owner.FDirectSurface := nil;
       var Layout: TGameCubeScanout;
       if Machine.Video.DescribeScanout(GC_MEM1_SIZE, Layout) then
       begin
-        var PackedXFB: TGameCubeXFBFrame;
-        Owner.FDirectBuffer := Machine.BuildDisplayFrame(Layout, PackedXFB);
-        if Owner.FDirectBuffer <> nil then
+        var Scanout := Machine.BuildDisplayFrame(Layout, True);
+        if (Scanout.Surface <> nil) or (Scanout.Pixels <> nil) then
         begin
           Frame := Default(TEmulatorFrame);
           Frame.Width := Layout.Width;
           Frame.Height := Layout.Height;
           Frame.FrameNumber := Machine.Video.FrameNumber;
-          Frame.FramesPerSecond := Machine.Video.Rate;
+          Frame.Pixels := Scanout.Pixels;
+          Frame.FramesPerSecond := FOutputRate.Update(Frame, Scanout.PackedXFB,
+            TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+          Owner.FDirectSurface := Scanout.Surface;
           Owner.FDirectFrameNumber := Frame.FrameNumber;
-          PublishFrame(Frame, PackedXFB);
+          PublishFrame(Frame, Scanout.PackedXFB);
           Exit;
         end;
       end;
@@ -580,7 +646,10 @@ begin
     end;
   end;
   {$ENDIF}
-  if ScanFrame(Machine, Frame) then
+  var Available := ScanFrame(Machine, Frame);
+  Frame.FramesPerSecond := FOutputRate.Update(Frame, Default(TGameCubeXFBFrame),
+    TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+  if Available then
     PublishFrame(Frame);
 end;
 
@@ -647,26 +716,45 @@ procedure TGameCubeCoreAdapter.TWorker.HashImage;
 begin
   if Length(FOwner.FImageHash) <> 0 then
     Exit;
-  var Stream := FOwner.FMachine.Disc.DataStream;
-  var PreviousPosition := Stream.Position;
+  var Disc := FOwner.FMachine.Disc;
   var Hash := THashSHA2.Create;
   var Buffer: TBytes;
   SetLength(Buffer, 1024 * 1024);
+  TMonitor.Enter(Disc.MediaLock);
   try
-    Stream.Position := 0;
-    var Remaining := Stream.Size;
-    while Remaining <> 0 do
-    begin
-      CheckSnapshotTerminated;
-      var Count := Integer(Min(Remaining, Length(Buffer)));
-      Stream.ReadBuffer(Buffer[0], Count);
-      Hash.Update(Buffer[0], Count);
-      Dec(Remaining, Count);
+    var Stream := Disc.DataStream;
+    var PreviousPosition := Stream.Position;
+    try
+      Stream.Position := 0;
+      var Remaining := Stream.Size;
+      while Remaining <> 0 do
+      begin
+        CheckSnapshotTerminated;
+        var Count := Integer(Min(Remaining, Length(Buffer)));
+        Stream.ReadBuffer(Buffer[0], Count);
+        Hash.Update(Buffer[0], Count);
+        Dec(Remaining, Count);
+      end;
+    finally
+      Stream.Position := PreviousPosition;
     end;
-    FOwner.FImageHash := Hash.HashAsBytes;
   finally
-    Stream.Position := PreviousPosition;
+    TMonitor.Exit(Disc.MediaLock);
   end;
+  if Length(FOwner.FIPL) <> 0 then
+    Hash.Update(FOwner.FIPL[0], Length(FOwner.FIPL));
+  if Length(FOwner.FDSPROM) <> 0 then
+  begin
+    Hash.Update(FOwner.FDSPROM[0], Length(FOwner.FDSPROM));
+    Hash.Update(FOwner.FDSPCoef[0], Length(FOwner.FDSPCoef));
+  end;
+  if Length(FOwner.FJoyBusROM) <> 0 then
+  begin
+    Hash.Update(FOwner.FJoyBusROM[0], Length(FOwner.FJoyBusROM));
+    if Length(FOwner.FJoyBusBIOS) <> 0 then
+      Hash.Update(FOwner.FJoyBusBIOS[0], Length(FOwner.FJoyBusBIOS));
+  end;
+  FOwner.FImageHash := Hash.HashAsBytes;
 end;
 
 procedure TGameCubeCoreAdapter.TWorker.Snapshot(const Name: string; Loading: Boolean);
@@ -703,9 +791,24 @@ begin
 
   var Previous := Owner.FMachine;
   var Candidate := TGameCubeMachine.Create(Owner.FStream, Owner.FVulkanTexturesEnabled,
-    Owner.FNativeCPUEnabled, Owner.FStorage);
+    Owner.FNativeCPUEnabled, Owner.FStorage, Owner.FCachedCPUEnabled);
+  Candidate.Drive.OnResolveDisc := Owner.ResolveMedia;
+  var IntegratedGBA: TGameCubeLocalGBA := nil;
+  var CandidateJoyBus := Owner.FJoyBusLink;
   try
     Candidate.VideoMode := Previous.VideoMode;
+    Candidate.InstallIPL(Owner.FIPL);
+    if Owner.FBroadbandLink <> nil then
+      Candidate.EXI.MountBroadband(Owner.FBroadbandLink, Owner.FBroadbandMAC);
+    if Owner.FIntegratedGBA <> nil then
+    begin
+      IntegratedGBA := TGameCubeLocalGBA.Create(Owner.FJoyBusROM, Owner.FJoyBusBIOS);
+      CandidateJoyBus := IntegratedGBA;
+    end;
+    if CandidateJoyBus <> nil then
+      Candidate.ConnectJoyBus(Owner.FJoyBusPort - 1, CandidateJoyBus);
+    if Length(Owner.FDSPROM) <> 0 then
+      Candidate.DSP.InstallLLE(Owner.FDSPROM, Owner.FDSPCoef, Owner.FSettings.FDSPRecompiler, Owner.FSettings.FDSPThread);
     {$IFDEF MSWINDOWS}
     Candidate.ConfigureDisplay(Owner.FDisplay);
     {$ENDIF}
@@ -722,6 +825,7 @@ begin
     CheckSnapshotTerminated;
     Owner.FlushCards;
     ClearAudio;
+    FOutputRate.Reset;
     if FCapture <> nil then
       FCapture.Clear;
     Candidate.DSP.PCM := SubmitPCM;
@@ -739,9 +843,12 @@ begin
     if Owner.FDisplay <> nil then
       Owner.FDisplay.Enter;
     try
-      Owner.FDirectBuffer := nil;
+      Owner.FDirectSurface := nil;
     {$ENDIF}
       Owner.FMachine := Candidate;
+      Owner.RefreshDiscIndex;
+      Owner.FIntegratedGBA := IntegratedGBA;
+      Owner.FJoyBusLink := CandidateJoyBus;
       Candidate := nil;
       Previous.Free;
     {$IFDEF MSWINDOWS}
@@ -788,6 +895,8 @@ end;
 
 procedure TGameCubeCoreAdapter.TWorker.UpdateControllers(Machine: TGameCubeMachine; const Input: TEmulatorInput; const Sticks: TGameCubeCSticks; const Ports: TCoreInputPorts; KeyboardPorts: Byte; const KeyboardKeys: TGameCubeKeyboardKeys);
 begin
+  if FOwner.FIntegratedGBA <> nil then
+    FOwner.FIntegratedGBA.SetInput(Input, FOwner.FJoyBusPort - 1);
   for var Port := 0 to 3 do
     if KeyboardPorts and (1 shl Port) <> 0 then
       Machine.UpdateKeyboard(Port, KeyboardKeys)
@@ -810,6 +919,33 @@ begin
   finally
     Owner.FLock.Release;
   end;
+end;
+
+procedure TGameCubeCoreAdapter.TWorker.ApplyMediaRequest;
+begin
+  var Owner := FOwner;
+  Owner.FLock.Acquire;
+  var Disc: TGameCubeDisc := nil;
+  try
+    if not Owner.FMediaRequested then
+      Exit;
+    var Index := Owner.FRequestedDisc;
+    if Index = 0 then
+      Disc := Owner.FMachine.Disc
+    else if Index > 0 then
+      Disc := Owner.FMedia[Index].Disc;
+    Owner.FMediaRequested := False;
+  finally
+    Owner.FLock.Release;
+  end;
+  try
+    Owner.FMachine.ChangeDisc(Disc);
+    Owner.RefreshDiscIndex;
+  except
+    on E: Exception do
+      Owner.FMediaError := E.Message;
+  end;
+  Owner.FMediaDone.SetEvent;
 end;
 
 procedure TGameCubeCoreAdapter.TWorker.Execute;
@@ -867,13 +1003,14 @@ begin
         begin
           Owner.FDisplay.Enter;
           try
-            Owner.FDirectBuffer := nil;
+            Owner.FDirectSurface := nil;
           finally
             Owner.FDisplay.Leave;
           end;
         end;
         {$ENDIF}
         Machine.Boot(CheckTerminated);
+        Owner.RefreshDiscIndex;
         UpdateControllers(Machine, Input, Sticks, Ports, KeyboardPorts, KeyboardKeys);
         ResetAchievements;
         BootNeeded := False;
@@ -881,6 +1018,7 @@ begin
       end;
       if FlushRumble then
         Machine.ResetMotorSample;
+      ApplyMediaRequest;
       Owner.FSnapshots.Process(SnapshotAction);
       Machine := Owner.FMachine;
       UpdateMicrophone(Machine, Source, not Paused, OverrideMicrophone, Pressed);
@@ -893,6 +1031,7 @@ begin
       end;
       if Paused then
       begin
+        FOutputRate.Reset;
         if FAudio <> nil then
           ClearAudio;
         Sleep(5);
@@ -905,13 +1044,14 @@ begin
         NextRumble := Elapsed + RumbleSampleInterval;
       end;
       var PreviousFrame := Machine.Video.FrameNumber;
-      var Executed := Machine.RunToVideoField(MaxSliceInstructions);
+      var ElapsedCycles := Machine.RunCyclesToVideoField(MaxSliceCycles);
+      Owner.RefreshDiscIndex;
       if PreviousFrame <> Machine.Video.FrameNumber then
       begin
         AchievementFrame(ReadAchievementMemory);
         PresentVideoField(Machine);
       end;
-      Deadline := Deadline + Executed / CPUClock;
+      Deadline := Deadline + ElapsedCycles / CPUClock;
       var Remaining := Deadline - Clock.Elapsed.TotalSeconds;
       if Remaining > 0.002 then
         Sleep(1)
@@ -1002,6 +1142,19 @@ begin
   end;
 end;
 
+function ReadGameCubeROM(const Storage: IStorage; const Path: string; Size: Integer): TBytes;
+begin
+  var Stream := Storage.OpenRead(Path);
+  try
+    if Stream.Size <> Size then
+      raise EReadError.CreateFmt('GameCube ROM must contain exactly %d bytes: %s', [Size, Path]);
+    SetLength(Result, Size);
+    Stream.ReadBuffer(Result[0], Size);
+  finally
+    Stream.Free;
+  end;
+end;
+
 constructor TGameCubeCoreAdapter.Create(Input: TStream; const Storage: IStorage; const RomName: string; const Translate: TGameCubeTranslate);
 begin
   inherited Create;
@@ -1012,6 +1165,10 @@ begin
   FLock := TCriticalSection.Create;
   FLifecycle := TCriticalSection.Create;
   FSnapshots := TSnapshotQueue.Create;
+  FMediaDone := TEvent.Create(nil, True, False, '');
+  SetLength(FMedia, 1);
+  FMedia[0].Location := RomName;
+  FMedia[0].Name := ExtractFileName(RomName);
   FStream := TStorage.TryOpenIndependentRead(Input);
   if (FStream = nil) and (RomName <> '') then
     FStream := FStorage.OpenRead(RomName);
@@ -1023,8 +1180,82 @@ begin
   FSettings.Load;
   FVulkanTexturesEnabled := FSettings.FVulkanTextures;
   FNativeCPUEnabled := FSettings.FNativeCPU;
-  FMachine := TGameCubeMachine.Create(FStream, FVulkanTexturesEnabled, FNativeCPUEnabled, FStorage);
-  FSnapshotDirectory := FStorage.GameSnapshots(GCSystemId, RomName, SnapshotIdentity(FMachine.Disc.Header));
+  FCachedCPUEnabled := FSettings.FCachedCPU;
+  FMachine := TGameCubeMachine.Create(FStream, FVulkanTexturesEnabled, FNativeCPUEnabled, FStorage, FCachedCPUEnabled);
+  FMachine.Drive.OnResolveDisc := ResolveMedia;
+  if FMedia[0].Name = '' then
+    FMedia[0].Name := FMachine.Disc.GameId;
+  if FSettings.FBroadbandPeer <> '' then
+  begin
+    const TAPServerPrefix = 'tapserver:';
+    var Peer := FSettings.FBroadbandPeer;
+    var TAPServer := SameText(Copy(Peer, 1, Length(TAPServerPrefix)), TAPServerPrefix);
+    if TAPServer then
+      Delete(Peer, 1, Length(TAPServerPrefix));
+    if Peer = '' then
+      raise EReadError.Create('Enter a GameCube Broadband Adapter peer address.');
+    FBroadbandLink := TGameCubeBufferedEthernetLink.Create(TGameCubeEthernetTunnel.Create(Peer,
+        FSettings.FBroadbandPort, TAPServer));
+    var IdentityMAC := TGUID.NewGuid;
+    Move(IdentityMAC, FBroadbandMAC, SizeOf(FBroadbandMAC));
+    FBroadbandMAC[0] := (FBroadbandMAC[0] and $FC) or 2;
+    FMachine.EXI.MountBroadband(FBroadbandLink, FBroadbandMAC);
+  end;
+  FJoyBusPort := FSettings.FJoyBusPort;
+  var Identity := SnapshotIdentity(FMachine.Disc.Header);
+  if FJoyBusPort <> 0 then
+  begin
+    if FSettings.FJoyBusROMPath <> '' then
+    begin
+      var ROMFile := FStorage.OpenRead(FSettings.FJoyBusROMPath);
+      try
+        FJoyBusROM := ReadRomData(ROMFile, 32 * 1024 * 1024);
+      finally
+        ROMFile.Free;
+      end;
+      if FSettings.FJoyBusBIOSPath <> '' then
+        FJoyBusBIOS := ReadGameCubeROM(FStorage, FSettings.FJoyBusBIOSPath, 16 * 1024);
+      FIntegratedGBA := TGameCubeLocalGBA.Create(FJoyBusROM, FJoyBusBIOS);
+      FJoyBusLink := FIntegratedGBA;
+      var GBAHash := THashSHA2.Create;
+      GBAHash.Update(FJoyBusROM[0], Length(FJoyBusROM));
+      if Length(FJoyBusBIOS) <> 0 then
+        GBAHash.Update(FJoyBusBIOS[0], Length(FJoyBusBIOS));
+      Identity := Identity + '-gba-' + Copy(GBAHash.HashAsString, 1, 16);
+    end
+    else
+      FJoyBusLink := TGameCubeJoyBusServer.Create;
+    FMachine.ConnectJoyBus(FJoyBusPort - 1, FJoyBusLink);
+  end;
+  if FSettings.FIPLPath <> '' then
+  begin
+    var IPLFile := FStorage.OpenRead(FSettings.FIPLPath);
+    try
+      if IPLFile.Size <> GCIPLSize then
+        raise EReadError.Create('A descrambled GameCube IPL must be exactly 2 MiB.');
+      SetLength(FIPL, GCIPLSize);
+      IPLFile.ReadBuffer(FIPL[0], Length(FIPL));
+    finally
+      IPLFile.Free;
+    end;
+    FMachine.InstallIPL(FIPL);
+    var FirmwareHash := THashSHA2.Create;
+    FirmwareHash.Update(FIPL[0], Length(FIPL));
+    Identity := Identity + '-' + Copy(FirmwareHash.HashAsString, 1, 16);
+  end;
+  if (FSettings.FDSPROMPath <> '') or (FSettings.FDSPCoefPath <> '') then
+  begin
+    if (FSettings.FDSPROMPath = '') or (FSettings.FDSPCoefPath = '') then
+      raise EReadError.Create('Select both DSP ROM files to enable GameCube DSP LLE.');
+    FDSPROM := ReadGameCubeROM(FStorage, FSettings.FDSPROMPath, GC_DSP_IROM_BYTES);
+    FDSPCoef := ReadGameCubeROM(FStorage, FSettings.FDSPCoefPath, GC_DSP_COEF_BYTES);
+    FMachine.DSP.InstallLLE(FDSPROM, FDSPCoef, FSettings.FDSPRecompiler, FSettings.FDSPThread);
+    var DSPHash := THashSHA2.Create;
+    DSPHash.Update(FDSPROM[0], Length(FDSPROM));
+    DSPHash.Update(FDSPCoef[0], Length(FDSPCoef));
+    Identity := Identity + '-dsp-' + Copy(DSPHash.HashAsString, 1, 16);
+  end;
+  FSnapshotDirectory := FStorage.GameSnapshots(GCSystemId, RomName, Identity);
   FRumbleEnabled := FSettings.FRumble;
   FMachine.VideoMode := FSettings.FVideoMode;
   FAllowHostMicrophone := FSettings.FMicrophoneSlot <> TGameCubeMicrophoneSlot.Disconnected;
@@ -1067,11 +1298,157 @@ begin
       FDisplay.Leave;
   end;
   {$ENDIF}
+  for var Media in FMedia do
+    Media.Disc.Free;
+  FMediaDone.Free;
   FStream.Free;
   FSnapshots.Free;
   FLifecycle.Free;
   FLock.Free;
   inherited;
+end;
+
+function TGameCubeCoreAdapter.GetDiscCount: Integer;
+begin
+  FLock.Acquire;
+  try
+    Result := Length(FMedia);
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TGameCubeCoreAdapter.GetDiscName(Index: Integer): string;
+begin
+  FLock.Acquire;
+  try
+    if (Index < 0) or (Index >= Length(FMedia)) then
+      raise EArgumentOutOfRangeException.Create('Invalid GameCube disc index.');
+    Result := FMedia[Index].Name;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TGameCubeCoreAdapter.GetDiscIndex: Integer;
+begin
+  FLock.Acquire;
+  try
+    Result := FDiscIndex;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TGameCubeCoreAdapter.RefreshDiscIndex;
+begin
+  var Disc := FMachine.Drive.MountedDisc;
+  FLock.Acquire;
+  try
+    FDiscIndex := -1;
+    if Disc = FMachine.Disc then
+      FDiscIndex := 0
+    else if Disc <> nil then
+      for var Index := 1 to High(FMedia) do
+        if FMedia[Index].Disc = Disc then
+        begin
+          FDiscIndex := Index;
+          Break;
+        end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TGameCubeCoreAdapter.ResolveMedia(Identity: UInt64): TGameCubeDisc;
+begin
+  FLock.Acquire;
+  try
+    for var Index := 1 to High(FMedia) do
+      if FMedia[Index].Disc.MediaIdentity = Identity then
+        Exit(FMedia[Index].Disc);
+    Result := nil;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TGameCubeCoreAdapter.RequestDisc(Index: Integer);
+begin
+  FLock.Acquire;
+  try
+    if (Index < -1) or (Index >= Length(FMedia)) then
+      raise EArgumentOutOfRangeException.Create('Invalid GameCube disc index.');
+    FMediaError := '';
+    FMediaDone.ResetEvent;
+    FRequestedDisc := Index;
+    FMediaRequested := True;
+  finally
+    FLock.Release;
+  end;
+  if FWorker = nil then
+    Exit;
+  while FMediaDone.WaitFor(50) <> wrSignaled do
+    if FWorker.Finished then
+      raise EInvalidOpException.Create('The GameCube emulation thread has stopped.');
+  if FMediaError <> '' then
+    raise EReadError.Create(FMediaError);
+end;
+
+procedure TGameCubeCoreAdapter.ChangeDisc(Index: Integer);
+begin
+  FLifecycle.Acquire;
+  try
+    if Index < 0 then
+      raise EArgumentOutOfRangeException.Create('Invalid GameCube disc index.');
+    RequestDisc(Index);
+  finally
+    FLifecycle.Release;
+  end;
+end;
+
+procedure TGameCubeCoreAdapter.OpenDisc(const Location: string);
+begin
+  FLifecycle.Acquire;
+  try
+    for var Index := 0 to High(FMedia) do
+      if FMedia[Index].Location = Location then
+      begin
+        RequestDisc(Index);
+        Exit;
+      end;
+    var Name := FStorage.Describe(Location).Name;
+    var Disc := TGameCubeDisc.Create(FStorage.OpenRead(Location), True);
+    var Index: Integer;
+    try
+      FLock.Acquire;
+      try
+        Index := Length(FMedia);
+        SetLength(FMedia, Index + 1);
+        FMedia[Index].Location := Location;
+        FMedia[Index].Name := Name;
+        FMedia[Index].Disc := Disc;
+        Disc := nil;
+      finally
+        FLock.Release;
+      end;
+    finally
+      Disc.Free;
+    end;
+    RequestDisc(Index);
+  finally
+    FLifecycle.Release;
+  end;
+end;
+
+procedure TGameCubeCoreAdapter.EjectDisc;
+begin
+  FLifecycle.Acquire;
+  try
+    RequestDisc(-1);
+  finally
+    FLifecycle.Release;
+  end;
 end;
 
 function TGameCubeCoreAdapter.Text(const Key: string): string;
@@ -1499,8 +1876,9 @@ begin
   if (FDisplay = nil) or not FDisplay.TryEnter then
     Exit;
   try
-    if (FDirectBuffer <> nil) and (FDirectFrameNumber = Frame.FrameNumber) then
-      Result := Consumer(FDisplay, FDirectBuffer);
+    var VulkanFrame: IGXVulkanFrame;
+    if (FDirectFrameNumber = Frame.FrameNumber) and Supports(FDirectSurface, IGXVulkanFrame, VulkanFrame) then
+      Result := Consumer(FDisplay, VulkanFrame.Buffer);
   finally
     FDisplay.Leave;
   end;
@@ -1568,8 +1946,8 @@ end;
 
 procedure RegisterGameCubeSnapshotPolicy;
 begin
-  var Policy := TSnapshotPolicy.Create(10, 96 * 1024 * 1024);
-  Policy.AcceptedVersions := [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  var Policy := TSnapshotPolicy.Create(21, 96 * 1024 * 1024);
+  Policy.AcceptedVersions := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
   RegisterSnapshotPolicy(GCCoreId, Policy);
 end;
 

@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, GC.AX, GC.ZeldaDSP, Core.Snapshots, GC.Interfaces;
+  System.SysUtils, GC.AX, GC.ZeldaDSP, GC.DSP.LLE, Core.Snapshots,
+  GC.Memory.Types;
 
 const
   GameCubePCMBurstSamples = 16;
@@ -11,9 +12,42 @@ const
 type
   EGameCubeDSP = class(Exception);
 
+  // Host PCM is interleaved left, right. DSP DMA and the buffered DTK state use right, left.
   TGameCubePCM = reference to procedure(const Samples: array of SmallInt; Rate: Integer);
 
   TGameCubeDiscAudio = function(out Left, Right: SmallInt): Boolean of object;
+
+  TGameCubeDSPHLE = class
+  private
+    FRAM: TGameCubeRAM;
+    FBeforeRAM: TGameCubeRAMAccess;
+    FSendMail: TGameCubeZeldaMail;
+    FLoaderCommand, FCodeAddress: Cardinal;
+    FCodeLength: Word;
+    FBootROM: Boolean;
+    FAX: TGameCubeAX;
+    FAXActive, FAXWaitingTask: Boolean;
+    FAXCommandWords: Word;
+    FZelda: TGameCubeZeldaDSP;
+    FZeldaActive: Boolean;
+    FAuxCode, FGBAPhase, FUploadStep: Byte;
+    FActiveSignature, FSuspendedSignature: Cardinal;
+    FUploadEntry: Word;
+    procedure ProcessGBABootRequest(Address: Cardinal);
+    procedure ReceiveAuxMail(Mail: Cardinal; Clock: UInt64);
+    procedure ReceiveTaskUpload(Mail: Cardinal; Clock: UInt64);
+    procedure StartMicrocode(Entry: Word; Clock: UInt64; SwapTask: Boolean = False);
+  public
+    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes; BeforeRAM: TGameCubeRAMAccess; SendMail: TGameCubeZeldaMail);
+    destructor Destroy; override;
+    procedure Reset;
+    procedure EnterBootROM;
+    procedure BeginInitCode;
+    procedure ReceiveMail(Mail: Cardinal; Clock: UInt64; var DSPMail: Cardinal);
+    procedure SerializeLoader(State: TStateArchive);
+    procedure SerializeMode(State: TStateArchive);
+    procedure SerializeWork(State: TStateArchive);
+  end;
 
   TGameCubeDSP = class
   private
@@ -24,7 +58,8 @@ type
         IRQ: Boolean;
       end;
   private
-    FRAM, FARAM: TBytes;
+    FRAM: TGameCubeRAM;
+    FARAM: TBytes;
     FBeforeRAM: TGameCubeRAMAccess;
     FControl, FInfo, FMode, FRefresh: Word;
     FAudioSource, FARAMMain, FARAMAux, FARAMCount: Cardinal;
@@ -38,33 +73,31 @@ type
     FStreamLeft, FStreamRight: SmallInt;
     FStreamOutput: array[0..GameCubePCMBurstSamples - 1] of SmallInt;
     FStreamOutputLength: Integer;
-    FCPUMail, FDSPMail, FLoaderCommand, FCodeAddress: Cardinal;
-    FCodeLength: Word;
+    FCPUMail, FDSPMail: Cardinal;
     FARAMFinish, FInitFinish: UInt64;
-    FBootROM: Boolean;
-    FAX: TGameCubeAX;
-    FAXActive, FAXWaitingTask: Boolean;
-    FAXCommandWords: Word;
-    FZelda: TGameCubeZeldaDSP;
-    FZeldaActive: Boolean;
+    FExecution: TGameCubeDSPHLE;
+    FLLE: TGameCubeDSPLLE;
     FMailQueue: array[0..1023] of TMail;
     FMailHead, FMailCount: Integer;
     function DMARate: Cardinal;
     function StreamRate: Cardinal;
     procedure ReadDiscSample(Rate: Cardinal);
+    procedure PublishPCM(const Samples: array of SmallInt; Rate: Cardinal);
     procedure AdvanceDMA(Clock: UInt64);
     procedure AdvanceStream(Clock: UInt64);
     procedure FlushStreamOutput;
     procedure BeginARAM(Clock: UInt64);
-    procedure ReceiveMail(Clock: UInt64);
     procedure SendMail(Mail: Cardinal; Clock: UInt64; IRQ: Boolean = True);
-    procedure StartMicrocode(Entry: Word; Clock: UInt64);
+    procedure RaiseDSPInterrupt;
+    procedure WriteLLEControl(Previous, Value: Word; Clock: UInt64);
   public
     procedure SerializeState(State: TStateArchive);
-    constructor Create(const RAM: TBytes; BeforeRAM: TGameCubeRAMAccess = nil);
+    constructor Create(const RAM: TGameCubeRAM; BeforeRAM: TGameCubeRAMAccess = nil);
     destructor Destroy; override;
+    procedure InstallLLE(const IROM, Coef: TBytes; Recompiler: Boolean = False; Threaded: Boolean = False);
     procedure Reset;
     procedure Advance(Clock: UInt64);
+    function NextEvent: UInt64;
     function ReadReg(Offset: Cardinal; Clock: UInt64): Word;
     procedure WriteReg(Offset: Cardinal; Value: Word; Clock: UInt64);
     function InterruptPending: Boolean;
@@ -91,6 +124,7 @@ const
   DMAEnable = $8000;
   ARAMSize = 16 * 1024 * 1024;
   ControlReset = $0001;
+  ExternalDSPInterrupt = $0002;
   ControlHalt = $0004;
   InterruptAID = $0008;
   InterruptARAM = $0020;
@@ -100,23 +134,393 @@ const
   BusyARAM = $0200;
   InitCode = $0400;
   InitROM = $0800;
+  DSPCard = 1;
+  DSPGBA = 2;
+  GBAWaitRequest = 0;
+  GBAWaitAddress = 1;
+  GBAWaitTask = 2;
+  CardSignature = $65D6CC6F;
+  GBASignature = $DD7E72D5;
 
-constructor TGameCubeDSP.Create(const RAM: TBytes; BeforeRAM: TGameCubeRAMAccess);
+constructor TGameCubeDSPHLE.Create(const RAM: TGameCubeRAM; const ARAM: TBytes; BeforeRAM: TGameCubeRAMAccess; SendMail: TGameCubeZeldaMail);
+begin
+  inherited Create;
+  FRAM := RAM;
+  FBeforeRAM := BeforeRAM;
+  FSendMail := SendMail;
+  FAX := TGameCubeAX.Create(RAM, ARAM);
+  FZelda := TGameCubeZeldaDSP.Create(RAM, ARAM, SendMail);
+end;
+
+destructor TGameCubeDSPHLE.Destroy;
+begin
+  FZelda.Free;
+  FAX.Free;
+  inherited;
+end;
+
+procedure TGameCubeDSPHLE.Reset;
+begin
+  EnterBootROM;
+  FBootROM := False;
+  FCodeAddress := 0;
+  FCodeLength := 0;
+  FAXWaitingTask := False;
+  FAXCommandWords := 0;
+end;
+
+procedure TGameCubeDSPHLE.EnterBootROM;
+begin
+  FLoaderCommand := 0;
+  FBootROM := True;
+  FAXActive := False;
+  FZeldaActive := False;
+  FAuxCode := 0;
+  FGBAPhase := GBAWaitRequest;
+  FUploadStep := 0;
+  FUploadEntry := 0;
+  FActiveSignature := 0;
+  FSuspendedSignature := 0;
+end;
+
+procedure TGameCubeDSPHLE.BeginInitCode;
+begin
+  FBootROM := False;
+end;
+
+procedure TGameCubeDSPHLE.StartMicrocode(Entry: Word; Clock: UInt64; SwapTask: Boolean);
+begin
+  var Address := FCodeAddress and $3FFFFFFF;
+  if (FCodeLength = 0) or (UInt64(Address) + FCodeLength > UInt64(FRAM.Size)) then
+    raise EGameCubeDSP.CreateFmt('Invalid GameCube DSP microcode range %.8x + %d', [FCodeAddress, FCodeLength]);
+  if Assigned(FBeforeRAM) then
+    FBeforeRAM(Address, FCodeLength);
+  var Signature: Cardinal := 0;
+  for var Index := Address to Address + FCodeLength - 1 do
+  begin
+    Signature := Signature xor FRAM.Data[Index];
+    Signature := Signature shl 3 or Signature shr 29;
+  end;
+  var Resuming := SwapTask and (Signature = FSuspendedSignature);
+  if Resuming or not SwapTask then
+    FSuspendedSignature := 0
+  else if FSuspendedSignature = 0 then
+    FSuspendedSignature := FActiveSignature;
+  FActiveSignature := Signature;
+  FAXActive := TGameCubeAX.Supports(Signature);
+  FZeldaActive := TGameCubeZeldaDSP.Supports(Signature);
+  FAuxCode := 0;
+  case Signature of
+    CardSignature:
+      FAuxCode := DSPCard;
+    GBASignature:
+      FAuxCode := DSPGBA;
+  end;
+  if not (FAXActive or FZeldaActive or (FAuxCode <> 0)) then
+    raise EGameCubeDSP.CreateFmt('Unsupported GameCube DSP microcode %.8x (address %.8x, size %d, entry %.4x)', [Signature, FCodeAddress, FCodeLength, Entry]);
+  FBootROM := False;
+  if Resuming then
+    FSendMail($DCD10001, Clock, True)
+  else if FAXActive then
+  begin
+    FAX.Reset(Signature);
+    FAXWaitingTask := False;
+    FAXCommandWords := 0;
+    FSendMail($DCD10000, Clock, True);
+  end
+  else if FZeldaActive then
+    FZelda.Start(Signature, Clock)
+  else
+  begin
+    FGBAPhase := GBAWaitRequest;
+    FSendMail($DCD10000, Clock, True);
+  end;
+end;
+
+// JoyBoot mailbox protocol, based on Dolphin's GBA HLE microcode.
+procedure TGameCubeDSPHLE.ProcessGBABootRequest(Address: Cardinal);
+begin
+  Address := Address and $0FFFFFFF;
+  if UInt64(Address) + 20 > Cardinal(FRAM.Size) then
+    raise EGameCubeDSP.Create('Invalid GameCube DSP JoyBoot parameters.');
+  if Assigned(FBeforeRAM) then
+    FBeforeRAM(Address, 20);
+  var Challenge := (Cardinal(FRAM.Data[Address + 3]) shl 24) or
+    (Cardinal(FRAM.Data[Address + 2]) shl 16) or (Cardinal(FRAM.Data[Address + 1]) shl 8) or
+    FRAM.Data[Address];
+  var Palette := FRAM.ReadBE32(Address + 4);
+  var Speed := ShortInt(Byte(FRAM.ReadBE32(Address + 8)));
+  var Length := FRAM.ReadBE32(Address + 12);
+  var Dest := FRAM.ReadBE32(Address + 16) and $3FFFFFFF;
+  if UInt64(Dest) + 8 > Cardinal(FRAM.Size) then
+    raise EGameCubeDSP.Create('Invalid GameCube DSP JoyBoot result address.');
+
+  var PaletteSpeed: Word;
+  if Speed < 0 then
+    PaletteSpeed := Word((Cardinal((-Integer(Speed) + 2) * 2)) or (Palette shl 4))
+  else if Speed = 0 then
+    PaletteSpeed := Word((Palette * 2) or $70)
+  else
+    PaletteSpeed := Word((Cardinal((Speed - 1) * 2)) or (Palette shl 4));
+
+  var Pairs: Word := 0;
+  var Payload := ((Length + 7) and not Cardinal(7));
+  if Integer(Payload) >= $200 then
+    Pairs := Word((Payload - $200) div 8);
+  PaletteSpeed := PaletteSpeed or (Pairs and $4000) shr 14;
+
+  var PackedLength := ((Cardinal(Pairs) shl 16 or $3F80) and $3F80FFFF) * 2;
+  Inc(PackedLength, (Cardinal(Integer(ShortInt(Byte(PackedLength shr 8)))) and Pairs) shl 16);
+  var Mix := (Cardinal(PaletteSpeed and $FF) shl 16) + (PackedLength and $FF0000) +
+    ((PackedLength shr 8) and $FFFF00);
+  var Auth := (Cardinal(PaletteSpeed) shl 16) or ((Mix shl 8) and $FF000000) or
+    (PackedLength shr 16) or $80808080;
+  if Auth and $200 <> 0 then
+    Auth := Auth xor $6F646573
+  else
+    Auth := Auth xor $6177614B;
+  var Key := Challenge xor $6F646573;
+  if Assigned(FBeforeRAM) then
+    FBeforeRAM(Dest, 8);
+  for var Index := 0 to 3 do
+  begin
+    var Shift := (3 - Index) * 8;
+    FRAM.Data[Dest + Cardinal(Index)] := Byte(Key shr Shift);
+    FRAM.Data[Dest + 4 + Cardinal(Index)] := Byte(Auth shr Shift);
+  end;
+end;
+
+procedure TGameCubeDSPHLE.ReceiveTaskUpload(Mail: Cardinal; Clock: UInt64);
+begin
+  case FUploadStep of
+    4:
+      FCodeAddress := Mail;
+    5:
+      FCodeLength := Word(Mail);
+    7:
+      FUploadEntry := Word(Mail);
+  end;
+  Inc(FUploadStep);
+  if FUploadStep = 11 then
+  begin
+    FUploadStep := 0;
+    StartMicrocode(FUploadEntry, Clock, True);
+  end;
+end;
+
+procedure TGameCubeDSPHLE.ReceiveAuxMail(Mail: Cardinal; Clock: UInt64);
+begin
+  if FAuxCode = DSPCard then
+  begin
+    FSendMail($DCD10003, Clock, True);
+    EnterBootROM;
+    FSendMail($8071FEED, Clock, True);
+    Exit;
+  end;
+  case FGBAPhase of
+    GBAWaitRequest:
+      if Mail = $ABBA0000 then
+        FGBAPhase := GBAWaitAddress;
+    GBAWaitAddress:
+      begin
+        ProcessGBABootRequest(Mail);
+        FGBAPhase := GBAWaitTask;
+        FSendMail($DCD10003, Clock, True);
+      end;
+    GBAWaitTask:
+      case Mail of
+        $CDD10001:
+          FUploadStep := 1;
+        $CDD10002:
+          begin
+            EnterBootROM;
+            FSendMail($8071FEED, Clock, True);
+          end;
+      end;
+  end;
+end;
+
+procedure TGameCubeDSPHLE.ReceiveMail(Mail: Cardinal; Clock: UInt64; var DSPMail: Cardinal);
+begin
+  if FUploadStep <> 0 then
+  begin
+    ReceiveTaskUpload(Mail, Clock);
+    Exit;
+  end;
+  if FZeldaActive then
+  begin
+    if Assigned(FBeforeRAM) then
+      FBeforeRAM(0, FRAM.Size);
+    if not FZelda.Receive(Mail, Clock) then
+    begin
+      FZeldaActive := False;
+      FBootROM := True;
+      FSendMail($8071FEED, Clock, True);
+    end;
+    Exit;
+  end;
+  if FAXActive then
+  begin
+    if FAXCommandWords <> 0 then
+    begin
+      if Assigned(FBeforeRAM) then
+        FBeforeRAM(0, FRAM.Size);
+      FAX.Execute(Mail, FAXCommandWords);
+      FAXCommandWords := 0;
+      FAXWaitingTask := True;
+      FSendMail($DCD10002, Clock + 2500, True);
+    end
+    else if FAXWaitingTask then
+      case Mail of
+        $CDD10000:
+          begin
+            FAXWaitingTask := False;
+            FSendMail($DCD10001, Clock, True);
+          end;
+        $CDD10001:
+          begin
+            FAXWaitingTask := False;
+            FUploadStep := 1;
+          end;
+        $CDD10002:
+          begin
+            EnterBootROM;
+            FSendMail($8071FEED, Clock, True);
+          end;
+        $CDD10003:
+          FAXWaitingTask := False;
+      else
+        raise EGameCubeDSP.CreateFmt('Unsupported GameCube AX task command %.8x', [Mail]);
+      end
+    else if (Mail and $FFFF0000 = $BABE0000) and (Word(Mail) <> 0) then
+      FAXCommandWords := Word(Mail)
+    else
+      raise EGameCubeDSP.CreateFmt('Invalid GameCube AX command list mail %.8x', [Mail]);
+    Exit;
+  end;
+  if FAuxCode <> 0 then
+  begin
+    ReceiveAuxMail(Mail, Clock);
+    Exit;
+  end;
+  if not FBootROM then
+    raise EGameCubeDSP.CreateFmt('Unsupported GameCube DSP mailbox command %.8x', [Mail]);
+  if FLoaderCommand = 0 then
+  begin
+    if Mail and $FFFF0000 = $80F30000 then
+      FLoaderCommand := Mail
+    else
+      DSPMail := $FEEE0000 or (Mail and $FFFF);
+    Exit;
+  end;
+  var Command := FLoaderCommand;
+  FLoaderCommand := 0;
+  case Command of
+    $80F3A001:
+      FCodeAddress := Mail;
+    $80F3A002:
+      FCodeLength := Word(Mail);
+    $80F3B002, $80F3C002:
+      ;
+    $80F3D001:
+      StartMicrocode(Word(Mail), Clock);
+  else
+    raise EGameCubeDSP.CreateFmt('Unsupported GameCube DSP boot command %.8x', [Command]);
+  end;
+end;
+
+procedure TGameCubeDSPHLE.SerializeLoader(State: TStateArchive);
+begin
+  State.Field(FLoaderCommand, SizeOf(FLoaderCommand));
+  State.Field(FCodeAddress, SizeOf(FCodeAddress));
+  State.Field(FCodeLength, SizeOf(FCodeLength));
+end;
+
+procedure TGameCubeDSPHLE.SerializeMode(State: TStateArchive);
+begin
+  State.Field(FBootROM, SizeOf(FBootROM));
+  State.Field(FAXActive, SizeOf(FAXActive));
+  State.Field(FAXWaitingTask, SizeOf(FAXWaitingTask));
+  State.Field(FAXCommandWords, SizeOf(FAXCommandWords));
+  State.Field(FZeldaActive, SizeOf(FZeldaActive));
+  if State.Version >= 17 then
+  begin
+    State.Field(FAuxCode, SizeOf(FAuxCode));
+    State.Field(FGBAPhase, SizeOf(FGBAPhase));
+    State.Field(FUploadStep, SizeOf(FUploadStep));
+    State.Field(FUploadEntry, SizeOf(FUploadEntry));
+    State.Field(FActiveSignature, SizeOf(FActiveSignature));
+    State.Field(FSuspendedSignature, SizeOf(FSuspendedSignature));
+  end
+  else if State.Loading then
+  begin
+    FAuxCode := 0;
+    FGBAPhase := GBAWaitRequest;
+    FUploadStep := 0;
+    FUploadEntry := 0;
+    FActiveSignature := 0;
+    FSuspendedSignature := 0;
+  end;
+  if State.Loading and ((FAuxCode > DSPGBA) or (FGBAPhase > GBAWaitTask) or (FUploadStep > 10) or
+    (Ord(FAXActive) + Ord(FZeldaActive) + Ord(FAuxCode <> 0) > 1)) then
+    raise EReadError.Create('Invalid GameCube DSP snapshot state.');
+end;
+
+procedure TGameCubeDSPHLE.SerializeWork(State: TStateArchive);
+begin
+  FAX.SerializeState(State);
+  FZelda.SerializeState(State);
+end;
+
+constructor TGameCubeDSP.Create(const RAM: TGameCubeRAM; BeforeRAM: TGameCubeRAMAccess);
 begin
   inherited Create;
   FRAM := RAM;
   FBeforeRAM := BeforeRAM;
   SetLength(FARAM, ARAMSize);
-  FAX := TGameCubeAX.Create(FRAM, FARAM);
-  FZelda := TGameCubeZeldaDSP.Create(FRAM, FARAM, SendMail);
+  FExecution := TGameCubeDSPHLE.Create(FRAM, FARAM, FBeforeRAM, SendMail);
   Reset;
 end;
 
 destructor TGameCubeDSP.Destroy;
 begin
-  FZelda.Free;
-  FAX.Free;
+  FLLE.Free;
+  FExecution.Free;
   inherited;
+end;
+
+procedure TGameCubeDSP.InstallLLE(const IROM, Coef: TBytes; Recompiler, Threaded: Boolean);
+begin
+  var DSP := TGameCubeDSPLLE.Create(FRAM, FARAM, IROM, Coef, @FCPUMail, @FDSPMail,
+    FBeforeRAM, RaiseDSPInterrupt, Recompiler, Threaded);
+  FLLE.Free;
+  FLLE := DSP;
+end;
+
+procedure TGameCubeDSP.RaiseDSPInterrupt;
+begin
+  FControl := FControl or InterruptDSP;
+end;
+
+procedure TGameCubeDSP.WriteLLEControl(Previous, Value: Word; Clock: UInt64);
+begin
+  if Value and ControlReset <> 0 then
+  begin
+    FCPUMail := 0;
+    FDSPMail := 0;
+    FInitFinish := 0;
+    FControl := FControl and not Word(InitCode);
+    FLLE.ResetProcessor(Clock, False);
+  end;
+  if (Previous and InitROM <> 0) and (Value and InitROM = 0) then
+  begin
+    FLLE.ResetProcessor(Clock, True);
+    FInitFinish := Clock + 1560;
+    FControl := FControl or InitCode;
+  end;
+  if Value and ExternalDSPInterrupt <> 0 then
+    FLLE.RequestInterrupt;
+  FLLE.SetHalt(Value and ControlHalt <> 0, Clock);
 end;
 
 procedure TGameCubeDSP.Reset;
@@ -144,16 +548,11 @@ begin
   FARAMCount := 0;
   FCPUMail := 0;
   FDSPMail := 0;
-  FLoaderCommand := 0;
-  FCodeAddress := 0;
-  FCodeLength := 0;
   FARAMFinish := 0;
   FInitFinish := 0;
-  FBootROM := False;
-  FAXActive := False;
-  FAXWaitingTask := False;
-  FAXCommandWords := 0;
-  FZeldaActive := False;
+  FExecution.Reset;
+  if FLLE <> nil then
+    FLLE.Reset;
   FMailHead := 0;
   FMailCount := 0;
   FillChar(FARAM[0], Length(FARAM), 0);
@@ -166,8 +565,8 @@ begin
   var Count := FARAMCount and $03FFFFE0;
   var ToMain := FARAMCount and $80000000 <> 0;
   var Available: Cardinal := 0;
-  if Main < Cardinal(Length(FRAM)) then
-    Available := Min(Count, Cardinal(Length(FRAM)) - Main);
+  if Main < Cardinal(FRAM.Size) then
+    Available := Min(Count, Cardinal(FRAM.Size) - Main);
   if Assigned(FBeforeRAM) then
     FBeforeRAM(Main, Available);
   if Available <> 0 then
@@ -177,16 +576,16 @@ begin
       if Aux < ARAMSize then
         Mapped := Min(Available, Cardinal(ARAMSize) - Aux);
       if Mapped <> 0 then
-        Move(FARAM[Aux], FRAM[Main], Mapped);
+        Move(FARAM[Aux], FRAM.Data[Main], Mapped);
       if Available > Mapped then
-        FillChar(FRAM[Main + Mapped], Available - Mapped, 0);
+        FillChar(FRAM.Data[Main + Mapped], Available - Mapped, 0);
     end
     else if Aux < ARAMSize then
     begin
       var Mapped := Min(Available, Cardinal(ARAMSize) - Aux);
-      Move(FRAM[Main], FARAM[Aux], Mapped);
+      Move(FRAM.Data[Main], FARAM[Aux], Mapped);
       if (FInfo and $F = 4) and (Aux < $400000) then
-        Move(FRAM[Main], FARAM[Aux + $400000], Min(Mapped, Cardinal($400000) - Aux));
+        Move(FRAM.Data[Main], FARAM[Aux + $400000], Min(Mapped, Cardinal($400000) - Aux));
     end;
   FARAMMain := (Main + Count) and $03FFFFE0;
   FARAMAux := (Aux + Count) and $03FFFFE0;
@@ -219,6 +618,14 @@ begin
   end;
 end;
 
+procedure TGameCubeDSP.PublishPCM(const Samples: array of SmallInt; Rate: Cardinal);
+begin
+  var PCM: array[0..GameCubePCMBurstSamples - 1] of SmallInt;
+  for var Index := 0 to High(Samples) do
+    PCM[Index] := Samples[Index xor 1];
+  FPCM(Slice(PCM, Length(Samples)), Rate);
+end;
+
 procedure TGameCubeDSP.AdvanceDMA(Clock: UInt64);
 var
   Samples: array[0..GameCubePCMBurstSamples - 1] of SmallInt;
@@ -232,14 +639,14 @@ begin
     if Assigned(FPCM) then
     begin
       FillChar(Samples, SizeOf(Samples), 0);
-      if FAudioAddress <= Cardinal(Length(FRAM) - SizeOf(Samples)) then
+      if FAudioAddress <= Cardinal(FRAM.Size - SizeOf(Samples)) then
       begin
         if Assigned(FBeforeRAM) then
           FBeforeRAM(FAudioAddress, SizeOf(Samples));
         for var Sample := 0 to High(Samples) do
         begin
           var Address := FAudioAddress + Cardinal(Sample * 2);
-          Samples[Sample] := SmallInt(Word(Word(FRAM[Address]) shl 8 or FRAM[Address + 1]));
+          Samples[Sample] := SmallInt(Word(Word(FRAM.Data[Address]) shl 8 or FRAM.Data[Address + 1]));
         end;
       end;
     end;
@@ -256,7 +663,7 @@ begin
         end;
       end;
     if Assigned(FPCM) then
-      FPCM(Samples, Rate);
+      PublishPCM(Samples, Rate);
     Inc(FAudioAddress, 32);
     Dec(FAudioRemaining);
     if FAudioRemaining = 0 then
@@ -277,13 +684,13 @@ end;
 procedure TGameCubeDSP.FlushStreamOutput;
 begin
   if (FStreamOutputLength <> 0) and Assigned(FPCM) then
-    FPCM(Slice(FStreamOutput, FStreamOutputLength), StreamRate);
+    PublishPCM(Slice(FStreamOutput, FStreamOutputLength), StreamRate);
   FStreamOutputLength := 0;
 end;
 
 procedure TGameCubeDSP.AdvanceStream(Clock: UInt64);
 begin
-  if FStreamControl and StreamPlay = 0 then
+  if (FStreamControl and StreamPlay = 0) or (Clock <= FStreamClock) then
     Exit;
   var Rate := StreamRate;
   var Period := CpuClock div Rate;
@@ -305,7 +712,7 @@ begin
         Inc(FStreamOutputLength, 2);
         if FStreamOutputLength = Length(FStreamOutput) then
         begin
-          FPCM(FStreamOutput, Rate);
+          PublishPCM(FStreamOutput, Rate);
           FStreamOutputLength := 0;
         end;
       end
@@ -368,8 +775,38 @@ begin
   Result := FStreamControl and (StreamMask or StreamIRQ) = (StreamMask or StreamIRQ);
 end;
 
+function TGameCubeDSP.NextEvent: UInt64;
+begin
+  Result := High(UInt64);
+  if FLLE <> nil then
+    Result := FLLE.NextEvent;
+  if FAudioNext <> 0 then
+    Result := Min(Result, FAudioNext);
+  if FARAMFinish <> 0 then
+    Result := Min(Result, FARAMFinish);
+  if FInitFinish <> 0 then
+    Result := Min(Result, FInitFinish);
+  if (FMailCount <> 0) and (FDSPMail shr 31 = 0) then
+    Result := Min(Result, FMailQueue[FMailHead].Ready);
+  if FStreamControl and StreamPlay <> 0 then
+  begin
+    var Period := UInt64(CpuClock div StreamRate);
+    var Distance := (UInt64(FStreamCompare) + UInt64($100000000) - FStreamCount) and $FFFFFFFF;
+    if (Distance <> 0) and (FStreamControl and StreamIRQ = 0) then
+      Result := Min(Result, FStreamClock + Distance * Period);
+    if (FAudioNext = 0) and Assigned(FDiscAudio) then
+      Result := Min(Result, FStreamClock + UInt64(GameCubePCMBurstSamples div 2) * Period);
+  end;
+end;
+
 procedure TGameCubeDSP.Advance(Clock: UInt64);
 begin
+  if FLLE <> nil then
+  begin
+    FLLE.Advance(Clock);
+    if FLLE.Halted then
+      FControl := FControl or ControlHalt;
+  end;
   AdvanceDMA(Clock);
   AdvanceStream(Clock);
   if (FARAMFinish <> 0) and (Clock >= FARAMFinish) then
@@ -381,7 +818,8 @@ begin
   begin
     FInitFinish := 0;
     FControl := FControl and not Word(InitCode);
-    FDSPMail := $80544348;
+    if FLLE = nil then
+      FDSPMail := $80544348;
   end;
   if (FMailCount <> 0) and (FDSPMail shr 31 = 0) and (Clock >= FMailQueue[FMailHead].Ready) then
   begin
@@ -408,112 +846,6 @@ begin
   FMailQueue[Tail].Ready := Clock;
   FMailQueue[Tail].IRQ := IRQ;
   Inc(FMailCount);
-end;
-
-procedure TGameCubeDSP.StartMicrocode(Entry: Word; Clock: UInt64);
-begin
-  var Address := FCodeAddress and $3FFFFFFF;
-  if (FCodeLength = 0) or (UInt64(Address) + FCodeLength > UInt64(Length(FRAM))) then
-    raise EGameCubeDSP.CreateFmt('Invalid GameCube DSP microcode range %.8x + %d', [FCodeAddress, FCodeLength]);
-  if Assigned(FBeforeRAM) then
-    FBeforeRAM(Address, FCodeLength);
-  var Signature: Cardinal := 0;
-  for var Index := Address to Address + FCodeLength - 1 do
-  begin
-    Signature := Signature xor FRAM[Index];
-    Signature := Signature shl 3 or Signature shr 29;
-  end;
-  FAXActive := TGameCubeAX.Supports(Signature);
-  FZeldaActive := TGameCubeZeldaDSP.Supports(Signature);
-  if not (FAXActive or FZeldaActive) then
-    raise EGameCubeDSP.CreateFmt('Unsupported GameCube DSP microcode %.8x (address %.8x, size %d, entry %.4x)', [Signature, FCodeAddress, FCodeLength, Entry]);
-  FBootROM := False;
-  if FAXActive then
-  begin
-    FAX.Reset(Signature);
-    FAXWaitingTask := False;
-    FAXCommandWords := 0;
-    SendMail($DCD10000, Clock);
-  end
-  else
-    FZelda.Start(Signature, Clock);
-end;
-
-procedure TGameCubeDSP.ReceiveMail(Clock: UInt64);
-begin
-  var Mail := FCPUMail;
-  FCPUMail := FCPUMail and $7FFFFFFF;
-  if FZeldaActive then
-  begin
-    if Assigned(FBeforeRAM) then
-      FBeforeRAM(0, Length(FRAM));
-    if not FZelda.Receive(Mail, Clock) then
-    begin
-      FZeldaActive := False;
-      FBootROM := True;
-      SendMail($8071FEED, Clock);
-    end;
-    Exit;
-  end;
-  if FAXActive then
-  begin
-    if FAXCommandWords <> 0 then
-    begin
-      if Assigned(FBeforeRAM) then
-        FBeforeRAM(0, Length(FRAM));
-      FAX.Execute(Mail, FAXCommandWords);
-      FAXCommandWords := 0;
-      FAXWaitingTask := True;
-      SendMail($DCD10002, Clock + 2500);
-    end
-    else if FAXWaitingTask then
-      case Mail of
-        $CDD10000:
-          begin
-            FAXWaitingTask := False;
-            SendMail($DCD10001, Clock);
-          end;
-        $CDD10002:
-          begin
-            FAXActive := False;
-            FBootROM := True;
-            SendMail($8071FEED, Clock);
-          end;
-        $CDD10003:
-          FAXWaitingTask := False;
-      else
-        raise EGameCubeDSP.CreateFmt('Unsupported GameCube AX task command %.8x', [Mail]);
-      end
-    else if (Mail and $FFFF0000 = $BABE0000) and (Word(Mail) <> 0) then
-      FAXCommandWords := Word(Mail)
-    else
-      raise EGameCubeDSP.CreateFmt('Invalid GameCube AX command list mail %.8x', [Mail]);
-    Exit;
-  end;
-  if not FBootROM then
-    raise EGameCubeDSP.CreateFmt('Unsupported GameCube DSP mailbox command %.8x', [Mail]);
-  if FLoaderCommand = 0 then
-  begin
-    if Mail and $FFFF0000 = $80F30000 then
-      FLoaderCommand := Mail
-    else
-      FDSPMail := $FEEE0000 or (Mail and $FFFF);
-    Exit;
-  end;
-  var Command := FLoaderCommand;
-  FLoaderCommand := 0;
-  case Command of
-    $80F3A001:
-      FCodeAddress := Mail;
-    $80F3A002:
-      FCodeLength := Word(Mail);
-    $80F3B002, $80F3C002:
-      ;
-    $80F3D001:
-      StartMicrocode(Word(Mail), Clock);
-  else
-    raise EGameCubeDSP.CreateFmt('Unsupported GameCube DSP boot command %.8x', [Command]);
-  end;
 end;
 
 function TGameCubeDSP.ReadReg(Offset: Cardinal; Clock: UInt64): Word;
@@ -576,22 +908,31 @@ begin
     $02:
       begin
         FCPUMail := (FCPUMail and $FFFF0000) or Value;
-        ReceiveMail(Clock);
+        if FLLE <> nil then
+          FCPUMail := FCPUMail or $80000000
+        else
+        begin
+          var Mail := FCPUMail;
+          FCPUMail := FCPUMail and $7FFFFFFF;
+          FExecution.ReceiveMail(Mail, Clock, FDSPMail);
+        end;
       end;
     $0A:
       begin
         var Old := FControl;
         FControl := (Old and (BusyARAM or InitCode or InterruptFlags) and
           not (Value and InterruptFlags)) or (Value and (InterruptMasks or ControlHalt or InitROM));
+        if FLLE <> nil then
+        begin
+          WriteLLEControl(Old, Value, Clock);
+          Exit;
+        end;
         if Value and ControlReset <> 0 then
         begin
           FCPUMail := 0;
           FDSPMail := $8071FEED;
-          FLoaderCommand := 0;
           FInitFinish := 0;
-          FBootROM := True;
-          FAXActive := False;
-          FZeldaActive := False;
+          FExecution.EnterBootROM;
           FMailCount := 0;
           FAudioControl := 0;
           FAudioRemaining := 0;
@@ -599,7 +940,7 @@ begin
         end;
         if (Old and InitROM <> 0) and (Value and InitROM = 0) then
         begin
-          FBootROM := False;
+          FExecution.BeginInitCode;
           FDSPMail := 0;
           FInitFinish := Clock + 1560;
           FControl := FControl or InitCode;
@@ -683,22 +1024,16 @@ begin
   State.Field(FStreamOutputLength, SizeOf(FStreamOutputLength));
   State.Field(FCPUMail, SizeOf(FCPUMail));
   State.Field(FDSPMail, SizeOf(FDSPMail));
-  State.Field(FLoaderCommand, SizeOf(FLoaderCommand));
-  State.Field(FCodeAddress, SizeOf(FCodeAddress));
-  State.Field(FCodeLength, SizeOf(FCodeLength));
+  FExecution.SerializeLoader(State);
   State.Field(FARAMFinish, SizeOf(FARAMFinish));
   State.Field(FInitFinish, SizeOf(FInitFinish));
-  State.Field(FBootROM, SizeOf(FBootROM));
-  State.Field(FAXActive, SizeOf(FAXActive));
-  State.Field(FAXWaitingTask, SizeOf(FAXWaitingTask));
-  State.Field(FAXCommandWords, SizeOf(FAXCommandWords));
-  State.Field(FZeldaActive, SizeOf(FZeldaActive));
+  FExecution.SerializeMode(State);
   State.Field(FMailCount, SizeOf(FMailCount));
   if State.Loading then
   begin
     if (FMailCount < 0) or (FMailCount > Length(FMailQueue)) or
       (FStreamOutputLength < 0) or (FStreamOutputLength >= Length(FStreamOutput)) or
-      Odd(FStreamOutputLength) or (FAXActive and FZeldaActive) or
+      Odd(FStreamOutputLength) or
       (FAudioRemaining = 0) and (FAudioNext <> 0) then
       raise EReadError.Create('Invalid GameCube DSP snapshot state.');
     FMailHead := 0;
@@ -711,8 +1046,18 @@ begin
     State.Field(FMailQueue[Slot].IRQ, SizeOf(FMailQueue[Slot].IRQ));
   end;
   State.Field(FARAM[0], Length(FARAM));
-  FAX.SerializeState(State);
-  FZelda.SerializeState(State);
+  FExecution.SerializeWork(State);
+  if State.Version >= 12 then
+  begin
+    var Mode := Byte(Ord(FLLE <> nil));
+    State.Field(Mode, SizeOf(Mode));
+    if Mode <> Byte(Ord(FLLE <> nil)) then
+      raise EReadError.Create('GameCube snapshot requires a different DSP mode.');
+    if FLLE <> nil then
+      FLLE.SerializeState(State);
+  end
+  else if FLLE <> nil then
+    raise EReadError.Create('This GameCube snapshot version does not contain DSP LLE state.');
 end;
 
 end.

@@ -193,6 +193,8 @@ type
     destructor Destroy; override;
     procedure Reset;
     procedure RunFrame;
+    procedure RunClocks(var Budget: Int64);
+    function ExchangeJoyBus(const Request: TBytes): TBytes;
     procedure Step;
     function ReadBus(Address: Cardinal; Size: Integer): Cardinal;
     procedure GetAchievementMemory(out InternalRAM, ExternalRAM, SaveRAM: PByte; out SaveSize: Cardinal);
@@ -1376,6 +1378,11 @@ begin
   end;
 
   case Offset of
+    $150..$153:
+      begin
+        FVideo.IO[$158] := FVideo.IO[$158] and not Byte(8);
+        Exit(FVideo.IO[Offset]);
+      end;
     $202, $203:
       begin
         // The readable interrupt register follows the source latch by a clock.
@@ -1393,7 +1400,7 @@ begin
         Exit((FVideo.IO[4] and $38) or Byte(Ord((FLine >= 160) and (FLine < 227))) or
           Byte(Ord(FLineCycle >= 1007) * 2) or Byte(Ord(CompareLine = FVideo.IO[5]) * 4));
       end;
-    $00..$03, $05..$0F, $48..$4B, $50..$53, $120..$12B, $130..$135, $140..$141, $150..$158, $200..$201, $204..$205, $208, $300:
+    $00..$03, $05..$0F, $48..$4B, $50..$53, $120..$12B, $130..$135, $140..$141, $154..$158, $200..$201, $204..$205, $208, $300:
       Exit(FVideo.IO[Offset]);
     $136..$137, $142..$143, $15A..$15B, $206..$207, $209..$20B, $301..$303:
       Exit(0);
@@ -1409,6 +1416,14 @@ begin
     Exit;
 
   case Offset of
+    $140:
+      Value := (Value and $40) or (FVideo.IO[$140] and not Value and 7);
+    $141, $159:
+      Exit;
+    $154..$157:
+      FVideo.IO[$158] := FVideo.IO[$158] or 2;
+    $158:
+      Value := (Value and $30) or (FVideo.IO[$158] and $0A);
     2:
       Value := Value and 1;
     3, $206, $207, $209..$20B, $302, $303:
@@ -2297,6 +2312,62 @@ begin
   finally
     FFrameBoundaryActive := False;
     FQuietCycles := 0;
+  end;
+end;
+
+procedure TGBAConsole.RunClocks(var Budget: Int64);
+begin
+  if Budget <= 0 then
+    Exit;
+  FSound.BeginFrame;
+  FQuietCycles := 0;
+  while Budget > 0 do
+  begin
+    var Clock := FMasterClock;
+    var StopPhase := FStopFrameCycles;
+    StepInternal;
+    if FMasterClock <> Clock then
+      Dec(Budget, Int64(FMasterClock - Clock))
+    else if FStopped then
+      Dec(Budget, (FStopFrameCycles + GBA_FRAME_CYCLES - StopPhase) mod GBA_FRAME_CYCLES);
+  end;
+  FlushVideo;
+end;
+
+function TGBAConsole.ExchangeJoyBus(const Request: TBytes): TBytes;
+begin
+  Result := nil;
+  if (Length(Request) = 0) or (FVideo.Reg16($134) and $C000 <> $C000) then
+    Exit;
+  var IRQFlag: Byte := 0;
+  case Request[0] of
+    $FF, $00:
+      begin
+        if Request[0] = $FF then
+          IRQFlag := 1;
+        Result := [0, 4, FVideo.IO[$158]];
+      end;
+    $14:
+      begin
+        FVideo.IO[$158] := FVideo.IO[$158] and not Byte(2);
+        Result := [FVideo.IO[$154], FVideo.IO[$155], FVideo.IO[$156], FVideo.IO[$157], FVideo.IO[$158]];
+        IRQFlag := 4;
+      end;
+    $15:
+      if Length(Request) = 5 then
+      begin
+        for var Index := 0 to 3 do
+          FVideo.IO[$150 + Index] := Request[Index + 1];
+        FVideo.IO[$158] := FVideo.IO[$158] or 8;
+        Result := [FVideo.IO[$158]];
+        IRQFlag := 2;
+      end;
+  end;
+  if IRQFlag <> 0 then
+  begin
+    FVideo.IO[$140] := FVideo.IO[$140] or IRQFlag;
+    if FVideo.IO[$140] and $40 <> 0 then
+      IRQ(7);
   end;
 end;
 

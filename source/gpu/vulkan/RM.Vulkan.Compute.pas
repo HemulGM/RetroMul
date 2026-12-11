@@ -22,6 +22,7 @@ type
     SignedZeroInfNan32, SignedZeroInfNan64: Boolean;
     // With a graphics queue: fixed-function features enabled when supported.
     DepthClamp, LogicOp, DualSrcBlend: Boolean;
+    FragmentStores: Boolean;
     // With a graphics queue: fragment shaders that write storage images in
     // primitive order (VK_EXT_fragment_shader_interlock, pixel interlock).
     PixelInterlock: Boolean;
@@ -695,11 +696,10 @@ begin
     FFeatures.DepthClamp := Core.depthClamp <> 0;
     FFeatures.LogicOp := Core.logicOp <> 0;
     FFeatures.DualSrcBlend := Core.dualSrcBlend <> 0;
-    if HasInterlock
-      and (Interlock.fragmentShaderPixelInterlock <> 0)
-      and (Features.features.fragmentStoresAndAtomics <> 0) then
+    Core.fragmentStoresAndAtomics := Features.features.fragmentStoresAndAtomics;
+    FFeatures.FragmentStores := Core.fragmentStoresAndAtomics <> 0;
+    if HasInterlock and (Interlock.fragmentShaderPixelInterlock <> 0) and FFeatures.FragmentStores then
     begin
-      Core.fragmentStoresAndAtomics := 1;
       Interlock.fragmentShaderSampleInterlock := 0;
       Interlock.fragmentShaderShadingRateInterlock := 0;
       FFeatures.PixelInterlock := True;

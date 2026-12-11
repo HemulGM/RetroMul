@@ -87,6 +87,7 @@ type
     Height: Integer;
     Pixels: TArray<TAlphaColor>;
     FrameNumber: UInt64;
+    // At the IEmulationCore boundary, this is the measured rate in host time.
     FramesPerSecond: Double;
   end;
 

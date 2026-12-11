@@ -38,13 +38,14 @@ type
     FPointerX, FPointerY: Double;
     FPointerValid, FPointerSet: Boolean;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FCoins: array[0..1] of Integer;
     FFrameReady, FPaused, FReset, FAudioEnabled: Boolean;
     FVolume: Single;
     FError, FAudioError: string;
     procedure SnapshotTransfer(const Name: string; Loading: Boolean);
     procedure RecordError(const MessageText: string; Audio: Boolean = False);
-    procedure PublishFrame;
+    procedure PublishFrame(Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -278,15 +279,17 @@ begin
   end;
 end;
 
-procedure TPSArcadeWorker.PublishFrame;
+procedure TPSArcadeWorker.PublishFrame(Running: Boolean);
 begin
   var Console := FBoard.Console;
   var Frame: TEmulatorFrame;
   Console.CopyDisplayPixels(Frame.Pixels, Frame.Width, Frame.Height);
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := Console.FramesPerSecond;
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FFrameReady := True;
   finally
@@ -306,6 +309,7 @@ begin
   var Transfer: TStateTransfer := FBoard.SerializeState;
   if Loading then
   begin
+    FOutputRate.Reset;
     var Backup := TMemoryStream.Create;
     try
       var Archive := TStateArchive.Create(Backup, False);
@@ -367,8 +371,9 @@ begin
             SnapshotTransfer(Name, Loading);
             if Loading then
             begin
+              FOutputRate.Reset;
               FreeAndNil(Audio);
-              PublishFrame;
+              PublishFrame(False);
             end;
           end);
 
@@ -397,6 +402,7 @@ begin
 
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           FBoard.Reset;
           FreeAndNil(Audio);
         end;
@@ -404,6 +410,7 @@ begin
           FreeAndNil(Audio);
         if Paused then
         begin
+          FOutputRate.Reset;
           Deadline := TStopwatch.GetTimeStamp;
           FWake.WaitFor(10);
           Continue;
@@ -446,7 +453,7 @@ begin
             FreeAndNil(Audio);
           end;
         end;
-        PublishFrame;
+        PublishFrame(True);
       end;
     except
       on E: Exception do

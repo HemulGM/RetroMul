@@ -4,9 +4,8 @@ interface
 
 uses
   Core.Storage.Types, System.Classes, System.Generics.Collections, System.Math,
-  System.SyncObjs, System.SysUtils, GC.Raster, Core.Snapshots, HW.JIT
-  {$IFDEF MSWINDOWS}, GC.Video, GC.Interfaces, GC.GX.VulkanTextures,
-  RM.Vulkan.Compute{$ENDIF};
+  System.SyncObjs, System.SysUtils, GC.Raster, GC.GX.Backend, Core.Snapshots,
+  HW.JIT, GC.Video, GC.Memory.Types, GC.Gekko.Bus;
 
 type
   EGameCubeGX = GC.Raster.EGameCubeGX;
@@ -19,6 +18,15 @@ type
 
   TGXVector = TGXXFVector;
 
+  TGXPixelEvent = procedure(Clock, CyclesIntoFuture: UInt64; Flags: Cardinal) of object;
+
+const
+  GXPublishToken = $10000;
+  GXTokenInterrupt = $20000;
+  GXFinishInterrupt = $40000;
+  GXFifoTimeSlot = 1000;
+
+type
   TGameCubeGX = class
   private
     type
@@ -32,15 +40,22 @@ type
         Opcode, VertexIndex: Byte;
         Parameter, ListAddress: Cardinal;
         BPMask, TLUTSource, TLUTLoad: Cardinal;
-        Pending, VertexBytes, XFBytes: Integer;
+        PEValues: array[0..2] of Cardinal;
+        Pending, VertexBytes, XFBytes, DrawClocks: Integer;
         InlineVertices: Boolean;
+      end;
+
+      TPreparedPixelEvent = record
+        Flags: Cardinal;
+        Delay, Clocks: UInt64;
       end;
 
       TFifoWorker = class(TThread)
       private
         type
           TFifoInput = record
-            Publish, DecodeOnly: Boolean;
+            Publish, DecodeOnly, PixelPrepared: Boolean;
+            Clock: UInt64;
             ExceptionMask: TArithmeticExceptionMask;
             RoundMode: TRoundingMode;
             Burst: TGatherBurst;
@@ -50,21 +65,27 @@ type
         FOwner: TGameCubeGX;
         FWake, FDone: TEvent;
         FProduced: Int64;
+        FForcedThrough, FClockBalance: Int64;
+        FClocked: Integer;
         FProducerWaiting: Integer;
         FQueue: array[0..63] of TFifoInput;
         FConsumed: Int64;
-        FWorkerWaiting: Integer;
+        FWorkerWaiting, FDecoderActive: Integer;
         FError: TObject;
         FStarted: Boolean;
+        procedure Wake;
+        function CanConsume(Ticket: Int64): Boolean;
         procedure WaitForConsumption(Ticket: Int64);
-        procedure Drain;
+        procedure Drain(Through: Int64 = High(Int64));
       protected
         procedure Execute; override;
       public
         constructor Create(Owner: TGameCubeGX);
         destructor Destroy; override;
-        procedure Enqueue(Burst: PByte; const Prepared, Snapshot: TBytes; DecodeOnly: Boolean = False);
+        procedure Enqueue(Burst: PByte; const Prepared, Snapshot: TBytes; DecodeOnly: Boolean = False; PixelPrepared: Boolean = False);
         function CaughtUp: Boolean; inline;
+        procedure ConfigureClock(Enabled: Boolean; Balance: Int64);
+        function AdvanceClock(Clocks: Int64): UInt64;
         procedure Finish;
       end;
 
@@ -88,29 +109,32 @@ type
         PositionMatrix: Integer;
         Defaults: TGXRawVertex;
       end;
-
-      TProjectedVertex = record
-        Vertex: TGXRasterVertex;
-        Inside: Boolean;
-      end;
   private
-    FRAM: TBytes;
-    FRaster: TGXRaster;
+    FRAM: TGameCubeRAM;
+    FRaster: TGXBackend;
     FPI: array[0..2] of Cardinal;
     FCP: array[0..63] of Word;
     FPE: array[0..63] of Word;
     FBP: array[0..255] of Cardinal;
     FVertex: TVertexRegisters;
     FXF: TGXXFRegisters;
-    FGather: TGatherBurst;
+    FGather: packed record
+      Burst: TGatherBurst;
+      Spill: array[0..7] of Byte;
+    end;
     FGatherCount: Integer;
     FFifoWorker: TFifoWorker;
     FFifoDeterministic, FFifoProducerActive: Boolean;
+    FTimedFifo, FClockedWorker, FCountFifoCycles, FRestoredWorkerClocked: Boolean;
+    FFifoCycles, FDecodeStartCycles, FCPUClockBalance, FRestoredFifoBalance: Int64;
+    FWorkerClock: UInt64;
+    FWorkerMinDistance, FWorkerMaxDistance, FFifoClockPercent: Integer;
+    FCommandIRQ: Integer;
     FFifoProducerParser: TFifoParser;
     FFifoProducerRegisters: TVertexRegisters;
     FFifoSnapshot: TBytes;
     FFifoSnapshotOffset: Integer;
-    FFifoInFlight: Boolean;
+    FFifoInFlight, FPixelEventsPrepared: Boolean;
     FQueuedVertexBytes: Integer;
     FFifoRAMFirst, FFifoRAMLimit: Cardinal;
     {$IFDEF MSWINDOWS}
@@ -120,13 +144,17 @@ type
     FPendingWord, FDisplayAddress, FXFAddress, FXFRemaining: Cardinal;
     FBytesPending, FDisplayDepth: Integer;
     FToken, FPipeMasks: Word;
+    FInputClock, FDecodeClock: UInt64;
+    FPixelEvent: TGXPixelEvent;
     FTokenIRQ, FFinishIRQ: Boolean;
     FDrawVertices: TArray<TGXRasterVertex>;
     FRawVertices: TArray<TGXRawVertex>;
+    FStripRunInput: array[0..8191] of Byte;
+    FStripRunRaw: TArray<TGXRawVertex>;
+    FStripRunVertices: TArray<TGXRasterVertex>;
     FDeferredXF: TGXXFRegisters;
     FDeferredVertexCount: Integer;
     FDeferXF: Boolean;
-    FProjectedVertices: TArray<TProjectedVertex>;
     FDrawBuffer: array[0..255] of Byte;
     FAttributes: TVertexAttributes;
     FMatrixFlags: Cardinal;
@@ -141,6 +169,8 @@ type
     FVertexJit: TJitAsm;
     FVertexLoaders: TDictionary<TVertexFormat, Pointer>;
     FVertexCode: Pointer;
+    FVertexPlanValid: Boolean;
+    FVertexPlanVAT: Byte;
     FVertexLoad: TVertexLoadContext;
     class function VertexLayout(const Registers: TVertexRegisters; VATIndex: Integer; out Attributes: TVertexAttributes; out MatrixFlags: Cardinal): Integer; static;
     procedure StartDraw;
@@ -156,14 +186,9 @@ type
     function DecodeVertex: TGXRawVertex;
     function TransformVertex(const Raw: TGXRawVertex; const Registers: TGXXFRegisters): TGXRasterVertex;
     procedure MaterializeVertices(Count: Integer; const Registers: TGXXFRegisters);
-    function TriangleCountFor(Primitive, VertexCount: Integer): Integer;
-    function ProjectToEFB(var Vertex: TGXRasterVertex): Boolean;
-    procedure PrepareProjectedVertices;
-    procedure DrawIndexedTriangle(A, B, C: Integer);
-    procedure DrawClippedTriangle(const A, B, C: TGXRasterVertex);
-    procedure DrawLine(const A, B: TGXRasterVertex);
-    procedure DrawPoint(const Center: TGXRasterVertex);
     procedure FinishDraw;
+    function TryDrawTriangleStrips(Data, Tail: PByte; ReadAddress: Cardinal): Integer;
+    procedure MaterializeStripRun(Count: Integer; const Registers: TGXXFRegisters);
     procedure CompleteDrawVertex;
     function FifoRegister(Offset: Cardinal): Cardinal; inline;
     procedure SetFifoRegister(Offset, Value: Cardinal); inline;
@@ -173,30 +198,39 @@ type
     function VertexFifoSpan(ReadAddress, MaxBytes: Cardinal): Cardinal; inline;
     procedure FlushGather;
     procedure PublishGather(const Burst: TGatherBurst; Decode: Boolean = True);
+    procedure DiscardPartialFifoCommand;
     procedure QueueFifoInput(Burst: PByte);
-    procedure PreprocessFifo(out Prepared, Snapshot: TBytes);
+    function RunFifoOnCPU(Clock, Clocks: UInt64): UInt64;
+    procedure SynchronizeCPRegister(Clock: UInt64);
+    procedure PreprocessFifo(out Prepared, Snapshot: TBytes; out Pixel: TPreparedPixelEvent);
     function FifoParser: TFifoParser;
-    function ScanFifo(Data: PByte; Size, Depth: Integer; var State: TFifoParser; var Registers: TVertexRegisters; var Snapshot: TBytes; var Used: Integer; PublishAhead: Boolean): Boolean;
+    function ScanFifo(Data: PByte; Size, Depth: Integer; var State: TFifoParser; var Registers: TVertexRegisters; var Snapshot: TBytes; var Used: Integer; var Pixel: TPreparedPixelEvent; PublishAhead: Boolean): Boolean;
     function TryPublishPreparedBurst: Boolean;
+    function TryQueueTimedBurst(const Burst: TGatherBurst): Boolean;
     function CanAdvanceFifoProducer: Boolean;
     procedure DecodePreparedBurst(const Burst: TGatherBurst);
+    procedure PublishPreparedPixel(const Pixel: TPreparedPixelEvent);
     function TakeFifoSnapshot(Size: Cardinal): PByte;
     procedure UpdateFifoReadAllowance;
     procedure StartCommand(Opcode: Byte);
     procedure ConsumeCommands(Data: PByte; Count: Integer; ReadAddress: Cardinal);
     procedure ParseWord(Value: Cardinal);
     procedure LoadIndexedXF(Value: Cardinal);
+    function FifoWatermarkStatus: Word;
+    procedure PublishCommandInterrupt;
+    function CommandInterrupts: Cardinal;
+    procedure PublishPixelEvent(Flags: Cardinal);
     procedure WriteBP(Value: Cardinal);
   public
     procedure SerializeState(State: TStateArchive);
-    constructor Create(const RAM: TBytes; VulkanTextures: Boolean = False; const ShaderStorage: IStorage = nil; const ShaderTitle: string = '');
+    constructor Create(const RAM: TGameCubeRAM; VulkanTextures: Boolean = False; const ShaderStorage: IStorage = nil; const ShaderTitle: string = ''; Backend: TGXBackend = nil);
     destructor Destroy; override;
     {$IFDEF MSWINDOWS}
-    procedure ConfigureDisplay(const Display: IGameCubeDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil);
+    procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil);
     procedure ResolveMemoryCopy;
     procedure AccessRAM(Address, Count: Cardinal);
-    function BuildDisplayFrame(const Layout: TGameCubeScanout): TVulkanBuffer;
     {$ENDIF}
+    function BuildDisplayFrame(const Layout: TGameCubeScanout; Direct: Boolean): TGXScanoutFrame;
     function VulkanTextureDecodes: UInt64;
     function VulkanPointDraws: UInt64;
     function VulkanEFBTextureHits: UInt64;
@@ -210,17 +244,30 @@ type
     procedure AbortFIFO;
     function ReadPI(Index: Integer): Cardinal;
     procedure WritePI(Index: Integer; Value: Cardinal);
-    function ReadCP(Offset: Cardinal): Word;
-    procedure WriteCP(Offset: Cardinal; Value: Word);
+    function ReadCP(Offset: Cardinal; Clock: UInt64 = 0): Word;
+    procedure WriteCP(Offset: Cardinal; Value: Word; Clock: UInt64 = 0);
+    procedure AcceptPixelEvent(Flags: Cardinal);
+    function PixelInterrupts: Cardinal;
+    function AdvanceFifo(Clock, CyclesLate: UInt64; Clocks: UInt64 = 0): UInt64;
+    procedure ConfigureFifoTiming(Enabled, Restored: Boolean; Clock: UInt64);
+    function SampleFifoInterrupts: Cardinal;
+    function PublishedCommandInterrupt: Cardinal; inline;
+    procedure BeginFifoSlice(Clock: UInt64);
     function ReadPE(Offset: Cardinal): Word;
     procedure WritePE(Offset: Cardinal; Value: Word);
     function ReadEFB(Address: Cardinal): Cardinal;
     procedure WriteEFB(Address, Value: Cardinal);
-    procedure WritePipe(Value: Cardinal; Size: Integer);
+    procedure NativeGatherPipe(out Buffer: PByte; out Count: PInteger; out Capacity: Cardinal);
+    procedure CommitGatherPipe(Clock: UInt64);
+    function WritePipe(Value: Cardinal; Size: Integer; Clock: UInt64 = 0): Boolean;
     function Interrupts: Cardinal;
     function TrySynchronizeFifo(ForRAMAccess: Boolean = False): Boolean; inline;
     procedure SynchronizeFifoRead(Address, Count: Cardinal); inline;
     procedure SynchronizeFifoWrite; inline;
+    property PixelEvent: TGXPixelEvent read FPixelEvent write FPixelEvent;
+    property TimedFifo: Boolean read FTimedFifo;
+    property ClockedWorker: Boolean read FClockedWorker;
+    property DeterministicFifo: Boolean read FFifoDeterministic;
   end;
 
 implementation
@@ -250,7 +297,10 @@ const
   CPBreakpointHit = $10;
   PEIRQToken = $04;
   PEIRQFinish = $08;
-  TexelOffsets: array[0..7] of Single = (0, 0.0625, 0.125, 0.25, 0.5, 1, 1, 1);
+
+const
+  DefaultGXWorkerMinDistance = -200000;
+  DefaultGXWorkerMaxDistance = 200000;
 
 constructor TGameCubeGX.TFifoWorker.Create(Owner: TGameCubeGX);
 begin
@@ -275,7 +325,7 @@ begin
   inherited;
 end;
 
-procedure TGameCubeGX.TFifoWorker.Enqueue(Burst: PByte; const Prepared, Snapshot: TBytes; DecodeOnly: Boolean);
+procedure TGameCubeGX.TFifoWorker.Enqueue(Burst: PByte; const Prepared, Snapshot: TBytes; DecodeOnly, PixelPrepared: Boolean);
 begin
   var Ticket := FProduced;
   if Ticket - TInterlocked.Read(FConsumed) >= Length(FQueue) then
@@ -283,6 +333,8 @@ begin
   var Slot := Integer(Ticket and High(FQueue));
   FQueue[Slot].Publish := Burst <> nil;
   FQueue[Slot].DecodeOnly := DecodeOnly;
+  FQueue[Slot].PixelPrepared := PixelPrepared;
+  FQueue[Slot].Clock := FOwner.FInputClock;
   FQueue[Slot].Prepared := Prepared;
   FQueue[Slot].Snapshot := Snapshot;
   FQueue[Slot].ExceptionMask := GetExceptionMask;
@@ -290,20 +342,78 @@ begin
   if Burst <> nil then
     Move(Burst^, FQueue[Slot].Burst[0], SizeOf(TGatherBurst));
   TInterlocked.Exchange(FProduced, Ticket + 1);
+  Wake;
+end;
+
+procedure TGameCubeGX.TFifoWorker.Wake;
+begin
   if (FWorkerWaiting <> 0) and (TInterlocked.Exchange(FWorkerWaiting, 0) <> 0) then
     FWake.SetEvent;
 end;
 
+function TGameCubeGX.TFifoWorker.CanConsume(Ticket: Int64): Boolean;
+begin
+  Result := (Ticket < TInterlocked.Read(FProduced)) and
+    ((TInterlocked.CompareExchange(FClocked, 0, 0) = 0) or
+    (Ticket < TInterlocked.Read(FForcedThrough)) or
+    (TInterlocked.Read(FClockBalance) >= FOwner.FWorkerMinDistance));
+end;
+
+procedure TGameCubeGX.TFifoWorker.ConfigureClock(Enabled: Boolean; Balance: Int64);
+begin
+  TInterlocked.Exchange(FClockBalance, Balance);
+  TInterlocked.Exchange(FClocked, Ord(Enabled));
+  Wake;
+end;
+
+function TGameCubeGX.TFifoWorker.AdvanceClock(Clocks: Int64): UInt64;
+begin
+  var Balance := TInterlocked.Add(FClockBalance, Clocks);
+  var Previous := Balance - Clocks;
+  if CaughtUp and (Previous >= 0) then
+  begin
+    TInterlocked.Exchange(FClockBalance, 0);
+    Exit(0);
+  end;
+  if Balance < FOwner.FWorkerMinDistance then
+    Exit(UInt64(FOwner.FWorkerMinDistance - Balance) + GXFifoTimeSlot);
+  if Previous < FOwner.FWorkerMinDistance then
+    Wake;
+  // A FIFO fence uses a ticket and can drain even while the decoder is ahead.
+  if not CaughtUp and (Balance >= FOwner.FWorkerMaxDistance) then
+  begin
+    TInterlocked.Exchange(FProducerWaiting, 1);
+    try
+      while not CaughtUp and (TInterlocked.Read(FClockBalance) >= FOwner.FWorkerMaxDistance) do
+        if FDone.WaitFor(INFINITE) <> wrSignaled then
+          raise EGameCubeGX.Create('GameCube FIFO timing wait failed');
+    finally
+      TInterlocked.Exchange(FProducerWaiting, 0);
+    end;
+  end;
+  Result := GXFifoTimeSlot;
+end;
+
 procedure TGameCubeGX.TFifoWorker.WaitForConsumption(Ticket: Int64);
 begin
-  // Short bursts often retire before a kernel wait is needed.
-  for var Spin := 0 to 15 do
-  begin
-    if TInterlocked.Read(FConsumed) >= Ticket then
-      Exit;
-    TThread.SpinWait(1);
-  end;
+  if TInterlocked.Read(FConsumed) >= Ticket then
+    Exit;
+  TInterlocked.Exchange(FForcedThrough, Ticket);
+  // A clocked decoder can be waiting for guest cycles. Offer the work to
+  // the CPU immediately so a fence does not spin waiting for those cycles.
+  if TInterlocked.CompareExchange(FClocked, 0, 0) <> 0 then
+    Drain(Ticket)
+  else
+    for var Spin := 0 to 15 do
+    begin
+      if TInterlocked.Read(FConsumed) >= Ticket then
+        Exit;
+      TThread.SpinWait(1);
+    end;
+  if TInterlocked.Read(FConsumed) >= Ticket then
+    Exit;
   TInterlocked.Exchange(FProducerWaiting, 1);
+  Wake;
   try
     // Recheck after announcing the wait so a completion cannot be missed.
     while TInterlocked.Read(FConsumed) < Ticket do
@@ -330,49 +440,85 @@ begin
   end;
 end;
 
-procedure TGameCubeGX.TFifoWorker.Drain;
+procedure TGameCubeGX.TFifoWorker.Drain(Through: Int64);
 begin
-  var ReadTicket := FConsumed;
-  repeat
-    var Ready := TInterlocked.Read(FProduced);
-    if ReadTicket = Ready then
-      Exit;
-    while (ReadTicket < Ready) and not Terminated do
-    begin
-      var Slot := Integer(ReadTicket and High(FQueue));
-      // A failure is surfaced at the next fence. Discard later inputs so
-      // they cannot change guest state after the failing transaction.
-      if FError = nil then
-      try
-        SetExceptionMask(FQueue[Slot].ExceptionMask);
-        SetRoundMode(FQueue[Slot].RoundMode);
-        if FQueue[Slot].Publish and not FQueue[Slot].DecodeOnly then
-          FOwner.PublishGather(FQueue[Slot].Burst)
-        else
-        begin
-          FOwner.FFifoSnapshot := FQueue[Slot].Snapshot;
-          FOwner.FFifoSnapshotOffset := 0;
-          try
-            if FQueue[Slot].DecodeOnly then
-              FOwner.DecodePreparedBurst(FQueue[Slot].Burst)
-            else
-              FOwner.ConsumeFifo(nil, 0, FQueue[Slot].Prepared);
-          finally
-            FOwner.FFifoSnapshot := nil;
-            FOwner.FFifoSnapshotOffset := 0;
+  if TInterlocked.CompareExchange(FDecoderActive, 1, 0) <> 0 then
+    Exit;
+  var OnProducer := Through <> High(Int64);
+  var ExceptionMask: TArithmeticExceptionMask := [];
+  var RoundMode := rmNearest;
+  if OnProducer then
+  begin
+    ExceptionMask := GetExceptionMask;
+    RoundMode := GetRoundMode;
+  end;
+  try
+    var ReadTicket := FConsumed;
+    repeat
+      var Ready := Min(TInterlocked.Read(FProduced), Through);
+      if (ReadTicket >= Ready) or not CanConsume(ReadTicket) then
+        Exit;
+      while (ReadTicket < Ready) and CanConsume(ReadTicket) and not Terminated do
+      begin
+        var Slot := Integer(ReadTicket and High(FQueue));
+        // A failure is surfaced at the next fence. Discard later inputs so
+        // they cannot change guest state after the failing transaction.
+        if FError = nil then
+        try
+          SetExceptionMask(FQueue[Slot].ExceptionMask);
+          SetRoundMode(FQueue[Slot].RoundMode);
+          var CountCycles := TInterlocked.CompareExchange(FClocked, 0, 0) <> 0;
+          if not FOwner.FTimedFifo then
+          begin
+            FOwner.FDecodeClock := FQueue[Slot].Clock;
+            FOwner.FFifoCycles := 0;
+            FOwner.FDecodeStartCycles := 0;
+            FOwner.FCountFifoCycles := CountCycles;
           end;
+          if FQueue[Slot].Publish and not FQueue[Slot].DecodeOnly then
+            FOwner.PublishGather(FQueue[Slot].Burst)
+          else
+          begin
+            FOwner.FFifoSnapshot := FQueue[Slot].Snapshot;
+            FOwner.FFifoSnapshotOffset := 0;
+            FOwner.FPixelEventsPrepared := FQueue[Slot].PixelPrepared;
+            try
+              if FQueue[Slot].DecodeOnly then
+                FOwner.DecodePreparedBurst(FQueue[Slot].Burst)
+              else
+                FOwner.ConsumeFifo(nil, 0, FQueue[Slot].Prepared);
+            finally
+              FOwner.FPixelEventsPrepared := False;
+              FOwner.FFifoSnapshot := nil;
+              FOwner.FFifoSnapshotOffset := 0;
+            end;
+          end;
+          if not FQueue[Slot].DecodeOnly then
+            FOwner.PublishCommandInterrupt;
+        except
+          FError := AcquireExceptionObject;
         end;
-      except
-        FError := AcquireExceptionObject;
+        if TInterlocked.CompareExchange(FClocked, 0, 0) <> 0 then
+        begin
+          TInterlocked.Add(FClockBalance, FOwner.FFifoCycles * 100 div FOwner.FFifoClockPercent);
+          FOwner.FCountFifoCycles := False;
+        end;
+        FQueue[Slot].Prepared := nil;
+        FQueue[Slot].Snapshot := nil;
+        Inc(ReadTicket);
+        TInterlocked.Exchange(FConsumed, ReadTicket);
+        if FProducerWaiting <> 0 then
+          FDone.SetEvent;
       end;
-      FQueue[Slot].Prepared := nil;
-      FQueue[Slot].Snapshot := nil;
-      Inc(ReadTicket);
-      TInterlocked.Exchange(FConsumed, ReadTicket);
-      if FProducerWaiting <> 0 then
-        FDone.SetEvent;
+    until Terminated;
+  finally
+    if OnProducer then
+    begin
+      SetExceptionMask(ExceptionMask);
+      SetRoundMode(RoundMode);
     end;
-  until Terminated;
+    TInterlocked.Exchange(FDecoderActive, 0);
+  end;
 end;
 
 procedure TGameCubeGX.TFifoWorker.Execute;
@@ -383,15 +529,15 @@ begin
     // Keep the worker available briefly across adjacent write-gather bursts.
     for var Spin := 0 to 63 do
     begin
-      if FConsumed <> TInterlocked.Read(FProduced) then
+      if CanConsume(TInterlocked.Read(FConsumed)) then
         Break;
       TThread.SpinWait(1);
     end;
-    if FConsumed = TInterlocked.Read(FProduced) then
+    if not CanConsume(TInterlocked.Read(FConsumed)) then
     begin
       TInterlocked.Exchange(FWorkerWaiting, 1);
       // The producer may have filled the queue between Drain and the wait.
-      if not Terminated and (FConsumed = TInterlocked.Read(FProduced)) then
+      if not Terminated and not CanConsume(TInterlocked.Read(FConsumed)) then
         FWake.WaitFor(INFINITE);
       TInterlocked.Exchange(FWorkerWaiting, 0);
     end;
@@ -401,15 +547,17 @@ end;
 procedure TGameCubeGX.QueueFifoInput(Burst: PByte);
 begin
   var Prepared, Snapshot: TBytes;
+  var Pixel := Default(TPreparedPixelEvent);
   if (Burst = nil) and FFifoDeterministic and (FQueuedVertexBytes < SizeOf(TGatherBurst)) then
-    PreprocessFifo(Prepared, Snapshot);
+    PreprocessFifo(Prepared, Snapshot, Pixel);
+  PublishPreparedPixel(Pixel);
   // Only a continuation strictly inside the same draw can avoid the RAM
   // fence. Its only MEM1 write is the publication of this FIFO burst.
   if (Burst <> nil) and (FQueuedVertexBytes > SizeOf(TGatherBurst)) then
     Dec(FQueuedVertexBytes, SizeOf(TGatherBurst))
   else
     FQueuedVertexBytes := 0;
-  FFifoWorker.Enqueue(Burst, Prepared, Snapshot);
+  FFifoWorker.Enqueue(Burst, Prepared, Snapshot, False, (Pixel.Flags <> 0) and Assigned(FPixelEvent));
   FFifoInFlight := True;
 end;
 
@@ -421,7 +569,7 @@ begin
     Exit;
   var First := FPI[0];
   var Last := FPI[1];
-  if (First > Last) or (UInt64(Last) + SizeOf(TGatherBurst) > UInt64(Length(FRAM))) or
+  if (First > Last) or (UInt64(Last) + SizeOf(TGatherBurst) > UInt64(FRAM.Size)) or
     (FPI[2] < First) or (FPI[2] > Last) or (FPI[2] <> FifoRegister(FIFORead)) or
     (First <> FifoRegister(FIFOBase) and FIFOAddressMask) or
     (Last <> FifoRegister(FIFOEnd) and FIFOAddressMask) then
@@ -480,17 +628,24 @@ begin
     SynchronizeFifo;
 end;
 
-constructor TGameCubeGX.Create(const RAM: TBytes; VulkanTextures: Boolean; const ShaderStorage: IStorage; const ShaderTitle: string);
+constructor TGameCubeGX.Create(const RAM: TGameCubeRAM; VulkanTextures: Boolean; const ShaderStorage: IStorage; const ShaderTitle: string; Backend: TGXBackend);
 begin
   inherited Create;
   FRAM := RAM;
-  FRaster := TGXRaster.Create(RAM, VulkanTextures, ShaderStorage, ShaderTitle);
+  FRaster := Backend;
+  if FRaster = nil then
+    FRaster := CreateGXBackend(RAM, VulkanTextures, ShaderStorage, ShaderTitle);
   FVertexJitEnabled := JitSupported and
     (GetEnvironmentVariable('RETROMUL_GC_VERTEX_LOADER') <> '0');
-  if Length(RAM) <> 0 then
-    FVertexLoad.RAM := @FRAM[0];
-  FVertexLoad.RAMSize := Length(RAM);
+  if RAM.Size <> 0 then
+    FVertexLoad.RAM := @FRAM.Data[0];
+  FVertexLoad.RAMSize := RAM.Size;
   FFifoDeterministic := GetEnvironmentVariable('RETROMUL_GC_FIFO_DETERMINISTIC') = '1';
+  FWorkerMinDistance := Min(0, StrToIntDef(GetEnvironmentVariable('RETROMUL_GC_FIFO_MIN_DISTANCE'),
+      DefaultGXWorkerMinDistance));
+  FWorkerMaxDistance := Max(1, StrToIntDef(GetEnvironmentVariable('RETROMUL_GC_FIFO_MAX_DISTANCE'),
+      DefaultGXWorkerMaxDistance));
+  FFifoClockPercent := EnsureRange(StrToIntDef(GetEnvironmentVariable('RETROMUL_GC_FIFO_CLOCK_PERCENT'), 100), 1, 1000);
   if GetEnvironmentVariable('RETROMUL_GC_FIFO_WORKER') <> '0' then
   try
     FFifoWorker := TFifoWorker.Create(Self);
@@ -512,8 +667,12 @@ end;
 procedure TGameCubeGX.Reset;
 begin
   SynchronizeFifo;
+  ConfigureFifoTiming(False, False, 0);
+  FCommandIRQ := 0;
+  FFifoCycles := 0;
   FQueuedVertexBytes := 0;
   FVertexCode := nil;
+  FVertexPlanValid := False;
   FRaster.Reset;
   FillChar(FPI, SizeOf(FPI), 0);
   FillChar(FCP, SizeOf(FCP), 0);
@@ -552,7 +711,7 @@ begin
 end;
 
 {$IFDEF MSWINDOWS}
-procedure TGameCubeGX.ConfigureDisplay(const Display: IGameCubeDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange; RAMVersions: PGameCubeRAMVersions);
+procedure TGameCubeGX.ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange; RAMVersions: PGameCubeRAMVersions);
 begin
   SynchronizeFifo;
   FQueuedVertexBytes := 0;
@@ -572,53 +731,54 @@ begin
   FRaster.AccessRAM(Address, Count);
 end;
 
-function TGameCubeGX.BuildDisplayFrame(const Layout: TGameCubeScanout): TVulkanBuffer;
+{$ENDIF}
+
+function TGameCubeGX.BuildDisplayFrame(const Layout: TGameCubeScanout; Direct: Boolean): TGXScanoutFrame;
 begin
   SynchronizeFifo;
-  Result := FRaster.BuildDisplayFrame(Layout);
+  Result := FRaster.BuildDisplayFrame(Layout, Direct);
 end;
-{$ENDIF}
 
 function TGameCubeGX.VulkanTextureDecodes: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanTextureDecodes;
+  Result := FRaster.Statistics.TextureDecodes;
 end;
 
 function TGameCubeGX.VulkanEFBTextureHits: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanEFBTextureHits;
+  Result := FRaster.Statistics.EFBTextureHits;
 end;
 
 function TGameCubeGX.VulkanPointDraws: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanPointDraws;
+  Result := FRaster.Statistics.PointDraws;
 end;
 
 function TGameCubeGX.VulkanGeometryDraws: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanGeometryDraws;
+  Result := FRaster.Statistics.GeometryDraws;
 end;
 
 function TGameCubeGX.VulkanHardwareDraws: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanHardwareDraws;
+  Result := FRaster.Statistics.HardwareDraws;
 end;
 
 function TGameCubeGX.VulkanVertexDraws: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanVertexDraws;
+  Result := FRaster.Statistics.VertexDraws;
 end;
 
 function TGameCubeGX.VulkanXFDraws: UInt64;
 begin
   SynchronizeFifo;
-  Result := FRaster.VulkanXFDraws;
+  Result := FRaster.Statistics.XFDraws;
 end;
 
 procedure TGameCubeGX.WritePI(Index: Integer; Value: Cardinal);
@@ -652,10 +812,10 @@ begin
   FGatherCount := 0;
 end;
 
-procedure TGameCubeGX.AbortFIFO;
+procedure TGameCubeGX.DiscardPartialFifoCommand;
 begin
-  ResetWriteGatherPipe;
   FVertexCode := nil;
+  FVertexPlanValid := False;
   FOpcode := 0;
   FBytesPending := 0;
   FXFRemaining := 0;
@@ -663,6 +823,12 @@ begin
   FDeferXF := False;
   FDeferredVertexCount := 0;
   FDrawPos := 0;
+end;
+
+procedure TGameCubeGX.AbortFIFO;
+begin
+  ResetWriteGatherPipe;
+  DiscardPartialFifoCommand;
   FCP[0] := FCP[0] and not Word(CPOver or CPUnder);
   FCP[1] := CPLink;
   FCP[8 shr 1] := 0;
@@ -671,12 +837,15 @@ begin
   SetFifoRegister(FIFOLowWater, 0);
 end;
 
-function TGameCubeGX.ReadCP(Offset: Cardinal): Word;
+function TGameCubeGX.ReadCP(Offset: Cardinal; Clock: UInt64): Word;
 begin
-  SynchronizeFifo;
+  if Offset in [0, FIFODistance + 2, FIFORead + 2] then
+    SynchronizeCPRegister(Clock)
+  else
+    SynchronizeFifo;
   if Offset = 0 then
   begin
-    Result := FCP[0];
+    Result := (FCP[0] and not Word(CPOver or CPUnder)) or FifoWatermarkStatus;
     if FifoRegister(FIFODistance) = 0 then
       Result := Result or CPReadIdle or CPCommandIdle;
     if FifoAtBreakpoint then
@@ -688,9 +857,14 @@ begin
     Result := FCP[Offset shr 1];
 end;
 
-procedure TGameCubeGX.WriteCP(Offset: Cardinal; Value: Word);
+procedure TGameCubeGX.WriteCP(Offset: Cardinal; Value: Word; Clock: UInt64);
 begin
-  SynchronizeFifo;
+  if (Offset in [FIFODistance + 2, FIFORead + 2]) or
+    ((Offset = 2) and (Value and CPReadEnable = 0) and (FCP[1] and CPReadEnable <> 0)) then
+    SynchronizeCPRegister(Clock)
+  else
+    SynchronizeFifo;
+  FInputClock := Clock;
   FQueuedVertexBytes := 0;
   case Offset of
     0:
@@ -698,19 +872,36 @@ begin
     2:
       begin
         FCP[1] := Value and $3F;
-        if (Value and CPReadEnable <> 0) and (FifoRegister(FIFODistance) >= 32) then
+        PublishCommandInterrupt;
+        if not FTimedFifo and (Value and CPReadEnable <> 0) and
+          (FifoRegister(FIFODistance) >= 32) then
         begin
           if FFifoWorker <> nil then
             QueueFifoInput(nil)
           else
+          begin
+            FDecodeClock := Clock;
             ConsumeFifo;
+          end;
         end;
       end;
     4:
       FCP[0] := FCP[0] and not (Value and 3);
+    FIFOBase, FIFOBase + 2, FIFOEnd, FIFOEnd + 2:
+      begin
+        var Mask := if Offset and 2 = 0 then Word(FIFOAddressMask)else Word(FIFOAddressMask shr 16);
+        Value := Value and Mask;
+        // A stopped CP can be pointed at another ring while a partially
+        // fetched command still refers to the previous ring.
+        if (FCP[1] and CPReadEnable = 0) and (FCP[Offset shr 1] <> Value) then
+          DiscardPartialFifoCommand;
+        FCP[Offset shr 1] := Value;
+      end;
   else
     FCP[Offset shr 1] := Value;
   end;
+  if not FFifoInFlight then
+    PublishCommandInterrupt;
 end;
 
 function TGameCubeGX.ReadPE(Offset: Cardinal): Word;
@@ -723,6 +914,12 @@ begin
       Result := FToken;
     $10, $12, $14, $16:
       Result := FRaster.ReadBoundingBox((Offset - $10) shr 1);
+    $18, $1A, $1C, $1E, $20, $22, $24, $26, $28, $2A, $2C, $2E:
+      begin
+        FRaster.FlushSmallDraws(FBP);
+        var Metric := FRaster.ReadPixelMetric(TGXPixelMetric((Offset - $18) shr 2));
+        Result := Word(Metric shr ((Offset and 2) * 8));
+      end;
   else
     Result := FPE[Offset shr 1];
   end;
@@ -739,18 +936,58 @@ begin
     if Value and PEIRQFinish <> 0 then
       FFinishIRQ := False;
   end
-  else if not (Offset in [$10, $12, $14, $16]) then
+  else if (Offset <> $0E) and ((Offset < $10) or (Offset > $2E)) then
     FPE[Offset shr 1] := Value;
 end;
 
 function TGameCubeGX.Interrupts: Cardinal;
 begin
   SynchronizeFifo;
+  Result := CommandInterrupts or PixelInterrupts;
+end;
+
+function TGameCubeGX.CommandInterrupts: Cardinal;
+begin
   Result := 0;
-  if (FCP[0] and (FCP[1] shr 2) and 3 <> 0) or
-    ((FCP[1] and (CPReadEnable or CPBreakpointInterrupt) = (CPReadEnable or CPBreakpointInterrupt)) and
-    FifoAtBreakpoint) then
+  if FCP[1] and CPReadEnable = 0 then
+    Exit;
+  if (FifoWatermarkStatus and (FCP[1] shr 2) <> 0) or
+    ((FCP[1] and CPBreakpointInterrupt <> 0) and FifoAtBreakpoint) then
     Result := $800;
+end;
+
+function TGameCubeGX.FifoWatermarkStatus: Word;
+begin
+  var Distance := FifoRegister(FIFODistance);
+  Result := 0;
+  if Distance > FifoRegister(FIFOHighWater) then
+    Result := CPOver;
+  if Distance < FifoRegister(FIFOLowWater) then
+    Result := Result or CPUnder;
+end;
+
+procedure TGameCubeGX.PublishCommandInterrupt;
+begin
+  TInterlocked.Exchange(FCommandIRQ, Integer(CommandInterrupts));
+end;
+
+function TGameCubeGX.PublishedCommandInterrupt: Cardinal;
+begin
+  Result := Cardinal(TInterlocked.CompareExchange(FCommandIRQ, 0, 0));
+end;
+
+function TGameCubeGX.SampleFifoInterrupts: Cardinal;
+begin
+  if TrySynchronizeFifo then
+    Result := CommandInterrupts
+  else
+    Result := PublishedCommandInterrupt;
+  Result := Result or PixelInterrupts;
+end;
+
+function TGameCubeGX.PixelInterrupts: Cardinal;
+begin
+  Result := 0;
   if FTokenIRQ and (FPipeMasks and 1 <> 0) then
     Result := Result or $200;
   if FFinishIRQ and (FPipeMasks and 2 <> 0) then
@@ -779,33 +1016,52 @@ begin
     Result := Address + 32;
 end;
 
-procedure TGameCubeGX.WritePipe(Value: Cardinal; Size: Integer);
+procedure TGameCubeGX.NativeGatherPipe(out Buffer: PByte; out Count: PInteger; out Capacity: Cardinal);
 begin
+  Buffer := @FGather.Burst[0];
+  Count := @FGatherCount;
+  Capacity := SizeOf(FGather);
+end;
+
+procedure TGameCubeGX.CommitGatherPipe(Clock: UInt64);
+begin
+  FInputClock := Clock;
+  Assert((FGatherCount >= SizeOf(TGatherBurst)) and (FGatherCount <= SizeOf(FGather)));
+  Dec(FGatherCount, SizeOf(TGatherBurst));
+  FlushGather;
+  if FGatherCount <> 0 then
+    Move(FGather.Spill[0], FGather.Burst[0], FGatherCount);
+end;
+
+function TGameCubeGX.WritePipe(Value: Cardinal; Size: Integer; Clock: UInt64): Boolean;
+begin
+  FInputClock := Clock;
+  Result := False;
   var Offset := FGatherCount;
-  if (Size in [1, 2, 4]) and (Offset + Size <= SizeOf(FGather)) then
+  if (Size in [1, 2, 4]) and (Offset + Size <= SizeOf(TGatherBurst)) then
   begin
     case Size of
       1:
-        FGather[Offset] := Byte(Value);
+        FGather.Burst[Offset] := Byte(Value);
       2:
         begin
-          FGather[Offset] := Byte(Value shr 8);
-          FGather[Offset + 1] := Byte(Value);
+          FGather.Burst[Offset] := Byte(Value shr 8);
+          FGather.Burst[Offset + 1] := Byte(Value);
         end;
       4:
         begin
-          FGather[Offset] := Byte(Value shr 24);
-          FGather[Offset + 1] := Byte(Value shr 16);
-          FGather[Offset + 2] := Byte(Value shr 8);
-          FGather[Offset + 3] := Byte(Value);
+          FGather.Burst[Offset] := Byte(Value shr 24);
+          FGather.Burst[Offset + 1] := Byte(Value shr 16);
+          FGather.Burst[Offset + 2] := Byte(Value shr 8);
+          FGather.Burst[Offset + 3] := Byte(Value);
         end;
     end;
     Inc(Offset, Size);
     FGatherCount := Offset;
-    if Offset = SizeOf(FGather) then
+    if Offset = SizeOf(TGatherBurst) then
     begin
-      FGatherCount := 0;
-      FlushGather;
+      CommitGatherPipe(Clock);
+      Result := True;
     end;
     Exit;
   end;
@@ -813,34 +1069,110 @@ begin
   // A store may straddle bursts. Publish the first before accepting the tail.
   for var Index := Size - 1 downto 0 do
   begin
-    FGather[FGatherCount] := Byte(Value shr (Index * 8));
+    FGather.Burst[FGatherCount] := Byte(Value shr (Index * 8));
     Inc(FGatherCount);
-    if FGatherCount = SizeOf(FGather) then
+    if FGatherCount = SizeOf(TGatherBurst) then
     begin
-      FGatherCount := 0;
-      FlushGather;
+      CommitGatherPipe(Clock);
+      Result := True;
     end;
   end;
+end;
+
+procedure TGameCubeGX.ConfigureFifoTiming(Enabled, Restored: Boolean; Clock: UInt64);
+begin
+  FTimedFifo := Enabled and ((FFifoWorker = nil) or FFifoDeterministic);
+  FClockedWorker := Enabled and (FFifoWorker <> nil) and not FFifoDeterministic;
+  FCPUClockBalance := 0;
+  if Restored and FTimedFifo and not FRestoredWorkerClocked then
+    FCPUClockBalance := FRestoredFifoBalance;
+  var Balance: Int64 := 0;
+  if Restored and FClockedWorker and FRestoredWorkerClocked and (FWorkerClock <= Clock) then
+    Balance := FRestoredFifoBalance
+  else
+    FWorkerClock := Clock;
+  if FFifoWorker <> nil then
+    FFifoWorker.ConfigureClock(FClockedWorker, Balance);
+  PublishCommandInterrupt;
+end;
+
+procedure TGameCubeGX.BeginFifoSlice(Clock: UInt64);
+begin
+  if FClockedWorker then
+    FWorkerClock := Clock;
+end;
+
+function TGameCubeGX.AdvanceFifo(Clock, CyclesLate, Clocks: UInt64): UInt64;
+begin
+  if FClockedWorker then
+  begin
+    Result := FFifoWorker.AdvanceClock(Int64(Clock - FWorkerClock));
+    FWorkerClock := Clock;
+    Exit;
+  end;
+  if not FTimedFifo then
+    Exit(0);
+  if Clocks = 0 then
+    Clocks := GXFifoTimeSlot; // Initialization and snapshots through version 20.
+  Result := RunFifoOnCPU(Clock, Clocks + CyclesLate);
+end;
+
+function TGameCubeGX.RunFifoOnCPU(Clock, Clocks: UInt64): UInt64;
+begin
+  FDecodeClock := Clock;
+  FFifoCycles := FCPUClockBalance +
+    Int64(Min(Clocks, UInt64(High(Integer)))) * FFifoClockPercent div 100;
+  FDecodeStartCycles := FFifoCycles;
+  FCountFifoCycles := True;
+  try
+    ConsumeFifo;
+  finally
+    FCountFifoCycles := False;
+  end;
+  PublishCommandInterrupt;
+  // Deterministic preprocessing gives the worker every readable FIFO burst.
+  if FFifoDeterministic and (FFifoWorker <> nil) then
+    FCPUClockBalance := 0
+  else
+    FCPUClockBalance := Min(FFifoCycles, Int64(0));
+  Result := 0;
+  if FCPUClockBalance < 0 then
+    Result := UInt64(-FCPUClockBalance) + GXFifoTimeSlot;
+end;
+
+procedure TGameCubeGX.SynchronizeCPRegister(Clock: UInt64);
+begin
+  SynchronizeFifo;
+  if FTimedFifo then
+    RunFifoOnCPU(Clock, GXFifoTimeSlot)
+  else if FClockedWorker then
+    FFifoWorker.AdvanceClock(GXFifoTimeSlot);
 end;
 
 procedure TGameCubeGX.FlushGather;
 begin
   var StartAfterFence := FFifoInFlight and not FFifoProducerActive;
+  if FTimedFifo then
+  begin
+    PublishGather(FGather.Burst, False);
+    Exit;
+  end;
   if (FFifoWorker <> nil) and TryPublishPreparedBurst then
     Exit;
   if FFifoDeterministic and (FFifoWorker <> nil) then
   begin
     // A continuation that cannot reach the end of the primitive has no
     // command side effects. Let the worker publish these bursts in order.
-    if FQueuedVertexBytes > SizeOf(FGather) then
+    if FQueuedVertexBytes > SizeOf(TGatherBurst) then
     begin
-      QueueFifoInput(@FGather[0]);
+      QueueFifoInput(@FGather.Burst[0]);
       Exit;
     end;
     SynchronizeFifo;
     if StartAfterFence and TryPublishPreparedBurst then
       Exit;
-    PublishGather(FGather, False);
+    PublishGather(FGather.Burst, False);
+    PublishCommandInterrupt;
     if (FCP[1] and (CPLink or CPReadEnable) = (CPLink or CPReadEnable)) and not FifoAtBreakpoint then
       QueueFifoInput(nil);
     Exit;
@@ -851,19 +1183,23 @@ begin
   // list recording). A stopped CP cannot consume a published burst either.
   if (FFifoWorker = nil) or (not FFifoInFlight and
     ((FCP[1] and (CPLink or CPReadEnable) <> (CPLink or CPReadEnable)) or FifoAtBreakpoint)) then
-    PublishGather(FGather)
+  begin
+    FDecodeClock := FInputClock;
+    PublishGather(FGather.Burst);
+    PublishCommandInterrupt;
+  end
   else
-    QueueFifoInput(@FGather[0]);
+    QueueFifoInput(@FGather.Burst[0]);
 end;
 
 procedure TGameCubeGX.PublishGather(const Burst: TGatherBurst; Decode: Boolean);
 begin
   var Address := FPI[2];
-  if Address > Cardinal(Length(FRAM) - SizeOf(Burst)) then
+  if Address > Cardinal(FRAM.Size - SizeOf(Burst)) then
     raise EGameCubeGX.Create('Invalid GameCube GX FIFO write pointer');
   FRaster.AccessRAM(Address, SizeOf(Burst));
   FRaster.NoteRAMWrite(Address, SizeOf(Burst));
-  Move(Burst[0], FRAM[Address], SizeOf(Burst));
+  Move(Burst[0], FRAM.Data[Address], SizeOf(Burst));
   // Display list recording can redirect the unlinked PI pointer above its wrap address.
   FPI[2] := NextPointer(Address, FPI[0], FPI[1]);
   if FCP[1] and CPLink <> 0 then
@@ -871,10 +1207,12 @@ begin
     SetFifoRegister(FIFOWrite, FPI[2]);
     var Distance := FifoRegister(FIFODistance) + SizeOf(Burst);
     SetFifoRegister(FIFODistance, Distance);
-    if Distance > FifoRegister(FIFOHighWater) then
-      FCP[0] := FCP[0] or CPOver;
     if not Decode then
+    begin
+      if FTimedFifo and not FFifoInFlight then
+        PublishCommandInterrupt;
       Exit;
+    end;
     // With no older work this publication is already the CP's fetched burst.
     // Older commands could overwrite a later burst before the CP reaches it.
     if Distance = SizeOf(Burst) then
@@ -887,7 +1225,8 @@ end;
 function TGameCubeGX.VertexFifoSpan(ReadAddress, MaxBytes: Cardinal): Cardinal;
 begin
   Result := 0;
-  if (MaxBytes < 2 * SizeOf(TGatherBurst)) or not FDeferXF or (FVertexCode = nil) or not FVertexSpanSafe or
+  if (MaxBytes < 2 * SizeOf(TGatherBurst)) or (not FDeferXF and (FFifoWorker <> nil)) or
+    (FVertexCode = nil) or not FVertexSpanSafe or
     not (FOpcode in [$80..$BF]) or (FBytesPending <> 0) or (FVerticesLeft = 0) then
     Exit;
   // Do not fetch past the last vertex of a draw. Commands or an EFB write
@@ -903,7 +1242,7 @@ end;
 
 procedure TGameCubeGX.ConsumeFifo(Latched: PByte; LatchedAddress: Cardinal; const Prepared: TBytes);
 var
-  Burst: array[0..31] of Byte;
+  Burst: TGatherBurst;
 begin
   if FCP[1] and CPReadEnable = 0 then
     Exit;
@@ -912,7 +1251,7 @@ begin
   var Remaining := FifoRegister(FIFODistance);
   if Remaining < 32 then
     Exit;
-  if (First > Last) or (Last > Cardinal(Length(FRAM) - 32)) or
+  if (First > Last) or (Last > Cardinal(FRAM.Size - 32)) or
     (Remaining > Last - First + 32) then
     raise EGameCubeGX.Create('Invalid GameCube GX FIFO range');
   var Address := FifoRegister(FIFORead) and FIFOAddressMask;
@@ -920,12 +1259,14 @@ begin
   if FCP[1] and CPBreakpointEnable <> 0 then
     StopAddress := FifoRegister(FIFOBreakpoint) and FIFOAddressMask;
   var PreparedOffset := 0;
-  while (Remaining >= 32) and (Address <> StopAddress) do
+  while (Remaining >= 32) and (Address <> StopAddress) and
+    (not FTimedFifo or (FFifoCycles >= 0) or (FFifoDeterministic and (FFifoWorker <> nil))) do
   begin
     if (Address < First) or (Address > Last) then
       raise EGameCubeGX.Create('Invalid GameCube GX FIFO read pointer');
     var Bytes := Cardinal(SizeOf(Burst));
-    if (Latched = nil) and (PreparedOffset = Length(Prepared)) then
+    // A vertex continuation cannot charge draw cycles before the last vertex.
+    if (not FTimedFifo or (FFifoWorker = nil)) and (Latched = nil) and (PreparedOffset = Length(Prepared)) then
     begin
       var Limit := Last + SizeOf(Burst);
       if StopAddress > Address then
@@ -942,10 +1283,11 @@ begin
           raise EGameCubeGX.Create('GameCube GX FIFO snapshot was not fully consumed');
         FFifoSnapshot := nil;
         FFifoSnapshotOffset := 0;
+        FPixelEventsPrepared := False;
       end;
     end
     else if Bytes > SizeOf(Burst) then
-      ConsumeCommands(@FRAM[Address], Bytes, Address)
+      ConsumeCommands(@FRAM.Data[Address], Bytes, Address)
     else if (Latched <> nil) and (Address = LatchedAddress) then
     begin
       ConsumeCommands(Latched, SizeOf(Burst), FIFOLatched);
@@ -955,16 +1297,20 @@ begin
     begin
       // An EFB copy can modify FIFO RAM, including the next unread burst.
       FRaster.AccessRAM(Address, SizeOf(Burst));
-      Move(FRAM[Address], Burst[0], SizeOf(Burst));
-      ConsumeCommands(@Burst[0], SizeOf(Burst), FIFOLatched);
+      Move(FRAM.Data[Address], Burst[0], SizeOf(Burst));
+      if not (FTimedFifo and FFifoDeterministic and (FFifoWorker <> nil) and Assigned(FPixelEvent) and
+        TryQueueTimedBurst(Burst)) then
+      begin
+        if FTimedFifo and FFifoInFlight then
+          SynchronizeFifo;
+        ConsumeCommands(@Burst[0], SizeOf(Burst), FIFOLatched);
+      end;
     end;
     Dec(Remaining, Bytes);
     Address := NextPointer(Address + Bytes - SizeOf(Burst), First, Last);
     SetFifoRegister(FIFORead, Address);
     SetFifoRegister(FIFODistance, Remaining);
   end;
-  if Remaining < FifoRegister(FIFOLowWater) then
-    FCP[0] := FCP[0] or CPUnder;
 end;
 
 function GXFloat(Bits: Cardinal): Single; inline;
@@ -1069,33 +1415,39 @@ begin
   if FVerticesLeft = 0 then
     Exit;
   var VATIndex := FOpcode and 7;
-  FDrawSize := VertexLayout(FVertex, VATIndex, FAttributes, FMatrixFlags);
-  if FDrawSize = 0 then
+  if not FVertexPlanValid or (VATIndex <> FVertexPlanVAT) then
   begin
-    FOpcode := 0;
-    Exit;
+    FVertexPlanValid := False;
+    FDrawSize := VertexLayout(FVertex, VATIndex, FAttributes, FMatrixFlags);
+    if FDrawSize = 0 then
+    begin
+      FOpcode := 0;
+      Exit;
+    end;
+    if FDrawSize > SizeOf(FDrawBuffer) then
+      raise EGameCubeGX.Create('Invalid GameCube GX vertex descriptor');
+    PrepareVertexFetch;
+    if FVertexJitEnabled then
+    begin
+      var Format: TVertexFormat;
+      Format.VCDLow := FVertex[$50];
+      Format.VCDHigh := FVertex[$60];
+      Format.VAT0 := FVertex[$70 + VATIndex];
+      Format.VAT1 := FVertex[$80 + VATIndex];
+      Format.VAT2 := FVertex[$90 + VATIndex];
+      Format.TexGenerators := FTexGeneratorCount;
+      PrepareVertexLoader(Format);
+    end;
+    FVertexPlanVAT := VATIndex;
+    FVertexPlanValid := True;
   end;
-  if FDrawSize > SizeOf(FDrawBuffer) then
-    raise EGameCubeGX.Create('Invalid GameCube GX vertex descriptor');
   SetLength(FDrawVertices, FVerticesLeft);
   FDrawPos := 0;
-  PrepareVertexFetch;
-  if FVertexJitEnabled then
-  begin
-    var Format: TVertexFormat;
-    Format.VCDLow := FVertex[$50];
-    Format.VCDHigh := FVertex[$60];
-    Format.VAT0 := FVertex[$70 + VATIndex];
-    Format.VAT1 := FVertex[$80 + VATIndex];
-    Format.VAT2 := FVertex[$90 + VATIndex];
-    Format.TexGenerators := FTexGeneratorCount;
-    PrepareVertexLoader(Format);
-  end;
   FDeferredVertexCount := 0;
   var Primitive := FOpcode and $F8;
   FDeferXF := (Primitive in [$80, $88, $90, $98, $A0, $A8, $B0, $B8]) and
-    FRaster.CanTransformVertices(TriangleCountFor(Primitive, FVerticesLeft), Integer(FBP[0] shr 10 and 15) + 1,
-    FVerticesLeft, FXF);
+    FRaster.CanTransformVertices(GXTriangleCount(Primitive, FVerticesLeft), Integer(FBP[0] shr 10 and 15) + 1,
+    FVerticesLeft, FXF, Primitive);
   if FDeferXF then
     SetLength(FRawVertices, FVerticesLeft);
 end;
@@ -1742,10 +2094,10 @@ begin
         Required := 3 * Fetch.ComponentSize;
         NormalIndices := Data;
       end;
-      if UInt64(Address) + Cardinal(Required) > UInt64(Length(FRAM)) then
+      if UInt64(Address) + Cardinal(Required) > UInt64(FRAM.Size) then
         raise EGameCubeGX.Create('GameCube GX vertex array exceeds MEM1');
       FRaster.AccessRAM(Address, Required);
-      Data := @FRAM[Address];
+      Data := @FRAM.Data[Address];
     end;
     if Index = 0 then
     begin
@@ -1769,10 +2121,10 @@ begin
           if Stride = 2 then
             ArrayIndex := (ArrayIndex shl 8) or (PointerAt + 1)^;
           var Address := Fetch.ArrayBase + ArrayIndex * Fetch.ArrayStride + Cardinal(Vector * 3 * Size);
-          if UInt64(Address) + Cardinal(3 * Size) > UInt64(Length(FRAM)) then
+          if UInt64(Address) + Cardinal(3 * Size) > UInt64(FRAM.Size) then
             raise EGameCubeGX.Create('GameCube GX normal array exceeds MEM1');
           FRaster.AccessRAM(Address, 3 * Size);
-          Data := @FRAM[Address];
+          Data := @FRAM.Data[Address];
         end;
         Result.Normals[Vector].X := ReadComponent(Data, Attr.Kind, Fraction);
         Result.Normals[Vector].Y := ReadComponent(Data + Size, Attr.Kind, Fraction);
@@ -1951,246 +2303,6 @@ begin
   Result.W := W;
 end;
 
-function ClipDistance(const Vertex: TGXRasterVertex; Plane: Integer): Single;
-begin
-  case Plane of
-    0:
-      Result := Vertex.X + Vertex.W;
-    1:
-      Result := Vertex.W - Vertex.X;
-    2:
-      Result := Vertex.Y + Vertex.W;
-    3:
-      Result := Vertex.W - Vertex.Y;
-    4:
-      Result := Vertex.Z * 0.9999999 + Vertex.W;
-  else
-    Result := -Vertex.Z;
-  end;
-end;
-
-function ClipCrossing(const FromVertex, ToVertex: TGXRasterVertex; Ratio: Single): TGXRasterVertex;
-begin
-  Result.X := FromVertex.X + (ToVertex.X - FromVertex.X) * Ratio;
-  Result.Y := FromVertex.Y + (ToVertex.Y - FromVertex.Y) * Ratio;
-  Result.Z := FromVertex.Z + (ToVertex.Z - FromVertex.Z) * Ratio;
-  Result.W := FromVertex.W + (ToVertex.W - FromVertex.W) * Ratio;
-  Result.Color := 0;
-  Result.Color1 := 0;
-  for var Channel := 0 to 3 do
-  begin
-    var Shift := Channel * 8;
-    var Start := Integer(FromVertex.Color shr Shift and $FF);
-    var Finish := Integer(ToVertex.Color shr Shift and $FF);
-    Result.Color := Result.Color or (Cardinal(Round(Start + (Finish - Start) * Ratio)) shl Shift);
-    Start := Integer(FromVertex.Color1 shr Shift and $FF);
-    Finish := Integer(ToVertex.Color1 shr Shift and $FF);
-    Result.Color1 := Result.Color1 or (Cardinal(Round(Start + (Finish - Start) * Ratio)) shl Shift);
-  end;
-  for var Index := 0 to 7 do
-  begin
-    var FromCoord := FromVertex.TexCoords[Index];
-    var ToCoord := ToVertex.TexCoords[Index];
-    Result.TexCoords[Index].S := FromCoord.S + (ToCoord.S - FromCoord.S) * Ratio;
-    Result.TexCoords[Index].T := FromCoord.T + (ToCoord.T - FromCoord.T) * Ratio;
-    Result.TexCoords[Index].Q := FromCoord.Q + (ToCoord.Q - FromCoord.Q) * Ratio;
-  end;
-end;
-
-function TGameCubeGX.ProjectToEFB(var Vertex: TGXRasterVertex): Boolean;
-begin
-  Result := Vertex.W > 0;
-  if not Result then
-    Exit;
-  Vertex.W := 1 / Vertex.W;
-  Vertex.X := Vertex.X * Vertex.W * GXFloat(FXF[$101A]) + GXFloat(FXF[$101D]) - 342;
-  Vertex.Y := Vertex.Y * Vertex.W * GXFloat(FXF[$101B]) + GXFloat(FXF[$101E]) - 342;
-  Vertex.Z := Vertex.Z * Vertex.W * GXFloat(FXF[$101C]) + GXFloat(FXF[$101F]);
-end;
-
-procedure TGameCubeGX.PrepareProjectedVertices;
-begin
-  // Shared vertices inside the frustum need projection only once. The clipper
-  // still receives the original homogeneous coordinates on crossings.
-  if Length(FProjectedVertices) < Length(FDrawVertices) then
-    SetLength(FProjectedVertices, Length(FDrawVertices));
-  for var Index := 0 to High(FDrawVertices) do
-  begin
-    var Vertex: ^TGXRasterVertex := @FDrawVertices[Index];
-    var Projected: ^TProjectedVertex := @FProjectedVertices[Index];
-    Projected.Inside := False;
-    if not (Vertex.W > 0) then
-      Continue;
-    var Plane := 0;
-    while (Plane < 6) and (ClipDistance(Vertex^, Plane) >= 0) do
-      Inc(Plane);
-    if Plane = 6 then
-    begin
-      Projected.Vertex := Vertex^;
-      Projected.Inside := ProjectToEFB(Projected.Vertex);
-    end;
-  end;
-end;
-
-procedure TGameCubeGX.DrawIndexedTriangle(A, B, C: Integer);
-begin
-  if FProjectedVertices[A].Inside and FProjectedVertices[B].Inside and FProjectedVertices[C].Inside then
-    FRaster.DrawTriangle(FProjectedVertices[A].Vertex, FProjectedVertices[B].Vertex, FProjectedVertices[C].Vertex, FBP)
-  else
-    DrawClippedTriangle(FDrawVertices[A], FDrawVertices[B], FDrawVertices[C]);
-end;
-
-procedure TGameCubeGX.DrawClippedTriangle(const A, B, C: TGXRasterVertex);
-type
-  TPolygon = array[0..9] of TGXRasterVertex;
-var
-  Polygon, Clipped: TPolygon;
-begin
-  if (A.W = 0) or (B.W = 0) or (C.W = 0) then
-    Exit;
-  Polygon[0] := A;
-  Polygon[1] := B;
-  Polygon[2] := C;
-  var Count := 3;
-  for var Plane := 0 to 5 do
-  begin
-    var Inside := 0;
-    for var Index := 0 to Count - 1 do
-      if ClipDistance(Polygon[Index], Plane) >= 0 then
-        Inc(Inside);
-    if Inside = Count then
-      Continue;
-    if Inside = 0 then
-      Exit;
-    var NewCount := 0;
-    var Last := Count - 1;
-    var Before := ClipDistance(Polygon[Last], Plane);
-    for var Index := 0 to Count - 1 do
-    begin
-      var After := ClipDistance(Polygon[Index], Plane);
-      if ((Before < 0) and (After > 0)) or ((Before > 0) and (After < 0)) then
-      begin
-        Clipped[NewCount] := ClipCrossing(Polygon[Last], Polygon[Index], Before / (Before - After));
-        Inc(NewCount);
-      end;
-      if After >= 0 then
-      begin
-        Clipped[NewCount] := Polygon[Index];
-        Inc(NewCount);
-      end;
-      Last := Index;
-      Before := After;
-    end;
-    Count := NewCount;
-    Move(Clipped[0], Polygon[0], Count * SizeOf(TGXRasterVertex));
-  end;
-  for var Index := 0 to Count - 1 do
-    if not ProjectToEFB(Polygon[Index]) then
-      Exit;
-  for var Index := 2 to Count - 1 do
-    FRaster.DrawTriangle(Polygon[0], Polygon[Index - 1], Polygon[Index], FBP);
-end;
-
-procedure TGameCubeGX.DrawLine(const A, B: TGXRasterVertex);
-begin
-  var Radius := (FBP[$22] and $FF) / 12;
-  if (A.W = 0) or (B.W = 0) or (Radius = 0) then
-    Exit;
-  var Start := A;
-  var Finish := B;
-  for var Plane := 0 to 5 do
-  begin
-    var AtStart := ClipDistance(Start, Plane);
-    var AtEnd := ClipDistance(Finish, Plane);
-    if (AtStart < 0) and (AtEnd < 0) then
-      Exit;
-    if AtStart < 0 then
-      Start := ClipCrossing(Start, Finish, AtStart / (AtStart - AtEnd))
-    else if AtEnd < 0 then
-      Finish := ClipCrossing(Start, Finish, AtStart / (AtStart - AtEnd));
-  end;
-  if not ProjectToEFB(Start) or not ProjectToEFB(Finish) then
-    Exit;
-  var DX: Single := 0;
-  var DY: Single := 0;
-  if Abs(Finish.X - Start.X) > Abs(Finish.Y - Start.Y) then
-    DY := Radius * (2 * Ord(Finish.X > Start.X) - 1)
-  else
-    DX := Radius * (2 * Ord(Finish.Y < Start.Y) - 1);
-  var StartOpposite := Start;
-  var FinishOpposite := Finish;
-  Start.X := Start.X - DX;
-  Start.Y := Start.Y - DY;
-  Finish.X := Finish.X - DX;
-  Finish.Y := Finish.Y - DY;
-  StartOpposite.X := StartOpposite.X + DX;
-  StartOpposite.Y := StartOpposite.Y + DY;
-  FinishOpposite.X := FinishOpposite.X + DX;
-  FinishOpposite.Y := FinishOpposite.Y + DY;
-  var Offset := TexelOffsets[FBP[$22] shr 16 and 7];
-  if Offset <> 0 then
-    for var Index := 0 to 7 do
-      if FBP[$30 + Index * 2] and $40000 <> 0 then
-      begin
-        StartOpposite.TexCoords[Index].S := StartOpposite.TexCoords[Index].S + Offset;
-        FinishOpposite.TexCoords[Index].S := FinishOpposite.TexCoords[Index].S + Offset;
-      end;
-  FRaster.DrawTriangle(Start, Finish, FinishOpposite, FBP, False);
-  FRaster.DrawTriangle(Start, FinishOpposite, StartOpposite, FBP, False);
-end;
-
-procedure TGameCubeGX.DrawPoint(const Center: TGXRasterVertex);
-var
-  Corners: array[0..3] of TGXRasterVertex;
-begin
-  var Radius := (FBP[$22] shr 8 and $FF) / 12;
-  if Radius = 0 then
-    Exit;
-  for var Plane := 0 to 5 do
-    if ClipDistance(Center, Plane) < 0 then
-      Exit;
-  var Vertex := Center;
-  if not ProjectToEFB(Vertex) then
-    Exit;
-  var Offset := TexelOffsets[FBP[$22] shr 19 and 7];
-  for var I := 0 to 3 do
-  begin
-    var Right := I and 1 <> 0;
-    var Bottom := I and 2 <> 0;
-    Corners[I] := Vertex;
-    Corners[I].X := Vertex.X + (2 * Ord(Right) - 1) * Radius;
-    Corners[I].Y := Vertex.Y + (2 * Ord(Bottom) - 1) * Radius;
-    if Offset <> 0 then
-      for var Index := 0 to 7 do
-        if FBP[$30 + Index * 2] and $80000 <> 0 then
-        begin
-          Corners[I].TexCoords[Index].S := Vertex.TexCoords[Index].S + Ord(Right) * Offset;
-          Corners[I].TexCoords[Index].T := Vertex.TexCoords[Index].T + Ord(Bottom) * Offset;
-        end;
-  end;
-  FRaster.DrawTriangle(Corners[0], Corners[1], Corners[3], FBP, False);
-  FRaster.DrawTriangle(Corners[0], Corners[3], Corners[2], FBP, False);
-end;
-
-function TGameCubeGX.TriangleCountFor(Primitive, VertexCount: Integer): Integer;
-begin
-  Result := 0;
-  case Primitive of
-    $80, $88:
-      Result := VertexCount div 4 * 2;
-    $90:
-      Result := VertexCount div 3;
-    $98, $A0:
-      Result := VertexCount - 2;
-    $A8:
-      Result := VertexCount div 2 * 2;
-    $B0:
-      Result := (VertexCount - 1) * 2;
-    $B8:
-      Result := VertexCount * 2;
-  end;
-end;
-
 procedure TGameCubeGX.MaterializeVertices(Count: Integer; const Registers: TGXXFRegisters);
 begin
   for var Index := 0 to Count - 1 do
@@ -2199,100 +2311,16 @@ end;
 
 procedure TGameCubeGX.FinishDraw;
 begin
-  var Primitive := FOpcode and $F8;
-  var TriangleCount := TriangleCountFor(Primitive, Length(FDrawVertices));
-  // CPU execution cannot change texture memory while a display list is running.
-  FRaster.BeginPrimitive(FBP, TriangleCount, (FDisplayDepth <> 0) and not FDeferXF);
-  if Primitive in [$80, $88, $90, $98, $A0, $A8, $B0, $B8] then
+  if not FPixelEventsPrepared and FCountFifoCycles then
+    Dec(FFifoCycles, 6 + Length(FDrawVertices) * 12);
+  var Deferred := FDeferXF;
+  FDeferXF := False;
+  if FRaster.SubmitPrimitive(FOpcode and $F8, FDrawVertices, FRawVertices, FXF, FBP,
+    Deferred, FDisplayDepth <> 0, MaterializeVertices) then
   begin
-    var Viewport: TGXViewport;
-    for var Index := 0 to High(Viewport) do
-      Viewport[Index] := GXFloat(FXF[$101A + Index]);
-    if FDeferXF then
-    begin
-      FDeferXF := False;
-      if FRaster.DrawXFPrimitive(FRawVertices, FXF, FBP, Primitive, TriangleCount, Viewport) then
-      begin
-        FDeferredVertexCount := Length(FRawVertices);
-        FDeferredXF := FXF;
-        FRaster.EndPrimitive(FBP);
-        FOpcode := 0;
-        Exit;
-      end;
-      MaterializeVertices(Length(FDrawVertices), FXF);
-    end;
-    if (Primitive in [$80, $88, $90, $98, $A0]) and FRaster.CanSetupVertices(TriangleCount, Viewport) then
-    begin
-      var Inside := True;
-      var ClipBounds: TGXClipBounds;
-      ClipBounds.MinX := 1;
-      ClipBounds.MinY := 1;
-      ClipBounds.MaxX := -1;
-      ClipBounds.MaxY := -1;
-      for var Index := 0 to High(FDrawVertices) do
-      begin
-        var Vertex: ^TGXRasterVertex := @FDrawVertices[Index];
-        var W := Vertex.W;
-        if not ((W >= 1.0E-30) and (Abs(Vertex.X) <= W) and (Abs(Vertex.Y) <= W) and
-          (ClipDistance(Vertex^, 4) >= 0) and (Vertex.Z <= 0)) then
-        begin
-          Inside := False;
-          Break;
-        end;
-        var InverseW := 1 / Double(W);
-        var X := Double(Vertex.X) * InverseW;
-        var Y := Double(Vertex.Y) * InverseW;
-        ClipBounds.MinX := Min(ClipBounds.MinX, X);
-        ClipBounds.MinY := Min(ClipBounds.MinY, Y);
-        ClipBounds.MaxX := Max(ClipBounds.MaxX, X);
-        ClipBounds.MaxY := Max(ClipBounds.MaxY, Y);
-      end;
-      if Inside and FRaster.DrawHardwarePrimitive(FDrawVertices, FBP, Primitive, TriangleCount, Viewport, ClipBounds) then
-      begin
-        FRaster.EndPrimitive(FBP);
-        FOpcode := 0;
-        Exit;
-      end;
-    end;
+    FDeferredVertexCount := Length(FRawVertices);
+    FDeferredXF := FXF;
   end;
-  if Primitive in [$80, $88, $98, $A0] then
-    PrepareProjectedVertices;
-  case Primitive of
-    $80, $88:
-      for var I := 0 to Length(FDrawVertices) div 4 - 1 do
-      begin
-        var J := I * 4;
-        DrawIndexedTriangle(J, J + 1, J + 2);
-        DrawIndexedTriangle(J, J + 2, J + 3);
-      end;
-    $90:
-      for var I := 0 to Length(FDrawVertices) div 3 - 1 do
-      begin
-        var J := I * 3;
-        DrawClippedTriangle(FDrawVertices[J], FDrawVertices[J + 1], FDrawVertices[J + 2]);
-      end;
-    $98:
-      for var J := 2 to High(FDrawVertices) do
-        if Odd(J) then
-          DrawIndexedTriangle(J - 1, J - 2, J)
-        else
-          DrawIndexedTriangle(J - 2, J - 1, J);
-    $A0:
-      for var J := 2 to High(FDrawVertices) do
-        DrawIndexedTriangle(0, J - 1, J);
-    $A8:
-      for var I := 0 to Length(FDrawVertices) div 2 - 1 do
-        DrawLine(FDrawVertices[I * 2], FDrawVertices[I * 2 + 1]);
-    $B0:
-      for var I := 1 to High(FDrawVertices) do
-        DrawLine(FDrawVertices[I - 1], FDrawVertices[I]);
-    $B8:
-      for var Vertex in FDrawVertices do
-        DrawPoint(Vertex);
-  else
-    raise EGameCubeGX.CreateFmt('Unsupported GameCube GX primitive %.2x', [FOpcode]);
-  end;
-  FRaster.EndPrimitive(FBP);
   FOpcode := 0;
 end;
 
@@ -2315,7 +2343,7 @@ end;
 function CommandParameterBytes(Opcode: Byte): Integer; inline;
 begin
   case Opcode of
-    $00, $48:
+    $00, $44, $48:
       Result := 0;
     $08:
       Result := 5;
@@ -2332,12 +2360,106 @@ procedure TGameCubeGX.StartCommand(Opcode: Byte);
 begin
   var Bytes := CommandParameterBytes(Opcode);
   if Bytes = 0 then
+  begin
+    if not FPixelEventsPrepared and FCountFifoCycles then
+      Dec(FFifoCycles, 6);
     Exit;
+  end;
   if Bytes < 0 then
     raise EGameCubeGX.CreateFmt('Unsupported GameCube GX FIFO command %.2x', [Opcode]);
   FBytesPending := Bytes;
   FOpcode := Opcode;
   FPendingWord := 0;
+end;
+
+procedure TGameCubeGX.MaterializeStripRun(Count: Integer; const Registers: TGXXFRegisters);
+begin
+  for var Index := 0 to Count - 1 do
+    FStripRunVertices[Index] := TransformVertex(FStripRunRaw[Index], Registers);
+end;
+
+function TGameCubeGX.TryDrawTriangleStrips(Data, Tail: PByte; ReadAddress: Cardinal): Integer;
+const
+  MinStrips = 4;
+  MaxStrips = 64;
+begin
+  Result := 0;
+  var Opcode := Data^;
+  var Stages := Integer(FBP[0] shr 10 and 15) + 1;
+  if not FVertexPlanValid or (FVertexPlanVAT <> (Opcode and 7)) or (FVertexCode = nil) or
+    not FVertexSpanSafe or (FDrawSize = 0) or (Stages >= 5) then
+    Exit;
+
+  var TriangleBytes := 3 * FDrawSize;
+  var MaxBytes := Min(Tail - Data, MaxStrips * (3 + 4 * FDrawSize));
+  if MaxBytes < MinStrips * (3 + TriangleBytes) then
+    Exit;
+  {$IFDEF MSWINDOWS}
+  if VertexReadsPendingEFB(ReadAddress, Cardinal(MaxBytes)) then
+    Exit;
+  {$ENDIF}
+
+  // No CP, XF or BP command can occur within the run. Start a new strip at
+  // each header and keep the original triangle order and winding.
+  var Limit := Data + MaxBytes;
+  var Next := Data;
+  var StripCount := 0;
+  var Written := 0;
+  var GuestVertices := 0;
+  var LastCount := 0;
+  while (Limit - Next >= 3 + TriangleBytes) and (Next[0] = Opcode) and
+    (Next[1] = 0) and (Next[2] in [3, 4]) and (StripCount < MaxStrips) do
+  begin
+    var StripVertices := Integer(Next[2]);
+    var Bytes := 3 + StripVertices * FDrawSize;
+    if (Limit - Next < Bytes) or (Written + (StripVertices - 2) * TriangleBytes > Length(FStripRunInput)) then
+      Break;
+    var Vertices := Next + 3;
+    Move(Vertices^, FStripRunInput[Written], TriangleBytes);
+    Inc(Written, TriangleBytes);
+    if StripVertices = 4 then
+    begin
+      Move((Vertices + 2 * FDrawSize)^, FStripRunInput[Written], FDrawSize);
+      Move((Vertices + FDrawSize)^, FStripRunInput[Written + FDrawSize], FDrawSize);
+      Move((Vertices + 3 * FDrawSize)^, FStripRunInput[Written + 2 * FDrawSize], FDrawSize);
+      Inc(Written, TriangleBytes);
+    end;
+    LastCount := StripVertices;
+    Inc(GuestVertices, StripVertices);
+    Inc(StripCount);
+    Inc(Next, Bytes);
+  end;
+  if StripCount < MinStrips then
+    Exit;
+
+  var VertexCount := Written div FDrawSize;
+  if not FRaster.CanTransformVertices(VertexCount div 3, Stages, VertexCount, FXF, $90) then
+    Exit;
+  SetLength(FStripRunRaw, VertexCount);
+  FVertexLoad.Input := @FStripRunInput[0];
+  FVertexLoad.Output := @FStripRunRaw[0];
+  FVertexLoad.Count := VertexCount;
+  if FVertexJit.Invoke(FVertexCode, NativeUInt(@FVertexLoad), 0, 0, 0) <> VertexCount then
+    Exit;
+
+  SetLength(FStripRunVertices, VertexCount);
+  if not FPixelEventsPrepared and FCountFifoCycles then
+    Dec(FFifoCycles, 6 * StripCount + 12 * GuestVertices);
+  FRaster.SubmitPrimitive($90, FStripRunVertices, FStripRunRaw, FXF, FBP, True, True, MaterializeStripRun);
+
+  // The FIFO snapshot still describes the last guest strip, rather than the
+  // temporary triangle list sent to the backend.
+  SetLength(FDrawVertices, LastCount);
+  var First := VertexCount - 3 * (LastCount - 2);
+  for var Index := 0 to 2 do
+    FDrawVertices[Index] := TransformVertex(FStripRunRaw[First + Index], FXF);
+  if LastCount = 4 then
+    FDrawVertices[3] := TransformVertex(FStripRunRaw[VertexCount - 1], FXF);
+  Move((Next - FDrawSize)^, FDrawBuffer[0], FDrawSize);
+  FPendingWord := Cardinal(LastCount);
+  FDrawPos := 0;
+  FDeferredVertexCount := 0;
+  Result := Next - Data;
 end;
 
 procedure TGameCubeGX.ConsumeCommands(Data: PByte; Count: Integer; ReadAddress: Cardinal);
@@ -2359,15 +2481,49 @@ begin
           if Padding <> 0 then
             Break;
           Inc(Data, SizeOf(Cardinal));
+          if not FPixelEventsPrepared and FCountFifoCycles then
+            Dec(FFifoCycles, 6 * SizeOf(Cardinal));
         end;
       if Data = Tail then
         Break;
+      if (FDisplayDepth <> 0) and (Data^ and $F8 = $98) then
+      begin
+        var GroupAddress := if Live then ReadAddress + Cardinal(Data - Start)else FIFOLatched;
+        var Bytes := TryDrawTriangleStrips(Data, Tail, GroupAddress);
+        if Bytes <> 0 then
+        begin
+          Inc(Data, Bytes);
+          Continue;
+        end;
+      end;
       StartCommand(Data^);
       Inc(Data);
       Continue;
     end;
 
     var Available := Integer(Tail - Data);
+    if (FOpcode = $11) and (FBytesPending = 4) and (Available >= 8) and (FXFAddress < $1009) then
+    begin
+      // Ordinary XF registers have no per-word side effects. Leave writes
+      // to format-dependent registers and partial words to ParseWord.
+      var Words := Min(Min(Cardinal(Available div 4), FXFRemaining), $1009 - FXFAddress);
+      if Live then
+        FRaster.AccessRAM(ReadAddress + Cardinal(Data - Start), Words * 4);
+      for var WordIndex := 1 to Words do
+      begin
+        FXF[FXFAddress] := SwapGekkoWord(PCardinal(Data)^);
+        Inc(FXFAddress);
+        Inc(Data, 4);
+      end;
+      Dec(FXFRemaining, Words);
+      if FXFRemaining = 0 then
+      begin
+        FOpcode := 0;
+        FBytesPending := 0;
+        FPendingWord := 0;
+      end;
+      Continue;
+    end;
     if (FOpcode >= $80) and (FBytesPending = 0) then
     begin
       if (FVertexCode <> nil) and (FDrawPos = 0) and (Available >= FDrawSize) then
@@ -2461,6 +2617,10 @@ function TGameCubeGX.FifoParser: TFifoParser;
 begin
   Result := Default(TFifoParser);
   Result.Opcode := FOpcode;
+  Result.PEValues[0] := FBP[$45];
+  Result.PEValues[1] := FBP[$47];
+  Result.PEValues[2] := FBP[$48];
+  Result.DrawClocks := 6 + Length(FDrawVertices) * 12;
   Result.VertexIndex := FVertexIndex;
   Result.Parameter := FPendingWord;
   Result.ListAddress := FDisplayAddress;
@@ -2490,7 +2650,7 @@ begin
     Exit;
   {$IFDEF MSWINDOWS}
   // Publishing a burst must not resolve an EFB copy on the CPU producer.
-  if (FPendingEFBCopy <> nil) and FPendingEFBCopy^.Intersects(FPI[2], SizeOf(FGather)) then
+  if (FPendingEFBCopy <> nil) and FPendingEFBCopy^.Intersects(FPI[2], SizeOf(TGatherBurst)) then
     Exit;
   {$ENDIF}
   if not FFifoProducerActive then
@@ -2502,8 +2662,10 @@ begin
   end;
 
   var Used := 0;
+  var Pixel := Default(TPreparedPixelEvent);
   try
-    if not ScanFifo(@FGather[0], SizeOf(FGather), 0, FFifoProducerParser, FFifoProducerRegisters, Snapshot, Used, True) then
+    if not ScanFifo(@FGather.Burst[0], SizeOf(TGatherBurst), 0, FFifoProducerParser, FFifoProducerRegisters,
+      Snapshot, Used, Pixel, True) then
       Exit;
   except
     on E: EGameCubeGX do
@@ -2513,16 +2675,73 @@ begin
 
   // The queued decoder uses the latched command bytes and the indexed XF
   // snapshot. PI and CP stay on the producer until a command needs live RAM.
-  PublishGather(FGather, False);
+  PublishGather(FGather.Burst, False);
   SetFifoRegister(FIFORead, FPI[2]);
   SetFifoRegister(FIFODistance, 0);
-  if FifoRegister(FIFOLowWater) <> 0 then
-    FCP[0] := FCP[0] or CPUnder;
-  FFifoWorker.Enqueue(@FGather[0], nil, Snapshot, True);
+  PublishCommandInterrupt;
+  var PixelPrepared := FFifoDeterministic and Assigned(FPixelEvent) and (Pixel.Flags <> 0);
+  if PixelPrepared then
+    PublishPreparedPixel(Pixel);
+  FFifoWorker.Enqueue(@FGather.Burst[0], nil, Snapshot, True, PixelPrepared);
   FQueuedVertexBytes := 0;
   FFifoProducerActive := True;
   FFifoInFlight := True;
   Result := True;
+end;
+
+function TGameCubeGX.TryQueueTimedBurst(const Burst: TGatherBurst): Boolean;
+begin
+  Result := False;
+  if not FFifoProducerActive then
+  begin
+    FFifoProducerParser := FifoParser;
+    FFifoProducerRegisters := FVertex;
+    FFifoRAMFirst := FifoRegister(FIFOBase) and FIFOAddressMask;
+    FFifoRAMLimit := (FifoRegister(FIFOEnd) and FIFOAddressMask) + SizeOf(Burst);
+  end;
+  var Parser := FFifoProducerParser;
+  var Registers := FFifoProducerRegisters;
+  var Snapshot: TBytes;
+  var Used := 0;
+  var Pixel := Default(TPreparedPixelEvent);
+  try
+    if not ScanFifo(@Burst[0], SizeOf(Burst), 0, Parser, Registers, Snapshot, Used, Pixel, True) then
+      Exit;
+  except
+    on E: EGameCubeGX do
+      Exit;
+  end;
+  FFifoProducerParser := Parser;
+  FFifoProducerRegisters := Registers;
+  SetLength(Snapshot, Used);
+  if Pixel.Flags <> 0 then
+    FPixelEvent(FDecodeClock, (UInt64(FDecodeStartCycles - FFifoCycles) + Pixel.Delay) * 100 div UInt64(FFifoClockPercent),
+      Pixel.Flags);
+  Dec(FFifoCycles, Int64(Pixel.Clocks));
+  FFifoWorker.Enqueue(@Burst[0], nil, Snapshot, True, True);
+  FFifoProducerActive := True;
+  FFifoInFlight := True;
+  Result := True;
+end;
+
+function BPVideoEvent(RegisterIndex, Value: Cardinal): Cardinal;
+begin
+  case RegisterIndex of
+    $45:
+      if Value and 2 <> 0 then
+        Exit(GXFinishInterrupt);
+    $47:
+      Exit(GXPublishToken or Word(Value));
+    $48:
+      Exit(GXPublishToken or GXTokenInterrupt or Word(Value));
+  end;
+  Result := 0;
+end;
+
+procedure TGameCubeGX.PublishPreparedPixel(const Pixel: TPreparedPixelEvent);
+begin
+  if (Pixel.Flags <> 0) and Assigned(FPixelEvent) then
+    FPixelEvent(FInputClock, Pixel.Delay, Pixel.Flags);
 end;
 
 procedure TGameCubeGX.DecodePreparedBurst(const Burst: TGatherBurst);
@@ -2532,13 +2751,13 @@ begin
     raise EGameCubeGX.Create('GameCube GX FIFO snapshot was not fully consumed');
 end;
 
-function TGameCubeGX.ScanFifo(Data: PByte; Size, Depth: Integer; var State: TFifoParser; var Registers: TVertexRegisters; var Snapshot: TBytes; var Used: Integer; PublishAhead: Boolean): Boolean;
+function TGameCubeGX.ScanFifo(Data: PByte; Size, Depth: Integer; var State: TFifoParser; var Registers: TVertexRegisters; var Snapshot: TBytes; var Used: Integer; var Pixel: TPreparedPixelEvent; PublishAhead: Boolean): Boolean;
 const
   MaxSnapshot = 1024 * 1024;
 
   function Capture(Address, Size: Cardinal): Boolean;
   begin
-    if (Address > Cardinal(Length(FRAM))) or (Size > Cardinal(Length(FRAM)) - Address) or
+    if (Address > Cardinal(FRAM.Size)) or (Size > Cardinal(FRAM.Size) - Address) or
       (Size > Cardinal(MaxSnapshot - Used)) then
       Exit(False);
     // The producer has not yet written the current burst. A dependency on the
@@ -2556,7 +2775,7 @@ const
         FRaster.AccessRAM(Address, Size);
       if Used + Integer(Size) > Length(Snapshot) then
         SetLength(Snapshot, Max(Used + Integer(Size), Min(MaxSnapshot, Max(256, Length(Snapshot) * 2))));
-      Move(FRAM[Address], Snapshot[Used], Size);
+      Move(FRAM.Data[Address], Snapshot[Used], Size);
       Inc(Used, Size);
     end;
     Result := True;
@@ -2575,6 +2794,8 @@ begin
         Exit(False);
       Inc(Cursor, Bytes);
       Dec(State.VertexBytes, Bytes);
+      if State.VertexBytes = 0 then
+        Inc(Pixel.Clocks, UInt64(State.DrawClocks));
       Continue;
     end;
     if State.XFBytes <> 0 then
@@ -2594,6 +2815,7 @@ begin
       if State.Pending = 0 then
       begin
         State.Opcode := 0;
+        Inc(Pixel.Clocks, 6);
         Continue;
       end;
       State.Parameter := 0;
@@ -2615,11 +2837,19 @@ begin
     var Value := State.Parameter;
     case State.Opcode of
       $08:
-        Registers[State.VertexIndex] := Value;
+        begin
+          Inc(Pixel.Clocks, 12);
+          Registers[State.VertexIndex] := Value;
+        end;
       $10:
-        State.XFBytes := (Integer(Value shr 16 and 15) + 1) * 4;
+        begin
+          var Words := (Integer(Value shr 16 and 15) + 1);
+          Inc(Pixel.Clocks, 18 + UInt64(Words) * 6);
+          State.XFBytes := Words * 4;
+        end;
       $20, $28, $30, $38:
         begin
+          Inc(Pixel.Clocks, 6);
           var Index := 12 + ((State.Opcode - $20) shr 3);
           var Words := (Value shr 12 and 15) + 1;
           var Address := IndexedXFAddress(Registers[$A0 + Index], Registers[$B0 + Index], Value);
@@ -2643,6 +2873,7 @@ begin
           if PublishAhead and (FPendingEFBCopy <> nil) and (FPendingEFBCopy^.Limit <> 0) then
             Exit(False);
           {$ENDIF}
+          Inc(Pixel.Clocks, 6);
           if (Depth = 8) or not Capture(State.ListAddress, Value) then
             Exit(False);
           if Value <> 0 then
@@ -2651,22 +2882,40 @@ begin
             List.BPMask := State.BPMask;
             List.TLUTSource := State.TLUTSource;
             List.TLUTLoad := State.TLUTLoad;
+            List.PEValues := State.PEValues;
             // Recursion may grow Snapshot. Walk MEM1 on the producer; earlier
             // prepared bursts cannot write it, and the ring is excluded.
-            if not ScanFifo(@FRAM[State.ListAddress], Integer(Value), Depth + 1, List, Registers, Snapshot, Used, PublishAhead) then
+            if not ScanFifo(@FRAM.Data[State.ListAddress], Integer(Value), Depth + 1, List, Registers, Snapshot, Used, Pixel, PublishAhead) then
               Exit(False);
             State.BPMask := List.BPMask;
             State.TLUTSource := List.TLUTSource;
             State.TLUTLoad := List.TLUTLoad;
+            State.PEValues := List.PEValues;
           end;
         end;
       $61:
         begin
+          Inc(Pixel.Clocks, 12);
           var RegisterIndex := Value shr 24;
           // An EFB copy can change the bytes a later command will fetch.
           if (RegisterIndex = $52) or (PublishAhead and (RegisterIndex in [$55, $56, $E0..$E7])) then
             Exit(False);
           case RegisterIndex of
+            $45, $47, $48:
+              begin
+                var Slot := Integer(RegisterIndex) - $45 - Ord(RegisterIndex <> $45);
+                var NewValue := (State.PEValues[Slot] and not State.BPMask) or (Value and State.BPMask);
+                State.PEValues[Slot] := NewValue;
+                var Flags := BPVideoEvent(RegisterIndex, NewValue);
+                if Flags <> 0 then
+                begin
+                  if Pixel.Flags = 0 then
+                    Pixel.Delay := Pixel.Clocks;
+                  if Flags and GXPublishToken <> 0 then
+                    Pixel.Flags := Pixel.Flags and not Cardinal($FFFF);
+                  Pixel.Flags := Pixel.Flags or Flags;
+                end;
+              end;
             $64:
               State.TLUTSource := (State.TLUTSource and not State.BPMask) or (Value and State.BPMask);
             $65:
@@ -2689,6 +2938,9 @@ begin
           var Attributes: TVertexAttributes;
           var Flags: Cardinal;
           State.VertexBytes := Integer(Value) * VertexLayout(Registers, State.Opcode and 7, Attributes, Flags);
+          State.DrawClocks := 6 + Integer(Value) * 12;
+          if State.VertexBytes = 0 then
+            Inc(Pixel.Clocks, UInt64(State.DrawClocks));
           if PublishAhead then
           begin
             State.InlineVertices := InlineVertexAttributes(Attributes);
@@ -2702,7 +2954,7 @@ begin
   Result := (Depth = 0) or ((State.Opcode = 0) and (State.VertexBytes = 0) and (State.XFBytes = 0));
 end;
 
-procedure TGameCubeGX.PreprocessFifo(out Prepared, Snapshot: TBytes);
+procedure TGameCubeGX.PreprocessFifo(out Prepared, Snapshot: TBytes; out Pixel: TPreparedPixelEvent);
 const
   MaxBursts = 64;
 var
@@ -2714,12 +2966,13 @@ var
 begin
   Prepared := nil;
   Snapshot := nil;
+  Pixel := Default(TPreparedPixelEvent);
   var First := FifoRegister(FIFOBase) and FIFOAddressMask;
   var Last := FifoRegister(FIFOEnd) and FIFOAddressMask;
   var Address := FifoRegister(FIFORead) and FIFOAddressMask;
   var Distance := FifoRegister(FIFODistance);
   if (First > Last) or (Address < First) or (Address > Last) or
-    (UInt64(Last) + SizeOf(TGatherBurst) > UInt64(Length(FRAM))) or
+    (UInt64(Last) + SizeOf(TGatherBurst) > UInt64(FRAM.Size)) or
     (Distance > Last - First + SizeOf(TGatherBurst)) then
     Exit;
   var StopAddress := High(Cardinal);
@@ -2741,12 +2994,14 @@ begin
     if Address = StopAddress then
       Break;
     var OldUsed := Used;
+    var OldPixel := Pixel;
     try
       FRaster.AccessRAM(Address, SizeOf(TGatherBurst));
-      Move(FRAM[Address], Input[Index - 1][0], SizeOf(TGatherBurst));
-      if not ScanFifo(@Input[Index - 1][0], SizeOf(TGatherBurst), 0, Parser, Registers, SnapshotData, Used, False) then
+      Move(FRAM.Data[Address], Input[Index - 1][0], SizeOf(TGatherBurst));
+      if not ScanFifo(@Input[Index - 1][0], SizeOf(TGatherBurst), 0, Parser, Registers, SnapshotData, Used, Pixel, False) then
       begin
         Used := OldUsed;
+        Pixel := OldPixel;
         Break;
       end;
     except
@@ -2754,14 +3009,15 @@ begin
       on E: EGameCubeGX do
       begin
         Used := OldUsed;
+        Pixel := OldPixel;
         Break;
       end;
     end;
     Inc(Offset, SizeOf(TGatherBurst));
     Address := NextPointer(Address, First, Last);
   end;
-  // Without external data the worker can retain its contiguous vertex fetch.
-  if Used = 0 then
+  // The decoder needs the prepared bytes when either external data or PE events were captured.
+  if (Used = 0) and (Pixel.Flags = 0) then
     Exit;
   SetLength(Prepared, Offset);
   Move(Input[0][0], Prepared[0], Offset);
@@ -2783,13 +3039,15 @@ begin
   var Address := IndexedXFAddress(FVertex[$A0 + ArrayIndex], FVertex[$B0 + ArrayIndex], Value);
   var Dest := Value and $FFF;
   var Count := ((Value shr 12) and 15) + 1;
-  if (Address > Cardinal(Length(FRAM)) - Count * 4) or (Dest + Count > Cardinal(Length(FXF))) then
+  if (Address > Cardinal(FRAM.Size) - Count * 4) or (Dest + Count > Cardinal(Length(FXF))) then
     raise EGameCubeGX.Create('Invalid GameCube indexed XF load');
+  if (Dest <= $1009) and (Dest + Count > $1009) then
+    FVertexPlanValid := False;
   if FFifoSnapshot = nil then
   begin
     FRaster.AccessRAM(Address, Count * 4);
     for var Index: Cardinal := 0 to Count - 1 do
-      FXF[Dest + Index] := GameCubeBE32(FRAM, Address + Index * 4);
+      FXF[Dest + Index] := FRAM.ReadBE32(Address + Index * 4);
   end
   else
   begin
@@ -2807,10 +3065,19 @@ procedure TGameCubeGX.ParseWord(Value: Cardinal);
 begin
   case FOpcode of
     $08:
-      FVertex[FVertexIndex] := Value;
+      begin
+        if not FPixelEventsPrepared and FCountFifoCycles then
+          Dec(FFifoCycles, 12);
+        if (FVertex[FVertexIndex] <> Value) and ((FVertexIndex in [$30, $40, $50, $60]) or
+          (FVertexIndex in [$70..$77, $80..$87, $90..$97, $A0..$AB, $B0..$BB])) then
+          FVertexPlanValid := False;
+        FVertex[FVertexIndex] := Value;
+      end;
     $10:
       begin
         FXFRemaining := (Value shr 16 and 15) + 1;
+        if not FPixelEventsPrepared and FCountFifoCycles then
+          Dec(FFifoCycles, 18 + 6 * FXFRemaining);
         FXFAddress := Value and $FFFF;
         FOpcode := $11;
         FBytesPending := 4;
@@ -2819,7 +3086,12 @@ begin
     $11:
       begin
         if FXFAddress < Cardinal(Length(FXF)) then
+        begin
+          if (FXF[FXFAddress] <> Value) and
+            ((FXFAddress = $1009) or ((FXFAddress >= $103F) and (FXFAddress <= $1047))) then
+            FVertexPlanValid := False;
           FXF[FXFAddress] := Value;
+        end;
         Inc(FXFAddress);
         Dec(FXFRemaining);
         if FXFRemaining <> 0 then
@@ -2829,7 +3101,11 @@ begin
         end;
       end;
     $20, $28, $30, $38:
-      LoadIndexedXF(Value);
+      begin
+        if not FPixelEventsPrepared and FCountFifoCycles then
+          Dec(FFifoCycles, 6);
+        LoadIndexedXF(Value);
+      end;
     $40:
       begin
         FDisplayAddress := Value and $03FFFFFF;
@@ -2839,9 +3115,11 @@ begin
       end;
     $41:
       begin
+        if not FPixelEventsPrepared and FCountFifoCycles then
+          Dec(FFifoCycles, 6);
         var Address := FDisplayAddress;
-        if (FDisplayDepth = 8) or (Address > Cardinal(Length(FRAM))) or
-          (Value > Cardinal(Length(FRAM)) - Address) then
+        if (FDisplayDepth = 8) or (Address > Cardinal(FRAM.Size)) or
+          (Value > Cardinal(FRAM.Size) - Address) then
           raise EGameCubeGX.Create('Invalid GameCube GX display list');
         FOpcode := 0;
         // Nested lists run synchronously. Guest CPU and DMA cannot modify
@@ -2855,7 +3133,7 @@ begin
             if FFifoSnapshot <> nil then
               ConsumeCommands(TakeFifoSnapshot(Value), Integer(Value), FIFOLatched)
             else
-              ConsumeCommands(@FRAM[Address], Integer(Value), Address);
+              ConsumeCommands(@FRAM.Data[Address], Integer(Value), Address);
           end;
           if FOpcode <> 0 then
             raise EGameCubeGX.Create('Truncated GameCube GX display list');
@@ -2870,9 +3148,38 @@ begin
         end;
       end;
     $61:
-      WriteBP(Value);
+      begin
+        if not FPixelEventsPrepared and FCountFifoCycles then
+          Dec(FFifoCycles, 12);
+        WriteBP(Value);
+      end;
   end;
   FOpcode := 0;
+end;
+
+procedure TGameCubeGX.AcceptPixelEvent(Flags: Cardinal);
+begin
+  if Flags and GXPublishToken <> 0 then
+    FToken := Word(Flags);
+  FTokenIRQ := FTokenIRQ or (Flags and GXTokenInterrupt <> 0);
+  FFinishIRQ := FFinishIRQ or (Flags and GXFinishInterrupt <> 0);
+end;
+
+procedure TGameCubeGX.PublishPixelEvent(Flags: Cardinal);
+begin
+  if (Flags = 0) or FPixelEventsPrepared then
+    Exit;
+  if Assigned(FPixelEvent) then
+  begin
+    var Spent: UInt64 := 0;
+    if not FPixelEventsPrepared and FCountFifoCycles then
+      Spent := UInt64(Max(Int64(0), FDecodeStartCycles - FFifoCycles));
+    if FTimedFifo then
+      Spent := Spent * 100 div UInt64(FFifoClockPercent);
+    FPixelEvent(FDecodeClock, Spent, Flags);
+  end
+  else
+    AcceptPixelEvent(Flags);
 end;
 
 procedure TGameCubeGX.WriteBP(Value: Cardinal);
@@ -2889,7 +3196,7 @@ begin
   // Writes with side effects, including copies into RAM or TLUT, order the batch
   // even when the value written is the same as the last register value.
   if (FDisplayDepth <> 0) and ((NewValue <> Old) or
-    (RegisterIndex in [$45, $47, $48, $52, $55, $56, $65, $E0..$E7])) then
+    (RegisterIndex in [$45, $47, $48, $52, $55, $56, $57, $65, $E0..$E7])) then
     FRaster.FlushSmallDraws(FBP);
   if (RegisterIndex >= $E0) and (RegisterIndex <= $E7) and (NewValue and $800000 <> 0) then
   begin
@@ -2900,20 +3207,14 @@ begin
   FBP[RegisterIndex] := NewValue;
   FBP[$FE] := $FFFFFF;
   case RegisterIndex of
-    $45:
-      if NewValue and 2 <> 0 then
-        FFinishIRQ := True;
-    $47:
-      FToken := Word(NewValue);
-    $48:
-      begin
-        FToken := Word(NewValue);
-        FTokenIRQ := True;
-      end;
+    $45, $47, $48:
+      PublishPixelEvent(BPVideoEvent(RegisterIndex, NewValue));
     $52:
       FRaster.CopyBuffer(FBP);
     $55, $56:
       FRaster.WriteBoundingBox(RegisterIndex - $55, NewValue);
+    $57:
+      FRaster.ClearPixelMetrics;
     $65:
       begin
         var Snapshot: PByte := nil;
@@ -2937,6 +3238,7 @@ begin
   begin
     FQueuedVertexBytes := 0;
     FVertexCode := nil;
+    FVertexPlanValid := False;
     FDeferXF := False;
     FDeferredVertexCount := 0;
   end
@@ -2957,7 +3259,7 @@ begin
   State.Field(FBP, SizeOf(FBP));
   State.Field(FVertex, SizeOf(FVertex));
   State.Field(FXF, SizeOf(FXF));
-  State.Field(FGather, SizeOf(FGather));
+  State.Field(FGather.Burst, SizeOf(TGatherBurst));
   State.Field(FGatherCount, SizeOf(FGatherCount));
   State.Field(FOpcode, SizeOf(FOpcode));
   State.Field(FVertexIndex, SizeOf(FVertexIndex));
@@ -2982,7 +3284,7 @@ begin
   if State.Loading then
   begin
     if (Count < 0) or (Count > High(Word)) or
-      (FGatherCount < 0) or (FGatherCount >= SizeOf(FGather)) or
+      (FGatherCount < 0) or (FGatherCount >= SizeOf(TGatherBurst)) or
       (FBytesPending < 0) or (FBytesPending > 8) or (FDisplayDepth <> 0) or
       (FDrawSize < 0) or (FDrawSize > SizeOf(FDrawBuffer)) or
       (FDrawPos < 0) or (FDrawPos > FDrawSize) or
@@ -2997,6 +3299,30 @@ begin
   if Count <> 0 then
     State.Field(FDrawVertices[0], Count * SizeOf(TGXRasterVertex));
   FRaster.SerializeState(State, FBP[$43] and 7);
+  if State.Version >= 18 then
+  begin
+    var Balance: Int64 := 0;
+    if not State.Loading then
+    begin
+      if FClockedWorker then
+        Balance := TInterlocked.Read(FFifoWorker.FClockBalance)
+      else if (State.Version >= 21) and FTimedFifo then
+        Balance := FCPUClockBalance;
+    end;
+    var Clocked := FClockedWorker;
+    State.Field(Clocked, SizeOf(Clocked));
+    State.Field(Balance, SizeOf(Balance));
+    State.Field(FWorkerClock, SizeOf(FWorkerClock));
+    if State.Loading then
+    begin
+      FRestoredFifoBalance := 0;
+      if Clocked or (State.Version >= 21) then
+        FRestoredFifoBalance := Balance;
+      FRestoredWorkerClocked := Clocked;
+    end;
+  end
+  else if State.Loading then
+    FRestoredFifoBalance := 0;
 end;
 
 end.

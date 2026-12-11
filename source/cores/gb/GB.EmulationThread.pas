@@ -3,10 +3,10 @@
 interface
 
 uses
-  Core.Storage, Core.Snapshots, System.SysUtils, System.Classes, System.SyncObjs,
-  System.Generics.Collections, System.Diagnostics, GB.Joypad, GB.GPU, GB.ROM,
-  GB.MBC, GB.Memory, GB.Timer, GB.InterruptManager, GB.Camera, GB.Palettes,
-  GB.CPU, GB.Sound, GB.RomFormat;
+  Core.Storage, Core.Snapshots, Core.Emulation.Timing, System.SysUtils,
+  System.Classes, System.SyncObjs, System.Generics.Collections,
+  System.Diagnostics, GB.Joypad, GB.GPU, GB.ROM, GB.MBC, GB.Memory, GB.Timer,
+  GB.InterruptManager, GB.Camera, GB.Palettes, GB.CPU, GB.Sound, GB.RomFormat;
 
 type
   TGBInputEvent = record
@@ -33,8 +33,7 @@ type
     FRuntimeOptions: TGBRuntimeOptions;
     FFrameAvailable, FHasFrame: Boolean;
     FFramesPerSecond: Double;
-    FFrameRateStopwatch: TStopwatch;
-    FFramesSinceRateUpdate: Integer;
+    FOutputRate: TEmulationFrameRate;
     FErrorMessage: string;
     FPendingRAM, FPendingRTC: TBytes;
     FSoundVolume: Single;
@@ -464,13 +463,7 @@ begin
     FFrame := Screen;
     FHasFrame := True;
     FFrameAvailable := True;
-    Inc(FFramesSinceRateUpdate);
-    if FFrameRateStopwatch.ElapsedMilliseconds >= 500 then
-    begin
-      FFramesPerSecond := FFramesSinceRateUpdate * 1000.0 / FFrameRateStopwatch.ElapsedMilliseconds;
-      FFramesSinceRateUpdate := 0;
-      FFrameRateStopwatch := TStopwatch.StartNew;
-    end;
+    FFramesPerSecond := FOutputRate.Sample;
   finally
     FLock.Release;
   end;
@@ -581,8 +574,7 @@ begin
       if Terminated then
         Exit;
 
-      FFrameRateStopwatch := TStopwatch.StartNew;
-      FFramesSinceRateUpdate := 0;
+      FOutputRate.Reset;
       FFramesPerSecond := 0;
       GPU := CreateVideo(ROM);
       MBC := TGBMBC.Create(ROM, nil, FCameraSource);
@@ -652,6 +644,7 @@ begin
               try
                 FHasFrame := False;
                 FHasPreviousFrame := False;
+                FOutputRate.Reset;
               finally
                 FLock.Release;
               end;
@@ -683,6 +676,8 @@ begin
         try
           if FPauseRequested then
           begin
+            FOutputRate.Reset;
+            FFramesPerSecond := 0;
             SaveBattery(MBC);
             FrameHints.Pause;
 

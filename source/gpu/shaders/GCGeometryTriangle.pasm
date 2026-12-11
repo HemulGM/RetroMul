@@ -13,12 +13,12 @@ begin
   var SA := Integer2(Integer(RoundEven(Double(A.X) * 16.0d)), Integer(RoundEven(Double(A.Y) * 16.0d)));
   var SB := Integer2(Integer(RoundEven(Double(B.X) * 16.0d)), Integer(RoundEven(Double(B.Y) * 16.0d)));
   var SC := Integer2(Integer(RoundEven(Double(C.X) * 16.0d)), Integer(RoundEven(Double(C.Y) * 16.0d)));
-  var Area := Int64(SC.X - SA.X) * Int64(SB.Y - SA.Y) - Int64(SC.Y - SA.Y) * Int64(SB.X - SA.X);
-  if (Area = Int64(0)) or (Cull = 3) or ((Cull = 1) and (Area > Int64(0))) or
-    ((Cull = 2) and (Area < Int64(0))) then
+  var Area := PacketArea(SA, SB, SC);
+  var Sign := PacketAreaSign(Area);
+  if (Sign = 0) or (Cull = 3) or ((Cull = 1) and (Sign > 0)) or
+    ((Cull = 2) and (Sign < 0)) then
     Exit(False);
-  var Sign := if Area > Int64(0) then 1 else -1;
-  Area := Abs(Area);
+  Area := PacketAreaMagnitude(Area);
   var BoundA := StoreEdge(Offset, SB, SC, Sign);
   var BoundB := StoreEdge(Offset + 4, SC, SA, Sign);
   var BoundC := StoreEdge(Offset + 8, SA, SB, Sign);
@@ -28,7 +28,7 @@ begin
   OutputWords[Offset + 13] := Max(ScissorLT shr 16, Integer(Floor(Min(A.Y, Min(B.Y, C.Y)))));
   OutputWords[Offset + 14] := Min(ScissorRB and $FFFF, Integer(Ceil(Max(A.X, Max(B.X, C.X)))));
   OutputWords[Offset + 15] := Min(ScissorRB shr 16, Integer(Ceil(Max(A.Y, Max(B.Y, C.Y)))));
-  Store64(Offset + 16, DoubleToBits(1.0d / Double(Area)));
+  StoreInverseArea(Offset + 16, Area);
   OutputWords[Offset + 18] := Integer(SingleToBits(A.W));
   OutputWords[Offset + 19] := Integer(SingleToBits(B.W));
   OutputWords[Offset + 20] := Integer(SingleToBits(C.W));
@@ -41,7 +41,7 @@ begin
   OutputWords[Offset + 27] := Integer(VA.Color1);
   OutputWords[Offset + 28] := Integer(VB.Color1);
   OutputWords[Offset + 29] := Integer(VC.Color1);
-  StoreDepthPlane(Offset, A.Z, B.Z, C.Z, Area, BoundB, BoundC);
+  StoreDepthPlane(Offset, A.Z, B.Z, C.Z, Area, BoundB, BoundC, InputWords[HeaderBase + 23] <> 0);
   OutputWords[Offset + 38] := SA.X;
   OutputWords[Offset + 39] := SA.Y;
   OutputWords[Offset + 40] := SB.X;

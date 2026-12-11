@@ -3,8 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, ZX.Console, ZX.Machine;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  ZX.Console, ZX.Machine;
 
 type
   TZXWorker = class(TThread)
@@ -32,10 +33,11 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError, FTapeStatus: string;
     FTapeChoices: TArray<string>;
     FTapeCommands: TArray<Integer>;
-    procedure Publish(Console: TZXConsole);
+    procedure Publish(Console: TZXConsole; Running: Boolean);
     procedure PersistNeoGSFlash(Console: TZXConsole);
   protected
     procedure Execute; override;
@@ -296,16 +298,18 @@ begin
   end;
 end;
 
-procedure TZXWorker.Publish(Console: TZXConsole);
+procedure TZXWorker.Publish(Console: TZXConsole; Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := Console.Width;
   Frame.Height := Console.Height;
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := Console.FramesPerSecond;
   Frame.Pixels := Copy(Console.Pixels);
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -434,6 +438,7 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               // A state may remove the board. Retain completed guest flash writes.
               PersistNeoGSFlash(Console);
               LoadCoreSnapshot(Path, CoreId, FData, Transfer, FStorage);
@@ -446,7 +451,7 @@ begin
               Console.ApplyOptions(Options);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -482,6 +487,7 @@ begin
         Console.ApplyOptions(Options);
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           var DiskImage: TBytes;
           var DiskChanged := False;
@@ -569,6 +575,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -594,7 +601,7 @@ begin
 
         TapeSpeed := Options.PlaybackSpeed(Console.HasTape, Console.Tape.Stopped, FastForward);
         if (TapeSpeed = 1) or (Console.FrameNumber mod Cardinal(TapeSpeed) = 0) then
-          Publish(Console);
+          Publish(Console, True);
         if TapeSpeed <> PreviousSpeed then
           Deadline := TStopwatch.GetTimeStamp;
         PreviousSpeed := TapeSpeed;

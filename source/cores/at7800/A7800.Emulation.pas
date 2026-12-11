@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, A7800.Console,
-  A7800.Cartridge;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  A7800.Console, A7800.Cartridge;
 
 type
   TA7800Worker = class(TAchievementWorker)
@@ -21,10 +21,11 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
     function GetInputPorts: TCoreInputPorts;
     procedure SetInputPorts(const Ports: TCoreInputPorts);
-    procedure Publish(Console: TA7800Console);
+    procedure Publish(Console: TA7800Console; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -183,13 +184,16 @@ begin
   end;
 end;
 
-procedure TA7800Worker.Publish(Console: TA7800Console);
+procedure TA7800Worker.Publish(Console: TA7800Console; Running: Boolean);
 begin
   var Frame := Console.Frame;
   Frame.Pixels := Copy(Frame.Pixels);
   var Buttons: TEmulatorButtons := [TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.Mode, TEmulatorButton.Start, TEmulatorButton.Select];
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FControlButtons := Buttons;
     FAvailable := True;
@@ -222,7 +226,7 @@ begin
   try
     try
       Console := TA7800Console.Create(FCartridge);
-      Publish(Console); // Also expose the keymap when starting paused.
+      Publish(Console, False); // Also expose the keymap when starting paused.
       Hints := TEmulationPerformanceHints.Create(Round(1000000000.0 / Console.Rate), CoreId);
       var Format: TPCMAudioFormat;
       Format.SampleRate := 44100;
@@ -249,10 +253,11 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, CoreId, FCartridge, Transfer, FStorage);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -275,6 +280,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -284,6 +290,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -317,7 +324,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

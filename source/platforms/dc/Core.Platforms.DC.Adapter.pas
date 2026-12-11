@@ -610,7 +610,7 @@ begin
   if Length(Source) >= Length(Frame.Pixels) then
     Move(Source[0], Frame.Pixels[0], Length(Frame.Pixels) * SizeOf(Cardinal));
   Frame.FrameNumber := FConsole.FrameCount;
-  Frame.FramesPerSecond := FRate.Update(Frame.FrameNumber, TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+  Frame.FramesPerSecond := FRate.Sample;
   // Port A's VMU display for the frontend overlay, turned upright: the unit
   // sits upside down in the controller.
   var Screen: TBytes := nil;
@@ -690,7 +690,7 @@ procedure TDCWorker.Restart;
 begin
   FDeadline := TStopwatch.GetTimeStamp;
   FClockGuest := FConsole.Scheduler.Now;
-  FRate.Reset(FConsole.FrameCount, TStopwatch.GetTimeStamp);
+  FRate.Reset;
 end;
 
 procedure TDCWorker.ApplyPorts(const Ports: TCoreInputPorts);

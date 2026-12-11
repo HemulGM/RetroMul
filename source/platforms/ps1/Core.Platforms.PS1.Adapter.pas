@@ -490,7 +490,7 @@ begin
   Console.CopyDisplayPixels(FPublishPixels[BufferIndex], Frame.Width, Frame.Height);
   Frame.Pixels := FPublishPixels[BufferIndex];
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := FRate.Update(Frame.FrameNumber, TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+  Frame.FramesPerSecond := FRate.Sample;
   FLock.Acquire;
   try
     FFrame := Frame;
@@ -578,7 +578,7 @@ procedure TPS1Worker.Restart;
 begin
   FDeadline := TStopwatch.GetTimeStamp;
   FClockGuest := FConsole.Scheduler.Now;
-  FRate.Reset(FConsole.FrameNumber, TStopwatch.GetTimeStamp);
+  FRate.Reset;
 end;
 
 procedure TPS1Worker.ApplyPorts(const Ports: TCoreInputPorts);

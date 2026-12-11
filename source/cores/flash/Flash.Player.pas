@@ -363,6 +363,8 @@ type
     function ResolveClip(Start: TFlashClip; const Value: TAVMValue): TFlashClip;
     function DuplicateClip(Source: TFlashClip; const Name: string; Depth: Integer; Initial: TAVMObject): TFlashClip;
     procedure StepClip(C: TFlashClip; Advance: Boolean);
+    function IsDetachedAVM2Root(Clip: TFlashClip): Boolean;
+    function DetachedAVM2Roots: TArray<TFlashClip>;
     procedure ConstructAVM2Clip(C: TFlashClip);
     procedure BroadcastAVM2FrameEvent(Phase: TAVM2FrameEvent);
     procedure CompleteAVM2Frame(SeekTarget: TFlashClip = nil);
@@ -6880,6 +6882,33 @@ begin
     StepClip(Child, Advance);
 end;
 
+function TFlashPlayer.IsDetachedAVM2Root(Clip: TFlashClip): Boolean;
+begin
+  // Newly scripted clips have depth zero until their first addChild.
+  // Timeline removals keep their authored depth and stop playing off-stage.
+  Result := (Clip.Parent = nil) and Clip.HasAVM2Handle and not Clip.IsLevel and
+    not Clip.Dead and not Clip.Removing and (Clip <> FAVM2Stage) and
+    ((Clip.Depth = 0) or (Clip.Depth = AVM2ScriptDepth)) and
+    (Clip.MovieLibrary.AVM2 <> nil);
+end;
+
+function TFlashPlayer.DetachedAVM2Roots: TArray<TFlashClip>;
+var
+  Count: Integer;
+begin
+  Result := nil;
+  Count := 0;
+  for var Clip in FClips do
+    if IsDetachedAVM2Root(Clip) then
+    begin
+      if Count = Length(Result) then
+        SetLength(Result, Max(16, 2 * Count));
+      Result[Count] := Clip;
+      Inc(Count);
+    end;
+  SetLength(Result, Count);
+end;
+
 procedure TFlashPlayer.ConstructAVM2Clip(C: TFlashClip);
 begin
   if not C.AVM2ConstructionPending then
@@ -6938,6 +6967,9 @@ begin
     raise ESWFError.Create('AVM2 nested frame limit');
   Inc(FAVM2FrameDepth);
   try
+    for var Clip in DetachedAVM2Roots do
+      if IsDetachedAVM2Root(Clip) then
+        ConstructTree(Clip);
     for MovieLibrary in FLibraries.ToArray do
       if (MovieLibrary.AVM2 <> nil) and (MovieLibrary.Root <> nil) and
         (MovieLibrary.Root.MovieLibrary = MovieLibrary) then
@@ -6987,6 +7019,13 @@ var
         Visit(Child, Runtime);
   end;
 
+  procedure VisitDetached;
+  begin
+    for var Clip in DetachedAVM2Roots do
+      if IsDetachedAVM2Root(Clip) then
+        Visit(Clip, Clip.MovieLibrary.AVM2);
+  end;
+
 begin
   if FAVM2FrameScriptDepth >= 128 then
     raise ESWFError.Create('AVM2 frame script nesting limit');
@@ -6999,18 +7038,24 @@ begin
       if Passes > 1024 then
         raise ESWFError.Create('AVM2 frame script pass limit');
       FAVM2FrameScriptsChanged := False;
-      for LibraryItem in FLibraries.ToArray do
-        if (LibraryItem.AVM2 <> nil) and (LibraryItem.Root <> nil) and (LibraryItem.Root.MovieLibrary = LibraryItem) then
-        try
-          Visit(AVM2TimelineRoot(LibraryItem), LibraryItem.AVM2);
-          // An explicit seek runs frame scripts even on a clip outside the stage tree.
-          if (SeekTarget <> nil) and SeekTarget.FrameScriptPending and
-            (SeekTarget.MovieLibrary = LibraryItem) then
-            Visit(SeekTarget, LibraryItem.AVM2);
-        except
-          on E: EAVM2Error do
-            raise ESWFError.Create('AVM2 frame script: ' + E.Message);
+      try
+        if SeekTarget = nil then
+          VisitDetached;
+        for LibraryItem in FLibraries.ToArray do
+          if (LibraryItem.AVM2 <> nil) and (LibraryItem.Root <> nil) and
+            (LibraryItem.Root.MovieLibrary = LibraryItem) then
+            Visit(AVM2TimelineRoot(LibraryItem), LibraryItem.AVM2);
+        if SeekTarget <> nil then
+        begin
+          VisitDetached;
+          // Preserve explicit seeks on clips removed by a timeline tag.
+          if SeekTarget.FrameScriptPending then
+            Visit(SeekTarget, SeekTarget.MovieLibrary.AVM2);
         end;
+      except
+        on E: EAVM2Error do
+          raise ESWFError.Create('AVM2 frame script: ' + E.Message);
+      end;
     until not FAVM2FrameScriptsChanged;
   finally
     Dec(FAVM2FrameScriptDepth);
@@ -8413,6 +8458,10 @@ begin
     Broadcast('onEnterFrame', SWFClipEnterFrame);
   FCollectingAVM2Timeline := True;
   try
+    // AVM2 keeps playing detached clips, including sources for BitmapData.draw.
+    for Root in DetachedAVM2Roots do
+      if IsDetachedAVM2Root(Root) then
+        StepClip(Root, True);
     for Root in LevelClips do
       StepClip(Root, True);
   finally

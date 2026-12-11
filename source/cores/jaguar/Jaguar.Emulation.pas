@@ -3,9 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, Jaguar.Console,
-  Jaguar.Jerry, Core.CD.Disc;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  Jaguar.Console, Jaguar.Jerry, Core.CD.Disc;
 
 type
   TJaguarWorker = class(TAchievementWorker)
@@ -25,10 +25,11 @@ type
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
     function GetInputPorts: TCoreInputPorts;
     procedure SetInputPorts(const Ports: TCoreInputPorts);
-    procedure Publish(Console: TJaguarConsole);
+    procedure Publish(Console: TJaguarConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -202,13 +203,16 @@ begin
   end;
 end;
 
-procedure TJaguarWorker.Publish(Console: TJaguarConsole);
+procedure TJaguarWorker.Publish(Console: TJaguarConsole; Running: Boolean);
 begin
   var Frame := Console.Frame;
   Frame.Pixels := Copy(Frame.Pixels);
   var Buttons: TEmulatorButtons := [TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.Start, TEmulatorButton.Select, TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z];
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FControlButtons := Buttons;
     FAvailable := True;
@@ -250,7 +254,7 @@ begin
         Identity := FDisc.Identity;
       if (BatteryPath <> '') and FStorage.Exists(BatteryPath) then
         Console.LoadBattery(FStorage.ReadBytes(BatteryPath));
-      Publish(Console); // Also expose the keymap when starting paused.
+      Publish(Console, False); // Also expose the keymap when starting paused.
       Hints := TEmulationPerformanceHints.Create(Round(1000000000.0 / Console.Rate), CoreId);
       var Format: TPCMAudioFormat;
       Format.SampleRate := 44100;
@@ -293,10 +297,11 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshotHash(Path, CoreId, Identity, Transfer, FStorage);
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -320,6 +325,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -329,6 +335,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -364,7 +371,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

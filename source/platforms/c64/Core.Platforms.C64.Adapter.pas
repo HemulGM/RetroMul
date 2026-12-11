@@ -28,7 +28,8 @@ type
       private
         FOwner: TC64CoreAdapter;
         FMachine: TC64Machine;
-        procedure Publish;
+        FOutputRate: TEmulationFrameRate;
+        procedure Publish(Running: Boolean);
         function NewMachine(const Overlay: TBytes = nil): TC64Machine;
         function ReadDiskOverlay: TBytes;
         procedure SaveDiskOverlay;
@@ -249,16 +250,18 @@ begin
   FOwner := Owner;
 end;
 
-procedure TC64CoreAdapter.TC64Worker.Publish;
+procedure TC64CoreAdapter.TC64Worker.Publish(Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := C64Width;
   Frame.Height := FMachine.Height;
-  Frame.FramesPerSecond := FMachine.FrameRate;
   Frame.FrameNumber := FMachine.FrameNumber;
   Frame.Pixels := FMachine.Pixels;
   FOwner.FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FOwner.FFrame := Frame;
     FOwner.FAvailable := True;
   finally
@@ -304,6 +307,7 @@ begin
     end;
   if Loading then
   begin
+    FOutputRate.Reset;
     var Previous := FMachine;
     FMachine := NewMachine;
     try
@@ -386,6 +390,7 @@ begin
           FMachine.Reset;
         if ResetRequested or Loaded or (Paused and not WasPaused) then
         begin
+          FOutputRate.Reset;
           if Audio <> nil then
             Audio.Clear;
           Deadline := TStopwatch.GetTimeStamp;
@@ -397,8 +402,9 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           if ResetRequested or Loaded or not WasPaused then
-            Publish;
+            Publish(False);
           Hints.Pause;
           WasPaused := True;
           FOwner.FWake.WaitFor(10);
@@ -410,7 +416,7 @@ begin
         Hints.BeginWork;
         FMachine.SetInput(Keys, Joy1, Joy2);
         FMachine.RunFrame(Samples);
-        Publish;
+        Publish(True);
         if AudioEnabled and not AudioFailed then
         try
           if Audio = nil then

@@ -1,4 +1,4 @@
-const
+﻿const
   HeaderWords = 20;
   VertexStart = 33;
   VertexWords = 30;
@@ -8,6 +8,7 @@ const
 var
   [Binding(0, 0), ReadOnly] InputWords: array of Integer;
   [Binding(0, 1), WriteOnly] OutputWords: array of Integer;
+  [PushConstant] OutputPacket: record BaseWord: Integer; end;
 
 function ReadFloat(Offset: Integer): Single;
 begin
@@ -34,7 +35,7 @@ begin
     Exit;
   if Index = 0 then
     for var WordIndex := 0 to HeaderWords - 1 do
-      OutputWords[WordIndex] := InputWords[WordIndex];
+      OutputWords[OutputPacket.BaseWord + WordIndex] := InputWords[WordIndex];
   var IA := 0;
   var IB := 0;
   var IC := 0;
@@ -70,18 +71,18 @@ begin
   var SA := Integer2(Integer(RoundEven(Double(A.X) * 16.0d)), Integer(RoundEven(Double(A.Y) * 16.0d)));
   var SB := Integer2(Integer(RoundEven(Double(B.X) * 16.0d)), Integer(RoundEven(Double(B.Y) * 16.0d)));
   var SC := Integer2(Integer(RoundEven(Double(C.X) * 16.0d)), Integer(RoundEven(Double(C.Y) * 16.0d)));
-  var Area := Int64(SC.X - SA.X) * Int64(SB.Y - SA.Y) - Int64(SC.Y - SA.Y) * Int64(SB.X - SA.X);
-  var Offset := HeaderWords + Index * InputWords[0];
+  var Area := PacketArea(SA, SB, SC);
+  var Sign := PacketAreaSign(Area);
+  var Offset := OutputPacket.BaseWord + HeaderWords + Index * InputWords[0];
   var Cull := InputWords[22];
-  if (Area = Int64(0)) or (Cull = 3) or ((Cull = 1) and (Area > Int64(0))) or
-    ((Cull = 2) and (Area < Int64(0))) then
+  if (Sign = 0) or (Cull = 3) or ((Cull = 1) and (Sign > 0)) or
+    ((Cull = 2) and (Sign < 0)) then
   begin
     for var VertexWord := 38 to 43 do
       OutputWords[Offset + VertexWord] := 0;
     Exit;
   end;
-  var Sign := if Area > Int64(0) then 1 else -1;
-  Area := Abs(Area);
+  Area := PacketAreaMagnitude(Area);
   var BoundA := StoreEdge(Offset, SB, SC, Sign);
   var BoundB := StoreEdge(Offset + 4, SC, SA, Sign);
   var BoundC := StoreEdge(Offset + 8, SA, SB, Sign);
@@ -91,7 +92,7 @@ begin
   OutputWords[Offset + 13] := Max(ScissorLT shr 16, Integer(Floor(Min(A.Y, Min(B.Y, C.Y)))));
   OutputWords[Offset + 14] := Min(ScissorRB and $FFFF, Integer(Ceil(Max(A.X, Max(B.X, C.X)))));
   OutputWords[Offset + 15] := Min(ScissorRB shr 16, Integer(Ceil(Max(A.Y, Max(B.Y, C.Y)))));
-  Store64(Offset + 16, DoubleToBits(1.0d / Double(Area)));
+  StoreInverseArea(Offset + 16, Area);
   OutputWords[Offset + 18] := Integer(SingleToBits(A.W));
   OutputWords[Offset + 19] := Integer(SingleToBits(B.W));
   OutputWords[Offset + 20] := Integer(SingleToBits(C.W));
@@ -107,7 +108,7 @@ begin
   OutputWords[Offset + 27] := InputWords[VA + 29];
   OutputWords[Offset + 28] := InputWords[VB + 29];
   OutputWords[Offset + 29] := InputWords[VC + 29];
-  StoreDepthPlane(Offset, A.Z, B.Z, C.Z, Area, BoundB, BoundC);
+  StoreDepthPlane(Offset, A.Z, B.Z, C.Z, Area, BoundB, BoundC, InputWords[23] <> 0);
   OutputWords[Offset + 38] := SA.X;
   OutputWords[Offset + 39] := SA.Y;
   OutputWords[Offset + 40] := SB.X;

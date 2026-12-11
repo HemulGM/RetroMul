@@ -3,8 +3,9 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Storage,
-  Core.Emulation.Types, Core.InputConfig, Core.Snapshots, CV.Console;
+  Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
+  Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
+  CV.Console;
 
 type
   TCVWorker = class(TAchievementWorker)
@@ -27,8 +28,9 @@ type
     FVolume: Single;
     FOptions: TCVOptions;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FError, FAudioError: string;
-    procedure Publish(Console: TCVConsole);
+    procedure Publish(Console: TCVConsole; Running: Boolean);
   protected
     procedure Execute; override;
   public
@@ -209,16 +211,18 @@ begin
   end;
 end;
 
-procedure TCVWorker.Publish(Console: TCVConsole);
+procedure TCVWorker.Publish(Console: TCVConsole; Running: Boolean);
 begin
   var Frame: TEmulatorFrame;
   Frame.Width := Console.ScreenWidth;
   Frame.Height := Console.VDP.ScreenHeight;
   Frame.FrameNumber := Console.FrameNumber;
-  Frame.FramesPerSecond := Console.FramesPerSecond;
   Frame.Pixels := Copy(Console.VDP.Pixels);
   FLock.Acquire;
   try
+    Frame.FramesPerSecond := 0;
+    if Running then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -285,6 +289,7 @@ begin
               end;
             if Loading then
             begin
+              FOutputRate.Reset;
               LoadCoreSnapshot(Path, CoreId, FData, Transfer, FStorage);
               FLock.Acquire;
               try
@@ -294,7 +299,7 @@ begin
               end;
               if Audio <> nil then
                 Audio.Clear;
-              Publish(Console);
+              Publish(Console, False);
             end
             else
             begin
@@ -321,6 +326,7 @@ begin
         end;
         if ResetRequested then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           Console.Reset;
           ResetAchievements;
@@ -330,6 +336,7 @@ begin
         end;
         if Paused then
         begin
+          FOutputRate.Reset;
           Hints.Pause;
           if not WasPaused and (Audio <> nil) then
             Audio.Clear;
@@ -364,7 +371,7 @@ begin
         if Terminated then
           Break;
 
-        Publish(Console);
+        Publish(Console, True);
         if Enabled and not AudioFailed then
         try
           if Audio = nil then

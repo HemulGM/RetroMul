@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, Core.Snapshots;
+  GC.Memory.Types, System.SysUtils, System.UITypes, Core.Snapshots,
+  Core.Emulation.Types, Core.Emulation.Timing;
 
 type
   TGameCubeVideoMode = (Automatic, NTSC, PAL);
@@ -21,9 +22,21 @@ type
     FYUYV: TBytes;
     FLayout: TGameCubeScanout;
   public
-    class function Capture(const Memory: TBytes; const Layout: TGameCubeScanout): TGameCubeXFBFrame; static;
+    class function Capture(const Memory: TGameCubeRAM; const Layout: TGameCubeScanout): TGameCubeXFBFrame; static;
     function IsEmpty: Boolean; inline;
     function DecodePixels: TArray<TAlphaColor>;
+    function SameImage(const Other: TGameCubeXFBFrame): Boolean;
+  end;
+
+  TGameCubeFrameRate = record
+  private
+    FRate: TEmulationFrameRate;
+    FPreviousXFB: TGameCubeXFBFrame;
+    FPreviousPixels: TArray<TAlphaColor>;
+    FWidth, FHeight: Integer;
+  public
+    procedure Reset;
+    function Update(const Frame: TEmulatorFrame; const XFB: TGameCubeXFBFrame; TimeStamp, Frequency: Int64): Double;
   end;
 
   TGameCubeVideo = class
@@ -39,18 +52,19 @@ type
     function BeamClocks: Cardinal; inline;
     function LegacyFieldClocks: Cardinal;
     function BufferAddress(Index: Integer): Cardinal;
-    class procedure DecodeScanout(const Memory: TBytes; const Layout: TGameCubeScanout; out Pixels: TArray<TAlphaColor>); static;
   public
+    class procedure DecodeScanout(const Memory: TGameCubeRAM; const Layout: TGameCubeScanout; out Pixels: TArray<TAlphaColor>); static;
     constructor Create;
     procedure SerializeState(State: TStateArchive);
-    procedure Reset(IsPAL: Boolean);
+    procedure Reset(IsPAL: Boolean; FirmwareBoot: Boolean = False);
     procedure Advance(Clocks: Cardinal);
+    function ClocksToEvent: Cardinal;
     function HalfLineClocks: Cardinal;
     function ReadReg(Offset: Cardinal): Word;
     procedure WriteReg(Offset: Cardinal; Value: Word);
     function InterruptPending: Boolean;
     function DescribeScanout(MemorySize: NativeInt; out Layout: TGameCubeScanout): Boolean;
-    function Scanout(const Memory: TBytes; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>): Boolean;
+    function Scanout(const Memory: TGameCubeRAM; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>): Boolean;
     function Rate: Double;
     property FrameNumber: UInt64 read FFrame;
     property FieldPhase: UInt64 read FPhase;
@@ -70,13 +84,18 @@ begin
   UpdateTiming;
 end;
 
-procedure TGameCubeVideo.Reset(IsPAL: Boolean);
+procedure TGameCubeVideo.Reset(IsPAL: Boolean; FirmwareBoot: Boolean);
 begin
   FillChar(FRegs, SizeOf(FRegs), 0);
   FFrame := 0;
   FPhase := 0;
   FSecondField := False;
   FPal := IsPAL;
+  if FirmwareBoot then
+  begin
+    UpdateTiming;
+    Exit;
+  end;
   FRegs[1] := $0001;
   FRegs[3] := 429;
   FRegs[24] := $1000 or 263;
@@ -159,6 +178,24 @@ end;
 function TGameCubeVideo.HalfLineClocks: Cardinal;
 begin
   Result := FHalfLineClocks;
+end;
+
+function TGameCubeVideo.ClocksToEvent: Cardinal;
+begin
+  if FRegs[1] and 1 = 0 then
+    Exit(High(Cardinal));
+  Result := FFieldClocks[Ord(FSecondField)] - Cardinal(FPhase);
+  var Beam := BeamClocks;
+  for var Comparator := 0 to 3 do
+  begin
+    var Trigger := FCompareClocks[Comparator];
+    if (Trigger >= FPairClocks) or (FRegs[24 + Comparator * 2] and $8000 <> 0) then
+      Continue;
+    if Trigger < Beam then
+      Inc(Trigger, FPairClocks);
+    // Advance latches a comparator when the beam steps past its sample.
+    Result := Min(Result, Trigger - Beam + 1);
+  end;
 end;
 
 procedure TGameCubeVideo.Advance(Clocks: Cardinal);
@@ -390,7 +427,7 @@ begin
     Result := Integer(Top) + (Y shr Ord(Interlaced)) * Stride;
 end;
 
-class function TGameCubeXFBFrame.Capture(const Memory: TBytes; const Layout: TGameCubeScanout): TGameCubeXFBFrame;
+class function TGameCubeXFBFrame.Capture(const Memory: TGameCubeRAM; const Layout: TGameCubeScanout): TGameCubeXFBFrame;
 begin
   var AlignedOffset := (Layout.XOffset and not 1) * 2;
   Result.FLayout := Layout;
@@ -402,7 +439,7 @@ begin
   Result.FLayout.Stride := PackedStride;
   SetLength(Result.FYUYV, PackedStride * Layout.Height);
   for var Y := 0 to Layout.Height - 1 do
-    Move(Memory[Layout.RowAddress(Y) + AlignedOffset], Result.FYUYV[Y * PackedStride], PackedStride);
+    Move(Memory.Data[Layout.RowAddress(Y) + AlignedOffset], Result.FYUYV[Y * PackedStride], PackedStride);
 end;
 
 function TGameCubeXFBFrame.IsEmpty: Boolean;
@@ -417,11 +454,54 @@ begin
     TGameCubeVideo.DecodeScanout(FYUYV, FLayout, Result);
 end;
 
-function TGameCubeVideo.Scanout(const Memory: TBytes; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>): Boolean;
+function TGameCubeXFBFrame.SameImage(const Other: TGameCubeXFBFrame): Boolean;
+begin
+  Result := (FLayout.Width = Other.FLayout.Width) and (FLayout.Height = Other.FLayout.Height) and
+    (FLayout.XOffset = Other.FLayout.XOffset) and (Length(FYUYV) = Length(Other.FYUYV)) and
+    CompareMem(Pointer(FYUYV), Pointer(Other.FYUYV), Length(FYUYV));
+end;
+
+procedure TGameCubeFrameRate.Reset;
+begin
+  Self := Default(TGameCubeFrameRate);
+end;
+
+function TGameCubeFrameRate.Update(const Frame: TEmulatorFrame; const XFB: TGameCubeXFBFrame; TimeStamp, Frequency: Int64): Double;
+begin
+  if XFB.IsEmpty and (Length(Frame.Pixels) = 0) then
+    Exit(FRate.Sample(False, TimeStamp, Frequency));
+
+  var Changed := (Frame.Width <> FWidth) or (Frame.Height <> FHeight);
+  if not Changed then
+  begin
+    if not XFB.IsEmpty and not FPreviousXFB.IsEmpty then
+      Changed := not XFB.SameImage(FPreviousXFB)
+    else
+    begin
+      var Current := Frame.Pixels;
+      var Previous := FPreviousPixels;
+      // The direct display already supplies packed rows for presentation fallback.
+      // Decode them for comparison only when switching presentation paths.
+      if not XFB.IsEmpty then
+        Current := XFB.DecodePixels;
+      if not FPreviousXFB.IsEmpty then
+        Previous := FPreviousXFB.DecodePixels;
+      Changed := (Length(Current) <> Length(Previous)) or not CompareMem(Pointer(Current),
+          Pointer(Previous), NativeInt(Length(Current)) * SizeOf(TAlphaColor));
+    end;
+  end;
+  FWidth := Frame.Width;
+  FHeight := Frame.Height;
+  FPreviousPixels := Frame.Pixels;
+  FPreviousXFB := XFB;
+  Result := FRate.Sample(Changed, TimeStamp, Frequency);
+end;
+
+function TGameCubeVideo.Scanout(const Memory: TGameCubeRAM; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>): Boolean;
 var
   Layout: TGameCubeScanout;
 begin
-  Result := DescribeScanout(Length(Memory), Layout);
+  Result := DescribeScanout(Memory.Size, Layout);
   Width := Layout.Width;
   Height := Layout.Height;
   if Result then
@@ -430,7 +510,7 @@ begin
     Pixels := nil;
 end;
 
-class procedure TGameCubeVideo.DecodeScanout(const Memory: TBytes; const Layout: TGameCubeScanout; out Pixels: TArray<TAlphaColor>);
+class procedure TGameCubeVideo.DecodeScanout(const Memory: TGameCubeRAM; const Layout: TGameCubeScanout; out Pixels: TArray<TAlphaColor>);
 var
   Output: ^TAlphaColor;
   Red, Green, Blue: Integer;
@@ -442,8 +522,8 @@ begin
     var Pair := Layout.RowAddress(Y) + (Layout.XOffset and not 1) * 2;
     if Odd(Layout.XOffset) then
     begin
-      YuvChroma(Memory[Pair + 1], Memory[Pair + 3], Red, Green, Blue);
-      Output^ := YuvToColor(Memory[Pair + 2], Red, Green, Blue);
+      YuvChroma(Memory.Data[Pair + 1], Memory.Data[Pair + 3], Red, Green, Blue);
+      Output^ := YuvToColor(Memory.Data[Pair + 2], Red, Green, Blue);
       Inc(Output);
       Inc(Pair, 4);
     end;
@@ -452,7 +532,7 @@ begin
     var Blocks := Pairs div 2;
     if Blocks <> 0 then
     begin
-      ConvertYuyvBlocks(@Memory[Pair], Output, Blocks);
+      ConvertYuyvBlocks(@Memory.Data[Pair], Output, Blocks);
       Inc(Output, Blocks * 4);
       Inc(Pair, Blocks * 8);
       Pairs := Pairs and 1;
@@ -461,10 +541,10 @@ begin
     // Both samples in each YUYV pair share the same chroma values.
     for var Index := 1 to Pairs do
     begin
-      YuvChroma(Memory[Pair + 1], Memory[Pair + 3], Red, Green, Blue);
-      Output^ := YuvToColor(Memory[Pair], Red, Green, Blue);
+      YuvChroma(Memory.Data[Pair + 1], Memory.Data[Pair + 3], Red, Green, Blue);
+      Output^ := YuvToColor(Memory.Data[Pair], Red, Green, Blue);
       Inc(Output);
-      Output^ := YuvToColor(Memory[Pair + 2], Red, Green, Blue);
+      Output^ := YuvToColor(Memory.Data[Pair + 2], Red, Green, Blue);
       Inc(Output);
       Inc(Pair, 4);
     end;

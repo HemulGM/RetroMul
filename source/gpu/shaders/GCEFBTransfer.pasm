@@ -2,6 +2,7 @@
   EFBWidth = 640;
   EFBHeight = 528;
   EFBReadbackMode = 3;
+  CopyRowUnit = 256;
 
 var
   [Binding(0, 0)]
@@ -17,6 +18,7 @@ var
     Mode, PixelFormat, ColorMask, Color, ClearDepth, Depth: Cardinal;
     ClampTop, ClampBottom, UpperWeight, CenterWeight, LowerWeight, Filter: Integer;
     TextureFormat, TextureStep, TextureLuma, BlockWidth, BlockHeight, BlockWords: Integer;
+    LinearRows: Integer;
   end;
 
 function UnpackEFBColor(Color: Cardinal): Cardinal;
@@ -50,13 +52,34 @@ begin
   Result := Framebuffer[Y * EFBWidth + X];
 end;
 
-function SampleColor(X, Y: Integer): Cardinal;
+function ReadXFBSample(X, Position: Integer): Cardinal;
 begin
-  var Center := UnpackEFBColor(ReadEFBCopyColor(X, Y));
+  if Params.LinearRows = 0 then
+    Exit(UnpackEFBColor(ReadEFBCopyColor(X, Clamp(Position, Params.ClampTop, Params.ClampBottom))));
+  var Clamped := Clamp(Position, Params.ClampTop * CopyRowUnit, Params.ClampBottom * CopyRowUnit);
+  var Row := Clamped shr 8;
+  var A := UnpackEFBColor(ReadEFBCopyColor(X, Row));
+  var Fraction := Cardinal(Clamped and (CopyRowUnit - 1));
+  if Fraction = 0 then
+    Exit(A);
+  var B := UnpackEFBColor(ReadEFBCopyColor(X, Row + 1));
+  var Rest := CopyRowUnit - Fraction;
+  var Red := ((A shr 16 and $FF) * Rest + (B shr 16 and $FF) * Fraction) shr 8;
+  var Green := ((A shr 8 and $FF) * Rest + (B shr 8 and $FF) * Fraction) shr 8;
+  var Blue := ((A and $FF) * Rest + (B and $FF) * Fraction) shr 8;
+  Result := (Red shl 16) or (Green shl 8) or Blue;
+end;
+
+function SampleColor(X, Position: Integer): Cardinal;
+begin
+  var Center := ReadXFBSample(X, Position);
   if Params.Filter = 0 then
     Exit(Center);
-  var Above := UnpackEFBColor(ReadEFBCopyColor(X, Max(Params.ClampTop, Y - 1)));
-  var Below := UnpackEFBColor(ReadEFBCopyColor(X, Min(Params.ClampBottom, Y + 1)));
+  var Step := 1;
+  if Params.LinearRows <> 0 then
+    Step := CopyRowUnit;
+  var Above := ReadXFBSample(X, Position - Step);
+  var Below := ReadXFBSample(X, Position + Step);
   Result := (FilterChannel(Above shr 16, Center shr 16, Below shr 16) shl 16) or
     (FilterChannel(Above shr 8, Center shr 8, Below shr 8) shl 8) or FilterChannel(Above, Center, Below);
 end;
@@ -69,11 +92,11 @@ end;
 
 function EncodeYUV(A, B: Cardinal): Cardinal;
 begin
-  var Red := Integer((A shr 16 and $FF) + (B shr 16 and $FF)) div 2;
-  var Green := Integer((A shr 8 and $FF) + (B shr 8 and $FF)) div 2;
-  var Blue := Integer((A and $FF) + (B and $FF)) div 2;
-  var U := Cardinal(Clamp(128 + (-38 * Red - 74 * Green + 112 * Blue) div 256, 0, 255));
-  var V := Cardinal(Clamp(128 + (112 * Red - 94 * Green - 18 * Blue) div 256, 0, 255));
+  var Red := Integer((A shr 16 and $FF) + (B shr 16 and $FF));
+  var Green := Integer((A shr 8 and $FF) + (B shr 8 and $FF));
+  var Blue := Integer((A and $FF) + (B and $FF));
+  var U := Cardinal((128 * 512 + 256 - 38 * Red - 74 * Green + 112 * Blue) shr 9);
+  var V := Cardinal((128 * 512 + 256 + 112 * Red - 94 * Green - 18 * Blue) shr 9);
   Result := Luma(A) or (U shl 8) or (Luma(B) shl 16) or (V shl 24);
 end;
 

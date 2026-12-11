@@ -16,13 +16,16 @@ type
 
   TGameCubeDisc = class
   private
-    FImage, FBlockStream: TStream;
+    FImage, FBlockStream, FSource: TStream;
     FHeader: TBytes;
+    FOwnSource: Boolean;
     FDolOffset, FFstOffset, FFstSize, FFstMaxSize: Cardinal;
     procedure CheckRange(Offset, Count: Int64);
   public
-    constructor Create(Image: TStream);
+    constructor Create(Image: TStream; OwnSource: Boolean = False);
     destructor Destroy; override;
+    class function RecognizeContainer(const Header: TBytes; const Extension: string): Boolean; static;
+    class function OpenContainer(Source: TStream): TStream; static;
     class function RecognizeGCZ(const Header: TBytes): Boolean; static;
     // The returned stream borrows the compressed source.
     class function OpenGCZ(Source: TStream): TStream; static;
@@ -33,10 +36,12 @@ type
     function ReadApploader(out Entry: Cardinal): TBytes;
     function GameId: string;
     function DiscNumber: Byte;
+    function MediaIdentity: UInt64;
     function Revision: Byte;
     property Header: TBytes read FHeader;
     // The logical disc data, borrowed for hashing on the emulation thread.
     property DataStream: TStream read FImage;
+    property MediaLock: TStream read FSource;
     property DolOffset: Cardinal read FDolOffset;
     property FstOffset: Cardinal read FFstOffset;
     property FstSize: Cardinal read FFstSize;
@@ -48,7 +53,7 @@ function GameCubeBE32(const Data: TBytes; Offset: Integer): Cardinal;
 implementation
 
 uses
-  System.Math, System.ZLib;
+  System.Math, System.ZLib, System.Hash, GC.Disc.Containers;
 
 const
   GCZMagic = $B10BC001;
@@ -224,26 +229,65 @@ begin
   Result := TGCZStream.Create(Source);
 end;
 
+class function TGameCubeDisc.RecognizeContainer(const Header: TBytes; const Extension: string): Boolean;
+begin
+  if Length(Header) < 4 then
+    Exit(False);
+  case GameCubeBE32(Header, 0) of
+    $01C00BB1:
+      Result := SameText(Extension, '.gcz');
+    $4349534F:
+      Result := SameText(Extension, '.ciso');
+    $57494101, $52565A01:
+      Result := (Length(Header) >= $4C) and (GameCubeBE32(Header, $48) = 1) and
+        (((Header[0] = Ord('W')) and SameText(Extension, '.wia')) or
+        ((Header[0] = Ord('R')) and SameText(Extension, '.rvz')));
+  else
+    Result := False;
+  end;
+end;
+
+class function TGameCubeDisc.OpenContainer(Source: TStream): TStream;
+begin
+  Result := nil;
+  if Source.Size < 4 then
+    Exit;
+  var Saved := Source.Position;
+  var Header: TBytes;
+  SetLength(Header, 4);
+  try
+    Source.Position := 0;
+    Source.ReadBuffer(Header[0], 4);
+  finally
+    Source.Position := Saved;
+  end;
+  if RecognizeGCZ(Header) then
+    Result := OpenGCZ(Source)
+  else
+    Result := OpenGameCubeBlockImage(Source, GameCubeBE32(Header, 0));
+end;
+
 class function TGameCubeDisc.RecognizeHeader(const Header: TBytes): Boolean;
 begin
   Result := (Length(Header) >= $20) and (GameCubeBE32(Header, $1C) = GC_DISC_MAGIC) and
     (GameCubeBE32(Header, $18) <> $5D1C9EA3);
 end;
 
-constructor TGameCubeDisc.Create(Image: TStream);
+constructor TGameCubeDisc.Create(Image: TStream; OwnSource: Boolean);
 begin
   inherited Create;
   if Image = nil then
     raise EArgumentNilException.Create('Image');
+  FSource := Image;
+  FOwnSource := OwnSource;
   FImage := Image;
-  if FImage.Size >= 4 then
-  begin
-    var Prefix := ReadAt(0, 4);
-    if RecognizeGCZ(Prefix) then
-    begin
-      FBlockStream := OpenGCZ(Image);
+  TMonitor.Enter(FSource);
+  try
+    FBlockStream := OpenContainer(Image);
+    if FBlockStream <> nil then
       FImage := FBlockStream;
-    end;
+  finally
+    TMonitor.Exit(FSource);
   end;
   FHeader := ReadAt(0, $440);
   if not RecognizeHeader(FHeader) then
@@ -263,6 +307,8 @@ end;
 destructor TGameCubeDisc.Destroy;
 begin
   FBlockStream.Free;
+  if FOwnSource then
+    FSource.Free;
   inherited;
 end;
 
@@ -274,19 +320,29 @@ end;
 
 function TGameCubeDisc.Contains(Offset, Count: Int64): Boolean;
 begin
-  var Size := FImage.Size;
-  if Size > GC_DISC_SIZE then
-    Size := GC_DISC_SIZE;
-  Result := (Offset >= 0) and (Count >= 0) and (Offset <= Size) and (Count <= Size - Offset);
+  TMonitor.Enter(FSource);
+  try
+    var Size := FImage.Size;
+    if Size > GC_DISC_SIZE then
+      Size := GC_DISC_SIZE;
+    Result := (Offset >= 0) and (Count >= 0) and (Offset <= Size) and (Count <= Size - Offset);
+  finally
+    TMonitor.Exit(FSource);
+  end;
 end;
 
 procedure TGameCubeDisc.ReadInto(Offset: Int64; var Buffer; Count: Integer);
 begin
-  CheckRange(Offset, Count);
-  if Count = 0 then
-    Exit;
-  FImage.Position := Offset;
-  FImage.ReadBuffer(Buffer, Count);
+  TMonitor.Enter(FSource);
+  try
+    CheckRange(Offset, Count);
+    if Count = 0 then
+      Exit;
+    FImage.Position := Offset;
+    FImage.ReadBuffer(Buffer, Count);
+  finally
+    TMonitor.Exit(FSource);
+  end;
 end;
 
 function TGameCubeDisc.ReadAt(Offset: Int64; Count: Integer): TBytes;
@@ -314,6 +370,17 @@ end;
 function TGameCubeDisc.GameId: string;
 begin
   Result := TEncoding.ASCII.GetString(FHeader, 0, 6);
+end;
+
+function TGameCubeDisc.MediaIdentity: UInt64;
+begin
+  // Reserve zero for an open lid, including for synthetic discs with blank IDs.
+  var Digest := THashSHA2.Create;
+  Digest.Update(FHeader);
+  var Hash := Digest.HashAsBytes;
+  Result := UInt64(GameCubeBE32(Hash, 0)) shl 32 or GameCubeBE32(Hash, 4);
+  if Result = 0 then
+    Result := 1;
 end;
 
 function TGameCubeDisc.DiscNumber: Byte;

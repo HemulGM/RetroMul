@@ -54,6 +54,7 @@ type
     FInput: TEmulatorInput;
     FVirtualKeypad: Word;
     FFrame: TEmulatorFrame;
+    FOutputRate: TEmulationFrameRate;
     FDisplayQuarterTurns: Integer;
     FAdviceCurrent, FAdviceRecommended: TJ2MEScreenSize;
     FAdviceReady, FAdviceShown, FAdviceSuppressed: Boolean;
@@ -259,7 +260,6 @@ begin
   Frame.FrameNumber := Number;
   Frame.Width := Size.Width;
   Frame.Height := Size.Height;
-  Frame.FramesPerSecond := 60;
   Frame.Pixels := TArray<TAlphaColor>(Raster);
   FLock.Acquire;
   try
@@ -267,6 +267,9 @@ begin
     FTouchFit := FDisplayPlan.Scaling and Runtime.IsFullscreenCanvas;
     FCanvasWidth := Runtime.ScreenWidth;
     FCanvasHeight := Runtime.ScreenHeight;
+    Frame.FramesPerSecond := 0;
+    if not FPaused then
+      Frame.FramesPerSecond := FOutputRate.Sample;
     FFrame := Frame;
     FFrameReady := True;
     if not FAdviceSuppressed and not FAdviceShown then
@@ -385,6 +388,7 @@ begin
   FLock.Acquire;
   try
     FPaused := False;
+    FOutputRate.Reset;
     FRumbleArea := 0;
     FRumbleMillis := 0;
     FMotorResetGeneration := 0;
@@ -431,6 +435,7 @@ begin
   FLock.Acquire;
   try
     FPaused := True;
+    FOutputRate.Reset;
     ClearInputLocked;
     FRumbleArea := 0;
     FRumbleMillis := 0;
@@ -1274,6 +1279,7 @@ begin
             FEvents.Clear;
             FAudioError := '';
             FError := '';
+            FOutputRate.Reset;
             FFinished := LocalRuntime.State = TJ2MEState.Destroyed;
             FRumbleArea := 0;
             FRumbleMillis := 0;

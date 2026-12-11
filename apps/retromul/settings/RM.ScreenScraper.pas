@@ -56,8 +56,9 @@ type
     procedure PublishStatus;
     procedure ReadQuota(const Response: TJSONObject);
     function Request(const Endpoint, Params: string): TJSONObject;
-    function Lookup(const Job: TScraperJob): TJSONObject;
-    function Scrape(const Job: TScraperJob): TScraperUpdate;
+    function Lookup(const Job: TScraperJob; out Complete: Boolean): TJSONObject;
+    function Scrape(const Job: TScraperJob; out Complete, Missing: Boolean): TScraperUpdate;
+    procedure ProcessJobs(const Jobs: TList<TPair<TScraperJob, string>>; const Misses: TStrings);
   protected
     procedure Execute; override;
   public
@@ -102,6 +103,7 @@ uses
 
 const
   APIBase = 'https://api.screenscraper.fr/api2/';
+  MissCacheFileName = 'screenscraper-misses.txt';
   // Anonymous quota is included in the response to a catalog lookup by game ID.
   AnonymousQuotaQuery = '&gameid=3';
   ApplicationIdVariable = 'RETROMUL_SCREENSCRAPER_DEVID';
@@ -125,6 +127,7 @@ type
 var
   StatusLock: TObject;
   CatalogWriteLock: TObject;
+  MissCacheLock: TObject;
   LastStatus: TScraperStatus;
   StatusOptions: TScraperOptions;
   HasStatus: Boolean;
@@ -265,6 +268,60 @@ begin
     Result := IDs[Index].ToString
   else
     Result := '';
+end;
+
+function LoadScraperMisses(const Storage: IStorage): TStringList;
+begin
+  Result := TStringList.Create;
+  try
+    Result.CaseSensitive := True;
+    Result.Sorted := True;
+    Result.Duplicates := dupIgnore;
+    var FileName := TPath.Combine(Storage.Root, MissCacheFileName);
+    if Storage.Exists(FileName) then
+      Result.Text := Storage.ReadText(FileName);
+  except
+    FreeAndNil(Result);
+  end;
+end;
+
+procedure SaveScraperMisses(const Storage: IStorage; const Misses: TStrings);
+begin
+  if Misses.Count = 0 then
+    Exit;
+  TMonitor.Enter(MissCacheLock);
+  try
+    var Cache := LoadScraperMisses(Storage);
+    if Cache = nil then
+      Exit;
+    try
+      var PreviousCount := Cache.Count;
+      Cache.AddStrings(Misses);
+      if Cache.Count <> PreviousCount then
+      try
+        Storage.WriteBytes(TPath.Combine(Storage.Root, MissCacheFileName), TEncoding.UTF8.GetBytes(Cache.Text));
+      except
+          // A cache write error must not stop scraping or library loading.
+      end;
+    finally
+      Cache.Free;
+    end;
+  finally
+    TMonitor.Exit(MissCacheLock);
+  end;
+end;
+
+function ScraperMissKey(const Storage: IStorage; const Job: TScraperJob): string;
+begin
+  var Modified: TDateTime := 0;
+  try
+    Modified := Storage.ModifiedTime(Job.Location);
+  except
+    // Some storage providers do not supply modification times.
+  end;
+  Result := THashSHA2.GetHashString(Job.SystemId + #0 + Job.ScreenSystemId + #0 +
+    Job.Location + #0 + Job.Name + #0 + Job.Size.ToString + #0 +
+    FloatToStr(Modified, TFormatSettings.Invariant));
 end;
 
 function ScraperNativePath(const Folder, Value: string): string;
@@ -801,7 +858,7 @@ begin
   Result := TJSONObject(Parsed);
 end;
 
-function TScreenScraperWorker.Lookup(const Job: TScraperJob): TJSONObject;
+function TScreenScraperWorker.Lookup(const Job: TScraperJob; out Complete: Boolean): TJSONObject;
 const
   MaxHashSize = 32 * 1024 * 1024;
 
@@ -821,6 +878,7 @@ const
   end;
 
 begin
+  Complete := True;
   var Params := '&systemeid=' + Job.ScreenSystemId;
   var ROMName := Job.Name;
   var ROMSize := Job.Size;
@@ -875,18 +933,32 @@ begin
     '&romtaille=' + ROMSize.ToString + Hash);
   if JSONValue(Result, 'response.jeu') is TJSONObject then
     Exit;
+  var ConfirmedMiss := Result = nil;
   FreeAndNil(Result);
-  if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
-    Exit;
   var Name := CleanGameName(ChangeFileExt(Job.Name, ''));
   if Name <> '' then
+  begin
+    if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
+    begin
+      Complete := False;
+      Exit;
+    end;
     Result := Request('jeuInfos.php', Params + '&romtype=jeu&romnom=' + Encode(Name));
+    if JSONValue(Result, 'response.jeu') is TJSONObject then
+      Exit;
+    ConfirmedMiss := ConfirmedMiss and (Result = nil);
+    FreeAndNil(Result);
+  end;
+  if not ConfirmedMiss then
+    raise EConvertError.Create('Missing game data in ScreenScraper response');
 end;
 
-function TScreenScraperWorker.Scrape(const Job: TScraperJob): TScraperUpdate;
+function TScreenScraperWorker.Scrape(const Job: TScraperJob; out Complete, Missing: Boolean): TScraperUpdate;
 begin
   Result := Default(TScraperUpdate);
   Result.Job := Job;
+  Complete := True;
+  Missing := False;
   var Relative := SafeRelativePath(Job.RelativePath);
   if (Relative = '') or not FStorage.Exists(Job.Location) then
     Exit;
@@ -896,11 +968,14 @@ begin
   if GameListNodeHasMetadata(FindGameNode(XML.DocumentElement, Job)) then
     Exit;
   var Data: TMemoryStream := nil;
-  var Response := Lookup(Job);
+  var Response := Lookup(Job, Complete);
+  if Response = nil then
+  begin
+    Missing := Complete;
+    Exit;
+  end;
   try
     var Game := JSONValue(Response, 'response.jeu');
-    if not (Game is TJSONObject) then
-      Exit;
     var PreferredRegion := JSONText(Game, 'rom.romregions');
     var Regions := PreferredRegion.ToLower.Replace(' ', '').Trim([',']) + ',us,wor,eu,jp,*';
     var Languages := FOptions.Language + ',en,*';
@@ -1026,6 +1101,41 @@ begin
 end;
 
 procedure TScreenScraperWorker.Execute;
+begin
+  if Length(FJobs) = 0 then
+  begin
+    ProcessJobs(nil, nil);
+    Exit;
+  end;
+  var Pending := TList<TPair<TScraperJob, string>>.Create;
+  var Misses := TStringList.Create;
+  try
+    var Cache := LoadScraperMisses(FStorage);
+    try
+      for var Job in FJobs do
+      begin
+        if Terminated then
+          Exit;
+        var CacheKey := ScraperMissKey(FStorage, Job);
+        if (Cache = nil) or (Cache.IndexOf(CacheKey) < 0) then
+          Pending.Add(TPair<TScraperJob, string>.Create(Job, CacheKey));
+      end;
+    finally
+      Cache.Free;
+    end;
+    if Pending.Count > 0 then
+      ProcessJobs(Pending, Misses);
+  finally
+    try
+      SaveScraperMisses(FStorage, Misses);
+    finally
+      Misses.Free;
+      Pending.Free;
+    end;
+  end;
+end;
+
+procedure TScreenScraperWorker.ProcessJobs(const Jobs: TList<TPair<TScraperJob, string>>; const Misses: TStrings);
 
   procedure RecordFailure(const Error: Exception);
   begin
@@ -1084,16 +1194,18 @@ begin
         FStatus := TScraperStatus.Empty;
       var BlockedCatalogs := THashSet<string>.Create;
       try
-        for var Job in FJobs do
+        for var Pending in Jobs do
         begin
           CheckCancelled;
           if (FStatus.Remaining = 0) or (FStatus.FailedRemaining = 0) then
             Break;
+          var Job := Pending.Key;
           if BlockedCatalogs.Contains(Job.XMLFile) then
             Continue;
           var Update: TScraperUpdate;
+          var Complete, Missing: Boolean;
           try
-            Update := Scrape(Job);
+            Update := Scrape(Job, Complete, Missing);
           except
             on E: EAbort do
               raise;
@@ -1115,6 +1227,10 @@ begin
               Continue;
             end;
           end;
+          if not Complete then
+            Break;
+          if Missing then
+            Misses.Add(Pending.Value);
           TMonitor.Enter(FUpdates);
           try
             FUpdates.Add(Update);
@@ -1165,11 +1281,13 @@ end;
 initialization
   StatusLock := TObject.Create;
   CatalogWriteLock := TObject.Create;
+  MissCacheLock := TObject.Create;
 
 finalization
   if QuotaWorker <> nil then
     QuotaWorker.Terminate;
   QuotaWorker.Free;
+  MissCacheLock.Free;
   CatalogWriteLock.Free;
   StatusLock.Free;
 

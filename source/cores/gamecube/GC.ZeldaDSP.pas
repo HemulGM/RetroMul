@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, Core.Snapshots;
+  GC.Memory.Types, System.SysUtils, System.Generics.Collections, Core.Snapshots;
 
 type
   EGameCubeZeldaDSP = class(Exception);
@@ -30,7 +30,8 @@ type
         Data: array[0..7] of Cardinal;
       end;
   private
-    FRAM, FARAM: TBytes;
+    FRAM: TGameCubeRAM;
+    FARAM: TBytes;
     FMail: TGameCubeZeldaMail;
     FCommands: TQueue<TCommand>;
     FPacket: TCommand;
@@ -58,7 +59,7 @@ type
     procedure Mix(Bus: TBus; const Frame: TFrame; StartVolume, EndVolume: Integer);
   public
     procedure SerializeState(State: TStateArchive);
-    constructor Create(const RAM, ARAM: TBytes; Mail: TGameCubeZeldaMail);
+    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes; Mail: TGameCubeZeldaMail);
     destructor Destroy; override;
     class function Supports(Signature: Cardinal): Boolean; static;
     procedure Start(Signature: Cardinal; Clock: UInt64);
@@ -101,7 +102,7 @@ begin
   end;
 end;
 
-constructor TGameCubeZeldaDSP.Create(const RAM, ARAM: TBytes; Mail: TGameCubeZeldaMail);
+constructor TGameCubeZeldaDSP.Create(const RAM: TGameCubeRAM; const ARAM: TBytes; Mail: TGameCubeZeldaMail);
 begin
   inherited Create;
   FRAM := RAM;
@@ -144,19 +145,19 @@ end;
 function TGameCubeZeldaDSP.RAMAddress(Address, Count: Cardinal): Cardinal;
 begin
   Result := Address and $3FFFFFFF;
-  if UInt64(Result) + Count > UInt64(Length(FRAM)) then
+  if UInt64(Result) + Count > UInt64(FRAM.Size) then
     raise EGameCubeZeldaDSP.CreateFmt('Invalid GameCube JAudio RAM range %.8x + %d', [Address, Count]);
 end;
 
 function TGameCubeZeldaDSP.ReadWord(Address: Cardinal): Word;
 begin
-  Result := Word(FRAM[Address]) shl 8 or FRAM[Address + 1];
+  Result := Word(FRAM.Data[Address]) shl 8 or FRAM.Data[Address + 1];
 end;
 
 procedure TGameCubeZeldaDSP.WriteWord(Address: Cardinal; Value: Word);
 begin
-  FRAM[Address] := Byte(Value shr 8);
-  FRAM[Address + 1] := Byte(Value);
+  FRAM.Data[Address] := Byte(Value shr 8);
+  FRAM.Data[Address + 1] := Byte(Value);
 end;
 
 function TGameCubeZeldaDSP.AuxByte(Address: UInt64): Byte;
@@ -779,9 +780,9 @@ begin
       (FVoiceIndex < 0) or (FVoiceIndex > FVoiceCount) or
       (FFrameCount < 0) or (FFrameCount > 255) or
       (FFrameIndex < 0) or (FFrameIndex > FFrameCount) or
-      (UInt64(FVoiceBase) + UInt64(FVoiceCount) * VoiceBytes > UInt64(Length(FRAM))) or
-      (UInt64(FLeftOut) + UInt64(FFrameCount - FFrameIndex) * FrameSamples * 2 > UInt64(Length(FRAM))) or
-      (UInt64(FRightOut) + UInt64(FFrameCount - FFrameIndex) * FrameSamples * 2 > UInt64(Length(FRAM))) then
+      (UInt64(FVoiceBase) + UInt64(FVoiceCount) * VoiceBytes > UInt64(FRAM.Size)) or
+      (UInt64(FLeftOut) + UInt64(FFrameCount - FFrameIndex) * FrameSamples * 2 > UInt64(FRAM.Size)) or
+      (UInt64(FRightOut) + UInt64(FFrameCount - FFrameIndex) * FrameSamples * 2 > UInt64(FRAM.Size)) then
       raise EReadError.Create('Invalid GameCube JAudio snapshot state.');
     FCommands.Clear;
     for var Index := 0 to Count - 1 do

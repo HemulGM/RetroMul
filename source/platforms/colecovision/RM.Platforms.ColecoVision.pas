@@ -118,7 +118,7 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'colecovision', 'ColecoVision', 'ColecoVision',
     'Coleco', 'Coleco Vision CV Super Game Module MegaCart', 'colecovision',
     ['colecovision', 'coleco'], ['.col', '.cv', '.rom', '.bin'],
-    'ColecoVision', 'colecovision', 2);
+    'ColecoVision', 'colecovision', 2, '', 48);
   TPlatformRegistry.RegisterAlias('coleco', 'colecovision');
   RegisterSnapshotPolicy('COLECO', TSnapshotPolicy.Create(2));
   var Registration := TEmulationCoreRegistration.Create('COLECO', ['.col', '.cv', '.rom', '.bin']);

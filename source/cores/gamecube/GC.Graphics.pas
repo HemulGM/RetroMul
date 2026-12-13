@@ -1887,7 +1887,6 @@ function TGameCubeGX.LoadNativeVertices(Data: PByte; Count: Integer; ReadAddress
 var
   Raw: array[0..15] of TGXRawVertex;
 begin
-  Result := 0;
   {$IFDEF MSWINDOWS}
   // An overlapping array read can publish a copy into another vertex.
   // Keep the interpreter's per-read ordering when either input can overlap.
@@ -1895,9 +1894,9 @@ begin
   if VertexReadsPendingEFB(ReadAddress, InputBytes) then
   begin
     if (ReadAddress <> FIFOLatched) and FRaster.PendingCopyTouches(ReadAddress, InputBytes) then
-      Exit;
+      Exit(0);
     if IndexedVerticesPending(Data, Count) then
-      Exit;
+      Exit(0);
   end;
   {$ENDIF}
   var Start := Length(FDrawVertices) - FVerticesLeft;

@@ -21,6 +21,7 @@ type
     // High-level boot even with a boot ROM image, which then only provides
     // its contents (the ROM font) at their addresses.
     HLEBoot: Boolean;
+    Arcade: Boolean;
     Flash: TBytes;
     Region: TDCRegion;
     Cable: TDCCable;
@@ -207,7 +208,7 @@ end;
 
 procedure TDCConsole.Build;
 begin
-  Memory := TDCMemory.Create;
+  Memory := TDCMemory.Create(FConfig.Arcade);
   Scheduler := TDCScheduler.Create;
   var Bus := Default(TSH4Bus);
   Bus.User := Self;
@@ -220,10 +221,10 @@ begin
   Bus.ReadPages := @Memory.ReadPages;
   Bus.WritePages := @Memory.WritePages;
   Bus.Gens := @Memory.Gens;
-  CPU := TSH4.Create(Bus, @Scheduler.Now, @Scheduler.NextDue);
+  CPU := TSH4.Create(Bus, @Scheduler.Now, @Scheduler.NextDue, FConfig.Arcade);
   // The 32-bit VRAM view, withdrawn over a render in flight (SetRenderPages).
   for var Area in [$0500, $0700] do
-    for var P := 0 to 127 do
+    for var P := 0 to Integer(Memory.VRAMMask shr 16) do
       CPU.SetVolatile(Area + P);
   Periph := TSH4Periph.Create(CPU, @Scheduler.Now, DMACopy, PeriphSchedule, Self);
   Interrupts := TDCInterrupts.Create(IRLChanged, Self);
@@ -273,9 +274,9 @@ begin
   if Renderer <> nil then
     JoinRender;
   Scheduler.Reset;
-  FillChar(Memory.RAM^, DCRAMSize, 0);
-  FillChar(Memory.VRAM^, DCVRAMSize, 0);
-  FillChar(Memory.ARAM^, DCARAMSize, 0);
+  FillChar(Memory.RAM^, Memory.RAMMask + 1, 0);
+  FillChar(Memory.VRAM^, Memory.VRAMMask + 1, 0);
+  FillChar(Memory.ARAM^, Memory.ARAMMask + 1, 0);
   FillChar(Memory.Boot^, DCBootSize, 0);
   // Without a boot ROM image the high-level boot provides a font of its own.
   if Length(FConfig.BootROM) = DCBootSize then
@@ -283,9 +284,9 @@ begin
   else
     DCWriteFont(Memory.Boot + (DCFontAddress and $1FFFFF));
   // A supplied flash image is kept; otherwise one is generated for the region.
-  if Length(FConfig.Flash) = DCFlashSize then
+  if not FConfig.Arcade and (Length(FConfig.Flash) = DCFlashSize) then
     Move(FConfig.Flash[0], Memory.Flash^, DCFlashSize)
-  else
+  else if not FConfig.Arcade then
   begin
     var Broadcast := TDCBroadcast.NTSC;
     if FConfig.PAL then
@@ -294,7 +295,8 @@ begin
   end;
   Flash.Reset;
   // The clock is right: the boot ROM need not ask for the date.
-  Flash.SetConfigTime(FConfig.RTCSeconds);
+  if not FConfig.Arcade then
+    Flash.SetConfigTime(FConfig.RTCSeconds);
   for var I := 0 to High(Memory.RAMGens) do
     Inc(Memory.RAMGens[I]);
   for var I := 0 to High(Memory.VRAMGens) do
@@ -320,7 +322,7 @@ begin
   FFrameCount := 0;
   Boot.VGA := FConfig.Cable = TDCCable.VGA;
   Boot.PAL := FConfig.PAL;
-  if HighLevelBoot then
+  if HighLevelBoot and not FConfig.Arcade then
   begin
     // High-level boot: vectors installed, CPU waits for a program.
     CPU.SetIllegalHook(DCBootIllegalHook, Boot);
@@ -409,10 +411,13 @@ begin
         var A := Address and $01FFFFFF;
         if A < $00200000 then
           Result := PCardinal(Memory.Boot + (A and $1FFFFC))^ shr ((A and 3) * 8)
-        else if A < $00220000 then
+        else if (A < $00220000) and (not FConfig.Arcade or (A < $00208000)) then
           Result := PCardinal(Memory.Flash + (A and $1FFFC))^ shr ((A and 3) * 8)
         else if (A >= $005F7000) and (A < $005F7100) then
-          Result := GDROM.Read(A - $005F7000, Size)
+          if Holly.G1 <> nil then
+            Result := Holly.G1.Read(A - $005F7000, Size)
+          else
+            Result := GDROM.Read(A - $005F7000, Size)
         else if (A >= $005F6800) and (A < $005F8000) then
           Result := Holly.Read(A, Size)
         else if (A >= $005F8000) and (A < $005FA000) then
@@ -426,26 +431,26 @@ begin
       end;
     1:
       // Retail Dreamcast has only the lower 8 MiB of each VRAM view.
-      if (Address and $00800000) <> 0 then
+      if ((Address and $00800000) <> 0) and not FConfig.Arcade then
         Result := $FFFFFFFF
       else if (Address and $01000000) = 0 then
-        Result := Memory.VRAMRead64Path(Address and $7FFFFF, Size)
+        Result := Memory.VRAMRead64Path(Address and Memory.VRAMMask, Size)
       else
       begin
-        var A := Address and $7FFFFF;
+        var A := Address and Memory.VRAMMask;
         Memory.Observe(A and not Cardinal(3), 4);
         case Size of
           1:
             Result := Memory.VRAM[A];
           2:
-            Result := PWord(Memory.VRAM + (A and $7FFFFE))^;
+            Result := PWord(Memory.VRAM + (A and not Cardinal(1)))^;
         else
-          Result := PCardinal(Memory.VRAM + (A and $7FFFFC))^;
+          Result := PCardinal(Memory.VRAM + (A and not Cardinal(3)))^;
         end;
       end;
     3:
       begin
-        var A := Address and (DCRAMSize - 1);
+        var A := Address and Memory.RAMMask;
         case Size of
           1:
             Result := Memory.RAM[A];
@@ -486,16 +491,24 @@ begin
   end;
   Address := Address and $1FFFFFFF;
   // Writes to the unpopulated upper halves must not alias installed VRAM.
-  if ((Address shr 26) = 1) and ((Address and $00800000) <> 0) then
+  if ((Address shr 26) = 1) and ((Address and $00800000) <> 0) and not FConfig.Arcade then
     Exit;
   case Address shr 26 of
     0:
       begin
         var A := Address and $01FFFFFF;
         if (A >= $00200000) and (A < $00220000) then
-          Flash.Write(A - $00200000, Cardinal(Value))
+        begin
+          if not FConfig.Arcade then
+            Flash.Write(A - $00200000, Cardinal(Value))
+          else if A <= $00208000 - Cardinal(Size) then
+            Move(Value, Memory.Flash[A - $00200000], Size);
+        end
         else if (A >= $005F7000) and (A < $005F7100) then
-          GDROM.Write(A - $005F7000, Cardinal(Value), Size)
+          if Holly.G1 <> nil then
+            Holly.G1.Write(A - $005F7000, Cardinal(Value), Size)
+          else
+            GDROM.Write(A - $005F7000, Cardinal(Value), Size)
         else if (A >= $005F6800) and (A < $005F8000) then
           Holly.Write(A, Cardinal(Value), Size)
         else if (A >= $005F8000) and (A < $005FA000) then
@@ -509,24 +522,24 @@ begin
       end;
     1:
       if (Address and $01000000) = 0 then
-        Memory.VRAMWrite64Path(Address and $7FFFFF, Value, Size)
+        Memory.VRAMWrite64Path(Address and Memory.VRAMMask, Value, Size)
       else
       begin
-        var A := Address and $7FFFFF;
+        var A := Address and Memory.VRAMMask;
         Memory.Observe(A and not Cardinal(3), 4);
         case Size of
           1:
             Memory.VRAM[A] := Byte(Value);
           2:
-            PWord(Memory.VRAM + (A and $7FFFFE))^ := Word(Value);
+            PWord(Memory.VRAM + (A and not Cardinal(1)))^ := Word(Value);
         else
-          PCardinal(Memory.VRAM + (A and $7FFFFC))^ := Cardinal(Value);
+          PCardinal(Memory.VRAM + (A and not Cardinal(3)))^ := Cardinal(Value);
         end;
         Memory.TouchVRAM(A, Size);
       end;
     3:
       begin
-        var A := Address and (DCRAMSize - 1);
+        var A := Address and Memory.RAMMask;
         case Size of
           1:
             Memory.RAM[A] := Byte(Value);
@@ -584,7 +597,7 @@ end;
 procedure TDCConsole.SetRenderPages(Direct: Boolean);
 begin
   Memory.MapVRAMPages(FRenderFirst, FRenderLast, Direct);
-  for var P := Integer(FRenderFirst shr 16) to Integer((FRenderLast - 1) shr 16) and $7F do
+  for var P := Integer(FRenderFirst shr 16) to Integer((FRenderLast - 1) shr 16) and Integer(Memory.VRAMMask shr 16) do
     for var Area in [$0500, $0700] do
       CPU.RemapPhysical(Area + P);
 end;
@@ -644,19 +657,29 @@ begin
   // Cached textures over the written range are stale.
   var Base := Renderer.FramebufferFirst;
   var Size := Renderer.FramebufferLast - Base;
-  if (PVR.R[PVRFBWSOF1 shr 2] and $1000000) <> 0 then
+  if Size > 0 then
   begin
-    // Render to texture: the 64-bit range spreads over both banks.
-    for var P := 0 to Integer(Size shr 13) do
+    if (PVR.R[PVRFBWSOF1 shr 2] and $1000000) <> 0 then
     begin
-      Inc(Memory.VRAMGens[((Base shr 1) shr 12 + Cardinal(P)) and 1023]);
-      Inc(Memory.VRAMGens[(((Base shr 1) shr 12 + Cardinal(P)) and 1023) + 1024]);
-    end;
-  end
-  else
-    for var P := Integer(Base shr 12) to Integer((Base + Size - 1) shr 12) do
-      Inc(Memory.VRAMGens[P and High(Memory.VRAMGens)]);
-  Scheduler.Schedule(TDCEvent.Render, Scheduler.Now + 40000 + Int64(Renderer.PolygonsRendered) * 200);
+      // Render to texture: the 64-bit range spreads over both banks.
+      for var P := Integer(Base shr 13) to Integer((Base + Size - 1) shr 13) do
+      begin
+        var Page := Memory.VRAM64(Cardinal(P) shl 13) shr 12;
+        Inc(Memory.VRAMGens[Page]);
+        Inc(Memory.VRAMGens[Page + 1024]);
+      end;
+    end
+    else
+      for var P := Integer(Base shr 12) to Integer((Base + Size - 1) shr 12) do
+        Inc(Memory.VRAMGens[P and High(Memory.VRAMGens)]);
+  end;
+  var RenderCycles := 40000 + Int64(Renderer.PolygonsRendered) * 200;
+  // NAOMI software overlaps scene submission with rasterization. A fixed
+  // setup cost alone can deliver the render IRQ before the guest starts
+  // waiting for it. Approximate a pixel per PVR clock for each tile pass.
+  if FConfig.Arcade then
+    Inc(RenderCycles, Int64(Renderer.TileCount) * TileSize * TileSize * 2);
+  Scheduler.Schedule(TDCEvent.Render, Scheduler.Now + RenderCycles);
 end;
 
 procedure TDCConsole.RequestSoftReset;
@@ -740,7 +763,7 @@ end;
 
 function TDCConsole.ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
 begin
-  Result := ReadAchievementMemoryBlock(Address, Buffer, Count, Memory.RAM, DCRAMSize);
+  Result := ReadAchievementMemoryBlock(Address, Buffer, Count, Memory.RAM, Memory.RAMMask + 1);
 end;
 
 end.

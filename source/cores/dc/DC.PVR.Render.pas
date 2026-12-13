@@ -369,7 +369,7 @@ end;
 
 function TDCRenderer.FramebufferFirst: Cardinal;
 begin
-  Result := FFBBase and $7FFFFF;
+  Result := FFBBase and FMemory.VRAMMask;
 end;
 
 function TDCRenderer.FramebufferLast: Cardinal;
@@ -662,7 +662,7 @@ begin
   // Type 1, or five (including punch-through) for Type 2. See Sega's
   // Dev.Box System Architecture, Region Array and FPU_PARAM_CFG.
   SetLength(FEntries, 0);
-  var Address := FPVR.R[PVRRegionBase shr 2] and $7FFFFC;
+  var Address := FPVR.R[PVRRegionBase shr 2] and FMemory.VRAMMask and not Cardinal(3);
   var Words := 5;
   if (FPVR.R[PVRFPUParamCfg shr 2] and $200000) <> 0 then
     Words := 6;
@@ -733,7 +733,7 @@ end;
 function TDCRenderer.Render: Integer;
 begin
   PolygonsRendered := 0;
-  FContext := FTA.Find(FPVR.R[PVRParamBase shr 2] and $7FFFFF);
+  FContext := FTA.Find(FPVR.R[PVRParamBase shr 2] and FMemory.VRAMMask);
   // Palette and fog table snapshots.
   var Hash: UInt64 := FPVR.R[PVRPalRamCtrl shr 2];
   for var I := 0 to 1023 do
@@ -785,7 +785,7 @@ begin
     for var L := 0 to 4 do
       if (E.Lists[L] and $80000000) = 0 then
       begin
-        var ByList := FTA.FindByObjectList(E.Lists[L] and $7FFFFC);
+        var ByList := FTA.FindByObjectList(E.Lists[L] and FMemory.VRAMMask and not Cardinal(3));
         if (ByList <> nil) and ((FContext = nil) or (ByList.Used > FContext.Used)) then
           FContext := ByList;
         Found := True;
@@ -1792,23 +1792,23 @@ begin
       if ToTexture then
       begin
         if Bytes = 2 then
-          FMemory.VRAMWrite64Path(Offset and $7FFFFF, V, 2)
+          FMemory.VRAMWrite64Path(Offset and FMemory.VRAMMask, V, 2)
         else
-          FMemory.VRAMWrite64Path(Offset and $7FFFFF, V, 4);
+          FMemory.VRAMWrite64Path(Offset and FMemory.VRAMMask, V, 4);
         Continue;
       end;
-      var P := FMemory.VRAM + (Offset and $7FFFFF);
+      var P := FMemory.VRAM + (Offset and FMemory.VRAMMask);
       case Bytes of
         2:
-          PWord(FMemory.VRAM + (Offset and $7FFFFE))^ := Word(V);
+          PWord(FMemory.VRAM + (Offset and FMemory.VRAMMask and not Cardinal(1)))^ := Word(V);
         3:
           begin
             P^ := Byte(V);
-            (FMemory.VRAM + ((Offset + 1) and $7FFFFF))^ := Byte(V shr 8);
-            (FMemory.VRAM + ((Offset + 2) and $7FFFFF))^ := Byte(V shr 16);
+            (FMemory.VRAM + ((Offset + 1) and FMemory.VRAMMask))^ := Byte(V shr 8);
+            (FMemory.VRAM + ((Offset + 2) and FMemory.VRAMMask))^ := Byte(V shr 16);
           end;
       else
-        PCardinal(FMemory.VRAM + (Offset and $7FFFFC))^ := V;
+        PCardinal(FMemory.VRAM + (Offset and FMemory.VRAMMask and not Cardinal(3)))^ := V;
       end;
     end;
   end;

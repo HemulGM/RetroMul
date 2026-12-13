@@ -10,8 +10,9 @@ type
   TPlatformKind = (HomeConsole, HandheldConsole, Computer, Arcade, Software);
   {$SCOPEDENUMS OFF}
 
-  // Stable system IDs and settings keys preserve existing collections and INI files.
+  TScreenScraperResolver = function(const FileName: string; DefaultId: Cardinal): Cardinal;
 
+  // Stable system IDs and settings keys preserve existing collections and INI files.
   TPlatformInfo = record
     Id, CoreId, Name, ShortName, Manufacturer, SearchTerms, Folder: string;
     Kind: TPlatformKind;
@@ -19,6 +20,8 @@ type
     SharedRomFolder: string;
     SettingsProfile, SettingsCoreId: string;
     Ports: Integer;
+    ScreenScraperId: Cardinal; // Zero disables scraping unless the resolver supplies an ID.
+    ScreenScraperResolver: TScreenScraperResolver;
     function CopyInfo: TPlatformInfo;
   end;
 
@@ -36,7 +39,7 @@ type
     class constructor Create;
     class destructor Destroy;
     // Core modules supply native extensions; shared archive formats are added.
-    class procedure RegisterPlatform(Kind: TPlatformKind; const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string = ''); static;
+    class procedure RegisterPlatform(Kind: TPlatformKind; const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string = ''; ScreenScraperId: Cardinal = 0; ScreenScraperResolver: TScreenScraperResolver = nil); static;
     class procedure RegisterAlias(const Alias, PlatformId: string); static;
     // Listeners run synchronously for subsequent registrations and aliases.
     class function AddRegistrationListener(const Listener: TPlatformRegistrationListener): Integer; static;
@@ -118,7 +121,7 @@ begin
   NotifyRegistered(Info);
 end;
 
-class procedure TPlatformRegistry.RegisterPlatform(Kind: TPlatformKind; const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string);
+class procedure TPlatformRegistry.RegisterPlatform(Kind: TPlatformKind; const Id, Name, ShortName, Manufacturer, SearchTerms, Folder: string; const ScanFolders, Extensions: array of string; const SettingsProfile, SettingsCoreId: string; Ports: Integer; const SharedRomFolder: string; ScreenScraperId: Cardinal; ScreenScraperResolver: TScreenScraperResolver);
 begin
   if (Id.Trim = '') or (Name = '') or
     (Manufacturer = '') or (Folder = '') or (Length(ScanFolders) = 0) or
@@ -159,6 +162,8 @@ begin
   Item.SettingsProfile := SettingsProfile;
   Item.SettingsCoreId := SettingsCoreId;
   Item.Ports := Ports;
+  Item.ScreenScraperId := ScreenScraperId;
+  Item.ScreenScraperResolver := ScreenScraperResolver;
   FItems.Add(Item);
   FItems.Sort(TComparer<TPlatformInfo>.Construct(
     function(const A, B: TPlatformInfo): Integer

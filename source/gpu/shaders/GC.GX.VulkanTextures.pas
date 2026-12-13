@@ -5449,10 +5449,10 @@ begin
   {$ELSE}
   const SameRAM = False;
   {$ENDIF}
-  var Patched := False;
   var Source := Data.Data + Address;
   var Shadow := PByte(@FDeviceTextureShadow[Result]);
   {$IFDEF MSWINDOWS}
+  var Patched := False;
   var Restore := Default(TGameCubeRAMRange);
   // The host shadow contains the original MEM1 bytes. Restore the old
   // overlay's span before applying the new queue, even if MEM1 is unchanged.
@@ -5465,7 +5465,9 @@ begin
     UpdateDeviceBuffer(FDeviceInput, Result, Source^, Size);
     Move(Source^, Shadow^, Size);
     Inc(UploadedBytes, Size);
+    {$IFDEF MSWINDOWS}
     Patched := True;
+    {$ENDIF}
   end
   else if {$IFDEF MSWINDOWS} (Restore.Limit <> 0) or {$ENDIF} (not SameRAM and not CompareMem(Source, Shadow, Size)) then
   begin
@@ -5491,7 +5493,9 @@ begin
         UpdateDeviceBuffer(FDeviceInput, Result + Start, (Source + Start)^, Bytes);
         Move((Source + Start)^, (Shadow + Start)^, Bytes);
         Inc(UploadedBytes, Bytes);
+        {$IFDEF MSWINDOWS}
         Patched := True;
+        {$ENDIF}
       end;
     end;
   end;

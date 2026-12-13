@@ -59,6 +59,7 @@ type
     Selection: TRectangle;
     TextLayout, TitleLayout: TLayout;
     ListMode: Boolean;
+    CoverSize: TSize;
     procedure ArrangeArtwork(Sender: TObject);
   end;
 
@@ -93,6 +94,8 @@ type
     LayoutLibraryScanIndicator: TLayout;
     AniIndicatorLibraryScan: TAniIndicator;
     LabelLibraryScan: TLabel;
+    ButtonCancelScraping: TButton;
+    PathCancelScrapingIcon: TPath;
     VertScrollBoxDetailScroll: TVertScrollBox;
     LayoutInspectorColumns, LayoutInspectorOverview, LayoutInspectorDetails: TLayout;
     LayoutInspectorSaves, LayoutPadPageSaves, LayoutInspectorDescription: TLayout;
@@ -161,6 +164,8 @@ type
     LayoutFilterRow1: TLayout;
     LayoutFilterRow2: TLayout;
     LayoutLetterNavigationSlot: TLayout;
+    LayoutPreviousActions: TLayout;
+    ButtonPreviousMore: TButton;
     LayoutCardRows: TLayout;
     LayoutMoreActions: TLayout;
     ButtonMore: TButton;
@@ -241,6 +246,9 @@ type
     LayoutPadTitle: TLayout;
     LayoutPadScrapingIndicator: TLayout;
     FloatAnimationPadScraping: TFloatAnimation;
+    LabelPadScrapingPlatform: TLabel;
+    ButtonPadCancelScraping: TButton;
+    PathPadCancelScrapingIcon: TPath;
     LabelPadCount: TLabel;
     LabelPadTitle: TLabel;
     LabelPadSubtitle: TLabel;
@@ -305,6 +313,7 @@ type
     LayoutInspectorOverlay: TLayout;
     ButtonInspectorBack: TButton;
     LayoutInspectorContent: TLayout;
+    procedure CancelScrapingClick(Sender: TObject);
     procedure CloseAchievementsClick(Sender: TObject);
     procedure ToggleInspectorDescriptionClick(Sender: TObject);
     procedure AchievementPreviewResized(Sender: TObject);
@@ -339,6 +348,7 @@ type
     FPadHintDevice: string;
     FPadGames: TList<TLibraryGame>;
     FPadCovers: TArray<TImage>;
+    FPadCoverSize, FPadPageCoverSize: TSize;
     FPadSlots: TArray<TRectangle>;
     FPadLabels: TArray<TLabel>;
     FPadSystemButtons: TArray<TButton>;
@@ -388,7 +398,8 @@ type
     procedure PadPlatformClick(Sender: TObject);
     procedure PadMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
     procedure UpdatePadCardAppearance(Image: TImage);
-    procedure LoadPadCover(Image: TImage; Game: TLibraryGame);
+    procedure LoadPadCover(Image: TImage; Game: TLibraryGame; const Size: TSize; ResizeOnly: Boolean = False);
+    procedure UpdatePadCoverSize(AfterResize: Boolean);
   private
     procedure PadTransitionTick(Sender: TObject);
     procedure FinishPadSelection;
@@ -408,7 +419,11 @@ type
     FLoadThread: TLibraryLoader;
     FTimerScraping: TTimer;
     FScraper: TScreenScraperWorker;
-    FScraperOptions: TScraperOptions;
+    // The automatic preference is persisted. Manual requests and stops are session-only.
+    FScraperOptions, FManualScraperOptions: TScraperOptions;
+    FScrapeTarget: string;
+    FScrapeStopped: Boolean;
+    FScrapeSystemId: string;
     FScrapePending: Boolean;
     FScrapeRetryAt: UInt64;
     FScrapeGames: TDictionary<string, TLibraryGame>;
@@ -438,7 +453,7 @@ type
     FContinueDisc: TLibraryGame;
     FContinueDiscSnapshotDirectory: string;
     FSystemFilter, FLetterFilter: string;
-    FMode, FLimit: Integer;
+    FMode, FCardEnd: Integer;
     FSnapshotName: string;
     FSearch: TEdit;
     FLetterScroll: TVertScrollBox;
@@ -453,6 +468,7 @@ type
     FNavButtons: array[0..2] of TButton;
     FNavIcons: array[0..2] of TPath;
     FCards: TList<TLibraryCard>;
+    FTimerCoverResize: TTimer;
     FListMode, FBuilding, FArranging, FLayouting, FShowPlatform, FShowLetters: Boolean;
     FShowHiddenGames, FSidebarGroupByKind: Boolean;
     FInspectorOpen, FArrangingInspector: Boolean;
@@ -463,6 +479,9 @@ type
     FOnOpenOpticalDisc: TNotifyEvent;
     procedure OpenOpticalDiscClick(Sender: TObject);
     procedure StartScraping;
+    procedure ClearManualScraping;
+    function HasScrapeJob(Game: TLibraryGame): Boolean;
+    procedure SetScrapingPlatform(const SystemId: string);
     procedure SetScrapingActive(const Value: Boolean);
     procedure ScrapingFinished(Sender: TObject);
     procedure ScrapingTick(Sender: TObject);
@@ -501,8 +520,12 @@ type
     function Matches(Game: TLibraryGame): Boolean;
     function GetSelected: TLibraryGame;
     function Snapshots(Game: TLibraryGame): TArray<TStorageSnapshot>;
-    procedure LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean> = nil);
-    procedure LoadCardCover(Card: TLibraryCard; Game: TLibraryGame);
+    procedure LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean> = nil; FitWidth: Integer = 320; FitHeight: Integer = 400; KeepPreview: Boolean = False);
+    function PreviewSize(const W, H: Single): TSize;
+    procedure UpdateCardCovers(Sender: TObject);
+    procedure LoadCardCover(Card: TLibraryCard; const Size: TSize);
+    function FirstCardIndex: Integer;
+    procedure ResetCardPage;
     procedure BuildCards(ReuseCards: Boolean = False);
     procedure ArrangeCards;
     procedure UpdateLetterNavigation(const Games: TList<TLibraryGame>);
@@ -558,6 +581,9 @@ type
     procedure Reload;
     procedure ApplyPreferences;
     procedure ApplyScrapingPreferences;
+    function ScrapingActive: Boolean;
+    function GetScrapingPlatforms(out IDs: TArray<string>): Boolean;
+    function RunScraping(const Options: TScraperOptions; const SystemId: string): Boolean;
     procedure RefreshAchievementPreferences;
     procedure RecordAchievementUnlock(const Digest, UserName: string; AchievementId: Cardinal);
     procedure ApplyLanguage(const PreviousLanguage: string);
@@ -595,6 +621,9 @@ uses
   RA.Info, RA.Protocol;
 
 const
+  CardPageSize = 48;
+  MaxLibraryCards = 3 * CardPageSize;
+  ScraperUpdateInterval = 12000;
   SidebarPlatformHeadingHeight: Single = 46;
 
 {$IFDEF ISMOBILE}
@@ -793,11 +822,16 @@ begin
   FPadGames := TList<TLibraryGame>.Create;
   FGames := TObjectList<TLibraryGame>.Create;
   FCards := TList<TLibraryCard>.Create;
+  FTimerCoverResize := TTimer.Create(Self);
+  FTimerCoverResize.Name := 'TimerCoverResize';
+  FTimerCoverResize.Enabled := False;
+  FTimerCoverResize.Interval := 150;
+  FTimerCoverResize.OnTimer := UpdateCardCovers;
   FScrapeGames := TDictionary<string, TLibraryGame>.Create;
   FScrapeAttempted := THashSet<string>.Create;
   FTimerScraping := TTimer.Create(Self);
   FTimerScraping.Name := 'TimerScraping';
-  FTimerScraping.Interval := 12000;
+  FTimerScraping.Interval := ScraperUpdateInterval;
   FTimerScraping.OnTimer := ScrapingTick;
   FLetterButtons := TList<TButton>.Create;
   FPlatformButtons := TList<TButton>.Create;
@@ -807,7 +841,7 @@ begin
   FSidebarPlatformBorders := TList<TRectangle>.Create;
   FState := FStorage.ReadConfig(FStorage.ConfigFile('library'));
   LoadContinueDisc;
-  FLimit := 48;
+  FCardEnd := CardPageSize;
 
   FLetterScroll := TVertScrollBox.Create(Self);
   FLetterScroll.Name := 'VertScrollBoxLetters';
@@ -916,6 +950,7 @@ begin
   ButtonResume.OnClick := ResumeClick;
   ButtonListView.OnClick := ViewClick;
   ButtonGridView.OnClick := ViewClick;
+  ButtonPreviousMore.OnClick := MoreClick;
   ButtonMore.OnClick := MoreClick;
   LayoutBody.OnResize := BodyResize;
   LayoutGrid.OnResize := GridResize;
@@ -959,7 +994,7 @@ begin
     FStopAchievementDetails();
   ResetAchievementScan;
   FBuilding := True;
-  for var Timer in [TimerPadTransition, TimerPadPlatforms, TimerPadLayout, TimerPadBackdrop] do
+  for var Timer in [TimerPadTransition, TimerPadPlatforms, TimerPadLayout, TimerPadBackdrop, FTimerCoverResize] do
     if Timer <> nil then
     begin
       Timer.Enabled := False;
@@ -1207,7 +1242,7 @@ begin
           end;
           if (Folder <> '') and ((Entry = nil) or not Entry.HasMetadata) then
           begin
-            var ScreenSystem := ScreenScraperSystem(platform.Id, FileInfo.Name);
+            var ScreenSystem := ScreenScraperSystem(platform, FileInfo.Name);
             if ScreenSystem <> '' then
             begin
               Item.ScrapeJob.Key := platform.Id + '|' + FileInfo.Location;
@@ -1309,7 +1344,7 @@ begin
   if FScraper <> nil then
     FScraper.Terminate;
   SetScrapingActive(False);
-  FScrapePending := FScraperOptions.Enabled;
+  FScrapePending := FManualScraperOptions.Enabled or (FScraperOptions.Enabled and not FScrapeStopped);
   FScrapeGames.Clear;
   FInspectorOpen := False;
   FLoadThread := TLibraryLoader.Create(FStorage, FState, FinishReload);
@@ -1418,8 +1453,19 @@ begin
     begin
       if not FScraperOptions.SameAccount(Options) or not Options.Enabled then
         FScrapeAttempted.Clear;
+      if FScraperOptions.Enabled <> Options.Enabled then
+      begin
+        FScrapeStopped := False;
+        if not Options.Enabled then
+          ClearManualScraping;
+      end;
       FScraperOptions := Options;
-      FScrapePending := Options.Enabled;
+      if FManualScraperOptions.Enabled then
+      begin
+        FManualScraperOptions := Options;
+        FManualScraperOptions.Enabled := True;
+      end;
+      FScrapePending := FManualScraperOptions.Enabled or (Options.Enabled and not FScrapeStopped);
       FScrapeRetryAt := 0;
       if FScraper <> nil then
       begin
@@ -1433,19 +1479,74 @@ begin
   end;
 end;
 
+function TLibraryView.ScrapingActive: Boolean;
+begin
+  Result := FScrapePending or ((FScraper <> nil) and not FScraper.Cancelled and
+    (not FScraper.Finished or (FScraper.RetryAfter > 0)));
+end;
+
+function TLibraryView.HasScrapeJob(Game: TLibraryGame): Boolean;
+begin
+  Result := not FScrapeAttempted.Contains(Game.ScrapeJob.Key);
+end;
+
+function TLibraryView.GetScrapingPlatforms(out IDs: TArray<string>): Boolean;
+begin
+  Result := FLoadThread = nil;
+  if not Result then
+    Exit;
+  var Platforms := THashSet<string>.Create;
+  try
+    for var Game in FScrapeGames.Values do
+      if HasScrapeJob(Game) then
+        Platforms.Add(Game.ScrapeJob.SystemId);
+    IDs := Platforms.ToArray;
+  finally
+    Platforms.Free;
+  end;
+end;
+
+procedure TLibraryView.ClearManualScraping;
+begin
+  FScrapeTarget := '';
+  FManualScraperOptions := Default(TScraperOptions);
+end;
+
+function TLibraryView.RunScraping(const Options: TScraperOptions; const SystemId: string): Boolean;
+begin
+  // A new request replaces the current batch once the worker has drained its updates.
+  if FScraper <> nil then
+  begin
+    FScraper.Terminate;
+    SetScrapingActive(False);
+  end;
+  FManualScraperOptions := Options;
+  FManualScraperOptions.Enabled := True;
+  FScrapeTarget := SystemId;
+  FScrapeStopped := False;
+  FScrapePending := True;
+  FScrapeRetryAt := 0;
+  StartScraping;
+  Result := ScrapingActive;
+end;
+
 procedure TLibraryView.StartScraping;
 begin
-  if not FScrapePending or not FScraperOptions.Enabled or (FScraper <> nil) or
+  if not FScrapePending or (FScraper <> nil) or
     (FLoadThread <> nil) or (TThread.GetTickCount64 < FScrapeRetryAt) then
     Exit;
   var Jobs := TList<TScraperJob>.Create;
   try
     for var Game in FScrapeGames.Values do
-      if not FScrapeAttempted.Contains(Game.ScrapeJob.Key) then
+      if ((FScrapeTarget = '') or SameText(FScrapeTarget, Game.ScrapeJob.SystemId)) and
+        HasScrapeJob(Game) then
         Jobs.Add(Game.ScrapeJob);
     FScrapePending := False;
     if Jobs.Count = 0 then
+    begin
+      ClearManualScraping;
       Exit;
+    end;
     Jobs.Sort(TComparer<TScraperJob>.Construct(
       function(const Left, Right: TScraperJob): Integer
       begin
@@ -1453,7 +1554,11 @@ begin
         if Result = 0 then
           Result := CompareText(Left.Location, Right.Location);
       end));
-    FScraper := TScreenScraperWorker.Create(FStorage, FScraperOptions, Jobs.ToArray);
+    var Options := FScraperOptions;
+    if FManualScraperOptions.Enabled then
+      Options := FManualScraperOptions;
+    FScraper := TScreenScraperWorker.Create(FStorage, Options, Jobs.ToArray);
+    FScraper.OnPlatformChanged := SetScrapingPlatform;
     FScraper.OnTerminate := ScrapingFinished;
     FScraper.Start;
     SetScrapingActive(True);
@@ -1462,8 +1567,35 @@ begin
   end;
 end;
 
+procedure TLibraryView.SetScrapingPlatform(const SystemId: string);
+begin
+  FScrapeSystemId := SystemId;
+  var Caption := Translate('Scanning library for metadata...');
+  if SystemId <> '' then
+  begin
+    LabelPadScrapingPlatform.Text := LibrarySystemName(SystemId);
+    Caption := LabelPadScrapingPlatform.Text + '  ·  ' + Caption;
+  end
+  else
+    LabelPadScrapingPlatform.Text := '';
+  LabelLibraryScan.Text := Caption;
+end;
+
+procedure TLibraryView.CancelScrapingClick(Sender: TObject);
+begin
+  ClearManualScraping;
+  FScrapeStopped := True;
+  FScrapePending := False;
+  FScrapeRetryAt := 0;
+  if FScraper <> nil then
+    FScraper.Terminate;
+  SetScrapingActive(False);
+end;
+
 procedure TLibraryView.SetScrapingActive(const Value: Boolean);
 begin
+  if Value then
+    SetScrapingPlatform('');
   PanelLibraryScan.Visible := Value;
   AniIndicatorLibraryScan.Enabled := Value;
   LayoutPadScrapingIndicator.Visible := Value;
@@ -1473,7 +1605,11 @@ end;
 procedure TLibraryView.ScrapingFinished(Sender: TObject);
 begin
   if not FClosing then
+  begin
     SetScrapingActive(False);
+    // OnTerminate runs before Finished is set. Drain on the next UI tick.
+    FTimerScraping.Interval := 100;
+  end;
 end;
 
 procedure TLibraryView.ScrapingTick(Sender: TObject);
@@ -1521,6 +1657,9 @@ begin
           FScrapePending := True;
         end;
         FreeAndNil(FScraper);
+        FTimerScraping.Interval := ScraperUpdateInterval;
+        if not FScrapePending then
+          ClearManualScraping;
       end;
     end;
     if Changed.Count > 0 then
@@ -1546,7 +1685,7 @@ begin
           if Changed.Contains(Game) then
           begin
             Card.TitleLabel.Text := Game.Title;
-            LoadCardCover(Card, Game);
+            LoadCardCover(Card, PreviewSize(Card.LayoutArtwork.Width, Card.LayoutArtwork.Height));
           end;
         end;
         if TitlesChanged then
@@ -1594,6 +1733,8 @@ end;
 procedure TLibraryView.ApplyLanguage(const PreviousLanguage: string);
 begin
   FormStyles.RelocalizeUI(Self, PreviousLanguage);
+  if PanelLibraryScan.Visible then
+    SetScrapingPlatform(FScrapeSystemId);
   if PhysicalCDSupported then
   begin
     ButtonOpenOpticalDisc.Hint := Translate('Open optical disc');
@@ -1865,14 +2006,15 @@ begin
   end;
 end;
 
-procedure TLibraryView.LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean>);
+procedure TLibraryView.LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean>; FitWidth, FitHeight: Integer; KeepPreview: Boolean);
 begin
   Image.Bitmap.RemoveCallback(Image);
-  Image.Bitmap := nil;
+  if not KeepPreview then
+    Image.Bitmap := nil;
   try
     if (Location <> '') and FStorage.Exists(Location) then
     begin
-      Image.Bitmap.LoadFromFileAsync(Image, Location, 320, 400, OnDone, FStorage);
+      Image.Bitmap.LoadFromFileAsync(Image, Location, FitWidth, FitHeight, OnDone, FStorage);
       Exit;
     end;
   except
@@ -1882,8 +2024,45 @@ begin
     OnDone(False);
 end;
 
-procedure TLibraryView.LoadCardCover(Card: TLibraryCard; Game: TLibraryGame);
+function TLibraryView.PreviewSize(const W, H: Single): TSize;
 begin
+  var PixelScale: Single := 1;
+  if Scene <> nil then
+    PixelScale := Scene.GetSceneScale;
+  Result := TSize.Create(Max(1, Ceil(W * PixelScale)), Max(1, Ceil(H * PixelScale)));
+end;
+
+procedure TLibraryView.UpdateCardCovers(Sender: TObject);
+begin
+  FTimerCoverResize.Enabled := False;
+  if FClosing then
+    Exit;
+  if FPadMode then
+  begin
+    UpdatePadCoverSize(Sender = FTimerCoverResize);
+    Exit;
+  end;
+  var Pending := False;
+  for var Card in FCards do
+  begin
+    var Size := PreviewSize(Card.LayoutArtwork.Width, Card.LayoutArtwork.Height);
+    if Card.CoverSize <> Size then
+    begin
+      // Load new cards immediately. Coalesce resize events while dragging the window.
+      if Card.CoverSize.IsZero or (Sender = FTimerCoverResize) then
+        LoadCardCover(Card, Size)
+      else
+        Pending := True;
+    end;
+  end;
+  FTimerCoverResize.Enabled := Pending;
+end;
+
+procedure TLibraryView.LoadCardCover(Card: TLibraryCard; const Size: TSize);
+begin
+  var Game := TLibraryGame(Card.TagObject);
+  var KeepPreview := not Card.CoverSize.IsZero and (Card.CoverSize <> Size);
+  Card.CoverSize := Size;
   var UpdateArtwork: TProc<Boolean> :=
     procedure(Success: Boolean)
     begin
@@ -1891,7 +2070,7 @@ begin
     end;
   var Fallback := Game.Cover;
   if Card.ListMode or (Game.BoxCover = '') or (Game.BoxCover = Fallback) then
-    LoadImage(Card.Cover, Fallback, UpdateArtwork)
+    LoadImage(Card.Cover, Fallback, UpdateArtwork, Size.cx, Size.cy, KeepPreview)
   else
     LoadImage(Card.Cover, Game.BoxCover,
       procedure(Success: Boolean)
@@ -1899,8 +2078,8 @@ begin
         if Success then
           Card.ArrangeArtwork(nil)
         else
-          LoadImage(Card.Cover, Fallback, UpdateArtwork);
-      end);
+          LoadImage(Card.Cover, Fallback, UpdateArtwork, Size.cx, Size.cy, KeepPreview);
+      end, Size.cx, Size.cy, KeepPreview);
   Card.ArrangeArtwork(nil);
 end;
 
@@ -2942,6 +3121,12 @@ begin
   UpdateCardStatus(Host, Game);
 end;
 
+function TLibraryView.FirstCardIndex: Integer;
+begin
+  // FCardEnd is exclusive. A short final page displaces only the excess cards.
+  Result := Max(0, FCardEnd - MaxLibraryCards);
+end;
+
 procedure TLibraryView.BuildCards(ReuseCards: Boolean);
 begin
   if FBuilding or (FLoadThread <> nil) or (LayoutGrid = nil) then
@@ -2980,11 +3165,23 @@ begin
             Result := CompareValue(B.LastPlayed, A.LastPlayed);
           end));
 
+      FCardEnd := Min(FCardEnd, Max(CardPageSize, MatchesList.Count));
+      var First := FirstCardIndex;
+      var PastLast := Min(FCardEnd, MatchesList.Count);
       if ReuseCards then
       begin
-        Reusable := TDictionary<TLibraryGame, TLibraryCard>.Create(FCards.Count);
+        // Retire outgoing controls and cancel their cover callbacks before creating any new cards.
+        Reusable := TDictionary<TLibraryGame, TLibraryCard>.Create(PastLast - First);
+        for var i := First to PastLast - 1 do
+          Reusable.Add(MatchesList[i], nil);
         for var Card in FCards do
-          Reusable.Add(TLibraryGame(Card.TagObject), Card);
+        begin
+          var Game := TLibraryGame(Card.TagObject);
+          if Reusable.ContainsKey(Game) then
+            Reusable[Game] := Card
+          else
+            ReleaseCard(Card);
+        end;
         FCards.Clear;
       end
       else
@@ -2995,18 +3192,17 @@ begin
       begin
         FSelected := nil;
         if MatchesList.Count > 0 then
-          FSelected := MatchesList[0];
+          FSelected := MatchesList[First];
       end;
 
       LabelCount.Text := IntToStr(MatchesList.Count) + Translate(' games');
-      for var i := 0 to Min(FLimit, MatchesList.Count) - 1 do
+      for var i := First to PastLast - 1 do
       begin
         var Game := MatchesList[i];
         var Card: TLibraryCard;
-        if (Reusable <> nil) and Reusable.TryGetValue(Game, Card) then
+        if (Reusable <> nil) and Reusable.TryGetValue(Game, Card) and (Card <> nil) then
         begin
           FCards.Add(Card);
-          Reusable.Remove(Game);
           Continue;
         end;
         Card := TLibraryCard.Create(LayoutGrid);
@@ -3084,9 +3280,9 @@ begin
         SelectedBorder.YRadius := 10;
         SelectedBorder.HitTest := False;
         SelectedBorder.Visible := FSelected = Game;
-        LoadCardCover(Card, Game);
       end;
-      ButtonMore.Visible := MatchesList.Count > FLimit;
+      ButtonPreviousMore.Visible := First > 0;
+      ButtonMore.Visible := PastLast < MatchesList.Count;
       LabelEmpty.Visible := MatchesList.Count = 0;
       LayoutLibraryEmptyState.Visible := MatchesList.Count = 0;
       ButtonConfigureLibrary.Visible := FConfiguredPlatforms.Count = 0;
@@ -3096,12 +3292,7 @@ begin
       else
         LabelEmpty.Text := Translate('No games found') + sLineBreak + Translate('Change your search or filter.');
     finally
-      if Reusable <> nil then
-      begin
-        for var Card in Reusable.Values do
-          ReleaseCard(Card);
-        Reusable.Free;
-      end;
+      Reusable.Free;
       MatchesList.Free;
     end;
   finally
@@ -3246,7 +3437,9 @@ begin
     var Rows := LayoutCardRows;
     Rows.BeginUpdate;
     try
-      var RowCount := Ceil(FCards.Count / Columns);
+      // Keep each game in its column even when a page ends mid-row.
+      var Offset := FirstCardIndex mod Columns;
+      var RowCount := Ceil((Offset + FCards.Count) / Columns);
       while Rows.ChildrenCount < RowCount do
       begin
         var Row := TLayout.Create(Rows);
@@ -3264,13 +3457,16 @@ begin
       for var i := 0 to FCards.Count - 1 do
       begin
         var Card := FCards[i];
-        var ModeChanged := Card.ListMode <> FListMode;
+        if Card.ListMode <> FListMode then
+          Card.CoverSize := TSize.Create(0, 0);
         Card.ListMode := FListMode;
-        Card.Parent := Rows.Children[i div Columns];
+        var Column := (Offset + i) mod Columns;
+        Card.Parent := Rows.Children[(Offset + i) div Columns];
         Card.Align := TAlignLayout.Left;
         Card.Width := W;
-        Card.Margins.Right := IfThen(i mod Columns = Columns - 1, 0, 14);
-        Card.Position.X := (i mod Columns) * (W + 14); // Alignment order within this row.
+        Card.Margins.Left := IfThen(i = 0, Offset * (W + 14), 0);
+        Card.Margins.Right := IfThen(Column = Columns - 1, 0, 14);
+        Card.Position.X := Column * (W + 14); // Alignment order within this row.
         Card.Padding.Rect := RectF(8, 8, 8, 8);
         Card.TitleLayout.Height := 28;
         Card.platform.Align := TAlignLayout.Top;
@@ -3299,18 +3495,18 @@ begin
           Card.platform.Margins.Top := 0;
         end;
         Card.Selection.Visible := Card.TagObject = FSelected;
-        if ModeChanged then
-          LoadCardCover(Card, TLibraryGame(Card.TagObject))
-        else
-          Card.ArrangeArtwork(nil);
+        Card.ArrangeArtwork(nil);
       end;
       Rows.Height := RowCount * (H + Gap);
-      var More := LayoutMoreActions;
-      More.Visible := ButtonMore.Visible;
-      LayoutGrid.Height := Max(180, Rows.Height + IfThen(More.Visible, 64, 0));
+      LayoutPreviousActions.Visible := ButtonPreviousMore.Visible;
+      LayoutMoreActions.Visible := ButtonMore.Visible;
+      LayoutGrid.Height := Max(180, Rows.Height +
+        IfThen(LayoutPreviousActions.Visible, LayoutPreviousActions.Height, 0) +
+        IfThen(LayoutMoreActions.Visible, LayoutMoreActions.Height, 0));
     finally
       Rows.EndUpdate;
     end;
+    UpdateCardCovers(nil);
   finally
     FArranging := False;
   end;
@@ -4091,36 +4287,37 @@ begin
   FilterClick(Button);
 end;
 
+procedure TLibraryView.ResetCardPage;
+begin
+  FCardEnd := CardPageSize;
+  BuildCards;
+  VertScrollBoxScroll.ViewportPosition := TPointF.Zero;
+end;
+
 procedure TLibraryView.FilterClick(Sender: TObject);
 begin
   FSystemFilter := TButton(Sender).TagString;
   FLetterFilter := '';
-  FLimit := 48;
-  BuildCards;
-  VertScrollBoxScroll.ViewportPosition := TPointF.Zero;
+  ResetCardPage;
 end;
 
 procedure TLibraryView.ModeClick(Sender: TObject);
 begin
   FMode := TButton(Sender).Tag;
   FLetterFilter := '';
-  FLimit := 48;
-  BuildCards;
+  ResetCardPage;
 end;
 
 procedure TLibraryView.SearchChange(Sender: TObject);
 begin
   FLetterFilter := '';
-  FLimit := 48;
-  BuildCards;
+  ResetCardPage;
 end;
 
 procedure TLibraryView.LetterClick(Sender: TObject);
 begin
   FLetterFilter := TButton(Sender).TagString;
-  FLimit := 48;
-  BuildCards;
-  VertScrollBoxScroll.ViewportPosition := TPointF.Zero;
+  ResetCardPage;
 end;
 
 procedure TLibraryView.CardClick(Sender: TObject);
@@ -4286,12 +4483,37 @@ begin
 end;
 
 procedure TLibraryView.MoreClick(Sender: TObject);
+
+  function RowTop(Card: TLibraryCard): Single;
+  begin
+    Result := LayoutCardRows.Position.Y + TControl(Card.Parent).Position.Y;
+  end;
+
 begin
-  if FBuilding or (LayoutGrid = nil) then
+  if FBuilding or FPadMode or (FLoadThread <> nil) or (FCards.Count = 0) then
     Exit;
+  // Keep the row next to the clicked button at the same screen position.
   var Viewport := VertScrollBoxScroll.ViewportPosition;
-  Inc(FLimit, 48);
+  var Anchor: TLibraryCard;
+  if Sender = ButtonPreviousMore then
+  begin
+    if not ButtonPreviousMore.Visible then
+      Exit;
+    Anchor := FCards.First;
+    FCardEnd := Max(MaxLibraryCards, FCardEnd - CardPageSize);
+  end
+  else
+  begin
+    if not ButtonMore.Visible then
+      Exit;
+    Anchor := FCards.Last;
+    Inc(FCardEnd, CardPageSize);
+  end;
+  var OldTop := RowTop(Anchor);
   BuildCards(True);
+  VertScrollBoxScroll.RealignContent;
+  if FCards.Contains(Anchor) then
+    Viewport.Y := Max(0, Viewport.Y + RowTop(Anchor) - OldTop);
   VertScrollBoxScroll.ViewportPosition := Viewport;
 end;
 
@@ -4410,12 +4632,22 @@ begin
     ImagePadBackdropNext.TagString := '';
   end;
   if not FPadMode then
-    FLimit := Max(FLimit, FPadGames.IndexOf(FSelected) + 1);
+    FCardEnd := Max(CardPageSize, FPadGames.IndexOf(FSelected) + 1);
   FinishPadSelection;
   FPadStartPending := FPadMode;
   // Keep selection and catalog filters shared between both presentations.
   BuildCards;
   Resize;
+  if not FPadMode then
+    for var Card in FCards do
+      if Card.TagObject = FSelected then
+      begin
+        VertScrollBoxScroll.RealignContent;
+        var Row := TControl(Card.Parent);
+        VertScrollBoxScroll.ViewportPosition := PointF(0, Max(0, LayoutCardRows.Position.Y +
+            Row.Position.Y + (Row.Height - VertScrollBoxScroll.Height) / 2));
+        Break;
+      end;
   if Assigned(FOnPresentationChanged) then
     FOnPresentationChanged(Self);
 end;
@@ -4537,33 +4769,35 @@ begin
   RoundPadTextSizes(Slot);
 end;
 
-procedure TLibraryView.LoadPadCover(Image: TImage; Game: TLibraryGame);
+procedure TLibraryView.LoadPadCover(Image: TImage; Game: TLibraryGame; const Size: TSize; ResizeOnly: Boolean);
 begin
   if Image.Parent is TRectangle then
     for var i := 0 to TRectangle(Image.Parent).ControlsCount - 1 do
       if TRectangle(Image.Parent).Controls[i] is TLabel then
         TLabel(TRectangle(Image.Parent).Controls[i]).Text := Game.Title;
   var Location := Game.GamepadCover;
-  if Image.TagString = Location then
+  var SameCover := Image.TagString = Location;
+  if SameCover and not ResizeOnly then
   begin
     UpdatePadCardAppearance(Image);
     Exit;
   end;
   Image.TagString := Location;
   Image.Bitmap.RemoveCallback(Image);
-  Image.Bitmap := nil;
+  if not SameCover then
+    Image.Bitmap := nil;
   UpdatePadCardAppearance(Image);
   if Location = '' then
     Exit;
   var Fallback := Game.Cover;
-  Image.Bitmap.LoadFromFileAsync(Image, Location, 420, 600,
+  Image.Bitmap.LoadFromFileAsync(Image, Location, Size.cx, Size.cy,
     procedure(Success: Boolean)
     begin
       // Capture paths, not a catalog object which can be replaced during reload.
       if FClosing or (Image.TagString <> Location) then
         Exit;
       if not Success and (Fallback <> '') and (Fallback <> Location) then
-        Image.Bitmap.LoadFromFileAsync(Image, Fallback, 420, 600,
+        Image.Bitmap.LoadFromFileAsync(Image, Fallback, Size.cx, Size.cy,
           procedure(FallbackSuccess: Boolean)
           begin
             if not FClosing and (Image.TagString = Location) then
@@ -4572,6 +4806,46 @@ begin
       else
         UpdatePadCardAppearance(Image);
     end, FStorage);
+end;
+
+procedure TLibraryView.UpdatePadCoverSize(AfterResize: Boolean);
+begin
+  // Slots animate up to the focused size. Use that size for the whole pool.
+  var H := Min(290, Max(1, LayoutPadCarousel.Height));
+  var Margins := ImagePadCover0.Margins;
+  var Title := LabelPadShelfTitle0;
+  var Size := PreviewSize(H * 0.68 - Margins.Left - Margins.Right,
+    H - Margins.Top - Margins.Bottom - Title.Height - Title.Margins.Top - Title.Margins.Bottom);
+  if Size = FPadCoverSize then
+    Exit;
+  if FPadCoverSize.IsZero then
+  begin
+    FPadCoverSize := Size;
+    Exit;
+  end;
+  if not AfterResize then
+  begin
+    FTimerCoverResize.Enabled := True;
+    Exit;
+  end;
+  FPadCoverSize := Size;
+  for var I := 0 to High(FPadSlots) do
+  begin
+    if FPadCovers[I].TagString = '' then
+      Continue;
+    var Index := FPadSlots[I].Tag;
+    if FPadSlots[I].Visible and (Index >= 0) and (Index < FPadGames.Count) then
+      LoadPadCover(FPadCovers[I], FPadGames[Index], Size, True)
+    else
+    begin
+      FPadCovers[I].Bitmap.RemoveCallback(FPadCovers[I]);
+      FPadCovers[I].Bitmap := nil;
+      FPadCovers[I].TagString := '';
+    end;
+  end;
+  ImagePadPrevious.Bitmap.RemoveCallback(ImagePadPrevious);
+  ImagePadPrevious.Bitmap := nil;
+  ImagePadPrevious.TagString := '';
 end;
 
 procedure TLibraryView.ResizePadView;
@@ -4636,6 +4910,7 @@ begin
       LayoutGamepadLibrary.EndUpdate;
     end;
     EnsurePadSlots(Max(8, Ceil(LayoutPadCarousel.Width / Max(24, PadTouchStep)) + 7));
+    UpdateCardCovers(nil);
     if FPadTouchScrolling then
       LayoutPadScroll
     else
@@ -5033,7 +5308,7 @@ begin
         FPadCovers[i].TagString := Cover;
       end
       else
-        LoadPadCover(FPadCovers[i], FPadGames[Index]);
+        LoadPadCover(FPadCovers[i], FPadGames[Index], FPadCoverSize);
       FPadLabels[i].Text := FPadGames[Index].Title;
     end;
     FPadSlots[i].Visible := Visible;
@@ -5346,11 +5621,13 @@ begin
   end;
   LabelPadSubtitle.Text := Subtitle;
   UpdatePadBackdrop;
-  if RebuildGames and (Index > 0) then
-    LoadPadCover(ImagePadPrevious, FPadGames[Index - 1]);
   UpdatePadHints;
   if RebuildGames then
-    ResizePadView
+  begin
+    ResizePadView;
+    if Index > 0 then
+      LoadPadCover(ImagePadPrevious, FPadGames[Index - 1], FPadCoverSize);
+  end
   else
   begin
     if not FPadTouchScrolling then
@@ -5881,7 +6158,6 @@ begin
   Description.Text := FSelected.Description;
   if Description.Text = '' then
     Description.Text := FSelected.Genre;
-  LoadPadCover(ImagePadPageCover, FSelected);
   ButtonPadPagePlay.Text := Translate('Play');
   var Favorite := ButtonPadPageFavorite;
   Favorite.Text := Translate('Add to favorites');
@@ -5942,6 +6218,12 @@ begin
   var Image := RectanglePadPageArt;
   Image.Visible := Left.Height >= 180;
   Image.Height := Max(0, Min(Left.Width * 1.36, Left.Height - 112));
+  if Image.Visible and (FSelected <> nil) then
+  begin
+    var Size := PreviewSize(Left.Width, Image.Height);
+    LoadPadCover(ImagePadPageCover, FSelected, Size, Size <> FPadPageCoverSize);
+    FPadPageCoverSize := Size;
+  end;
   LabelPadPageTitle.TextSettings.Font.Size := IfThen(Width < 700, 21, 28);
   for var B in TArray<TButton>.Create(ButtonPadPagePlay, ButtonPadPageFavorite) do
   begin

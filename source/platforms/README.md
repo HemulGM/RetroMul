@@ -176,7 +176,7 @@ end;
 class procedure TExamplePlatform.RegisterCore;
 begin
   TPlatformRegistry.RegisterPlatform(
-    'example', 'Example Console', 'Example', 'Vendor',
+    TPlatformKind.HomeConsole, 'example', 'Example Console', 'Example', 'Vendor',
     'Example Console', 'example', ['example'],
     ['.example', '.zip', '.7z'], 'Example', 'example', 2);
   var Registration := TEmulationCoreRegistration.Create('EXAMPLE', ['.example']);
@@ -202,6 +202,16 @@ end;
 
 `RegisterPlatform` получает полный список внешних форматов для библиотеки
 и диалога открытия, включая реально поддерживаемые архивы.
+
+Для загрузки метаданных укажите числовой `ScreenScraperId` в конце вызова
+`TPlatformRegistry.RegisterPlatform`, после `Ports` и `SharedRomFolder`.
+Например, у GameCube последние аргументы — `4, '', 13`. Если ID пропущен
+или равен нулю, библиотека пропускает загрузку метаданных для этой платформы.
+Когда каталог зависит от файла, передайте следом функцию `ScreenScraperResolver`.
+Она получает имя файла и ID по умолчанию и возвращает итоговый ID или ноль.
+Пример выбора каталога FDS для файлов `.fds` и `.qd` есть в `RM.Platforms.NES`.
+Менять `RM.ScreenScraper` при добавлении платформы не требуется.
+
 `TEmulationCoreRegistration.Create` получает расширения образов внутри архивов.
 `ImageMatch` в примере использует нативные байты без специальной нормализации.
 Для собственного преобразования данных используйте свой загрузчик, сохраняя

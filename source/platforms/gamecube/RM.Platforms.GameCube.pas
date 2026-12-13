@@ -503,7 +503,7 @@ begin
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, GCSystemId, 'Nintendo GameCube',
     'GameCube', 'Nintendo', 'Nintendo GameCube GCN NGC', GCSystemId, [GCSystemId, 'gc', 'gcn', 'ngc'],
-    ['.iso', '.gcm', '.gcz', '.ciso', '.wia', '.rvz'], GCCoreId, GCSystemId, 4);
+    ['.iso', '.gcm', '.gcz', '.ciso', '.wia', '.rvz'], GCCoreId, GCSystemId, 4, '', 13);
   TPlatformRegistry.RegisterAlias('gcn', GCSystemId);
   var Registration := TEmulationCoreRegistration.Create(GCCoreId, []);
   Registration.Add(TCoreLoadStage.Stream, 1, RecognizeGameCube);

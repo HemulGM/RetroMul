@@ -39,7 +39,10 @@ uses
 
 const
   PlatformIcon =
-    'M10,25 L90,25 L100,65 L0,65 Z M10,55 L90,55 L90,60 L10,60 Z M20,30 L24,30 L24,48 L20,48 Z M30,30 L34,30 L34,48 L30,48 Z M40,30 L44,30 L44,48 L40,48 Z M50,30 L54,30 L54,48 L50,48 Z M60,30 L64,30 L64,48 L60,48 Z M75,33 L85,33 L85,43 L75,43 Z';
+    'M8,0 L88,0 L96,53 L88,64 L8,64 L0,53 Z M14,6 L82,6 L84,20 L12,20 Z M27,10 L69,10 L69,15 L27,15 ' +
+    'Z M32,27 L64,27 C65.1,27 66,27.9 66,29 L66,33 C66,34.1 65.1,35 64,35 L32,35 C30.9,35 30,34.1 ' +
+    '30,33 L30,29 C30,27.9 30.9,27 32,27 Z M7,42 L89,42 L90,49 L6,49 Z M18,54 L28,54 L28,59 L18,59 ' +
+    'Z M35,54 L45,54 L45,59 L35,59 Z M52,54 L62,54 L62,59 L52,59 Z M69,54 L79,54 L79,59 L69,59 Z';
 
 class procedure TA5200Platform.LoadGamepadPreset(Input: TInputManager; Port: Integer);
 begin
@@ -135,7 +138,7 @@ class procedure TA5200Platform.RegisterPlatforms;
 begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'at5200', 'Atari 5200', '5200',
     'Atari', 'Atari SuperSystem 5200', 'at5200', ['at5200', 'atari5200', 'a5200'],
-    ['.a52', '.car', '.bin', '.rom'], '', 'at5200', 4);
+    ['.a52', '.car', '.bin', '.rom'], '', 'at5200', 4, '', 40);
   TPlatformRegistry.RegisterAlias('a5200', 'at5200');
   TPlatformRegistry.RegisterAlias('atari5200', 'at5200');
 end;

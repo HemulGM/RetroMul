@@ -139,7 +139,7 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'dc', 'Dreamcast', 'Dreamcast',
     'Sega', 'DC Dreamcast GD-ROM', 'dc', ['dc', 'dreamcast'],
     ['.m3u', '.gdi', '.cdi', '.chd', '.cue', '.iso', '.mds', '.nrg', '.elf'],
-    'DC', 'dc', 4);
+    'DC', 'dc', 4, '', 23);
 end;
 
 class procedure TDCPlatform.RegisterCore;

@@ -152,7 +152,7 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'snes', 'Super Nintendo', 'SNES',
     'Nintendo', 'SNES Super Famicom', 'snes', ['snes'],
     ['.sfc', '.smc', '.swc', '.fig', '.st'],
-    'SNES', 'snes', 2);
+    'SNES', 'snes', 2, '', 4);
 end;
 
 class procedure TSNESPlatform.RegisterCore;

@@ -45,6 +45,13 @@ type
 
   TSettingsHiddenGameLaunch = procedure(Sender: TObject; const Game: THiddenLibraryGame) of object;
 
+  TSettingsScrapingActions = record
+    Active: function: Boolean of object;
+    Platforms: function(out IDs: TArray<string>): Boolean of object;
+    Run: function(const Options: TScraperOptions; const SystemId: string): Boolean of object;
+    Stop: TNotifyEvent;
+  end;
+
   TSettingsField = TSettingsBinding;
 
   TSettingsDevice = class
@@ -111,7 +118,7 @@ type
     FEditScraperUserName, FEditScraperPassword: TEdit;
     FLabelScraperQuota, FLabelScraperFailedQuota: TLabel;
     FScraperStatusRow: TSettingsRowView;
-    FButtonScraperQuota: TButton;
+    FButtonScraperQuota, FButtonScraperToggle, FButtonScraperPlatform: TButton;
     FEditAchievementUserName, FEditAchievementPassword: TEdit;
     FCheckBoxRememberAchievementPassword: TCheckBox;
     FButtonAchievementSignIn, FButtonAchievementSignOut: TButton;
@@ -179,6 +186,10 @@ type
     procedure UnhideGame(Game: THiddenLibraryGame);
     procedure LaunchHiddenGame(Game: THiddenLibraryGame);
     procedure BuildScrapingSettings;
+    function CurrentScraperOptions: TScraperOptions;
+    procedure RunScraping(const SystemId: string);
+    procedure ToggleScrapingClick(Sender: TObject);
+    procedure ChooseScrapingPlatformClick(Sender: TObject);
     procedure RefreshScrapingQuotaClick(Sender: TObject);
     procedure ScraperStatusTick(Sender: TObject);
     procedure UpdateScrapingControls;
@@ -275,6 +286,7 @@ type
     procedure PickLocation(Folder: Boolean; const Current: string; const Callback: TStorageSelectionCallback); virtual;
     procedure PickTemplateLocation(const Callback: TStorageSelectionCallback); virtual;
   public
+    Scraping: TSettingsScrapingActions;
     constructor CreateSettings(AOwner: TComponent; const Storage: IStorage; Input: TInputManager; const GameName: string = ''; const GameRomName: string = ''; const GameSettingsId: string = ''; const FixedPlatformPage: string = ''; const AchievementAccount: IRAAccount = nil);
     destructor Destroy; override;
     {$IFDEF ISMOBILE}
@@ -1497,6 +1509,8 @@ begin
   FLabelScraperFailedQuota := nil;
   FScraperStatusRow := nil;
   FButtonScraperQuota := nil;
+  FButtonScraperToggle := nil;
+  FButtonScraperPlatform := nil;
   FEditAchievementUserName := nil;
   if FEditAchievementPassword <> nil then
     FEditAchievementPassword.Text := '';
@@ -1581,9 +1595,12 @@ begin
   if Definition is TSettingsAction then
   begin
     var Action := TSettingsAction(Definition);
+    var Slot := TSettingsRowTemplate(R.Template).LayoutSettingEditorSlot;
+    Slot.Align := TAlignLayout.VertCenter;
+    Slot.Margins.Rect := TRectF.Empty;
+    Slot.Height := 32;
     var Button := SettingsButton(R.Template);
-    Button.Parent := TSettingsRowTemplate(R.Template).LayoutSettingEditorSlot;
-    TControl(Button.Parent).Margins.Rect := TRectF.Empty;
+    Button.Parent := Slot;
     Button.Align := TAlignLayout.Client;
     Button.Text := Translate(Action.ActionCaption);
     Button.OnClick := Action.OnExecute;
@@ -2288,6 +2305,16 @@ begin
   Check('RowBackgroundScraping', 'Background scraping',
     'Add information and front covers for games without a gamelist.xml entry.',
     ScraperSection, 'Enabled', False);
+  FContext.AddAction('RowScraperToggle', 'Scan library now',
+    'Look up missing game information once, even when automatic scraping is off.',
+    'Start scan', ToggleScrapingClick);
+  FButtonScraperToggle := TButton(FLastRow.Editor);
+  FButtonScraperToggle.Name := 'ButtonScraperToggle';
+  FContext.AddAction('RowScraperPlatform', 'Scan one platform',
+    'Choose a platform with missing game information. This replaces the current scan.',
+    'Choose platform', ChooseScrapingPlatformClick);
+  FButtonScraperPlatform := TButton(FLastRow.Editor);
+  FButtonScraperPlatform.Name := 'ButtonScraperPlatform';
   FCheckBoxScraperAnonymous := Check('RowScraperAnonymous', 'Use ScreenScraper anonymously',
     'Use the service without a personal account. Turn this off to use your ScreenScraper username and password.',
     ScraperSection, 'Anonymous', True);
@@ -2323,13 +2350,72 @@ begin
   UpdateScrapingControls;
 end;
 
+function TSettingsView.CurrentScraperOptions: TScraperOptions;
+begin
+  Result := Default(TScraperOptions);
+  Result.Anonymous := FCheckBoxScraperAnonymous.IsChecked;
+  Result.UserName := FEditScraperUserName.Text.Trim;
+  Result.Password := FEditScraperPassword.Text;
+  Result.Language := FSession.Drafts['main'].ReadString('General', 'Language', 'en');
+end;
+
+procedure TSettingsView.RunScraping(const SystemId: string);
+begin
+  if (FButtonScraperToggle = nil) or not Assigned(Scraping.Run) then
+    Exit;
+  var Options := CurrentScraperOptions;
+  if not Options.Anonymous and ((Options.UserName = '') or (Options.Password = '')) then
+  begin
+    LabelStatus.Text := Translate('Enter your ScreenScraper username and password.');
+    Exit;
+  end;
+  if Scraping.Run(Options, SystemId) then
+    LabelStatus.Text := ''
+  else
+    LabelStatus.Text := Translate('No games need scraping.');
+  UpdateScrapingControls;
+end;
+
+procedure TSettingsView.ToggleScrapingClick(Sender: TObject);
+begin
+  if Assigned(Scraping.Active) and Scraping.Active() then
+  begin
+    Scraping.Stop(Sender);
+    UpdateScrapingControls;
+  end
+  else
+    RunScraping('');
+end;
+
+procedure TSettingsView.ChooseScrapingPlatformClick(Sender: TObject);
+begin
+  var IDs: TArray<string>;
+  if not Scraping.Platforms(IDs) then
+  begin
+    LabelStatus.Text := Translate('Loading library...');
+    Exit;
+  end;
+  if Length(IDs) = 0 then
+  begin
+    LabelStatus.Text := Translate('No games need scraping.');
+    Exit;
+  end;
+  var Names: TArray<string>;
+  SetLength(Names, Length(IDs));
+  for var I := 0 to High(IDs) do
+    Names[I] := Translate(TPlatformRegistry.Require(IDs[I]).Name);
+  ShowRetroPlatformChoice(Self,
+    Translate('Choose a platform with missing game information. This replaces the current scan.'), Names,
+    procedure(Index: Integer)
+    begin
+      if (Index >= 0) and (Index < Length(IDs)) then
+        RunScraping(IDs[Index]);
+    end, 'Start scan', 'Cancel');
+end;
+
 procedure TSettingsView.RefreshScrapingQuotaClick(Sender: TObject);
 begin
-  var Options := Default(TScraperOptions);
-  Options.Anonymous := FCheckBoxScraperAnonymous.IsChecked;
-  Options.UserName := FEditScraperUserName.Text.Trim;
-  Options.Password := FEditScraperPassword.Text;
-  RefreshScreenScraperQuota(FStorage, Options);
+  RefreshScreenScraperQuota(FStorage, CurrentScraperOptions);
   UpdateScrapingControls;
 end;
 
@@ -2379,11 +2465,14 @@ procedure TSettingsView.UpdateScrapingControls;
 begin
   if FLabelScraperQuota = nil then
     Exit;
-  var Options := Default(TScraperOptions);
-  Options.Anonymous := FCheckBoxScraperAnonymous.IsChecked;
-  Options.UserName := FEditScraperUserName.Text.Trim;
-  Options.Password := FEditScraperPassword.Text;
+  var Options := CurrentScraperOptions;
   var Status := ScreenScraperStatus(Options);
+  FButtonScraperToggle.Enabled := Assigned(Scraping.Run) and Assigned(Scraping.Stop);
+  FButtonScraperPlatform.Enabled := Assigned(Scraping.Platforms) and Assigned(Scraping.Run);
+  if Assigned(Scraping.Active) and Scraping.Active() then
+    FButtonScraperToggle.Text := Translate('Stop scan')
+  else
+    FButtonScraperToggle.Text := Translate('Start scan');
   FEditScraperUserName.Enabled := not Options.Anonymous;
   FEditScraperPassword.Enabled := not Options.Anonymous;
   FButtonScraperQuota.Enabled := not Status.Checking;

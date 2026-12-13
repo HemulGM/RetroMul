@@ -569,7 +569,7 @@ begin
   if FRegistered then
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.Software, 'j2me', 'Java ME', 'J2ME', 'Java',
-    'CLDC MIDP mobile phone Java games', 'j2me', ['j2me', 'javame', 'midp'], ['.jar'], 'J2ME', 'j2me', 1);
+    'CLDC MIDP mobile phone Java games', 'j2me', ['j2me', 'javame', 'midp'], ['.jar'], 'J2ME', 'j2me', 1, '', 302);
   var Registration := TEmulationCoreRegistration.Create('J2ME', ['.jar']);
   Registration.Add(TCoreLoadStage.Source, 50, Recognize);
   RegisterEmulationCore(Registration);

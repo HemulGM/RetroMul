@@ -472,7 +472,7 @@ class procedure TC64Platform.RegisterPlatform;
 begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.Computer, C64PlatformId, 'Commodore 64', 'C64', 'Commodore',
     'Commodore 64 C64 C=64', C64PlatformId, ['c64', 'commodore64', 'commodore 64'],
-    C64Extensions, 'C64', C64PlatformId, 2);
+    C64Extensions, 'C64', C64PlatformId, 2, '', 66);
   var Registration := TEmulationCoreRegistration.Create(C64CoreId, C64Extensions);
   Registration.MaxArchiveImageSize := C64MaxImageSize;
   Registration.Add(TCoreLoadStage.Header, 70, RecognizeC64);

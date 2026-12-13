@@ -320,6 +320,9 @@ uses
 
 const
   ArenaSize = UInt64(1) shl 32;
+  {$WARN SYMBOL_PLATFORM OFF}
+  ArenaReserveFlags = MAP_PRIVATE or MAP_ANONYMOUS;
+  {$WARN SYMBOL_PLATFORM ON}
 
 var
   FastmemSignalLock: TObject;
@@ -461,7 +464,7 @@ begin
     Exit(False);
   FDescriptor := Integer(Section - 1);
   FPageSize := PageSize;
-  FBase := mmap(nil, ArenaSize, PROT_NONE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
+  FBase := mmap(nil, ArenaSize, PROT_NONE, ArenaReserveFlags, -1, 0);
   if FBase = MAP_FAILED then
     FBase := nil;
   Result := FBase <> nil;
@@ -491,7 +494,7 @@ begin
   if (FBase = nil) or not FMappings.TryGetValue(Effective, Size) then
     Exit(False);
   var Address := FBase + Effective;
-  Result := mmap(Address, Size, PROT_NONE, MAP_PRIVATE or MAP_ANONYMOUS or MAP_FIXED, -1, 0) = Address;
+  Result := mmap(Address, Size, PROT_NONE, ArenaReserveFlags or MAP_FIXED, -1, 0) = Address;
   if Result then
     FMappings.Remove(Effective);
 end;

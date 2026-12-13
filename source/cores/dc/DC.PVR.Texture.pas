@@ -217,9 +217,12 @@ begin
   if ((T.Format = TexPal4) or (T.Format = TexPal8)) and (T.PaletteGen <> PaletteGen) then
     Exit(False);
   for var P := T.FirstPage to T.LastPage do
-    if (FMemory.VRAMGens[P] <> T.Gens[(P - T.FirstPage) * 2]) or
-      (FMemory.VRAMGens[P + 1024] <> T.Gens[(P - T.FirstPage) * 2 + 1]) then
+  begin
+    var Page := FMemory.VRAM64(Cardinal(P) shl 13) shr 12;
+    if (FMemory.VRAMGens[Page] <> T.Gens[(P - T.FirstPage) * 2]) or
+      (FMemory.VRAMGens[Page + 1024] <> T.Gens[(P - T.FirstPage) * 2 + 1]) then
       Exit(False);
+  end;
   Result := True;
 end;
 
@@ -268,12 +271,12 @@ var
   function Read16(Offset: Cardinal): Cardinal;
   begin
     // Texture addresses are in the 64-bit view.
-    Result := PWord(VRAM + TDCMemory.VRAM64(Offset and $7FFFFE))^;
+    Result := PWord(VRAM + FMemory.VRAM64(Offset and FMemory.VRAMMask and not Cardinal(1)))^;
   end;
 
   function Read8(Offset: Cardinal): Cardinal;
   begin
-    Result := (VRAM + TDCMemory.VRAM64(Offset and $7FFFFF))^;
+    Result := (VRAM + FMemory.VRAM64(Offset and FMemory.VRAMMask))^;
   end;
 
   function PaletteColor(Index: Integer): Cardinal;
@@ -507,20 +510,16 @@ begin
         MaxOffset := Last;
     end;
   end;
-  // Source pages: a 64-bit range covers the same pages in both 4 MiB banks.
-  var Lo := (Base and $7FFFF8) shr 1;
-  var Hi := ((MaxOffset + 8) and $FFFFF8) shr 1;
-  if (Hi < Lo) or (Hi > $3FFFFF) then
-    Hi := $3FFFFF;
-  T.FirstPage := Lo shr 12;
-  T.LastPage := Hi shr 12;
+  // Every 8 KiB of texture addresses spans two 4 KiB linear pages.
+  T.FirstPage := Base shr 13;
+  T.LastPage := (MaxOffset + 8) shr 13;
   SetLength(T.Gens, (T.LastPage - T.FirstPage + 1) * 2);
   for var P := T.FirstPage to T.LastPage do
   begin
-    T.Gens[(P - T.FirstPage) * 2] := FMemory.VRAMGens[P];
-    T.Gens[(P - T.FirstPage) * 2 + 1] := FMemory.VRAMGens[P + 1024];
+    var Page := FMemory.VRAM64(Cardinal(P) shl 13) shr 12;
+    T.Gens[(P - T.FirstPage) * 2] := FMemory.VRAMGens[Page];
+    T.Gens[(P - T.FirstPage) * 2 + 1] := FMemory.VRAMGens[Page + 1024];
   end;
 end;
 
 end.
-

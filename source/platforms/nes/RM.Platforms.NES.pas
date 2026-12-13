@@ -137,14 +137,24 @@ begin
   end;
 end;
 
+const
+  FDSScreenScraperId = 106;
+
+function ResolveNESScreenScraperId(const FileName: string; DefaultId: Cardinal): Cardinal;
+begin
+  if MatchText(ExtractFileExt(FileName), ['.fds', '.qd']) then
+    Exit(FDSScreenScraperId);
+  Result := DefaultId;
+end;
+
 class procedure TNESPlatform.RegisterPlatforms;
 begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'nes', 'NES / Famicom', 'NES',
     'Nintendo', 'NES Famicom Dendy Disk System FDS', 'nes', ['nes'],
-    ['.nes', '.fds', '.qd', '.study', '.studybox', '.stbx', '.fcn'], 'NES', 'nes', 2);
+    ['.nes', '.fds', '.qd', '.study', '.studybox', '.stbx', '.fcn'], 'NES', 'nes', 2, '', 3, ResolveNESScreenScraperId);
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'fds', 'Famicom Disk System', 'FDS',
     'Nintendo', 'FDS Famicom Disk System Twin Famicom', 'fds', ['fds', 'famicomdisksystem'],
-    ['.fds', '.qd'], 'NES', 'nes', 2);
+    ['.fds', '.qd'], 'NES', 'nes', 2, '', FDSScreenScraperId);
 end;
 
 class procedure TNESPlatform.RegisterCore;

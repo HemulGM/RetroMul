@@ -72,7 +72,7 @@ procedure CloseRetroConfirmation(Owner: TComponent);
 
 procedure ShowRetroChoice(Owner: TComponent; const Text: string; const OnResult: TProc<TRetroDialogChoice>; const AcceptText, AlternativeText, CancelText: string);
 
-procedure ShowRetroPlatformChoice(Owner: TComponent; const Text: string; const Platforms: TArray<string>; const OnResult: TProc<Integer>);
+procedure ShowRetroPlatformChoice(Owner: TComponent; const Text: string; const Platforms: TArray<string>; const OnResult: TProc<Integer>; const AcceptText: string = 'Continue'; const CancelText: string = 'Cancel launch');
 
 procedure ShowRetroOpticalDriveChoice(Owner: TComponent; const Drives: TArray<string>; const OnResult: TProc<Integer>);
 
@@ -93,9 +93,10 @@ function PollRetroDialogInput(Owner: TCustomForm; Input: TInputManager; Active: 
 implementation
 
 uses
-  System.Math, System.StrUtils, System.Generics.Collections, FMX.TextLayout,
-  FMX.Graphics, FMX.Platform, RM.Icons, RM.Styles, System.RegularExpressions,
-  RM.LibraryNavigation, RM.Controls.Lifetime;
+  System.Math, System.StrUtils, System.Generics.Collections,
+  System.Generics.Defaults, FMX.TextLayout, FMX.Graphics, FMX.Platform, RM.Icons,
+  RM.Styles, System.RegularExpressions, RM.LibraryNavigation,
+  RM.Controls.Lifetime;
 
 {$R *.fmx}
 
@@ -106,6 +107,7 @@ type
     AcceptText, CancelText, AlternativeText: string;
     OnAlternative: TProc;
     Platforms: TArray<string>;
+    PlatformIndices: TArray<Integer>;
     HiddenGames: TArray<THiddenLibraryGame>;
     OnUnhideGame, OnPlayHiddenGame: TProc<THiddenLibraryGame>;
     OnPlatform: TProc<Integer>;
@@ -273,7 +275,7 @@ begin
         Exit;
 
   // These prefixes wrap another error, rather than a filename or other data.
-  for var Prefix in TArray<string>.Create('Uncaught ', 'Unable to open game: ', 'Autosave failed: ', 'Input error: ', 'Snapshot: ', 'CPS audio: ', 'CPS save: ', 'System 16 audio: ', 'System 16 save: ', 'System 32 audio: ', 'System 32 save: ', 'N64 save: ', 'PS1 audio: ', 'PS1 save: ', 'Dreamcast audio: ', 'Dreamcast save: ', 'NDS raster: ', 'A7800: ', 'ATARI800: ', 'ATARI800 audio: ', 'JAGUAR: ', 'A7800 audio: ', 'JAGUAR audio: ', 'Jaguar EEPROM: ', 'BK: ', 'BK floppy save: ') do
+  for var Prefix in TArray<string>.Create('Uncaught ', 'Unable to open game: ', 'Autosave failed: ', 'Input error: ', 'Snapshot: ', 'CPS audio: ', 'CPS save: ', 'System 16 audio: ', 'System 16 save: ', 'System 32 audio: ', 'System 32 save: ', 'NAOMI audio: ', 'NAOMI save: ', 'N64 save: ', 'PS1 audio: ', 'PS1 save: ', 'Dreamcast audio: ', 'Dreamcast save: ', 'NDS raster: ', 'A7800: ', 'ATARI800: ', 'ATARI800 audio: ', 'JAGUAR: ', 'A7800 audio: ', 'JAGUAR audio: ', 'Jaguar EEPROM: ', 'BK: ', 'BK floppy save: ') do
     if Text.StartsWith(Prefix) then
       Exit(Translate(Prefix) + TranslateCoreMessage(Text.Substring(Prefix.Length)));
 
@@ -350,12 +352,12 @@ begin
     Host.FOnActivity := OnActivity;
 end;
 
-procedure ShowRetroPlatformChoice(Owner: TComponent; const Text: string; const Platforms: TArray<string>; const OnResult: TProc<Integer>);
+procedure ShowRetroPlatformChoice(Owner: TComponent; const Text: string; const Platforms: TArray<string>; const OnResult: TProc<Integer>; const AcceptText, CancelText: string);
 begin
   var Host := FindHost(OwnerForm(Owner), True);
   if Host <> nil then
     Host.Enqueue(Owner, Text, TRetroDialogKind.PlatformChoice, nil,
-      'Continue', 'Cancel launch', '', nil, Platforms, OnResult);
+      AcceptText, CancelText, '', nil, Platforms, OnResult);
 end;
 
 procedure ShowRetroOpticalDriveChoice(Owner: TComponent; const Drives: TArray<string>; const OnResult: TProc<Integer>);
@@ -1140,7 +1142,11 @@ begin
   var PlatformCallback := FActive.OnPlatform;
   var PlatformIndex := -1;
   if Confirmed then
+  begin
     PlatformIndex := FDialog.ComboBoxPlatform.ItemIndex;
+    if (FActive.Kind = TRetroDialogKind.PlatformChoice) and (PlatformIndex >= 0) then
+      PlatformIndex := FActive.PlatformIndices[PlatformIndex];
+  end;
   FreeAndNil(FActive);
   FCompleting := True;
   try
@@ -1193,6 +1199,22 @@ begin
   Request.AlternativeText := AlternativeText;
   Request.OnAlternative := OnAlternative;
   Request.Platforms := Copy(Platforms);
+  if Kind = TRetroDialogKind.PlatformChoice then
+  begin
+    // Keep callbacks indexed by the caller's original array, including duplicate captions.
+    SetLength(Request.PlatformIndices, Length(Platforms));
+    for var I := 0 to High(Platforms) do
+      Request.PlatformIndices[I] := I;
+    TArray.Sort<Integer>(Request.PlatformIndices, TComparer<Integer>.Construct(
+      function(const Left, Right: Integer): Integer
+      begin
+        Result := CompareText(Platforms[Left], Platforms[Right]);
+        if Result = 0 then
+          Result := Left - Right;
+      end));
+    for var I := 0 to High(Platforms) do
+      Request.Platforms[I] := Platforms[Request.PlatformIndices[I]];
+  end;
   Request.OnPlatform := OnPlatform;
   if Requester <> nil then
     Requester.FreeNotification(Self);

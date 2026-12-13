@@ -31,8 +31,10 @@ uses
 
 const
   PlatformIcon =
- 'M8,24 L88,24 L98,72 L2,72 Z M12,30 L84,30 L86,44 L10,44 Z ' +
-    'M16,54 L30,54 L30,62 L16,62 Z M40,54 L48,54 L48,62 L40,62 Z M58,54 L66,54 L66,62 L58,62 Z';
+ 'M17,0 L79,0 L96,38 L92,55 L4,55 L0,38 Z M30,8 L66,8 C66.55,8 67,8.45 67,9 L67,15 C67,15.55 ' +
+    '66.55,16 66,16 L30,16 C29.45,16 29,15.55 29,15 L29,9 C29,8.45 29.45,8 30,8 Z M13,22 L83,22 ' +
+    'L85,27 L11,27 Z M10,33 L20,33 L20,39 L10,39 Z M24,33 L34,33 L34,39 L24,39 Z M62,33 L72,33 L72,39 ' +
+    'L62,39 Z M76,33 L86,33 L86,39 L76,39 Z M8,44 L88,44 L88,48 L8,48 Z';
 
 class procedure TA7800Platform.LoadGamepadPreset(Input: TInputManager; Port: Integer);
 begin
@@ -117,7 +119,7 @@ begin
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'at7800', 'Atari 7800', '7800', 'Atari',
     'Atari 7800 ProSystem', 'at7800', ['at7800', 'atari7800', 'a7800'],
-    ['.a78', '.bin', '.rom'], 'Atari7800', 'at7800', 2);
+    ['.a78', '.bin', '.rom'], 'Atari7800', 'at7800', 2, '', 41);
   TPlatformRegistry.RegisterAlias('atari7800', 'at7800');
   TPlatformRegistry.RegisterAlias('a7800', 'at7800');
   RegisterSnapshotPolicy('A7800', TSnapshotPolicy.Create(2));

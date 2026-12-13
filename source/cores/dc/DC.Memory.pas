@@ -1,7 +1,7 @@
 ﻿unit DC.Memory;
 
 // Dreamcast memories and the SH-4 physical page tables. VRAM is stored in
-// its 32-bit (linear) arrangement; the 64-bit bus interleaves the two 4 MiB
+// its 32-bit (linear) arrangement; the 64-bit bus interleaves the two VRAM
 // banks every 32 bits. Write generations count stores per 4 KiB page so that
 // decoded SH-4 code and cached textures can detect modification.
 {$IFDEF DC_CHECKED}{$Q+}{$R+}{$ELSE}{$O+}{$Q-}{$R-}{$ENDIF}
@@ -17,19 +17,20 @@ type
 
   TDCMemory = class
   private
+    FArcade: Boolean;
     FBlocks: array[0..4] of Pointer;
     function Allocate(Index, Size: Integer): PByte;
   public
     RAM, VRAM, ARAM, Boot, Flash: PByte;
-    RAMGens: array[0..DCRAMSize div 4096 - 1] of Cardinal;
-    VRAMGens: array[0..DCVRAMSize div 4096 - 1] of Cardinal;
+    RAMMask, VRAMMask, ARAMMask: Cardinal;
+    RAMGens, VRAMGens: TArray<Cardinal>;
     ReadPages, WritePages: TSH4PhysicalPages;
     Gens: TSH4PhysicalGens;
     // A render in flight writes linear VRAM PendingFirst..PendingLast-1;
     // device accesses that may observe that range call Barrier first.
     PendingFirst, PendingLast: Cardinal;
     Barrier: TDCVRAMBarrier;
-    constructor Create;
+    constructor Create(Arcade: Boolean = False);
     destructor Destroy; override;
     procedure BuildPages;
     procedure Observe(Offset, Size: Cardinal); inline;
@@ -37,7 +38,7 @@ type
     // removed so accesses take the device path, or restored.
     procedure MapVRAMPages(First, Last: Cardinal; Direct: Boolean);
     // Offset in the 64-bit VRAM view to the linear (32-bit view) offset.
-    class function VRAM64(Offset: Cardinal): Cardinal; static; inline;
+    function VRAM64(Offset: Cardinal): Cardinal; inline;
     procedure TouchVRAM(Offset, Size: Cardinal); inline;
     procedure TouchRAM(Offset, Size: Cardinal);
     function VRAMRead32(Offset: Cardinal): Cardinal; inline;
@@ -49,12 +50,24 @@ type
 
 implementation
 
-constructor TDCMemory.Create;
+constructor TDCMemory.Create(Arcade: Boolean);
 begin
   inherited Create;
-  RAM := Allocate(0, DCRAMSize);
-  VRAM := Allocate(1, DCVRAMSize);
-  ARAM := Allocate(2, DCARAMSize);
+  FArcade := Arcade;
+  RAMMask := DCRAMSize - 1;
+  VRAMMask := DCVRAMSize - 1;
+  ARAMMask := DCARAMSize - 1;
+  if Arcade then
+  begin
+    RAMMask := 32 * 1024 * 1024 - 1;
+    VRAMMask := 16 * 1024 * 1024 - 1;
+    ARAMMask := 8 * 1024 * 1024 - 1;
+  end;
+  SetLength(RAMGens, (RAMMask + 1) shr 12);
+  SetLength(VRAMGens, (VRAMMask + 1) shr 12);
+  RAM := Allocate(0, RAMMask + 1);
+  VRAM := Allocate(1, VRAMMask + 1);
+  ARAM := Allocate(2, ARAMMask + 1);
   Boot := Allocate(3, DCBootSize);
   Flash := Allocate(4, DCFlashSize);
   BuildPages;
@@ -86,26 +99,27 @@ begin
     var Base := Mirror * $200;
     for var P := 0 to 31 do
       ReadPages[Base + P] := Boot + P * 65536;
-    for var P := 0 to 1 do
-      ReadPages[Base + $20 + P] := Flash + P * 65536;
+    if not FArcade then
+      for var P := 0 to 1 do
+        ReadPages[Base + $20 + P] := Flash + P * 65536;
   end;
-  // Area 1: the installed 8 MiB of each 32-bit VRAM view. The upper
+  // Area 1: both linear VRAM views. On retail Dreamcast the upper
   // halves at 05800000 and 07800000 are unpopulated, not mirrors.
   for var Area in [$0500, $0700] do
-    for var P := 0 to 127 do
+    for var P := 0 to Integer(VRAMMask shr 16) do
     begin
       var Offset := P * 65536;
       ReadPages[Area + P] := VRAM + Offset;
       WritePages[Area + P] := VRAM + Offset;
       Gens[Area + P] := @VRAMGens[P * 16];
     end;
-  // Area 3: 16 MiB system RAM mirrored four times.
+  // Area 3: system RAM and its mirrors.
   for var P := $0C00 to $0FFF do
   begin
-    var Offset := (P and $FF) * 65536;
+    var Offset := (P and (RAMMask shr 16)) * 65536;
     ReadPages[P] := RAM + Offset;
     WritePages[P] := RAM + Offset;
-    Gens[P] := @RAMGens[(P and $FF) * 16];
+    Gens[P] := @RAMGens[(P and (RAMMask shr 16)) * 16];
   end;
 end;
 
@@ -119,7 +133,7 @@ procedure TDCMemory.MapVRAMPages(First, Last: Cardinal; Direct: Boolean);
 begin
   if Last <= First then
     Exit;
-  for var P := Integer(First shr 16) to Integer((Last - 1) shr 16) and $7F do
+  for var P := Integer(First shr 16) to Integer((Last - 1) shr 16) and Integer(VRAMMask shr 16) do
     for var Area in [$0500, $0700] do
     begin
       var Page := Area + P;
@@ -136,15 +150,17 @@ begin
     end;
 end;
 
-class function TDCMemory.VRAM64(Offset: Cardinal): Cardinal;
+function TDCMemory.VRAM64(Offset: Cardinal): Cardinal;
 begin
-  Result := ((Offset and $7FFFF8) shr 1) or (Offset and 3) or ((Offset and 4) shl 20);
+  // Bit 22 selects a 4 MiB bank in the linear view. NAOMI adds a
+  // second pair of banks, selected by bit 23 in both views.
+  Result := (Offset and VRAMMask and $800003) or ((Offset and $7FFFF8) shr 1) or ((Offset and 4) shl 20);
 end;
 
 procedure TDCMemory.TouchVRAM(Offset, Size: Cardinal);
 begin
-  var First := (Offset and $7FFFFF) shr 12;
-  var Last := ((Offset + Size - 1) and $7FFFFF) shr 12;
+  var First := (Offset and VRAMMask) shr 12;
+  var Last := ((Offset + Size - 1) and VRAMMask) shr 12;
   Inc(VRAMGens[First]);
   if Last <> First then
     Inc(VRAMGens[Last]);
@@ -154,8 +170,8 @@ procedure TDCMemory.TouchRAM(Offset, Size: Cardinal);
 begin
   if Size = 0 then
     Exit;
-  var Page := (Offset and $FFFFFF) shr 12;
-  var Last := ((Offset + Size - 1) and $FFFFFF) shr 12;
+  var Page := (Offset and RAMMask) shr 12;
+  var Last := ((Offset + Size - 1) and RAMMask) shr 12;
   repeat
     Inc(RAMGens[Page]);
     if Page = Last then
@@ -166,20 +182,20 @@ end;
 
 function TDCMemory.VRAMRead32(Offset: Cardinal): Cardinal;
 begin
-  Observe(Offset and $7FFFFC, 4);
-  Result := PCardinal(VRAM + (Offset and $7FFFFC))^;
+  Observe(Offset and VRAMMask and not Cardinal(3), 4);
+  Result := PCardinal(VRAM + (Offset and VRAMMask and not Cardinal(3)))^;
 end;
 
 procedure TDCMemory.VRAMWrite32(Offset, Value: Cardinal);
 begin
-  Observe(Offset and $7FFFFC, 4);
-  PCardinal(VRAM + (Offset and $7FFFFC))^ := Value;
-  Inc(VRAMGens[(Offset and $7FFFFF) shr 12]);
+  Observe(Offset and VRAMMask and not Cardinal(3), 4);
+  PCardinal(VRAM + (Offset and VRAMMask and not Cardinal(3)))^ := Value;
+  Inc(VRAMGens[(Offset and VRAMMask) shr 12]);
 end;
 
 function TDCMemory.VRAMRead64Path(Offset: Cardinal; Size: Integer): UInt64;
 begin
-  Offset := Offset and $7FFFFF;
+  Offset := Offset and VRAMMask;
   if Assigned(Barrier) then
   begin
     Observe(VRAM64(Offset) and not Cardinal(3), 4);
@@ -199,7 +215,7 @@ end;
 
 procedure TDCMemory.VRAMWrite64Path(Offset: Cardinal; Value: UInt64; Size: Integer);
 begin
-  Offset := Offset and $7FFFFF;
+  Offset := Offset and VRAMMask;
   if Assigned(Barrier) then
   begin
     Observe(VRAM64(Offset) and not Cardinal(3), 4);
@@ -226,9 +242,9 @@ end;
 
 procedure TDCMemory.SerializeState(Archive: TStateArchive);
 begin
-  Archive.Field(RAM^, DCRAMSize);
-  Archive.Field(VRAM^, DCVRAMSize);
-  Archive.Field(ARAM^, DCARAMSize);
+  Archive.Field(RAM^, RAMMask + 1);
+  Archive.Field(VRAM^, VRAMMask + 1);
+  Archive.Field(ARAM^, ARAMMask + 1);
   Archive.Field(Flash^, DCFlashSize);
   if Archive.Loading then
   begin

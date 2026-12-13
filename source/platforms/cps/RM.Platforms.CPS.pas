@@ -100,15 +100,15 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, 'cps1', 'Capcom Play System I', 'CPS-1',
     'Capcom', 'CPS CPS1 arcade', 'cps1', ['cps1'],
     [],
-    'CPS1', 'cps1', 4);
+    'CPS1', 'cps1', 4, '', 6);
   TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, 'cps2', 'Capcom Play System II', 'CPS-2',
     'Capcom', 'CPS CPS2 arcade', 'cps2', ['cps2'],
     [],
-    'CPS2', 'cps2', 4);
+    'CPS2', 'cps2', 4, '', 7);
   TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, 'cps3', 'Capcom Play System III', 'CPS-3',
     'Capcom', 'CPS CPS3 arcade SIMM No-CD', 'cps3', ['cps3'],
     [],
-    'CPS3', 'cps3', 2);
+    'CPS3', 'cps3', 2, '', 8);
 end;
 
 class procedure TCPSPlatform.RegisterCore;

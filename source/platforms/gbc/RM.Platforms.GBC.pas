@@ -143,7 +143,7 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'gbc', 'Game Boy Color', 'GBC',
     'Nintendo', 'GBC CGB', 'gbc', ['gbc'],
     ['.gbc', '.gbx'],
-    'GameBoyColor', 'gbc', 1);
+    'GameBoyColor', 'gbc', 1, '', 10);
 end;
 
 class procedure TGBCPlatform.RegisterCore;

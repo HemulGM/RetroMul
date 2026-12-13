@@ -148,7 +148,7 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'ps1', 'PlayStation', 'PS1',
     'Sony', 'PS1 PSX PSone PlayStation', 'ps1', ['ps1', 'psx', 'playstation'],
     ['.m3u', '.cue', '.chd', '.iso', '.mds', '.nrg', '.bin', '.exe'],
-    'PS1', 'ps1', 2);
+    'PS1', 'ps1', 2, '', 57);
 end;
 
 class procedure TPS1Platform.RegisterCore;

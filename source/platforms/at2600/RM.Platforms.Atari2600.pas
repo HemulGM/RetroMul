@@ -20,7 +20,7 @@ type
     class procedure RegisterCore; static;
     class procedure LoadLegacyKeys(var Keys: TPlatformInputKeyMap); static;
     class procedure RegisterInput(const Id: string); static;
-    class procedure RegisterClient(const Id, HelpText: string); static;
+    class procedure RegisterClient(const Id, IconData, HelpText: string); static;
     class procedure LoadGamepadPreset(Input: TInputManager; Port: Integer); static;
   public
     class procedure RegisterPlatform; static;
@@ -40,8 +40,25 @@ uses
   Core.Snapshots, Core.InputConfig, Core.PlatformServices, System.IniFiles;
 
 const
+  Atari2600ScreenScraperId = 26;
   PlatformIcon =
-    'M10,25 L90,25 L100,65 L0,65 Z M10,55 L90,55 L90,60 L10,60 Z M20,30 L24,30 L24,48 L20,48 Z M30,30 L34,30 L34,48 L30,48 Z M40,30 L44,30 L44,48 L40,48 Z M50,30 L54,30 L54,48 L50,48 Z M60,30 L64,30 L64,48 L60,48 Z M75,33 L85,33 L85,43 L75,43 Z';
+    'M9,0 L87,0 L96,39 L96,54 L0,54 L0,39 Z M15.5,6 L17.5,6 C18.33,6 19,6.67 19,7.5 L19,15.5 C19,16.33 ' +
+    '18.33,17 17.5,17 L15.5,17 C14.67,17 14,16.33 14,15.5 L14,7.5 C14,6.67 14.67,6 15.5,6 Z M24.5,6 ' +
+    'L26.5,6 C27.33,6 28,6.67 28,7.5 L28,15.5 C28,16.33 27.33,17 26.5,17 L24.5,17 C23.67,17 23,16.33 ' +
+    '23,15.5 L23,7.5 C23,6.67 23.67,6 24.5,6 Z M69.5,6 L71.5,6 C72.33,6 73,6.67 73,7.5 L73,15.5 ' +
+    'C73,16.33 72.33,17 71.5,17 L69.5,17 C68.67,17 68,16.33 68,15.5 L68,7.5 C68,6.67 68.67,6 69.5,6 ' +
+    'Z M78.5,6 L80.5,6 C81.33,6 82,6.67 82,7.5 L82,15.5 C82,16.33 81.33,17 80.5,17 L78.5,17 C77.67,17 ' +
+    '77,16.33 77,15.5 L77,7.5 C77,6.67 77.67,6 78.5,6 Z M34,8 L62,8 C62.55,8 63,8.45 63,9 L63,14 ' +
+    'C63,14.55 62.55,15 62,15 L34,15 C33.45,15 33,14.55 33,14 L33,9 C33,8.45 33.45,8 34,8 Z M10,22 ' +
+    'L86,22 L86,25 L10,25 Z M9,28 L87,28 L87,31 L9,31 Z M8,34 L88,34 L88,37 L8,37 Z M4,40 L92,40 ' +
+    'L92,44 L4,44 Z M73,47 L86,47 L86,50 L73,50 Z';
+  SystemChangerIcon =
+    'M23,0 L93,0 L96,4 L96,62 L92,66 L23,66 L23,49 L0,49 L0,16 L23,16 Z M6,21 L23,21 L23,44 L6,44 ' +
+    'Z M33,7 L40,7 L40,17 L33,17 Z M45,7 L52,7 L52,17 L45,17 Z M57,7 L64,7 L64,17 L57,17 Z M77,8 ' +
+    'L88,8 L88,15 L77,15 Z M37,24 L82,24 C82.55,24 83,24.45 83,25 L83,32 C83,32.55 82.55,33 82,33 ' +
+    'L37,33 C36.45,33 36,32.55 36,32 L36,25 C36,24.45 36.45,24 37,24 Z M29,40 L90,40 L90,44 L29,44 ' +
+    'Z M34,50 L41,50 L41,58 L34,58 Z M45,50 L52,50 L52,58 L45,58 Z M56,50 L63,50 L63,58 L56,58 Z ' +
+    'M67,50 L74,50 L74,58 L67,58 Z M78,50 L85,50 L85,58 L78,58 Z';
 
 procedure ReadA2600InputPorts(Ini: TCustomIniFile; var Ports: TCoreInputPorts);
 begin
@@ -179,7 +196,7 @@ class procedure TA2600Platform.RegisterPlatforms;
 begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'at2600', 'Atari 2600', '2600',
     'Atari', 'Atari VCS 2600', 'at2600', ['at2600', 'atari2600', 'a2600'],
-    ['.a26', '.bin', '.rom'], '', 'at2600', 2);
+    ['.a26', '.bin', '.rom'], '', 'at2600', 2, '', Atari2600ScreenScraperId);
   TPlatformRegistry.RegisterAlias('a2600', 'at2600');
   TPlatformRegistry.RegisterAlias('atari2600', 'at2600');
 end;
@@ -234,7 +251,7 @@ begin
   RegisterPlatformInput(Id, Definition);
 end;
 
-class procedure TA2600Platform.RegisterClient(const Id, HelpText: string);
+class procedure TA2600Platform.RegisterClient(const Id, IconData, HelpText: string);
 begin
   RegisterSettingsPlatform(Id, TAtari2600Settings, HelpText);
   RegisterPlatformSettingsDevices(Id, TAtari2600SettingsDevices);
@@ -247,7 +264,7 @@ begin
   RegisterInput(Id);
   RegisterPlatformGamepads(Id, TGamepadAtari2600Standart,
     [TGamepadDeviceVariant.Create('pad-analog', TGamepadAtari2600Paddles)]);
-  RegisterPlatformPresentation(Id, Id, PlatformIcon);
+  RegisterPlatformPresentation(Id, Id, IconData);
 end;
 
 class procedure TA2600Platform.RegisterSystemChanger;
@@ -257,7 +274,7 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, IntvSystemChangerId, 'Intellivision System Changer',
     'System Changer', 'Mattel', 'Mattel Intellivision II System Changer 4610 Portofino Atari 2600',
     'systemchanger', ['systemchanger', 'intv-system-changer'],
-    ['.systemchanger', '.a26', '.bin', '.rom'], '', IntvSystemChangerId, 2);
+    ['.systemchanger', '.a26', '.bin', '.rom'], '', IntvSystemChangerId, 2, '', Atari2600ScreenScraperId);
   RegisterSnapshotPolicy(IntvSystemChangerCoreId, TSnapshotPolicy.Create(3));
   RegisterInputPortsReader(IntvSystemChangerId, ReadA2600InputPorts);
   var Service := Default(TPlatformServices);
@@ -275,7 +292,7 @@ begin
   Registration.MaxArchiveImageSize := 512 * 1024;
   Registration.Add(TCoreLoadStage.Source, 5, RecognizeSystemChanger);
   RegisterEmulationCore(Registration);
-  RegisterClient(IntvSystemChangerId,
+  RegisterClient(IntvSystemChangerId, SystemChangerIcon,
     'Run Atari 2600 cartridges through the System Changer external picture and sound path. ' +
     'Use its Select and Reset switches and configure joysticks or paddle pairs in the controller settings.');
   FSystemChangerRegistered := True;
@@ -286,7 +303,7 @@ begin
   if FRegistered then
     Exit;
   RegisterCore;
-  RegisterClient(ROM_SYSTEM_A2600,
+  RegisterClient(ROM_SYSTEM_A2600, PlatformIcon,
     'Start with automatic cartridge detection. With generic .bin or .rom images, the platform ' +
     'folder identifies the console. Choose the correct TV standard and, for Atari 2600 paddle ' +
     'games, configure the paddle controller.');

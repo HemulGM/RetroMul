@@ -33,10 +33,28 @@ uses
   RM.Settings.Callouts, RM.Settings.Devices;
 
 const
-  PlatformIcon = '''
-     M8,24 L88,24 L98,72 L2,72 Z M12,30 L84,30 L86,44 L10,44 Z
-     M16,54 L30,54 L30,62 L16,62 Z M40,54 L48,54 L48,62 L40,62 Z M58,54 L66,54 L66,62 L58,62 Z
-     ''';
+  PlatformIcon =
+ 'M17,7 C27,-2 69,-2 79,7 C90,16 96,37 96,49 C96,59 89,65 79,65 L17,65 C7,65 0,59 0,49 C0,37 ' +
+    '6,16 17,7 Z M16,53 L32,53 C33.1,53 34,53.9 34,55 L34,58 C34,59.1 33.1,60 32,60 L16,60 C14.9,60 ' +
+    '14,59.1 14,58 L14,55 C14,53.9 14.9,53 16,53 Z M64,53 L80,53 C81.1,53 82,53.9 82,55 L82,58 C82,59.1 ' +
+    '81.1,60 80,60 L64,60 C62.9,60 62,59.1 62,58 L62,55 C62,53.9 62.9,53 64,53 Z M28,12 L68,12 C69.1,12 ' +
+    '70,12.9 70,14 L70,17 C70,18.1 69.1,19 68,19 L28,19 C26.9,19 26,18.1 26,17 L26,14 C26,12.9 26.9,12 ' +
+    '28,12 Z M14,28 C31,34 65,34 82,28 L84,33 C65,40 31,40 12,33 Z M48,40 C50.76,40 53,41.79 53,44 ' +
+    'C53,46.21 50.76,48 48,48 C45.24,48 43,46.21 43,44 C43,41.79 45.24,40 48,40 Z M9,39 L11.7,39 ' +
+    'L11.7,47 L9,47 Z M14,39 L16.7,39 L16.7,47 L14,47 Z M19,39 L21.7,39 L21.7,47 L19,47 Z M74,39 ' +
+    'L76.7,39 L76.7,47 L74,47 Z M79,39 L81.7,39 L81.7,47 L79,47 Z M84,39 L86.7,39 L86.7,47 L84,47 ' +
+    'Z';
+  JaguarCDIcon =
+    'M20,4 C28,-1 68,-1 76,4 L81,27 C90,34 96,54 96,64 C96,73 88,78 80,78 L16,78 C8,78 0,73 0,64 ' +
+    'C0,54 6,34 15,27 Z M48,7 C63.46,7 76,18.19 76,32 C76,45.81 63.46,57 48,57 C32.54,57 20,45.81 ' +
+    '20,32 C20,18.19 32.54,7 48,7 Z M48,13 C60.15,13 70,21.51 70,32 C70,42.49 60.15,51 48,51 C35.85,51 ' +
+    '26,42.49 26,32 C26,21.51 35.85,13 48,13 Z M32,32 C32,13 64,13 64,32 L56,32 C56,23 40,23 40,32 ' +
+    'Z M16,65 L32,65 C33.1,65 34,65.9 34,67 L34,70 C34,71.1 33.1,72 32,72 L16,72 C14.9,72 14,71.1 ' +
+    '14,70 L14,67 C14,65.9 14.9,65 16,65 Z M64,65 L80,65 C81.1,65 82,65.9 82,67 L82,70 C82,71.1 ' +
+    '81.1,72 80,72 L64,72 C62.9,72 62,71.1 62,70 L62,67 C62,65.9 62.9,65 64,65 Z M48,62 C50.21,62 ' +
+    '52,63.79 52,66 C52,68.21 50.21,70 48,70 C45.79,70 44,68.21 44,66 C44,63.79 45.79,62 48,62 Z ' +
+    'M83,47.2 C85.1,47.2 86.8,48.9 86.8,51 C86.8,53.1 85.1,54.8 83,54.8 C80.9,54.8 79.2,53.1 79.2,51 ' +
+    'C79.2,48.9 80.9,47.2 83,47.2 Z';
 
 class procedure TJaguarPlatform.LoadGamepadPreset(Input: TInputManager; Port: Integer);
 begin
@@ -164,12 +182,12 @@ begin
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'jaguar', 'Atari Jaguar', 'Jaguar', 'Atari',
     'Atari Jaguar', 'jaguar', ['jaguar', 'atarijaguar', 'jag'],
-    ['.j64', '.bin', '.rom'], 'Jaguar', 'jaguar', 2);
+    ['.j64', '.bin', '.rom'], 'Jaguar', 'jaguar', 2, '', 27);
   TPlatformRegistry.RegisterAlias('atarijaguar', 'jaguar');
   TPlatformRegistry.RegisterAlias('jag', 'jaguar');
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'jaguarcd', 'Atari Jaguar CD', 'Jaguar CD', 'Atari',
     'Atari Jaguar CD', 'jaguarcd', ['jaguarcd', 'jaguar-cd', 'atarijaguarcd'],
-    ['.m3u', '.cue', '.chd', '.cdi', '.mds', '.nrg', '.ccd'], 'Jaguar', 'jaguar', 2);
+    ['.m3u', '.cue', '.chd', '.cdi', '.mds', '.nrg', '.ccd'], 'Jaguar', 'jaguar', 2, '', 171);
   RegisterSnapshotPolicy('JAGUAR', TSnapshotPolicy.Create(2));
   var Registration := TEmulationCoreRegistration.Create('JAGUAR', ['.j64', '.bin', '.rom']);
   // Identify Jaguar's raw audio/data layout before the generic CDI and M3U
@@ -184,6 +202,8 @@ begin
     'Keep Jaguar cartridges and Jaguar CD images in separate folders. The boot mode offers ' +
     'fast startup or the original boot ROM. Changes to boot and video standard apply when the ' +
     'game is reopened.');
+  RegisterPlatformPresentation('jaguar', 'jaguar', PlatformIcon);
+  RegisterPlatformPresentation('jaguarcd', 'jaguar', JaguarCDIcon);
   for var Id in ['jaguar', 'jaguarcd'] do
   begin
     RegisterPlatformSettingsDevices(Id, TJaguarSettingsDevices);
@@ -194,8 +214,6 @@ begin
     RegisterPlatformSessionHandler(Id, TPlatformSessionHandler);
     RegisterPlatformInputHandler(Id, TJaguarInputHandler);
     RegisterPlatformGamepads(Id, TGamepadJaguar, []);
-  // Console silhouette is a subject-specific image.
-    RegisterPlatformPresentation(Id, 'jaguar', PlatformIcon);
     var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
         TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
         TEmulatorButton.C, TEmulatorButton.Start, TEmulatorButton.Select,

@@ -16,6 +16,14 @@ uses
   DC.Maple;
 
 type
+  // Optional external device on the G1 bus, owned by the host machine.
+  TG1Device = class
+  public
+    function Read(Offset: Cardinal; Size: Integer): Cardinal; virtual; abstract;
+    procedure Write(Offset, Value: Cardinal; Size: Integer); virtual; abstract;
+    function DMARead(Dest: PByte; Count: Cardinal): Integer; virtual; abstract;
+  end;
+
   TDCHollyState = record
     Regs: array[0..$5FF] of Cardinal; // 005F6800..005F7FFF
     // G2 channel completion times (DCNever: idle).
@@ -46,6 +54,7 @@ type
     function RAMPointer(Address: Cardinal): PByte; inline;
   public
     S: TDCHollyState;
+    G1: TG1Device;
     // SB_SFRES written with 7611h.
     OnSoftReset: procedure of object;
     constructor Create(Memory: TDCMemory; Scheduler: TDCScheduler; Interrupts: TDCInterrupts; Periph: TSH4Periph; PVR: TDCPVR; GDROM: TDCGDROM; AICA: TDCAICA; Maple: TDCMaple);
@@ -139,7 +148,7 @@ end;
 
 function TDCHolly.RAMPointer(Address: Cardinal): PByte;
 begin
-  Result := FMemory.RAM + (Address and (DCRAMSize - 1));
+  Result := FMemory.RAM + (Address and FMemory.RAMMask);
 end;
 
 { Area 4 }
@@ -246,7 +255,7 @@ begin
       Inc(Steps);
       if Shift then
         Link := Link * 32;
-      var Block := (BaseAddress + Link) and (DCRAMSize - 1) and $FFFFE0;
+      var Block := (BaseAddress + Link) and FMemory.RAMMask and not Cardinal(31);
       var Count := PCardinal(RAMPointer(Block + $18))^ and $FF;
       if Count = 0 then
         Count := 256;
@@ -315,11 +324,16 @@ begin
   if (Reg(SB_GDDIR) and 1) <> 0 then
   begin
     var Buffer: TBytes;
+    if G1 <> nil then
+      Length := Length and $01FFFFE0;
     SetLength(Buffer, Length);
     if Length > 0 then
-      Moved := FGDROM.DMARead(@Buffer[0], Length);
+      if G1 <> nil then
+        Moved := G1.DMARead(@Buffer[0], Length)
+      else
+        Moved := FGDROM.DMARead(@Buffer[0], Length);
     // Programs also load sound data straight into the AICA's wave RAM.
-    if (Address >= $00800000) and (Address < $00A00000) then
+    if (Address >= $00800000) and (Address <= $00800000 + FMemory.ARAMMask) then
     begin
       for var I := 0 to Moved div 4 - 1 do
         FAICA.WriteRAM(Address - $00800000 + Cardinal(I) * 4, PCardinal(@Buffer[I * 4])^, 4);
@@ -361,7 +375,7 @@ begin
   begin
     var P := PCardinal(RAMPointer(RAMAddress));
     // AICA wave RAM at 00800000, registers at 00700000; other G2 targets are absent.
-    if (G2Address >= $00800000) and (G2Address < $00A00000) then
+    if (G2Address >= $00800000) and (G2Address <= $00800000 + FMemory.ARAMMask) then
     begin
       if ToRAM then
         P^ := FAICA.ReadRAM(G2Address - $00800000, 4)

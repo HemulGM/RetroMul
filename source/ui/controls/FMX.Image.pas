@@ -305,13 +305,33 @@ begin
       Source := TStorage.Default;
     var Stream := Source.OpenRead(FileName);
     try
-      if not TBitmapCodecManager.LoadFromStream(Stream, Result) or
+      var MaxSize: Cardinal := 0;
+      if (AFitWidth > 0) and (AFitHeight > 0) then
+      begin
+        // Same decoder as TBitmap.LoadThumbnailFromFile, without a UI bitmap.
+        // Embedded previews can ignore the requested dimensions.
+        if Stream.ClassType = TFileStream then
+        begin
+          try
+            if TBitmapCodecManager.LoadThumbnailFromFile(TFileStream(Stream).FileName,
+              AFitWidth, AFitHeight, False, Result) and (Result.Width > 0) and (Result.Height > 0) then
+              Exit;
+          except
+            // Fall back to the original stream if the codec cannot make a thumbnail.
+          end;
+        end
+        else
+          // Virtual storage (including Android content URIs) has no native filename.
+          MaxSize := Ceil(Max(AFitWidth, AFitHeight));
+      end;
+      if not TBitmapCodecManager.LoadFromStream(Stream, Result, MaxSize) or
         (Result.Width < 1) or (Result.Height < 1) then
         raise Exception.Create('Unable to decode image: ' + FileName);
     finally
       Stream.Free;
     end;
-    if (AFitWidth > 0) and (AFitHeight > 0) then
+    if (AFitWidth > 0) and (AFitHeight > 0) and
+      ((Result.Width > AFitWidth) or (Result.Height > AFitHeight)) then
     begin
       var Fit := TRectF.Create(0, 0, Result.Width, Result.Height);
       Fit.Fit(TRectF.Create(0, 0, AFitWidth, AFitHeight));

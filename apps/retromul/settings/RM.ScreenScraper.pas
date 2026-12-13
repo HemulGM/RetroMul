@@ -4,7 +4,7 @@ interface
 
 uses
   System.Classes, System.IniFiles, System.Generics.Collections, System.JSON,
-  System.Net.HttpClient, Core.Storage;
+  System.Net.HttpClient, Core.Storage, Core.Platforms;
 
 const
   ScraperSection = 'ScreenScraper';
@@ -41,6 +41,8 @@ type
     class function Empty: TScraperStatus; static;
   end;
 
+  TScraperPlatformEvent = procedure(const SystemId: string) of object;
+
   TScreenScraperWorker = class(TThread)
   private
     FStorage: IStorage;
@@ -51,6 +53,8 @@ type
     FAuth: string;
     FStatus: TScraperStatus;
     FRetryAfter: Cardinal;
+    FOnPlatformChanged: TScraperPlatformEvent;
+    procedure NotifyPlatform(SystemId: string);
     procedure ReceiveData(const Sender: TObject; ContentLength, ReadCount: Int64; var Abort: Boolean);
     procedure CheckCancelled;
     procedure PublishStatus;
@@ -66,10 +70,13 @@ type
     destructor Destroy; override;
     function TakeUpdates: TArray<TScraperUpdate>;
     function Cancelled: Boolean;
+    property OnPlatformChanged: TScraperPlatformEvent read FOnPlatformChanged write FOnPlatformChanged;
     property RetryAfter: Cardinal read FRetryAfter;
   end;
 
-function ScreenScraperSystem(const SystemId, FileName: string): string;
+function ScreenScraperSystem(const SystemId, FileName: string): string; overload;
+
+function ScreenScraperSystem(const platform: TPlatformInfo; const FileName: string): string; overload;
 
 function ScreenScraperStatus(const Options: TScraperOptions): TScraperStatus;
 
@@ -97,7 +104,7 @@ uses
   System.SysUtils, System.IOUtils, System.StrUtils, System.Math, System.Hash,
   System.Generics.Defaults, System.NetEncoding, System.Net.URLClient,
   System.RegularExpressions, Xml.XMLIntf, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom,
-  Core.MediaArchive, Core.Archive.Container, Core.GameList, Core.Platforms
+  Core.MediaArchive, Core.Archive.Container, Core.GameList
   {$IFDEF MSWINDOWS}, RA.Account{$ENDIF}
   {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
@@ -234,40 +241,22 @@ begin
 end;
 
 function ScreenScraperSystem(const SystemId, FileName: string): string;
-const
-  Systems: array[0..44] of string = ('md', 'sms', 'nes', 'snes', 'cps1', 'cps2', 'cps3',
-    'gb', 'gbc', 'gba', 'n64', 'nds', 'sega32x', 'segacd', 'gg', 'saturn', 'dc',
-    'ngp', 'at2600', 'jaguar', 'lynx', 'pce', 'at5200', 'at7800', 'ws', 'wsc',
-    'colecovision', 'gw', 'ps1', 'ps2', 'psp', 'neogeocd', 'zx', 'ngpc', 'sgx',
-    'fds', 'sg1000', 'msx1', 'pcecd', 'intellivision', 'msx2', 'msx2plus',
-    'neogeo', 'jaguarcd', 'j2me');
-  IDs: array[Low(Systems)..High(Systems)] of Integer = (1, 2, 3, 4, 6, 7, 8,
-    9, 10, 12, 14, 15, 19, 20, 21, 22, 23, 25, 26, 27, 28, 31, 40, 41, 45, 46,
-    48, 52, 57, 58, 61, 70, 76, 82, 105, 106, 109, 113, 114, 115, 116, 117, 142, 171, 302);
 begin
-  if SameText(SystemId, 'nes') and MatchText(ExtractFileExt(FileName), ['.fds', '.qd']) then
-    Exit('106');
-  if SameText(SystemId, 'cpc') then
-    Exit('65');
-  if SameText(SystemId, 'c64') then
-    Exit('66');
-  if SameText(SystemId, 'bk') then
-    Exit('93');
-  if SameText(SystemId, 'atari800') then
-    Exit('43');
-  // ScreenScraper catalogs these titles under SG-1000.
-  if MatchText(SystemId, ['omv', 'sc3000', 'sf7000']) then
-    Exit('109');
-  // The System Changer runs Atari 2600 cartridges.
-  if SameText(SystemId, 'intv-system-changer') then
-    Exit('26');
-  if MatchText(SystemId, ['system16', 'system18', 'system32']) then
-    Exit('147'); // Sega Classics
-  var Index := IndexText(SystemId, Systems);
-  if Index >= 0 then
-    Result := IDs[Index].ToString
+  var platform: TPlatformInfo;
+  if TPlatformRegistry.Find(SystemId, platform) then
+    Result := ScreenScraperSystem(platform, FileName)
   else
     Result := '';
+end;
+
+function ScreenScraperSystem(const platform: TPlatformInfo; const FileName: string): string;
+begin
+  var Id := platform.ScreenScraperId;
+  if Assigned(platform.ScreenScraperResolver) then
+    Id := platform.ScreenScraperResolver(FileName, Id);
+  if Id = 0 then
+    Exit('');
+  Result := Id.ToString;
 end;
 
 function LoadScraperMisses(const Storage: IStorage): TStringList;
@@ -777,6 +766,17 @@ begin
   end;
 end;
 
+procedure TScreenScraperWorker.NotifyPlatform(SystemId: string);
+begin
+  if Assigned(FOnPlatformChanged) then
+    TThread.Queue(Self,
+      procedure
+      begin
+        if not Terminated then
+          FOnPlatformChanged(SystemId);
+      end);
+end;
+
 procedure TScreenScraperWorker.ReceiveData(const Sender: TObject; ContentLength, ReadCount: Int64; var Abort: Boolean);
 begin
   Abort := Terminated or (ReadCount > 16 * 1024 * 1024);
@@ -1194,6 +1194,7 @@ begin
         FStatus := TScraperStatus.Empty;
       var BlockedCatalogs := THashSet<string>.Create;
       try
+        var CurrentSystem := '';
         for var Pending in Jobs do
         begin
           CheckCancelled;
@@ -1202,6 +1203,11 @@ begin
           var Job := Pending.Key;
           if BlockedCatalogs.Contains(Job.XMLFile) then
             Continue;
+          if CurrentSystem <> Job.SystemId then
+          begin
+            CurrentSystem := Job.SystemId;
+            NotifyPlatform(CurrentSystem);
+          end;
           var Update: TScraperUpdate;
           var Complete, Missing: Boolean;
           try

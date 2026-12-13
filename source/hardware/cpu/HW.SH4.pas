@@ -213,6 +213,7 @@ type
       {$ENDIF}
   private
     FBus: TSH4Bus;
+    FAllowZeroSlot: Boolean;
     FFetch: TSH4Fetch;
     FFetchUser: Pointer;
     FStepHook: TSH4StepHook;
@@ -632,7 +633,7 @@ type
       // Diagnostics: the chaining code counts where it stops (JitExits);
       // every instruction's handler called (none written out).
       JitStats, JitCallsOnly: Boolean;
-    constructor Create(const Bus: TSH4Bus; NowCounter, DeadlineCounter: PInt64);
+    constructor Create(const Bus: TSH4Bus; NowCounter, DeadlineCounter: PInt64; AllowZeroSlot: Boolean = False);
     destructor Destroy; override;
     procedure Reset;
     // Physical page tables or MMU/OCRAM state changed.
@@ -2963,6 +2964,10 @@ begin
     else
       K := oFPUDisabled;
   end;
+  // NAOMI runtime thunks use JMP @Rn followed by $0000 as padding.
+  // Limit this compatibility behavior to delay slots on arcade boards.
+  if Slot and (Op = 0) and FAllowZeroSlot then
+    K := oNOP;
   if Slot and ((K = oIllegal) or Branch) then
     K := oSlotIllegal;
   if K in [oIllegal, oSlotIllegal, oFPUDisabled, oSlotFPUDisabled] then
@@ -6200,7 +6205,7 @@ end;
 
 { Control }
 
-constructor TSH4.Create(const Bus: TSH4Bus; NowCounter, DeadlineCounter: PInt64);
+constructor TSH4.Create(const Bus: TSH4Bus; NowCounter, DeadlineCounter: PInt64; AllowZeroSlot: Boolean);
 begin
   inherited Create;
   if (Bus.ReadPages = nil) or (Bus.WritePages = nil) or (Bus.Gens = nil) or
@@ -6209,6 +6214,7 @@ begin
   if (NowCounter = nil) or (DeadlineCounter = nil) then
     raise EArgumentException.Create('SH-4 requires time counters');
   FBus := Bus;
+  FAllowZeroSlot := AllowZeroSlot;
   Now := NowCounter;
   Deadline := DeadlineCounter;
   FBlocksEnabled := True;

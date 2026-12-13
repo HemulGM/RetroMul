@@ -88,7 +88,7 @@ begin
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'lynx', 'Lynx', 'Lynx', 'Atari',
     'Atari Lynx Handy portable', 'lynx', ['lynx', 'atarilynx'],
-    ['.lnx', '.lyx', '.o', '.com', '.bll'], 'Lynx', 'lynx', 1);
+    ['.lnx', '.lyx', '.o', '.com', '.bll'], 'Lynx', 'lynx', 1, '', 28);
   RegisterSnapshotPolicy('LYNX', TSnapshotPolicy.Create(1));
   var Registration := TEmulationCoreRegistration.Create('LYNX', ['.lnx', '.lyx', '.o', '.com', '.bll']);
   Registration.MaxArchiveImageSize := 2 * 1024 * 1024;

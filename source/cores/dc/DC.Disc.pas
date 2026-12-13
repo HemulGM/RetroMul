@@ -55,6 +55,8 @@ type
   end;
 
 // The boot area of a data track starts with the hardware ID string.
+function ReadSegaDiscID(Disc: TCDDisc; out Product: string): Boolean;
+
 function IsDreamcastDisc(Disc: TCDDisc): Boolean;
 // Undo the slice permutation the boot ROM applies to a CD boot file.
 
@@ -72,8 +74,9 @@ begin
     Result := 1;
 end;
 
-function IsDreamcastDisc(Disc: TCDDisc): Boolean;
+function ReadSegaDiscID(Disc: TCDDisc; out Product: string): Boolean;
 begin
+  Product := '';
   Result := False;
   var Wrapper := TDCDisc.Create(Disc);
   try
@@ -81,9 +84,19 @@ begin
       Exit;
     var Sector := Wrapper.ReadBootSector(0);
     Result := (Length(Sector) >= 16) and CompareMem(@Sector[0], PAnsiChar(HardwareID), 16);
+    if Result and (Length(Sector) >= $4A) then
+      Product := TEncoding.ASCII.GetString(Sector, $40, 10).Trim;
   finally
     Wrapper.Free;
   end;
+end;
+
+function IsDreamcastDisc(Disc: TCDDisc): Boolean;
+begin
+  // Arcade GD-ROMs share the console hardware ID but use GDL/GDS product codes.
+  var Product: string;
+  Result := ReadSegaDiscID(Disc, Product) and not Product.StartsWith('GDL-', True) and
+    not Product.StartsWith('GDS-', True);
 end;
 
 constructor TDCDisc.Create(Disc: TCDDisc);

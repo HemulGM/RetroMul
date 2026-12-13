@@ -329,11 +329,11 @@ begin
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, 'sms', 'Master System', 'Master System',
     'Sega', 'SMS Mark III', 'mastersystem', ['mastersystem', 'sms'],
     ['.sms'],
-    'MasterSystem', 'sms', 2);
+    'MasterSystem', 'sms', 2, '', 2);
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HandheldConsole, 'gg', 'Game Gear', 'Game Gear',
     'Sega', 'GG GameGear', 'gamegear', ['gamegear', 'gg'],
     ['.gg'],
-    'GameGear', 'gg', 1);
+    'GameGear', 'gg', 1, '', 21);
   RegisterSnapshotPolicy('SMS', TSnapshotPolicy.Create(4));
   RegisterSnapshotPolicy('GG', TSnapshotPolicy.Create(4));
   var Registration := TEmulationCoreRegistration.Create('SMS', ['.sms', '.gg']);

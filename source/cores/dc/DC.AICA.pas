@@ -117,12 +117,12 @@ end;
 
 function TDCAICA.SoundRead(Address: Cardinal): Byte;
 begin
-  Result := FMemory.ARAM[Address and (DCARAMSize - 1)];
+  Result := FMemory.ARAM[Address and FMemory.ARAMMask];
 end;
 
 procedure TDCAICA.SoundWrite(Address: Cardinal; Value: Byte);
 begin
-  FMemory.ARAM[Address and (DCARAMSize - 1)] := Value;
+  FMemory.ARAM[Address and FMemory.ARAMMask] := Value;
 end;
 
 function TDCAICA.ARMRead(Address: Cardinal; Size: Integer): Cardinal;
@@ -132,7 +132,7 @@ begin
   var Wave := Address and $FFFFFF;
   if Wave < $800000 then
   begin
-    Wave := Wave and (DCARAMSize - 1);
+    Wave := Wave and FMemory.ARAMMask;
     case Size of
       1:
         Exit(FMemory.ARAM[Wave]);
@@ -161,7 +161,7 @@ begin
     var A := (Address + Cardinal(I)) and $FFFFFF;
     var V: Byte;
     if A < $800000 then
-      V := FMemory.ARAM[A and (DCARAMSize - 1)]
+      V := FMemory.ARAM[A and FMemory.ARAMMask]
     else if A < $808000 then
     begin
       if not ReadShared(A - $800000, V) then
@@ -180,7 +180,7 @@ begin
   var Wave := Address and $FFFFFF;
   if Wave < $800000 then
   begin
-    Wave := Wave and (DCARAMSize - 1);
+    Wave := Wave and FMemory.ARAMMask;
     case Size of
       1:
         begin
@@ -207,7 +207,7 @@ begin
     var A := (Address + Cardinal(I)) and $FFFFFF;
     var V := Byte(Value shr (I * 8));
     if A < $800000 then
-      FMemory.ARAM[A and (DCARAMSize - 1)] := V
+      FMemory.ARAM[A and FMemory.ARAMMask] := V
     else if A < $808000 then
       if not WriteShared(A - $800000, V, True) then
         FAICA.WriteRegister(A - $800000, V);
@@ -369,7 +369,7 @@ end;
 function TDCAICA.ReadRAM(Offset: Cardinal; Size: Integer): Cardinal;
 begin
   Sync;
-  Offset := Offset and (DCARAMSize - 1);
+  Offset := Offset and FMemory.ARAMMask;
   case Size of
     1:
       Result := FMemory.ARAM[Offset];
@@ -383,7 +383,7 @@ end;
 procedure TDCAICA.WriteRAM(Offset, Value: Cardinal; Size: Integer);
 begin
   Sync;
-  Offset := Offset and (DCARAMSize - 1);
+  Offset := Offset and FMemory.ARAMMask;
   case Size of
     1:
       FMemory.ARAM[Offset] := Byte(Value);

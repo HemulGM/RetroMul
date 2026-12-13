@@ -52,6 +52,8 @@ type
 
   TDCMapleDevice = class
   public
+    // A bridge may append a second, independently framed response.
+    ExtraWords: Byte;
     // Handles one frame: the response code and its length in words.
     function Handle(Command, Address: Byte; Data: PCardinal; Words: Integer; Reply: PCardinal; out Response: Byte): Integer; virtual; abstract;
     procedure SerializeState(Archive: TStateArchive); virtual;
@@ -633,7 +635,7 @@ begin
     Sender := Sender or (1 shl (AUnit - 1));
   Reply[0] := Cardinal(Response) or (Cardinal(Byte(Header shr 16)) shl 8) or (Cardinal(Sender) shl 16) or
     (Cardinal(Length) shl 24);
-  Result := Length + 1;
+  Result := Length + 1 + Device.ExtraWords;
   if (Trace <> nil) and (Command = 1) then
     Trace.Add(Format('  reply %.8x %.8x %.8x %.8x %.8x', [Reply[0], Reply[1], Reply[2], Reply[3], Reply[4]]));
 end;
@@ -645,10 +647,10 @@ var
 begin
   Result := 0;
   var RAM := FMemory.RAM;
-  var Address := Table and $FFFFE0;
+  var Address := Table and FMemory.RAMMask and not Cardinal(31);
   for var Guard := 0 to 63 do
   begin
-    var Control := PCardinal(RAM + (Address and $FFFFFC))^;
+    var Control := PCardinal(RAM + (Address and FMemory.RAMMask and not Cardinal(3)))^;
     var Pattern := (Control shr 8) and 7;
     var Port := Integer((Control shr 16) and 3);
     var Words := Integer(Control and $FF) + 1;
@@ -664,7 +666,7 @@ begin
     var Destination: Cardinal := 0;
     if Pattern = 0 then
     begin
-      Destination := PCardinal(RAM + ((Address + 4) and $FFFFFC))^;
+      Destination := PCardinal(RAM + ((Address + 4) and FMemory.RAMMask and not Cardinal(3)))^;
       Inc(Address, 8);
     end
     else
@@ -672,12 +674,12 @@ begin
     if Pattern = 0 then
     begin
       for var I := 0 to Words - 1 do
-        Frame[I] := PCardinal(RAM + ((Address + Cardinal(I) * 4) and $FFFFFC))^;
+        Frame[I] := PCardinal(RAM + ((Address + Cardinal(I) * 4) and FMemory.RAMMask and not Cardinal(3)))^;
       Inc(Address, Cardinal(Words) * 4);
       var Count := DispatchFrame(Port, @Frame[0], Words, @Reply[0]);
-      var Target := Destination and $FFFFFC;
+      var Target := Destination and FMemory.RAMMask and not Cardinal(3);
       for var I := 0 to Count - 1 do
-        PCardinal(RAM + ((Target + Cardinal(I) * 4) and $FFFFFC))^ := Reply[I];
+        PCardinal(RAM + ((Target + Cardinal(I) * 4) and FMemory.RAMMask and not Cardinal(3)))^ := Reply[I];
       FMemory.TouchRAM(Target, Cardinal(Count) * 4);
       Inc(Result, Words + Count);
     end;

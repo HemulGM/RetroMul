@@ -35,9 +35,20 @@ uses
 
 const
   ConsolePath =
- 'M6,11 H90 L98,26 V46 H6 Z M14,17 V36 H39 V17 Z M51,17 V36 H80 V17 Z ' +
-    'M6,50 H98 V56 H6 Z M12,59 H40 V73 H12 Z M64,59 H92 V73 H64 Z ' +
-    'M23,62 V70 H29 V62 Z M75,62 V70 H81 V62 Z';
+ 'M5,0 L91,0 L96,7 L96,60 L92,64 L4,64 L0,60 L0,7 Z M8,6 L28,6 C29.66,6 31,7.34 31,9 L31,48 C31,49.66 ' +
+    '29.66,51 28,51 L8,51 C6.34,51 5,49.66 5,48 L5,9 C5,7.34 6.34,6 8,6 Z M9,10 L13,10 L13,14 L9,14 ' +
+    'Z M16,10 L20,10 L20,14 L16,14 Z M23,10 L27,10 L27,14 L23,14 Z M9,17 L13,17 L13,21 L9,21 Z M16,17 ' +
+    'L20,17 L20,21 L16,21 Z M23,17 L27,17 L27,21 L23,21 Z M9,24 L13,24 L13,28 L9,28 Z M16,24 L20,24 ' +
+    'L20,28 L16,28 Z M23,24 L27,24 L27,28 L23,28 Z M18,31 C22.42,31 26,34.58 26,39 C26,43.42 22.42,47 ' +
+    '18,47 C13.58,47 10,43.42 10,39 C10,34.58 13.58,31 18,31 Z M68,6 L88,6 C89.66,6 91,7.34 91,9 ' +
+    'L91,48 C91,49.66 89.66,51 88,51 L68,51 C66.34,51 65,49.66 65,48 L65,9 C65,7.34 66.34,6 68,6 ' +
+    'Z M69,10 L73,10 L73,14 L69,14 Z M76,10 L80,10 L80,14 L76,14 Z M83,10 L87,10 L87,14 L83,14 Z ' +
+    'M69,17 L73,17 L73,21 L69,21 Z M76,17 L80,17 L80,21 L76,21 Z M83,17 L87,17 L87,21 L83,21 Z M69,24 ' +
+    'L73,24 L73,28 L69,28 Z M76,24 L80,24 L80,28 L76,28 Z M83,24 L87,24 L87,28 L83,28 Z M78,31 C82.42,31 ' +
+    '86,34.58 86,39 C86,43.42 82.42,47 78,47 C73.58,47 70,43.42 70,39 C70,34.58 73.58,31 78,31 Z ' +
+    'M36,7 L39.8,7 L39.8,26 L36,26 Z M42.8,7 L46.6,7 L46.6,26 L42.8,26 Z M49.6,7 L53.4,7 L53.4,26 ' +
+    'L49.6,26 Z M56.4,7 L60.2,7 L60.2,26 L56.4,26 Z M36,32 L60,32 L60,37 L36,37 Z M36,42 L46,42 ' +
+    'L46,49 L36,49 Z M51,42 L60,42 L60,49 L51,49 Z M5,55 L91,55 L91,59 L5,59 Z';
   MaxMappingBytes = 64 * 1024;
   FirmwareNames: array[0..18] of string =
     ('exec.bin', 'grom.bin', 'miniexec.bin', 'minigrom.bin', 'ecs.bin',
@@ -291,7 +302,7 @@ begin
     Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.HomeConsole, IntvPlatformId, 'Intellivision', 'Intellivision', 'Mattel',
     'Mattel Intellivision INTV', IntvPlatformId, ['intellivision', 'intv'],
-    ['.int', '.itv', '.rom', '.bin', '.cc3', '.luigi', '.playcable', '.kiosk'], 'Intellivision', IntvPlatformId, 4);
+    ['.int', '.itv', '.rom', '.bin', '.cc3', '.luigi', '.playcable', '.kiosk'], 'Intellivision', IntvPlatformId, 4, '', 115);
   TPlatformRegistry.RegisterAlias('intv', IntvPlatformId);
   var SnapshotPolicy := TSnapshotPolicy.Create(8);
   SnapshotPolicy.AcceptedVersions := [1, 2, 3, 4, 5, 6, 7, 8];

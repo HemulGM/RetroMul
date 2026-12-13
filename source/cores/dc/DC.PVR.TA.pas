@@ -288,11 +288,11 @@ end;
 
 procedure TDCTA.ListInit;
 begin
-  FCurrent := ContextFor(FPVR.R[PVRTAISPBase shr 2] and $7FFFFF);
+  FCurrent := ContextFor(FPVR.R[PVRTAISPBase shr 2] and FMemory.VRAMMask);
   WaitIdle(FCurrent);
   FCurrent.Clear;
-  FCurrent.OLBase := FPVR.R[PVRTAOLBase shr 2] and $7FFFFF;
-  FCurrent.OLLimit := FPVR.R[PVRTAOLLimit shr 2] and $7FFFFF;
+  FCurrent.OLBase := FPVR.R[PVRTAOLBase shr 2] and FMemory.VRAMMask;
+  FCurrent.OLLimit := FPVR.R[PVRTAOLLimit shr 2] and FMemory.VRAMMask;
   FList := -1;
   FListsDone := 0;
   FVertexType := -1;
@@ -821,7 +821,7 @@ begin
       var Pixel := FYUVBlock * 2;
       var X := Pixel mod Width;
       var Y := Pixel div Width;
-      var Base := FPVR.R[PVRTAYUVTexBase shr 2] and $7FFFF8;
+      var Base := FPVR.R[PVRTAYUVTexBase shr 2] and FMemory.VRAMMask and not Cardinal(7);
       FMemory.VRAMWrite64Path(Base + Cardinal(Y * Width + X) * 2, Data^, 4);
       Inc(FYUVBlock);
       var Heights := Integer(((Ctrl shr 8) and $3F) + 1) * 16;
@@ -843,7 +843,7 @@ begin
   var BlocksX := Integer(Ctrl and $3F) + 1;
   var BlocksY := Integer((Ctrl shr 8) and $3F) + 1;
   var Width := BlocksX * 16;
-  var Base := FPVR.R[PVRTAYUVTexBase shr 2] and $7FFFF8;
+  var Base := FPVR.R[PVRTAYUVTexBase shr 2] and FMemory.VRAMMask and not Cardinal(7);
   var BX := FYUVBlock mod BlocksX;
   var BY := FYUVBlock div BlocksX;
   var Bytes := PByte(@FYUVBuffer[0]);
@@ -969,8 +969,8 @@ begin
     // from saved PVR registers; historical ranges cannot be reconstructed.
     if (Archive.Version = 1) and (FCurrent <> nil) then
     begin
-      FCurrent.OLBase := FPVR.R[PVRTAOLBase shr 2] and $7FFFFF;
-      FCurrent.OLLimit := FPVR.R[PVRTAOLLimit shr 2] and $7FFFFF;
+      FCurrent.OLBase := FPVR.R[PVRTAOLBase shr 2] and FMemory.VRAMMask;
+      FCurrent.OLLimit := FPVR.R[PVRTAOLLimit shr 2] and FMemory.VRAMMask;
     end;
     Rendering := nil;
     if RenderingIndex >= 0 then

@@ -171,6 +171,13 @@ begin
   FState.Settings.View := TSettingsView.CreateSettings(FView, FState.Session.Storage, FState.Input.Manager,
     GameName, GameLocation, GameSettingsId, '', FState.AchievementAccount);
   FState.Settings.View.OnLaunchHiddenGame := LaunchHiddenGame;
+  if FState.Browser.View <> nil then
+  begin
+    FState.Settings.View.Scraping.Active := FState.Browser.View.ScrapingActive;
+    FState.Settings.View.Scraping.Platforms := FState.Browser.View.GetScrapingPlatforms;
+    FState.Settings.View.Scraping.Run := FState.Browser.View.RunScraping;
+    FState.Settings.View.Scraping.Stop := FState.Browser.View.CancelScrapingClick;
+  end;
   if (FState.Browser.View <> nil) and
     (Sender = FState.Browser.View.ButtonConfigureLibrary) then
     FState.Settings.View.SelectCategory(SETTINGS_CATEGORY_LIBRARY)

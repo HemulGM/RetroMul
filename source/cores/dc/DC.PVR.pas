@@ -343,9 +343,9 @@ begin
   var Stride := (Words + Modulus - 1) * 4;
   // A render in flight finishes before its buffer is shown.
   var Span := Cardinal(Lines) * Cardinal(Stride) + Cardinal(Width) * 4;
-  FMemory.Observe(R[PVRFBRSOF1 shr 2] and $7FFFFF, Span);
+  FMemory.Observe(R[PVRFBRSOF1 shr 2] and FMemory.VRAMMask, Span);
   if Interlaced then
-    FMemory.Observe(R[PVRFBRSOF2 shr 2] and $7FFFFF, Span);
+    FMemory.Observe(R[PVRFBRSOF2 shr 2] and FMemory.VRAMMask, Span);
   var VRAM := FMemory.VRAM;
   if Length(FLine) < Width then
     SetLength(FLine, Width);
@@ -395,8 +395,8 @@ begin
         begin
           // 16-bit pixels through a table of the 65536 colours.
           var Table: PCardinal := @FPixels16[0];
-          var First := Base and $7FFFFE;
-          if First + Cardinal(Width) * 2 <= DCVRAMSize then
+          var First := Base and FMemory.VRAMMask and not Cardinal(1);
+          if First + Cardinal(Width) * 2 <= FMemory.VRAMMask + 1 then
           begin
             // The line does not wrap around VRAM.
             var Src: PWord := PWord(VRAM + First);
@@ -405,20 +405,20 @@ begin
           end
           else
             for var X := 0 to Width - 1 do
-              Line[X] := Table[PWord(VRAM + ((Base + Cardinal(X) * 2) and $7FFFFE))^];
+              Line[X] := Table[PWord(VRAM + ((Base + Cardinal(X) * 2) and FMemory.VRAMMask and not Cardinal(1)))^];
         end;
       2:
         for var X := 0 to Width - 1 do
         begin
           var A := Base + Cardinal(X) * 3;
-          var BB := (VRAM + (A and $7FFFFF))^;
-          var GG := (VRAM + ((A + 1) and $7FFFFF))^;
-          var RR := (VRAM + ((A + 2) and $7FFFFF))^;
+          var BB := (VRAM + (A and FMemory.VRAMMask))^;
+          var GG := (VRAM + ((A + 1) and FMemory.VRAMMask))^;
+          var RR := (VRAM + ((A + 2) and FMemory.VRAMMask))^;
           Line[X] := $FF000000 or (Cardinal(RR) shl 16) or (Cardinal(GG) shl 8) or Cardinal(BB);
         end;
     else
       for var X := 0 to Width - 1 do
-        Line[X] := $FF000000 or (PCardinal(VRAM + ((Base + Cardinal(X) * 4) and $7FFFFC))^ and $FFFFFF);
+        Line[X] := $FF000000 or (PCardinal(VRAM + ((Base + Cardinal(X) * 4) and FMemory.VRAMMask and not Cardinal(3)))^ and $FFFFFF);
     end;
     // Into the picture, doubled.
     if PixelDouble then

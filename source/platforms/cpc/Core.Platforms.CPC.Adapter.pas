@@ -123,7 +123,8 @@ implementation
 uses
   System.Diagnostics, System.Hash, System.Math, System.IOUtils,
   System.RegularExpressions, CPC.Disk, Core.CD.Disc, Core.MediaArchive,
-  Core.EmbeddedFirmware, Core.SavePaths, Core.PerformanceHints, PCM.Audio;
+  Core.EmbeddedFirmware, Core.SavePaths, Core.PerformanceHints, PCM.Audio,
+  Core.Audio.Output;
 
 const
   FirmwareResources: array[TCPCModel] of string = ('R2765351768CBE010', 'R342478B10FA22839', 'R0BF8F010CA014ED8');
@@ -582,7 +583,7 @@ begin
         if AudioEnabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           for var Index := 0 to High(Samples) do
             Samples[Index] := Round(Samples[Index] * Volume);
           Audio.Submit(Samples, Length(Samples) div Format.Channels);

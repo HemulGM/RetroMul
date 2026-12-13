@@ -3,7 +3,7 @@
 interface
 
 uses
-  PCM.Audio, PCM.Audio.Backend;
+  PCM.Audio, Core.Audio.Output, PCM.Audio.Backend;
 
 type
   TJ2MEAudioFactory = reference to function(const Format: TPCMAudioFormat): IPCMAudioBackend;
@@ -69,7 +69,7 @@ begin
   if Assigned(Factory) then
     FAudio := TPCMAudio.Create(Format, Factory(Format))
   else
-    FAudio := TPCMAudio.Create(Format);
+    FAudio := CreateGameAudio(Format);
   Check;
   FCanPause := FAudio.SetPaused(True);
   FPriming := True;

@@ -266,6 +266,11 @@
         <DCCReference Include="..\..\source\cores\nds\NDS.Sound.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.Console.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.Cartridge.pas"/>
+        <DCCReference Include="..\..\source\cores\atarist\ST.Disk.pas"/>
+        <DCCReference Include="..\..\source\cores\atarist\ST.Machine.pas"/>
+        <DCCReference Include="..\..\source\cores\atarist\ST.Firmware.pas"/>
+        <DCCReference Include="..\..\source\platforms\atarist\Core.Platforms.AtariST.Adapter.pas"/>
+        <DCCReference Include="..\..\source\platforms\atarist\RM.Platforms.AtariST.pas"/>
         <DCCReference Include="..\..\source\cores\at8\A8.Firmware.pas"/>
         <DCCReference Include="..\..\source\cores\at8\A8.Media.pas"/>
         <DCCReference Include="..\..\source\cores\at8\A8.Machine.pas"/>

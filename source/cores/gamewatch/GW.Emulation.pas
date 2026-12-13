@@ -50,7 +50,7 @@ implementation
 
 uses
   System.Diagnostics, System.Math, Core.SavePaths, Core.PerformanceHints,
-  PCM.Audio;
+  PCM.Audio, Core.Audio.Output;
 
 function TGWWorker.GetInputPorts: TCoreInputPorts;
 begin
@@ -313,7 +313,7 @@ begin
         if Enabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           SetLength(Samples, (Length(Console.Samples) div 2) * 2);
           for var i := 0 to High(Samples) do
             Samples[i] := Round(Console.Samples[i] * Volume);

@@ -32,6 +32,8 @@ type
     FPreferFastCore, FFastCorePrepared, FFastCoreAvailable, FFastCoreApplied: Boolean;
     FPreviousIdeal, FFastIdeal: array[0..3] of Byte;
     FFastCoreSlot: Integer;
+    FPrioritizeWorker, FWorkerPriorityRaised: Boolean;
+    FFastCoreMask, FPreviousMask: NativeUInt;
     {$ENDIF}
     FName: string;
     FTargetNanos: Int64;
@@ -62,6 +64,11 @@ type
     {$ENDIF}
     // True means a command/stop woke the worker before the deadline.
     function WaitUntil(Wake: TEvent; Deadline: Int64): Boolean;
+    {$IFDEF MSWINDOWS}
+    // Set before BeginWork for a latency-sensitive worker. Pause restores the
+    // normal thread priority and the previous selection of processor cores.
+    property PrioritizeWorker: Boolean read FPrioritizeWorker write FPrioritizeWorker;
+    {$ENDIF}
     procedure BeginWork;
     // False accumulates a segment; True reports all segments since the last report.
     // End every segment before sleeping; this excludes limiter/paused time.
@@ -215,6 +222,7 @@ begin
       end;
       Dec(Slot);
     end;
+  FFastCoreMask := FastMask;
   Move(Ideal, FFastIdeal, SizeOf(Ideal));
   FFastCoreAvailable := True;
 end;
@@ -227,6 +235,8 @@ begin
     PrepareFastCore;
   if not FFastCoreAvailable then
     Exit;
+  if FPrioritizeWorker and (FPreviousMask = 0) then
+    FPreviousMask := SetThreadAffinityMask(GetCurrentThread, FFastCoreMask);
   var Previous: TProcessorNumber;
   if not GetThreadIdealProcessorEx(GetCurrentThread, Previous) then
     Exit;
@@ -239,6 +249,8 @@ end;
 
 procedure TEmulationPerformanceHints.RestoreFastCore;
 begin
+  if (FPreviousMask <> 0) and (SetThreadAffinityMask(GetCurrentThread, FPreviousMask) <> 0) then
+    FPreviousMask := 0;
   if FFastCoreApplied and SetIdealProcessor(GetCurrentThread, @FPreviousIdeal, nil) then
     FFastCoreApplied := False;
 end;
@@ -509,6 +521,13 @@ end;
 procedure TEmulationPerformanceHints.Pause;
 begin
   {$IFDEF MSWINDOWS}
+  if FWorkerPriorityRaised then
+  begin
+    var Priority := GetThreadPriority(GetCurrentThread);
+    if (Priority <> THREAD_PRIORITY_ERROR_RETURN) and
+      ((Priority <> THREAD_PRIORITY_ABOVE_NORMAL) or SetThreadPriority(GetCurrentThread, THREAD_PRIORITY_NORMAL)) then
+      FWorkerPriorityRaised := False;
+  end;
   RestoreFastCore;
   {$ENDIF}
   {$IFDEF ANDROID}
@@ -548,6 +567,9 @@ end;
 procedure TEmulationPerformanceHints.BeginWork;
 begin
   {$IFDEF MSWINDOWS}
+  if FPrioritizeWorker and not FWorkerPriorityRaised and
+    (GetThreadPriority(GetCurrentThread) = THREAD_PRIORITY_NORMAL) then
+    FWorkerPriorityRaised := SetThreadPriority(GetCurrentThread, THREAD_PRIORITY_ABOVE_NORMAL);
   if FPreferFastCore then
     ApplyFastCore;
   {$ENDIF}

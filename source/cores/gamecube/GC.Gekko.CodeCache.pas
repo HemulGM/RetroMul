@@ -36,8 +36,8 @@ type
     Site, Stub: NativeInt;
     LinkedPC, LinkedMode: Cardinal;
     LinkedEpoch, LinkedITLBGeneration: UInt64;
-    LinkedCode, Bridge: Pointer;
-    IsReturn: Boolean;
+    LinkedCode: Pointer;
+    Indirect: Boolean;
   end;
 
   TNativeBlock = record
@@ -53,6 +53,9 @@ type
     Words: array[0..NativeMaxLines * 8 - 1] of Cardinal;
     LineCount, HashedLines: Byte;
     Code: Pointer;
+    IndirectBridge: Pointer;
+    IndirectMode: Cardinal;
+    IndirectEpoch, IndirectITLBGeneration: UInt64;
     Cycles: Word;
     Count: Byte;
     IsLoop, Analyzed, WaitForLine, SingleStepMonitor, ChangesMSR: Boolean;
@@ -64,6 +67,7 @@ type
       TNativeCache = array[0..NativeCacheSlots - 1] of TNativeBlock;
   private
     FBlocks: ^TNativeCache;
+    FLastSlot: array[0..16383] of PNativeBlock;
     FNextWay: array[0..NativeCacheSlots div NativeCacheWays - 1] of Byte;
     FAssembler: TJitAsm;
     function CacheSet(PC: Cardinal): Cardinal; inline;
@@ -110,6 +114,7 @@ begin
   for var Index := 0 to High(FBlocks^) do
   begin
     var Block: PNativeBlock := @FBlocks^[Index];
+    Block^.IndirectBridge := nil;
     if Block^.Code = nil then
       Continue;
     for var ExitIndex := 0 to High(Block^.Exits) do
@@ -120,7 +125,6 @@ begin
       if Link^.Site >= 0 then
         FAssembler.Redirect(Link^.Site, Link^.Stub);
       Link^.LinkedCode := nil;
-      Link^.Bridge := nil;
     end;
   end;
   FAssembler.ResetAuxiliary;
@@ -148,12 +152,20 @@ end;
 
 function TGekkoCodeCache.Find(PC: Cardinal): PNativeBlock;
 begin
+  // Slots have stable addresses but can be reused after a collision.
+  var Index := PC shr 2 and High(FLastSlot);
+  Result := FLastSlot[Index];
+  if (Result <> nil) and (Result^.EntryPC = PC) and (Result^.Code <> nil) then
+    Exit;
   var First := CacheSet(PC) * NativeCacheWays;
   for var Way := 0 to NativeCacheWays - 1 do
   begin
     var Block: PNativeBlock := @FBlocks^[First + Cardinal(Way)];
     if (Block^.EntryPC = PC) and (Block^.Code <> nil) then
+    begin
+      FLastSlot[Index] := Block;
       Exit(Block);
+    end;
   end;
   Result := nil;
 end;

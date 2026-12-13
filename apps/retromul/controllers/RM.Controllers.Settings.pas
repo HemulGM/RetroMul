@@ -32,8 +32,8 @@ implementation
 uses
   System.Classes, System.Math, System.UITypes, FMX.Types, RM.Gamepad,
   RM.Settings, RM.ControlsHelp, RM.Styles, RM.Dialogs, RM.Gamepad.Base,
-  RM.Main.State, Core.Emulation, Core.Storage, PCM.Audio.Backend, RA.Account,
-  RA.Protocol;
+  RM.Main.State, Core.Emulation, Core.Storage, Core.Audio.Output,
+  PCM.Audio.Backend, RA.Account, RA.Protocol;
 
 function TSettingsController.RuntimeContext: TSettingsRuntimeContext;
 begin
@@ -89,6 +89,7 @@ begin
       if FState.Session.Emulation = nil then
         FView.SetStatus(Translate('Open ROM'));
     end;
+    SetGameAudioBackend(Ini.ReadString('Audio', AUDIO_BACKEND_KEY, 'Auto'));
     SetPreferredAudioEndpoint(TAudioDeviceKind.Playback, Ini.ReadString('Audio', AUDIO_OUTPUT_DEVICE_KEY, ''));
     SetPreferredAudioEndpoint(TAudioDeviceKind.Capture, Ini.ReadString('Audio', AUDIO_MICROPHONE_DEVICE_KEY, ''));
     FState.Input.BottomInset := EnsureRange(Ini.ReadInteger('General', 'ControlBottomInset', 100), 0, 400);

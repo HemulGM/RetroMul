@@ -24,17 +24,19 @@ type
     FSelectedSprites: array[0..31, 0..3] of Byte;
     FSelectedCount: Integer;
     FSpriteData: Cardinal;
-    FVertical, FHardwareColor: Boolean;
+    FVertical, FHardwareColor, FFastMode: Boolean;
     FOrientation, FPalette: Integer;
     function RAM16(Address: Word): Word;
     function TileAddress(Tile, Y: Integer): Word;
     function DecodePixel(Data: Cardinal; X: Integer): Integer;
+    function DecodeRow(Data: Cardinal): Cardinal;
     function FetchData(Address: Word): Cardinal;
     procedure StartFetchLine(Y: Integer);
     procedure FetchBackground(Y, Layer, Cell: Integer; DataPhase: Boolean);
     procedure FetchSprite(Y, Slot: Integer; DataPhase: Boolean);
     procedure FetchCycle(Y, Clock: Integer);
     procedure ComposeLine(Y: Integer);
+    procedure CopySpriteTable(FirstClock, Clocks: Integer);
     function PaletteColor(Palette, Color: Integer): TAlphaColor;
     function Opaque(Palette, Color: Integer): Boolean;
     function Inside(X, Y, Base: Integer): Boolean;
@@ -49,6 +51,7 @@ type
     function FrameWidth: Integer;
     function FrameHeight: Integer;
     procedure SerializeState(State: TStateArchive);
+    property FastMode: Boolean read FFastMode write FFastMode;
     property Pixels: TArray<TAlphaColor> read FPixels;
     property Vertical: Boolean read GetVertical;
   end;
@@ -56,6 +59,9 @@ type
 implementation
 
 {$Q-}{$R-}
+
+var
+  PlanePixels: array[Byte] of Cardinal;
 
 constructor TWSVideo.Create(RAM: PWSRAM; IO: PWSIO; HardwareColor, Vertical: Boolean);
 begin
@@ -153,6 +159,15 @@ begin
       (Integer((Data shr (31 - X)) and 1) shl 3);
 end;
 
+function TWSVideo.DecodeRow(Data: Cardinal): Cardinal;
+begin
+  if FMode and $60 = $60 then
+    Exit(((Data and $F0F0F0F0) shr 4) or ((Data and $0F0F0F0F) shl 4));
+  Result := PlanePixels[Byte(Data)] or (PlanePixels[Byte(Data shr 8)] shl 1);
+  if FMode and $40 <> 0 then
+    Result := Result or (PlanePixels[Byte(Data shr 16)] shl 2) or (PlanePixels[Byte(Data shr 24)] shl 3);
+end;
+
 procedure TWSVideo.StartFetchLine(Y: Integer);
 begin
   FillChar(FLayerRows, SizeOf(FLayerRows), 0);
@@ -191,6 +206,25 @@ begin
     SY := SY xor 7;
   var Data := FetchData(TileAddress(Tile, SY));
   var Palette := (Attr shr 9) and 15;
+  if FFastMode and ((Layer = 0) or (FLatched[0] and $20 = 0)) then
+  begin
+    // Decode the row at the original data fetch slot. Only its pixel
+    // expansion is batched, so writes between tile fetches remain visible.
+    var Pixels := DecodeRow(Data);
+    var X := Cell * 8 - (Scroll and 7);
+    var Flip := 0;
+    if Attr and $4000 <> 0 then
+      Flip := 7;
+    var IndexBase := $100 or (Palette shl 4);
+    var OpaqueZero := Opaque(Palette, 0);
+    for var J := Max(0, -X) to Min(7, WS_WIDTH - 1 - X) do
+    begin
+      var Pixel := Integer((Pixels shr ((J xor Flip) * 4)) and 15);
+      if (Pixel <> 0) or OpaqueZero then
+        FLayerRows[Layer, X + J] := IndexBase or Pixel;
+    end;
+    Exit;
+  end;
   for var J := 0 to 7 do
   begin
     var X := Cell * 8 - (Scroll and 7) + J;
@@ -324,15 +358,46 @@ begin
   end;
 end;
 
+procedure TWSVideo.CopySpriteTable(FirstClock, Clocks: Integer);
+begin
+  if FirstClock = 0 then
+    FSpriteCount := Min(Integer(FIO[6]), 128);
+  var Base := Integer(FIO[4] and $3F) shl 9;
+  if not FHardwareColor then
+    Base := Base and $3FFF;
+  // CPU and DMA writes split Tick calls. Copy just the words fetched in this
+  // interval, splitting again if the source wraps within its 512-byte table.
+  var Offset := FirstClock * 2;
+  var Source := (Integer(FIO[5]) * 4 + Offset) and $1FF;
+  var Count := Clocks * 2;
+  var First := Min(Count, 512 - Source);
+  var Dest := PByte(@FOAM[0, 0]) + Offset;
+  Move(FRAM[Base + Source], Dest^, First);
+  if First < Count then
+    Move(FRAM[Base], (Dest + First)^, Count - First);
+end;
+
 procedure TWSVideo.Tick(Line, FirstClock, Clocks: Integer);
 var
   Color: TAlphaColor;
 begin
+  var CopySprites := Line = WS_HEIGHT;
+  if FFastMode then
+  begin
+    if Line > WS_HEIGHT then
+      Exit;
+    if CopySprites and (Clocks > 0) then
+    begin
+      CopySpriteTable(FirstClock, Clocks);
+      CopySprites := False;
+      Clocks := Min(Clocks, WS_WIDTH - FirstClock);
+    end;
+  end;
   for var Clock := FirstClock to FirstClock + Clocks - 1 do
   begin
     if Line < WS_HEIGHT then
       FetchCycle(Line, Clock);
-    if Line = 144 then
+    if CopySprites then
     begin
       if Clock = 0 then
         FSpriteCount := Min(Integer(FIO[6]), 128);
@@ -417,6 +482,16 @@ begin
     EndFrame;
   end;
 end;
+
+procedure BuildPlanePixels;
+begin
+  for var Value := Low(PlanePixels) to High(PlanePixels) do
+    for var X := 0 to 7 do
+      PlanePixels[Value] := PlanePixels[Value] or (Cardinal((Value shr (7 - X)) and 1) shl (X * 4));
+end;
+
+initialization
+  BuildPlanePixels;
 
 end.
 

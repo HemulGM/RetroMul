@@ -18,6 +18,9 @@ type
     FHyperChannel, FHyperDirtyLeft, FHyperDirtyRight: Boolean;
     FHyperClock, FHyperRate: Integer;
     FHyperOutLeft, FHyperOutRight: SmallInt;
+    FFastMode: Boolean;
+    procedure ShiftNoise;
+    function TickWithoutEvents(Cycles: Integer): Boolean;
     function HyperScale(Value: Byte): SmallInt;
   private
     FFilterInL, FFilterInR, FFilterOutL, FFilterOutR: Double;
@@ -32,6 +35,7 @@ type
     procedure WritePort(Port, Value: Byte);
     procedure HyperDMA(Value: Byte);
     procedure SerializeState(State: TStateArchive);
+    property FastMode: Boolean read FFastMode write FFastMode;
     property Samples: TArray<SmallInt> read FSamples;
     property SampleFrames: Integer read FSampleFrames;
   end;
@@ -153,11 +157,73 @@ begin
   end;
 end;
 
-procedure TWSSound.Tick(Cycles: Integer);
+procedure TWSSound.ShiftNoise;
 const
   Taps: array[0..7] of Integer = (14, 10, 13, 4, 8, 6, 9, 11);
+begin
+  FNoiseOut := (1 xor (FNoise shr 7) xor (FNoise shr Taps[FIO[$8E] and 7])) and 1;
+  FNoise := ((FNoise shl 1) or FNoiseOut) and $7FFF;
+end;
+
+function TWSSound.TickWithoutEvents(Cycles: Integer): Boolean;
+begin
+  var Control := FIO[$90];
+  var Sweep := Control and $44 = $44;
+  // A sweep can change pitch and a Hyper Voice latch can change the next PCM
+  // sample. Keep the original clock order whenever any of those events is due.
+  if (FHyperClock + Cycles >= 128) or (FSamplePhase + Cycles * 44100 >= WS_CLOCK) or
+    (Sweep and ((FSweepClock + Cycles >= 8192) or (FIO[$95] and 2 <> 0))) then
+    Exit(False);
+
+  var Channels := Control and $0F;
+  for var C := 0 to 3 do
+  begin
+    if Channels = 0 then
+      Break;
+    var Enabled := Odd(Channels);
+    Channels := Channels shr 1;
+    if not Enabled then
+      Continue;
+    if FPeriod[C] > Cycles then
+    begin
+      Dec(FPeriod[C], Cycles);
+      Continue;
+    end;
+    var Pitch := (FIO[$80 + C * 2] or (FIO[$81 + C * 2] shl 8)) and $7FF;
+    var Period := 2048 - Pitch;
+    // A channel with a zero counter reloads on the first enabled clock.
+    var Remaining := Cycles - Max(1, FPeriod[C]);
+    var Wraps := 1;
+    if Remaining >= Period then
+    begin
+      var More := Remaining div Period;
+      Inc(Wraps, More);
+      Dec(Remaining, More * Period);
+    end;
+    FPeriod[C] := Period - Remaining;
+    FPosition[C] := (FPosition[C] + Wraps) and 31;
+    if (C = 3) and (FIO[$8E] and $10 <> 0) then
+      for var I := 1 to Wraps do
+        ShiftNoise;
+  end;
+  if Sweep then
+    Inc(FSweepClock, Cycles);
+  Inc(FHyperClock, Cycles);
+  Inc(FSamplePhase, Cycles * 44100);
+  Result := True;
+end;
+
+procedure TWSSound.Tick(Cycles: Integer);
+const
   HyperDivisors: array[0..7] of Integer = (1, 2, 3, 4, 5, 6, 8, 12);
 begin
+  if FFastMode and (Cycles > 1) and TickWithoutEvents(Cycles) then
+  begin
+    FIO[$92] := Byte(FNoise);
+    FIO[$93] := FNoise shr 8;
+    Exit;
+  end;
+
   for var T := 1 to Cycles do
   begin
     for var C := 0 to 3 do
@@ -170,10 +236,7 @@ begin
           FPeriod[C] := 2048 - Pitch;
           FPosition[C] := (FPosition[C] + 1) and 31;
           if (C = 3) and (FIO[$8E] and $10 <> 0) then
-          begin
-            FNoiseOut := (1 xor (FNoise shr 7) xor (FNoise shr Taps[FIO[$8E] and 7])) and 1;
-            FNoise := ((FNoise shl 1) or FNoiseOut) and $7FFF;
-          end;
+            ShiftNoise;
         end;
       end;
     if FIO[$90] and $44 = $44 then

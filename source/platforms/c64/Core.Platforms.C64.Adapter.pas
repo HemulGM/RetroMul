@@ -102,7 +102,7 @@ implementation
 uses
   System.UITypes, System.Diagnostics, System.Hash, System.Math, System.StrUtils,
   System.IOUtils, C64.Drive1541, C64.Disk1541, Core.EmbeddedFirmware,
-  Core.SavePaths, Core.PerformanceHints, PCM.Audio;
+  Core.SavePaths, Core.PerformanceHints, PCM.Audio, Core.Audio.Output;
 
 const
   Drive1541Resource = 'RE89D20E067FBE72D';
@@ -420,7 +420,7 @@ begin
         if AudioEnabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           for var Index := 0 to High(Samples) do
             Samples[Index] := Round(Samples[Index] * Volume);
           Audio.Submit(Samples, Length(Samples));

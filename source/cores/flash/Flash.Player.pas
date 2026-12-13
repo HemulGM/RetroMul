@@ -376,6 +376,7 @@ type
     procedure FlushActions;
     procedure ApplyFrame(C: TFlashClip; Index: Integer; ExecuteActions: Boolean = True; Origins: TDictionary<Integer, Integer> = nil; TargetFrame: Integer = -1; ClipEnds: TDictionary<Integer, Integer> = nil; SeekRatios: TDictionary<Integer, Word> = nil; SeekBlends: TDictionary<Integer, TAVMBitmapBlend> = nil; SeekFilters: TDictionary<Integer, TSWFFilters> = nil);
     procedure SeekBack(C: TFlashClip; Index: Integer);
+    procedure UnbindClipName(C: TFlashClip);
     procedure UnlinkClip(C: TFlashClip);
     procedure RemoveClip(C: TFlashClip; FromTimeline: Boolean = False);
     procedure Fire(C: TFlashClip; const Name: string; Flags: Cardinal = 0);
@@ -2336,20 +2337,23 @@ begin
   UnlinkClip(C);
 end;
 
-procedure TFlashPlayer.UnlinkClip(C: TFlashClip);
+procedure TFlashPlayer.UnbindClipName(C: TFlashClip);
 var
   Key: string;
-  Value: TAVMValue;
+begin
+  // ActionScript may have replaced the instance reference with its own value.
+  if (C.Parent <> nil) and (C.Name <> '') and
+    VM.FindOwnKey(C.Parent.Script, C.Name, Key) and
+    (VM.GetData(C.Parent.Script, Key).Obj = C.Script) then
+    C.Parent.Script.RemoveData(Key);
+end;
+
+procedure TFlashPlayer.UnlinkClip(C: TFlashClip);
 begin
   if C.Parent <> nil then
   begin
     C.Parent.Children.Remove(C);
-    if VM.FindOwnKey(C.Parent.Script, C.Name, Key) then
-    begin
-      Value := VM.GetData(C.Parent.Script, Key);
-      if Value.Obj = C.Script then
-        C.Parent.Script.RemoveData(Key);
-    end;
+    UnbindClipName(C);
   end;
 end;
 
@@ -4940,9 +4944,17 @@ begin
   if Name = '_name' then
   begin
     if (VM.SWFVersion >= 7) and (Value.Kind = avNumber) and IsNan(Value.Number) then
-      C.Name := '0'
+      Text := '0'
     else
-      C.Name := VM.CoerceString(Value);
+      Text := VM.CoerceString(Value);
+    if C.Name <> Text then
+    begin
+      UnbindClipName(C);
+      C.Name := Text;
+      if (C.Parent <> nil) and not C.Dead and (Text <> '') and
+        not VM.FindOwnKey(C.Parent.Script, Text, Name) then
+        VM.PutData(C.Parent.Script, Text, TAVMValue.Ref(C.Script));
+    end;
     Exit;
   end;
   if MatchStr(Name, ['_currentframe', '_totalframes', '_framesloaded', '_target', '_droptarget', '_xmouse', '_ymouse']) then
@@ -6145,13 +6157,15 @@ begin
   Index := 0;
   if Value.Kind = avString then
   begin
+    // AVM1 frame labels ignore ASCII case even in case-sensitive movies.
+    var LabelName := LowerCase(Value.Text);
     for var I := 0 to High(Frames) do
       for var Tag in Frames[I].Tags do
         if Tag.Code = 43 then
         begin
           var R := TSWFReader.Create(Tag.Data, C.MovieLibrary.Movie.Version);
           try
-            if R.Str = Value.Text then
+            if LowerCase(R.Str) = LabelName then
               Index := I;
           finally
             R.Free;
@@ -6432,6 +6446,7 @@ begin
             end;
             if (Flags and 32) <> 0 then
             begin
+              UnbindClipName(Child);
               Child.Name := R.Str;
               VM.Put(C.Script, Child.Name, TAVMValue.Ref(Child.Script));
             end;

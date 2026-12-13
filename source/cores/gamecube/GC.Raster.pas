@@ -12,8 +12,8 @@ interface
 {$ENDIF}
 
 uses
-  Core.Storage.Types, System.SysUtils, Core.Snapshots, GC.Memory.Types,
-  GC.GX.Backend, GC.Video, GC.GX.Primitives;
+  Core.Storage.Types, System.Math, System.SysUtils, Core.Snapshots,
+  GC.Memory.Types, GC.GX.Backend, GC.Video, GC.GX.Primitives;
 
 const
   GXTevStages = 16;
@@ -216,9 +216,10 @@ type
     FRAM: TGameCubeRAM;
     FColor, FDepth: TArray<Cardinal>;
     FProjectedVertices: TArray<TProjectedVertex>;
-    // The low two bits mark host writes. The next two mark device writes to the same planes.
     FSoftwareEFBRead, FSmallBatchEFB: Boolean;
-    FEFBTiles: array[0..EFBTilesHigh - 1, 0..EFBTilesWide - 1] of Byte;
+    // Each bit represents a horizontal tile. The four maps track host and device
+    // writes to the color and depth planes independently.
+    FEFBTiles: array[0..3, 0..EFBTilesHigh - 1] of Cardinal;
     FEFBRegions: TArray<TGXEFBRegion>;
     FTLUT: TBytes;
     FKonst: array[0..7] of Cardinal;
@@ -328,6 +329,7 @@ type
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); override;
     procedure ResolveMemoryCopy; override;
     procedure AccessRAM(Address, Count: Cardinal); override;
+    function PendingCopyTouches(Address, Count: Cardinal): Boolean; override;
     procedure NoteRAMWrite(Address, Count: Cardinal); override;
     function Statistics: TGXBackendStatistics; override;
     function VulkanTextureDecodes: UInt64;
@@ -398,7 +400,7 @@ function GXTriangleCount(Primitive, VertexCount: Integer): Integer;
 implementation
 
 uses
-  System.Classes, System.Math, GC.GX.Presenter, GC.GX.VulkanTextures
+  System.Classes, GC.GX.Presenter, GC.GX.VulkanTextures
   {$IFDEF GC_PARALLEL_RASTER}, System.Threading
   {$ENDIF};
 
@@ -646,6 +648,11 @@ begin
   {$ENDIF}
 end;
 
+function TGXRaster.PendingCopyTouches(Address, Count: Cardinal): Boolean;
+begin
+  Result := (FDevice = nil) or FDevice.PendingCopyTouches(Address, Count);
+end;
+
 procedure TGXRaster.AccessRAM(Address, Count: Cardinal);
 begin
   {$IFDEF MSWINDOWS}
@@ -773,7 +780,12 @@ begin
   FPreferDeviceEFB := False;
   FSoftwareEFBRead := False;
   FSmallBatchEFB := False;
-  FillChar(FEFBTiles, SizeOf(FEFBTiles), EFBColorPlane or EFBDepthPlane);
+  FillChar(FEFBTiles, SizeOf(FEFBTiles), 0);
+  for var Y := 0 to EFBTilesHigh - 1 do
+  begin
+    FEFBTiles[0, Y] := (Cardinal(1) shl EFBTilesWide) - 1;
+    FEFBTiles[1, Y] := (Cardinal(1) shl EFBTilesWide) - 1;
+  end;
 end;
 
 function TGXRaster.EFBTileRect(Left, Top, Right, Bottom: Integer): TEFBTileRect;
@@ -784,12 +796,22 @@ begin
   Result.Bottom := Bottom div EFBTileHeight;
 end;
 
+function EFBTileColumns(Left, Right: Integer): Cardinal; inline;
+begin
+  Left := Max(0, Left);
+  Right := Min(TGXRaster.EFBTilesWide - 1, Right);
+  if Left > Right then
+    Exit(0);
+  Result := (High(Cardinal) shl Left) and (High(Cardinal) shr (31 - Right));
+end;
+
 function TGXRaster.PrepareEFBTransfer(const Tiles: TEFBTileRect; DirtyPlanes: Byte): TGXEFBTransfer;
 begin
   Result.Color := @FColor[0];
   Result.Depth := @FDepth[0];
   Result.Regions := Pointer(FEFBRegions);
   Result.RegionCount := 0;
+  var Columns := EFBTileColumns(Tiles.Left, Tiles.Right);
   for var Plane := 0 to 1 do
   begin
     var PlaneMask := Byte(5 shl Plane) and DirtyPlanes;
@@ -798,10 +820,17 @@ begin
     var PlaneStart := Result.RegionCount;
     for var TileY := Tiles.Top to Tiles.Bottom do
     begin
+      var Row := Cardinal(0);
+      if PlaneMask and (1 shl Plane) <> 0 then
+        Row := FEFBTiles[Plane, TileY];
+      if PlaneMask and (4 shl Plane) <> 0 then
+        Row := Row or FEFBTiles[Plane + EFBDevicePlaneShift, TileY];
+      if Row and Columns = 0 then
+        Continue;
       var TileX := Tiles.Left;
       while TileX <= Tiles.Right do
       begin
-        if FEFBTiles[TileY, TileX] and PlaneMask = 0 then
+        if Row and (Cardinal(1) shl TileX) = 0 then
         begin
           Inc(TileX);
           Continue;
@@ -809,7 +838,7 @@ begin
         var FirstTile := TileX;
         repeat
           Inc(TileX);
-        until (TileX > Tiles.Right) or (FEFBTiles[TileY, TileX] and PlaneMask = 0);
+        until (TileX > Tiles.Right) or (Row and (Cardinal(1) shl TileX) = 0);
         var Size := (TileX - FirstTile) * EFBTileWidth * SizeOf(Cardinal);
         var FirstRow := TileY * EFBTileHeight;
         for var Y := FirstRow to FirstRow + EFBTileHeight - 1 do
@@ -833,10 +862,12 @@ end;
 
 function TGXRaster.HasEFBTiles(const Tiles: TEFBTileRect; PlaneMask: Byte): Boolean;
 begin
-  for var Y := Tiles.Top to Tiles.Bottom do
-    for var X := Tiles.Left to Tiles.Right do
-      if FEFBTiles[Y, X] and PlaneMask <> 0 then
-        Exit(True);
+  var Columns := EFBTileColumns(Tiles.Left, Tiles.Right);
+  for var Plane := Low(FEFBTiles) to High(FEFBTiles) do
+    if PlaneMask and (1 shl Plane) <> 0 then
+      for var Y := Tiles.Top to Tiles.Bottom do
+        if FEFBTiles[Plane, Y] and Columns <> 0 then
+          Exit(True);
   Result := False;
 end;
 
@@ -847,15 +878,23 @@ begin
   // A GPU copy or clear should not migrate a frame that was mostly rendered by the CPU.
   var Total := (Tiles.Right - Tiles.Left + 1) * (Tiles.Bottom - Tiles.Top + 1);
   var HostLimit := Total div 4;
-  var DevicePlanes := Planes shl EFBDevicePlaneShift;
+  var Columns := EFBTileColumns(Tiles.Left, Tiles.Right);
   for var Y := Tiles.Top to Tiles.Bottom do
-    for var X := Tiles.Left to Tiles.Right do
-      if FEFBTiles[Y, X] and DevicePlanes = 0 then
-      begin
-        Dec(HostLimit);
-        if HostLimit < 0 then
-          Exit(False);
-      end;
+  begin
+    var Device := Cardinal(0);
+    if Planes and EFBColorPlane <> 0 then
+      Device := FEFBTiles[EFBDevicePlaneShift, Y];
+    if Planes and EFBDepthPlane <> 0 then
+      Device := Device or FEFBTiles[EFBDevicePlaneShift + 1, Y];
+    var Host := Columns and not Device;
+    while Host <> 0 do
+    begin
+      Dec(HostLimit);
+      if HostLimit < 0 then
+        Exit(False);
+      Host := Host and (Host - 1);
+    end;
+  end;
   Result := True;
 end;
 
@@ -863,9 +902,16 @@ procedure TGXRaster.MarkEFBTiles(const Tiles: TEFBTileRect; ClearPlanes, SetPlan
 begin
   if SetPlanes and ((EFBColorPlane or EFBDepthPlane) shl EFBDevicePlaneShift) <> 0 then
     FSoftwareEFBRead := False;
-  for var Y := Tiles.Top to Tiles.Bottom do
-    for var X := Tiles.Left to Tiles.Right do
-      FEFBTiles[Y, X] := (FEFBTiles[Y, X] and not ClearPlanes) or SetPlanes;
+  var Columns := EFBTileColumns(Tiles.Left, Tiles.Right);
+  for var Plane := Low(FEFBTiles) to High(FEFBTiles) do
+  begin
+    if SetPlanes and (1 shl Plane) <> 0 then
+      for var Y := Tiles.Top to Tiles.Bottom do
+        FEFBTiles[Plane, Y] := FEFBTiles[Plane, Y] or Columns
+    else if ClearPlanes and (1 shl Plane) <> 0 then
+      for var Y := Tiles.Top to Tiles.Bottom do
+        FEFBTiles[Plane, Y] := FEFBTiles[Plane, Y] and not Columns;
+  end;
 end;
 
 procedure TGXRaster.ResolveEFB(const Tiles: TEFBTileRect; Planes: Byte; SoftwareDraw: Boolean);
@@ -1156,6 +1202,15 @@ begin
   end;
 end;
 
+// Half-size Z8 copies use only the high byte. Sum adjacent samples
+// before averaging each tap, preserving the per-tap integer truncation.
+function DepthPair(Row: PCardinal; X: Integer): Integer; inline;
+begin
+  var Data := PCardinal(PByte(Row) + X * SizeOf(Cardinal));
+  Result := Integer((Data^ shr 16) and $FF) +
+    Integer((PCardinal(PByte(Data) + SizeOf(Cardinal))^ shr 16) and $FF);
+end;
+
 procedure TGXRaster.CopyTexture(X, Y, Width, Height: Integer; Destination, Stride, Flags: Cardinal; const BP: array of Cardinal);
 var
   Step, Top, Bottom: Integer;
@@ -1172,14 +1227,13 @@ var
     var B := DepthPixel(NextX, SampleY);
     var C := DepthPixel(SampleX, NextY);
     var D := DepthPixel(NextX, NextY);
-    Result := 0;
-    // The box filter averages the three depth bytes as channels, without carrying between them.
-    for var Channel := 0 to 2 do
-    begin
-      var Shift := Channel * 8;
-      var Sum := (A shr Shift and $FF) + (B shr Shift and $FF) + (C shr Shift and $FF) + (D shr Shift and $FF);
-      Result := Result or ((Sum shr 2) shl Shift);
-    end;
+    // Two spare bits per sum prevent carries between the outer channels.
+    // Mask after division to discard each channel's fractional bits.
+    const Outer = $FF00FF;
+    const Middle = $00FF00;
+    var RB := (A and Outer) + (B and Outer) + (C and Outer) + (D and Outer);
+    var G := (A and Middle) + (B and Middle) + (C and Middle) + (D and Middle);
+    Result := ((RB shr 2) and Outer) or ((G shr 2) and Middle);
   end;
 
 begin
@@ -1264,6 +1318,37 @@ begin
   AccessRAM(Destination, RAMBytes);
   NoteRAMWrite(Destination, RAMBytes);
   ResolveEFB(Tiles, EFBColorPlane shl Ord(CopyDepth));
+  // SampleRight already includes the second column of the last pair.
+  // Padded blocks extending beyond the EFB use the generic edge rules below.
+  if CopyDepth and (Format in [1, 8]) and (Step = 2) and (SampleRight < EFBWidth) then
+  begin
+    for var TileY := 0 to TilesY - 1 do
+      for var LocalY := 0 to 3 do
+      begin
+        var SampleY := Y + (TileY * 4 + LocalY) * 2;
+        var Above := @FDepth[EnsureRange(SampleY - 1, Top, Bottom) * EFBWidth + X];
+        var First := @FDepth[EnsureRange(SampleY, Top, Bottom) * EFBWidth + X];
+        var Second := @FDepth[EnsureRange(SampleY + 1, Top, Bottom) * EFBWidth + X];
+        var Below := @FDepth[EnsureRange(SampleY + 2, Top, Bottom) * EFBWidth + X];
+        var Output: PByte := @FRAM.Data[Destination + Cardinal(TileY) * Stride + Cardinal(LocalY) * 8];
+        for var TileX := 0 to TilesX - 1 do
+        begin
+          for var LocalX := 0 to 7 do
+          begin
+            var SampleX := (TileX * 8 + LocalX) * 2;
+            var A := DepthPair(First, SampleX);
+            var B := DepthPair(Second, SampleX);
+            var Z := (A + B) shr 2;
+            if Filter then
+              Z := FilterCopyChannel((DepthPair(Above, SampleX) + A) shr 2, Z,
+                (B + DepthPair(Below, SampleX)) shr 2, UpperWeight, CenterWeight, LowerWeight);
+            Output[LocalX] := Byte(Z);
+          end;
+          Inc(Output, 32);
+        end;
+      end;
+    Exit;
+  end;
   for var TileY := 0 to TilesY - 1 do
     for var TileX := 0 to TilesX - 1 do
     begin
@@ -4577,8 +4662,11 @@ begin
     var ScreenArea := (Scissor.Right - Scissor.Left + 1) * (Scissor.Bottom - Scissor.Top + 1);
     if (FStageCount < 8) and (ScreenArea < 4096) and not DeviceGeometry then
       Exit;
-    if Length(FGeometryPacket) < WordCount then
-      SetLength(FGeometryPacket, WordCount);
+    var HeaderWords := WordCount;
+    if FullXF then
+      HeaderWords := GXXFInputHeaderWords;
+    if Length(FGeometryPacket) < HeaderWords then
+      SetLength(FGeometryPacket, HeaderWords);
     WritePacketHeader;
     FGeometryPacket[0] := TriangleWords;
     FGeometryPacket[20] := SourcePrimitiveCount;
@@ -4602,9 +4690,6 @@ begin
         if BP[$30 + Coord * 2] and $80000 <> 0 then
           FGeometryPacket[36] := FGeometryPacket[36] or (1 shl Coord);
       end;
-      Move(Registers^, FGeometryPacket[GXXFInputHeaderWords], SizeOf(TGXXFRegisters));
-      var RawStart := GXXFInputHeaderWords + SizeOf(TGXXFRegisters) div SizeOf(Integer);
-      Move(RawVertices[0], FGeometryPacket[RawStart], Length(RawVertices) * SizeOf(TGXRawVertex));
     end
     else
       Move(ClipVertices[0], FGeometryPacket[SetupHeaderWords], Length(ClipVertices) * SizeOf(TGXRasterVertex));
@@ -4625,8 +4710,14 @@ begin
       SetupWrite.OpaqueSource := FullXFTevAlphaIsOpaque(Draw, Bounds.StageCount, RawVertices, Registers^);
     var Batch := Default(TGXGeometryBatch);
     Batch.Pipeline := TGXGeometryPipeline.ClipCoordinates;
+    var XFInput: TGXXFInput;
     if FullXF then
+    begin
       Batch.Pipeline := TGXGeometryPipeline.TransformXF;
+      XFInput.Registers := Registers;
+      XFInput.Vertices := @RawVertices[0];
+      Batch.XFInput := @XFInput;
+    end;
     Batch.PacketWords := WordCount;
     Batch.TriangleVertices := SourcePrimitiveCount * 3;
     Batch.InputVertices := Length(RawVertices);
@@ -4841,7 +4932,10 @@ begin
       var Tile := ActiveTiles[Index];
       var TileX := (Tile mod TilesX) div (EFBTileWidth div GXGeometryTileWidth);
       var TileY := (Tile div TilesX) div (EFBTileHeight div GXGeometryTileHeight);
-      FEFBTiles[TileY, TileX] := FEFBTiles[TileY, TileX] or DevicePlanes;
+      var Column := Cardinal(1) shl TileX;
+      for var Plane := EFBDevicePlaneShift to High(FEFBTiles) do
+        if DevicePlanes and (1 shl Plane) <> 0 then
+          FEFBTiles[Plane, TileY] := FEFBTiles[Plane, TileY] or Column;
     end;
   end
   else
@@ -5087,10 +5181,14 @@ begin
       FBoundingBox[3] := Max(FBoundingBox[3], Bounds[3]);
     end;
   if FDevice <> nil then
+  begin
+    var Columns := EFBTileColumns(Tiles.Left, Tiles.Right);
     for var Index := 0 to BandCount - 1 do
-      for var Y := Tiles.Top to Tiles.Bottom do
-        for var X := Tiles.Left to Tiles.Right do
-          FEFBTiles[Y, X] := FEFBTiles[Y, X] or FBands[Index].FEFBTiles[Y, X];
+      for var Plane := Low(FEFBTiles) to High(FEFBTiles) do
+        for var Y := Tiles.Top to Tiles.Bottom do
+          FEFBTiles[Plane, Y] := FEFBTiles[Plane, Y] or
+            (FBands[Index].FEFBTiles[Plane, Y] and Columns);
+  end;
   Result := True;
   {$ENDIF}
 end;

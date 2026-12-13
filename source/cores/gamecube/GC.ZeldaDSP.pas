@@ -31,6 +31,7 @@ type
       end;
   private
     FRAM: TGameCubeRAM;
+    FBeforeRAM: TGameCubeRAMAccess;
     FARAM: TBytes;
     FMail: TGameCubeZeldaMail;
     FCommands: TQueue<TCommand>;
@@ -59,7 +60,7 @@ type
     procedure Mix(Bus: TBus; const Frame: TFrame; StartVolume, EndVolume: Integer);
   public
     procedure SerializeState(State: TStateArchive);
-    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes; Mail: TGameCubeZeldaMail);
+    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes; Mail: TGameCubeZeldaMail; BeforeRAM: TGameCubeRAMAccess = nil);
     destructor Destroy; override;
     class function Supports(Signature: Cardinal): Boolean; static;
     procedure Start(Signature: Cardinal; Clock: UInt64);
@@ -102,10 +103,11 @@ begin
   end;
 end;
 
-constructor TGameCubeZeldaDSP.Create(const RAM: TGameCubeRAM; const ARAM: TBytes; Mail: TGameCubeZeldaMail);
+constructor TGameCubeZeldaDSP.Create(const RAM: TGameCubeRAM; const ARAM: TBytes; Mail: TGameCubeZeldaMail; BeforeRAM: TGameCubeRAMAccess);
 begin
   inherited Create;
   FRAM := RAM;
+  FBeforeRAM := BeforeRAM;
   FARAM := ARAM;
   FMail := Mail;
   FCommands := TQueue<TCommand>.Create;
@@ -147,6 +149,8 @@ begin
   Result := Address and $3FFFFFFF;
   if UInt64(Result) + Count > UInt64(FRAM.Size) then
     raise EGameCubeZeldaDSP.CreateFmt('Invalid GameCube JAudio RAM range %.8x + %d', [Address, Count]);
+  if Assigned(FBeforeRAM) and (Count <> 0) then
+    FBeforeRAM(Result, Count);
 end;
 
 function TGameCubeZeldaDSP.ReadWord(Address: Cardinal): Word;
@@ -345,6 +349,13 @@ end;
 
 procedure TGameCubeZeldaDSP.EndFrame(Clock: UInt64);
 begin
+  // Output buffers and voice tables can outlive the mail that set them up.
+  // A GPU copy may have been queued since then.
+  if Assigned(FBeforeRAM) then
+  begin
+    FBeforeRAM(FLeftOut, FrameSamples * 2);
+    FBeforeRAM(FRightOut, FrameSamples * 2);
+  end;
   for var I := 0 to FrameSamples - 1 do
   begin
     WriteWord(FLeftOut + Cardinal(I * 2), Word(ClampPCM((Int64(FBuses[FrontLeft, I]) * FOutputGain) div 4096)));
@@ -383,6 +394,8 @@ var
   Frame: TFrame;
 begin
   var Address := FVoiceBase + Cardinal(Index * VoiceBytes);
+  if Assigned(FBeforeRAM) then
+    FBeforeRAM(Address, VoiceBytes);
   if (ReadWord(Address) = 0) or (ReadWord(Address + 2) <> 0) then
     Exit;
   for var I := 0 to High(Voice) do

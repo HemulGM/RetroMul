@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.Classes, System.Generics.Collections, System.SysUtils, Core.Snapshots;
+  System.SyncObjs, System.Classes, System.Generics.Collections, System.SysUtils,
+  Core.Snapshots;
 
 type
   TGameCubeEventType = type Byte;
@@ -21,6 +22,7 @@ type
   private
     FHandlers: TList<TGameCubeTimingCallback>;
     FEvents: TList<TEvent>;
+    FPostedPending: Integer;
     FPostedEvents: TThreadList<TEvent>;
     procedure CollectPostedEvents(Clock: UInt64);
     function FindEvent(Kind: TGameCubeEventType; UserData: UInt64): Integer;
@@ -78,11 +80,21 @@ begin
   Event.Deadline := Deadline;
   Event.UserData := UserData;
   Event.Relative := Relative;
-  FPostedEvents.Add(Event);
+  var Pending := FPostedEvents.LockList;
+  try
+    Pending.Add(Event);
+    TInterlocked.Exchange(FPostedPending, 1);
+  finally
+    FPostedEvents.UnlockList;
+  end;
 end;
 
 procedure TGameCubeTiming.CollectPostedEvents(Clock: UInt64);
 begin
+  // Producer and consumer update the flag under the queue lock. Empty polls
+  // need no lock, and a concurrent post stays pending for the next poll.
+  if TInterlocked.CompareExchange(FPostedPending, 0, 0) = 0 then
+    Exit;
   var Pending := FPostedEvents.LockList;
   try
     for var Event in Pending do
@@ -91,6 +103,7 @@ begin
       else
         Schedule(Event.Kind, Event.Deadline, Event.UserData);
     Pending.Clear;
+    TInterlocked.Exchange(FPostedPending, 0);
   finally
     FPostedEvents.UnlockList;
   end;
@@ -100,8 +113,8 @@ function TGameCubeTiming.FindEvent(Kind: TGameCubeEventType; UserData: UInt64): 
 begin
   for var Index := 0 to FEvents.Count - 1 do
   begin
-    var Event := FEvents[Index];
-    if (Event.Kind = Kind) and (Event.UserData = UserData) then
+    var Event: ^TEvent := @FEvents.List[Index];
+    if (Event^.Kind = Kind) and (Event^.UserData = UserData) then
       Exit(Index);
   end;
   Result := -1;
@@ -137,7 +150,7 @@ begin
   // Insert after existing entries with the same deadline. The queue retains
   // insertion order for simultaneous callbacks, including across snapshots.
   var Index := FEvents.Count;
-  while (Index > 0) and (FEvents[Index - 1].Deadline > Deadline) do
+  while (Index > 0) and (FEvents.List[Index - 1].Deadline > Deadline) do
     Dec(Index);
   var Event: TEvent;
   Event.Kind := Kind;
@@ -152,7 +165,7 @@ begin
   var Index := FindEvent(Kind, UserData);
   if Index >= 0 then
   begin
-    if FEvents[Index].Deadline = Deadline then
+    if FEvents.List[Index].Deadline = Deadline then
       Exit(False);
     FEvents.Delete(Index);
   end;
@@ -166,7 +179,7 @@ begin
   CollectPostedEvents(Clock);
   if FEvents.Count = 0 then
     Exit(High(UInt64));
-  Result := FEvents[0].Deadline;
+  Result := FEvents.List[0].Deadline;
 end;
 
 procedure TGameCubeTiming.DispatchDue(Clock: UInt64);
@@ -174,7 +187,7 @@ begin
   while True do
   begin
     CollectPostedEvents(Clock);
-    if (FEvents.Count = 0) or (FEvents[0].Deadline > Clock) then
+    if (FEvents.Count = 0) or (FEvents.List[0].Deadline > Clock) then
       Break;
     var Event := FEvents[0];
     FEvents.Delete(0);

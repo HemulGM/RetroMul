@@ -5,7 +5,8 @@ interface
 uses
   Core.Emulation.Types, System.SysUtils, System.Classes, System.SyncObjs,
   System.IniFiles, Core.Storage, Core.Emulation, Core.InputConfig,
-  HW.SegaArcade.Cartridge, Core.Snapshots, PCM.Audio, HW.SegaArcade.Console;
+  HW.SegaArcade.Cartridge, Core.Snapshots, PCM.Audio, Core.Audio.Output,
+  HW.SegaArcade.Console;
 
 type
   TSegaArcadeKeys = array[TEmulatorButton] of UInt32;
@@ -521,7 +522,7 @@ begin
         try
           if Audio = nil then
           begin
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
             Audio.SetPaused(True);
           end;
           var Samples := Copy(Console.AudioSamples);

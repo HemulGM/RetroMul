@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, PCM.Audio, PCM.Audio.Backend;
+  System.SysUtils, PCM.Audio, Core.Audio.Output, PCM.Audio.Backend;
 
 type
   // One owner (the emulation worker). The AICA produces 44100 Hz stereo, the
@@ -54,7 +54,7 @@ constructor TDCAudioPlayback.Create(const Backend: IPCMAudioBackend);
 begin
   inherited Create;
   if Backend = nil then
-    FAudio := TPCMAudio.Create(AudioFormat)
+    FAudio := CreateGameAudio(AudioFormat)
   else
     FAudio := TPCMAudio.Create(AudioFormat, Backend);
   State;

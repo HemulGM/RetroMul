@@ -5,10 +5,10 @@ interface
 uses
   System.Classes, System.SysUtils, System.IniFiles, System.SyncObjs,
   Core.Emulation, Core.Emulation.Types, Core.Storage, Core.InputConfig,
-  Core.Snapshots, PCM.Audio, GC.Machine, GC.Disc, GC.Video, GC.Interfaces,
-  GC.EXI, GC.Broadband, GC.GBA, Core.Microphone, Core.Input.Keyboard,
-  GC.GX.Backend{$IFDEF MSWINDOWS}, GC.GX.VulkanTextures, RM.Vulkan.Compute,
-  Core.Emulation.Vulkan{$ENDIF};
+  Core.PerformanceHints, Core.Snapshots, PCM.Audio, Core.Audio.Output,
+  GC.Machine, GC.Disc, GC.Video, GC.Interfaces, GC.EXI, GC.Broadband, GC.GBA,
+  Core.Microphone, Core.Input.Keyboard, GC.GX.Backend{$IFDEF MSWINDOWS},
+  GC.GX.VulkanTextures, RM.Vulkan.Compute, Core.Emulation.Vulkan{$ENDIF};
 
 const
   GCSystemId = 'gamecube';
@@ -23,8 +23,10 @@ const
   GCVulkanTexturesKey = 'VulkanTextures';
   {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
   GCDefaultVulkanTextures = True;
+  GCDefaultNativeCPU = True;
   {$ELSE}
   GCDefaultVulkanTextures = False;
+  GCDefaultNativeCPU = False;
   {$ENDIF}
   GCIPLPathKey = 'IPL';
   GCDSPROMKey = 'DSPInstructionROM';
@@ -125,6 +127,7 @@ type
         procedure HashImage;
         procedure ApplyMediaRequest;
       protected
+        procedure RunMachine(Hints: TEmulationPerformanceHints);
         procedure Execute; override;
       public
         constructor Create(Owner: TGameCubeCoreAdapter);
@@ -363,6 +366,8 @@ begin
   inherited Create(FileName, Storage);
   FCards[0] := True;
   FRumble := True;
+  FVulkanTextures := GCDefaultVulkanTextures;
+  FNativeCPU := GCDefaultNativeCPU;
 end;
 
 procedure TGameCubeConfig.LoadCoreSettings(Ini: TCustomIniFile);
@@ -376,7 +381,7 @@ begin
       FMicrophoneSlot := Slot;
   FRumble := Ini.ReadBool('Peripherals', 'Rumble', True);
   FVulkanTextures := Ini.ReadBool('Hardware', GCVulkanTexturesKey, GCDefaultVulkanTextures);
-  FNativeCPU := Ini.ReadBool('Hardware', GCNativeCPUKey, False);
+  FNativeCPU := Ini.ReadBool('Hardware', GCNativeCPUKey, GCDefaultNativeCPU);
   FCachedCPU := Ini.ReadBool('Hardware', GCCachedCPUKey, False);
   FIPLPath := Ini.ReadString('Hardware', GCIPLPathKey, '');
   FDSPROMPath := Ini.ReadString('Hardware', GCDSPROMKey, '');
@@ -515,7 +520,7 @@ begin
     Format.Channels := 2;
     Format.BlockFrames := Length(FAudioSamples) div 2;
     Format.BlockCount := 4;
-    FAudio := TPCMAudio.Create(Format);
+    FAudio := CreateGameAudio(Format);
   end;
   FAudio.Submit(FAudioSamples, FAudioUsed div 2);
   if FAudio.Error <> '' then
@@ -950,6 +955,22 @@ end;
 
 procedure TGameCubeCoreAdapter.TWorker.Execute;
 begin
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+  var Hints := TEmulationPerformanceHints.Create(Round(1.0E9 / FOwner.FMachine.Video.Rate), GCCoreId, True);
+  try
+    Hints.PrioritizeWorker := True;
+    Hints.BeginWork;
+    RunMachine(Hints);
+  finally
+    Hints.Free;
+  end;
+  {$ELSE}
+  RunMachine(nil);
+  {$ENDIF}
+end;
+
+procedure TGameCubeCoreAdapter.TWorker.RunMachine(Hints: TEmulationPerformanceHints);
+begin
   SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow, exUnderflow, exPrecision]);
   var Owner := FOwner;
   var Machine := Owner.FMachine;
@@ -957,6 +978,7 @@ begin
     var Clock := TStopwatch.StartNew;
     var Deadline: Double := 0;
     var BootNeeded := True;
+    var WasPaused := False;
     var NextSave: Int64 := 1000;
     var NextRumble: Int64 := 0;
     var SnapshotAction: TSnapshotAction := Snapshot;
@@ -994,6 +1016,14 @@ begin
         Source := Owner.FMicrophoneSource;
       finally
         Owner.FLock.Release;
+      end;
+      if (Hints <> nil) and (Paused <> WasPaused) then
+      begin
+        if Paused then
+          Hints.Pause
+        else
+          Hints.BeginWork;
+        WasPaused := Paused;
       end;
       if BootNeeded then
       begin

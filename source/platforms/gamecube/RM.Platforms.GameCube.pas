@@ -2,7 +2,11 @@
 
 interface
 
-procedure RegisterGameCubePlatform;
+type
+  TGameCubePlatform = class
+  public
+    class procedure RegisterPlatform; static;
+  end;
 
 implementation
 
@@ -17,7 +21,7 @@ uses
   RM.ControlsHelp.Content, RM.Gamepad.Factory, RM.Gamepad.Base,
   RM.VirtualController, RM.Platforms.Presentation, RM.Session.Runtime,
   RM.Window.Layout, RM.Keyboard, RM.Keyboard.Input, RM.Keyboard.Session,
-  RM.Keyboard.Settings, RM.Keyboard.Window;
+  RM.Keyboard.Settings, RM.Keyboard.Window, RM.Dialogs;
 
 const
   GCVideoMode = 'GameCube video standard';
@@ -229,7 +233,7 @@ begin
       'Hardware', GCVulkanTexturesKey, GCDefaultVulkanTextures).ApplyMode := TSettingsApplyMode.OnNextLoad;
   if GameCubeNativeCPUSupported then
     Context.AddBoolean('CheckGameCubeNativeCPU', GCNativeCPULabel, GCNativeCPUHint,
-      'Hardware', GCNativeCPUKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
+      'Hardware', GCNativeCPUKey, GCDefaultNativeCPU).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddBoolean('CheckGameCubeCachedCPU', 'GameCube cached interpreter',
     'Reuse decoded Gekko instructions in the interpreter, including when a native block falls back to it.',
     'Hardware', GCCachedCPUKey, False).ApplyMode := TSettingsApplyMode.OnNextLoad;
@@ -406,13 +410,13 @@ begin
         Result := TGameCubeCoreAdapter.Create(Context.Stream, Context.Storage, Context.RomName,
           function(const Key: string): string
           begin
-            Result := Translate(Key);
+            Result := TranslateCoreMessage(Key);
           end);
       except
         on E: EGameCubeDisc do
-          raise ECoreInvalidMedia.Create(Translate(E.Message));
+          raise ECoreInvalidMedia.Create(TranslateCoreMessage(E.Message));
         on E: EGameCubeMemoryCard do
-          raise ECoreInvalidMedia.Create(Translate(E.Message));
+          raise ECoreInvalidMedia.Create(TranslateCoreMessage(E.Message));
       end;
     end);
   Result.Format.SystemId := GCSystemId;
@@ -492,7 +496,7 @@ begin
   end;
 end;
 
-procedure RegisterGameCubePlatform;
+class procedure TGameCubePlatform.RegisterPlatform;
 begin
   var Info: TPlatformInfo;
   if TPlatformRegistry.Find(GCSystemId, Info) then

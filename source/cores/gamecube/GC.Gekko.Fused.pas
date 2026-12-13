@@ -31,14 +31,46 @@ const
   FractionMask = UInt64($000FFFFFFFFFFFFF);
 
 function BitLength(Value: UInt64): Integer;
-begin
-  Result := 0;
-  while Value <> 0 do
-  begin
-    Value := Value shr 1;
-    Inc(Result);
-  end;
+{$IF Defined(CPUX64) and Defined(MSWINDOWS)}
+asm
+  .NOFRAME
+  BSR RAX, RCX
+  JZ @Zero
+  INC EAX
+  RET
+@Zero:
+  XOR EAX, EAX
 end;
+{$ELSE}
+const
+  NibbleBits: array[0..15] of Byte = (0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4);
+begin
+  var Word := Cardinal(Value shr 32);
+  if Word <> 0 then
+    Result := 32
+  else
+  begin
+    Result := 0;
+    Word := Cardinal(Value);
+  end;
+  if Word >= $10000 then
+  begin
+    Inc(Result, 16);
+    Word := Word shr 16;
+  end;
+  if Word >= $100 then
+  begin
+    Inc(Result, 8);
+    Word := Word shr 8;
+  end;
+  if Word >= $10 then
+  begin
+    Inc(Result, 4);
+    Word := Word shr 4;
+  end;
+  Inc(Result, NibbleBits[Word]);
+end;
+{$ENDIF}
 
 function ShiftLeft(const A: TWide; Count: Integer): TWide;
 begin
@@ -140,12 +172,13 @@ begin
   var Fraction := 52;
   var Bias := 1023;
   var Sign := A.Negative;
+  var SignEncoding := UInt64(Ord(Sign)) shl 63;
   if SinglePrecision then
   begin
     Fraction := 23;
     Bias := 127;
+    SignEncoding := UInt64(Ord(Sign)) shl 31;
   end;
-  var SignEncoding := UInt64(Ord(Sign)) shl (Fraction + BitLength(Bias) + 1);
   Result := SignEncoding;
   Inexact := False;
   RoundedUp := False;
@@ -258,6 +291,44 @@ begin
   Result := Cardinal(RoundTerm(Term, True, Mode, Inexact, RoundedUp));
 end;
 
+function DivideWithSticky(Remainder, Divisor: UInt64): UInt64;
+{$IF Defined(CPUX64) and Defined(MSWINDOWS)}
+asm
+  .NOFRAME
+  TEST RDX, RDX
+  JZ @Zero
+  // Normalized dividend is below twice the divisor. The scaled
+  // quotient fits in 55 bits and a nonzero remainder sets the sticky bit.
+  MOV R8, RDX
+  MOV RDX, RCX
+  MOV RAX, RCX
+  SHR RDX, 10
+  SHL RAX, 54
+  DIV R8
+  TEST RDX, RDX
+  JZ @Done
+  OR RAX, 1
+@Done:
+  RET
+@Zero:
+  MOV RAX, $007FFFFFFFFFFFFF
+end;
+{$ELSE}
+begin
+  var Quotient: UInt64 := 0;
+  for var Bit := 54 downto 0 do
+  begin
+    if Remainder >= Divisor then
+    begin
+      Quotient := Quotient or (UInt64(1) shl Bit);
+      Dec(Remainder, Divisor);
+    end;
+    Remainder := Remainder shl 1;
+  end;
+  Result := Quotient or UInt64(Ord(Remainder <> 0));
+end;
+{$ENDIF}
+
 function GekkoDivideFinite(A, B: UInt64; Mode: Cardinal): UInt64;
 begin
   var Numerator := Decode(A, False);
@@ -277,17 +348,7 @@ begin
   end;
 
   // Keep the 53-bit quotient, its halfway bit and the sticky remainder.
-  var Quotient: UInt64 := 0;
-  for var Bit := 54 downto 0 do
-  begin
-    if Remainder >= Divisor then
-    begin
-      Quotient := Quotient or (UInt64(1) shl Bit);
-      Dec(Remainder, Divisor);
-    end;
-    Remainder := Remainder shl 1;
-  end;
-  Numerator.Magnitude.Lo := Quotient or UInt64(Ord(Remainder <> 0));
+  Numerator.Magnitude.Lo := DivideWithSticky(Remainder, Divisor);
   Normalize(Numerator);
   var Inexact, RoundedUp: Boolean;
   Result := RoundTerm(Numerator, False, Mode, Inexact, RoundedUp);

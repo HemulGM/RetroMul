@@ -51,7 +51,7 @@ implementation
 
 uses
   System.Diagnostics, System.Math, Core.SavePaths, Core.PerformanceHints,
-  PCM.Audio;
+  PCM.Audio, Core.Audio.Output;
 
 function TNGPWorker.GetInputPorts: TCoreInputPorts;
 begin
@@ -311,7 +311,7 @@ begin
         if Enabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           var Samples: TArray<SmallInt>;
           SetLength(Samples, Console.SampleFrames * 2);
           for var I := 0 to High(Samples) do

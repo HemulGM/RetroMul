@@ -4,7 +4,7 @@ interface
 
 uses
   Core.Snapshots, System.Classes, System.SysUtils, System.Math, GB.Memory,
-  PCM.Audio, PCM.Audio.Backend, Core.AudioFilter;
+  PCM.Audio, Core.Audio.Output, PCM.Audio.Backend, Core.AudioFilter;
 
 const
   GB_AUDIO_SAMPLE_RATE = 44100;
@@ -691,7 +691,7 @@ begin
   if Backend <> nil then
     FAudio := TPCMAudio.Create(AudioFormat, Backend)
   else if EnableOutput then
-    FAudio := TPCMAudio.Create(AudioFormat)
+    FAudio := CreateGameAudio(AudioFormat)
   else
     FAudio := nil;
 

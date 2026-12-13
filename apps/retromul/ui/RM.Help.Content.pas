@@ -5,6 +5,15 @@ interface
 uses
   RM.Settings.Platform;
 
+const
+  EmulationModesHelpTitle = 'Fast and cycle-accurate modes';
+  EmulationModesHelpText = 'Fast mode reduces the work your device has to do to keep the game running ' +
+    'at its original speed. It groups operations where possible, such as processing several hardware ' +
+    'cycles in one step. Cycle-accurate mode handles those events one cycle at a time. Use it if a game ' +
+    'depends on precise hardware timing or shows graphics or sound glitches in Fast mode. ' +
+    'Only some consoles support Fast mode. For supported consoles, Emulation mode appears in the ' +
+    'platform settings under Video and audio.';
+
 type
   THelpSection = record
     Title, Text: string;
@@ -20,7 +29,7 @@ uses
   System.SysUtils, FMX.Types, Core.Platforms, Core.MediaArchive;
 
 const
-  GeneralSections: array[0..13] of THelpSection = (
+  GeneralSections: array[0..14] of THelpSection = (
     (Title: 'How the library is built';
       Text: 'In Settings → Library, assign a ROM folder to each platform. RetroMul scans that ' +
       'folder and its subfolders and lists files with extensions registered for that ' +
@@ -73,6 +82,7 @@ const
       'Dreamcast and PSP on supported hosts (Windows x64, Linux x64 and Android ARM64). ' +
       'If a game behaves differently after switching modes, compare it with the ' +
       'interpreter.'),
+    (Title: EmulationModesHelpTitle; Text: EmulationModesHelpText),
     (Title: 'Rendering and platform settings';
       Text: 'A CPU renderer draws on the processor. Vulkan can use the graphics device for ' +
       'compute or graphics commands, depending on the renderer. The effect on speed, ' +

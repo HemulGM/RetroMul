@@ -154,6 +154,7 @@ type
     FStripRunVertices: TArray<TGXRasterVertex>;
     FDeferredXF: TGXXFRegisters;
     FDeferredVertexCount: Integer;
+    FDeferredXFSaved: Boolean;
     FDeferXF: Boolean;
     FDrawBuffer: array[0..255] of Byte;
     FAttributes: TVertexAttributes;
@@ -174,12 +175,14 @@ type
     FVertexLoad: TVertexLoadContext;
     class function VertexLayout(const Registers: TVertexRegisters; VATIndex: Integer; out Attributes: TVertexAttributes; out MatrixFlags: Cardinal): Integer; static;
     procedure StartDraw;
+    procedure PreserveDeferredXF; inline;
     procedure PrepareVertexFetch;
     procedure PrepareVertexLoader(const Format: TVertexFormat);
     function CompileVertexLoader: Pointer;
     function LoadNativeVertices(Data: PByte; Count: Integer; ReadAddress: Cardinal): Integer;
     {$IFDEF MSWINDOWS}
     function VertexReadsPendingEFB(ReadAddress, Count: Cardinal): Boolean;
+    function IndexedVerticesPending(Data: PByte; Count: Integer): Boolean;
     {$ENDIF}
     function LightGain(const Registers: TGXXFRegisters; Control: Cardinal; Index: Integer; const Position, Normal: TGXVector): Single;
     function LitColor(const Registers: TGXXFRegisters; Channel: Integer; VertexColor: Cardinal; const Position, Normal: TGXVector): Cardinal;
@@ -229,6 +232,7 @@ type
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil);
     procedure ResolveMemoryCopy;
     procedure AccessRAM(Address, Count: Cardinal);
+    function PendingCopyTouches(Address, Count: Cardinal): Boolean;
     {$ENDIF}
     function BuildDisplayFrame(const Layout: TGameCubeScanout; Direct: Boolean): TGXScanoutFrame;
     function VulkanTextureDecodes: UInt64;
@@ -646,7 +650,14 @@ begin
   FWorkerMaxDistance := Max(1, StrToIntDef(GetEnvironmentVariable('RETROMUL_GC_FIFO_MAX_DISTANCE'),
       DefaultGXWorkerMaxDistance));
   FFifoClockPercent := EnsureRange(StrToIntDef(GetEnvironmentVariable('RETROMUL_GC_FIFO_CLOCK_PERCENT'), 100), 1, 1000);
-  if GetEnvironmentVariable('RETROMUL_GC_FIFO_WORKER') <> '0' then
+  var WorkerSetting := GetEnvironmentVariable('RETROMUL_GC_FIFO_WORKER');
+  {$IF Defined(WIN64) and Defined(CPUX64)}
+  // Service the timed CP FIFO on the CPU for Vulkan. The Vulkan device can
+  // process its submissions independently without a handoff for each GX burst.
+  if (WorkerSetting = '') and VulkanTextures and (Backend = nil) and not FFifoDeterministic then
+    WorkerSetting := '0';
+  {$ENDIF}
+  if WorkerSetting <> '0' then
   try
     FFifoWorker := TFifoWorker.Create(Self);
   except
@@ -723,6 +734,12 @@ procedure TGameCubeGX.ResolveMemoryCopy;
 begin
   SynchronizeFifo;
   FRaster.ResolveMemoryCopy;
+end;
+
+function TGameCubeGX.PendingCopyTouches(Address, Count: Cardinal): Boolean;
+begin
+  // Only inspect the pending list when the decoder is idle.
+  Result := FFifoInFlight or FRaster.PendingCopyTouches(Address, Count);
 end;
 
 procedure TGameCubeGX.AccessRAM(Address, Count: Cardinal);
@@ -1315,7 +1332,7 @@ end;
 
 function GXFloat(Bits: Cardinal): Single; inline;
 begin
-  Move(Bits, Result, SizeOf(Result));
+  Result := PSingle(@Bits)^;
 end;
 
 function ValueSize(Kind: Integer): Integer;
@@ -1822,6 +1839,41 @@ begin
 end;
 
 {$IFDEF MSWINDOWS}
+function TGameCubeGX.IndexedVerticesPending(Data: PByte; Count: Integer): Boolean;
+begin
+  // The maximum span of a 16-bit index often crosses a pending EFB copy
+  // even when every vertex in this draw reads an unrelated part of MEM1.
+  for var Slot := 0 to FVertexFetchCount - 1 do
+  begin
+    var Fetch: ^TVertexFetch := @FVertexFetch[Slot];
+    var Attr: PGXAttribute := @FAttributes[Fetch.Index];
+    if Attr.Mode < 2 then
+      Continue;
+    var Width := Attr.Mode - 1;
+    var MaxIndex := (Cardinal(1) shl (Width * 8)) - 1;
+    if not FRaster.PendingCopyTouches(Fetch.ArrayBase,
+      MaxIndex * Fetch.ArrayStride + Cardinal(Attr.ElementSize)) then
+      Continue;
+    var Element := Data + Fetch.Offset;
+    for var Vertex := 0 to Count - 1 do
+    begin
+      var Source := Element;
+      for var Part := 0 to Attr.Indices - 1 do
+      begin
+        var Index := Cardinal(Source^);
+        if Width = 2 then
+          Index := (Index shl 8) or Source[1];
+        // For split NBT, conservatively include all three vectors per index.
+        if FRaster.PendingCopyTouches(Fetch.ArrayBase + Index * Fetch.ArrayStride, Attr.ElementSize) then
+          Exit(True);
+        Inc(Source, Width);
+      end;
+      Inc(Element, FDrawSize);
+    end;
+  end;
+  Result := False;
+end;
+
 function TGameCubeGX.VertexReadsPendingEFB(ReadAddress, Count: Cardinal): Boolean;
 begin
   Result := (FPendingEFBCopy <> nil) and
@@ -1839,8 +1891,14 @@ begin
   {$IFDEF MSWINDOWS}
   // An overlapping array read can publish a copy into another vertex.
   // Keep the interpreter's per-read ordering when either input can overlap.
-  if VertexReadsPendingEFB(ReadAddress, Cardinal(Count * FDrawSize)) then
-    Exit;
+  var InputBytes := Cardinal(Count * FDrawSize);
+  if VertexReadsPendingEFB(ReadAddress, InputBytes) then
+  begin
+    if (ReadAddress <> FIFOLatched) and FRaster.PendingCopyTouches(ReadAddress, InputBytes) then
+      Exit;
+    if IndexedVerticesPending(Data, Count) then
+      Exit;
+  end;
   {$ENDIF}
   var Start := Length(FDrawVertices) - FVerticesLeft;
   if FDeferXF then
@@ -1941,33 +1999,44 @@ begin
   end;
 end;
 
+type
+  TXFFloats = array[0..High(TGXXFRegisters)] of Single;
+
 function TGameCubeGX.LightGain(const Registers: TGXXFRegisters; Control: Cardinal; Index: Integer; const Position, Normal: TGXVector): Single;
 var
   Direction, Axis, Distance, Cosine: TGXVector;
 begin
-  var Base := $600 + Index * 16;
-  Direction.X := GXFloat(Registers[Base + 10]) - Position.X;
-  Direction.Y := GXFloat(Registers[Base + 11]) - Position.Y;
-  Direction.Z := GXFloat(Registers[Base + 12]) - Position.Z;
-  var DistanceSquared := Dot(Direction, Direction);
-  Direction := UnitVector(Direction);
   var Diffuse := Control shr 7 and 3;
   var Attenuation := Control shr 9 and 3;
+  if (Attenuation and 1 = 0) and (Diffuse in [0, 3]) then
+    Exit(1);
+  var Base := $600 + Index * 16;
+  Direction.X := TXFFloats(Registers)[Base + 10] - Position.X;
+  Direction.Y := TXFFloats(Registers)[Base + 11] - Position.Y;
+  Direction.Z := TXFFloats(Registers)[Base + 12] - Position.Z;
+  var DistanceSquared := Dot(Direction, Direction);
+  if DistanceSquared > 0 then
+  begin
+    var Scale := 1 / Sqrt(DistanceSquared);
+    Direction.X := Direction.X * Scale;
+    Direction.Y := Direction.Y * Scale;
+    Direction.Z := Direction.Z * Scale;
+  end;
   if (DistanceSquared = 0) and (Attenuation in [0, 2]) then
     Direction := Normal;
   var NormalDot := Dot(Normal, Direction);
   Result := 1;
   if Attenuation in [1, 3] then
   begin
-    Axis.X := GXFloat(Registers[Base + 13]);
-    Axis.Y := GXFloat(Registers[Base + 14]);
-    Axis.Z := GXFloat(Registers[Base + 15]);
-    Cosine.X := GXFloat(Registers[Base + 4]);
-    Cosine.Y := GXFloat(Registers[Base + 5]);
-    Cosine.Z := GXFloat(Registers[Base + 6]);
-    Distance.X := GXFloat(Registers[Base + 7]);
-    Distance.Y := GXFloat(Registers[Base + 8]);
-    Distance.Z := GXFloat(Registers[Base + 9]);
+    Axis.X := TXFFloats(Registers)[Base + 13];
+    Axis.Y := TXFFloats(Registers)[Base + 14];
+    Axis.Z := TXFFloats(Registers)[Base + 15];
+    Cosine.X := TXFFloats(Registers)[Base + 4];
+    Cosine.Y := TXFFloats(Registers)[Base + 5];
+    Cosine.Z := TXFFloats(Registers)[Base + 6];
+    Distance.X := TXFFloats(Registers)[Base + 7];
+    Distance.Y := TXFFloats(Registers)[Base + 8];
+    Distance.Z := TXFFloats(Registers)[Base + 9];
     var CosineTerm, DistanceTerm: Single;
     if Attenuation = 3 then
     begin
@@ -2002,8 +2071,17 @@ var
   Lights: array[0..3] of Single;
   Material, Ambient: Cardinal;
 begin
+  // Matching color and alpha controls share the light directions and attenuation.
+  var Combined := Registers[$100E + Channel] = Registers[$1010 + Channel];
+  if Combined and (Registers[$100E + Channel] and 2 = 0) then
+  begin
+    if Registers[$100E + Channel] and 1 <> 0 then
+      Exit(VertexColor);
+    Material := Registers[$100C + Channel];
+    Exit((Material shr 8) or (Material shl 24));
+  end;
   Result := 0;
-  for var Portion := 0 to 1 do
+  for var Portion := 0 to Ord(not Combined) do
   begin
     var Control := Registers[$100E + Channel + Portion * 2];
     if Control and 1 <> 0 then
@@ -2014,7 +2092,7 @@ begin
       Material := (Material shr 8) or (Material shl 24);
     end;
     var LowShift := Portion * 24;
-    var HighShift := 16 + Portion * 8;
+    var HighShift := 16 + (Portion + Ord(Combined)) * 8;
     var Bits: Cardinal := $00FFFFFF;
     if Portion = 1 then
       Bits := Cardinal($FF000000);
@@ -2146,20 +2224,15 @@ begin
   Result.PositionMatrix := Matrix;
 end;
 
+function XFTransformRow(const Registers: TGXXFRegisters; Row: Integer; X, Y, Z: Single): Single; inline;
+begin
+  Result := X * TXFFloats(Registers)[Row] + Y * TXFFloats(Registers)[Row + 1] +
+    Z * TXFFloats(Registers)[Row + 2] + TXFFloats(Registers)[Row + 3];
+end;
+
 function TGameCubeGX.TransformVertex(const Raw: TGXRawVertex; const Registers: TGXXFRegisters): TGXRasterVertex;
 var
   Normals: array[0..2] of TGXVector;
-
-  function XF(Index: Integer): Single;
-  begin
-    Result := GXFloat(Registers[Index]);
-  end;
-
-  function Transform(Row: Integer; X, Y, Z: Single): Single;
-  begin
-    Result := X * XF(Row) + Y * XF(Row + 1) + Z * XF(Row + 2) + XF(Row + 3);
-  end;
-
 begin
   Result := Default(TGXRasterVertex);
   if Raw.PositionMatrix < 0 then
@@ -2169,9 +2242,9 @@ begin
   var Z := Raw.Position.Z;
   var Position: TGXVector;
   var M := Raw.PositionMatrix * 4;
-  Position.X := Transform(M, X, Y, Z);
-  Position.Y := Transform(M + 4, X, Y, Z);
-  Position.Z := Transform(M + 8, X, Y, Z);
+  Position.X := XFTransformRow(Registers, M, X, Y, Z);
+  Position.Y := XFTransformRow(Registers, M + 4, X, Y, Z);
+  Position.Z := XFTransformRow(Registers, M + 8, X, Y, Z);
   Result.Color := Raw.Colors[0];
   Result.Color1 := Raw.Colors[1];
   if (FVertexColorCount <> 0) or FNeedsEmbossNormals then
@@ -2180,9 +2253,9 @@ begin
     for var Index := Ord(FVertexColorCount = 0) to 2 * Ord(FNeedsEmbossNormals) do
     begin
       var Input := Raw.Normals[Index];
-      Normals[Index].X := Input.X * XF(N) + Input.Y * XF(N + 1) + Input.Z * XF(N + 2);
-      Normals[Index].Y := Input.X * XF(N + 3) + Input.Y * XF(N + 4) + Input.Z * XF(N + 5);
-      Normals[Index].Z := Input.X * XF(N + 6) + Input.Y * XF(N + 7) + Input.Z * XF(N + 8);
+      Normals[Index].X := Input.X * TXFFloats(Registers)[N] + Input.Y * TXFFloats(Registers)[N + 1] + Input.Z * TXFFloats(Registers)[N + 2];
+      Normals[Index].Y := Input.X * TXFFloats(Registers)[N + 3] + Input.Y * TXFFloats(Registers)[N + 4] + Input.Z * TXFFloats(Registers)[N + 5];
+      Normals[Index].Z := Input.X * TXFFloats(Registers)[N + 6] + Input.Y * TXFFloats(Registers)[N + 7] + Input.Z * TXFFloats(Registers)[N + 8];
     end;
     if FVertexColorCount > 0 then
     begin
@@ -2228,9 +2301,9 @@ begin
         begin
           var Light := $60A + Integer(Specification shr 15 and 7) * 16;
           var Direction: TGXVector;
-          Direction.X := XF(Light) - Position.X;
-          Direction.Y := XF(Light + 1) - Position.Y;
-          Direction.Z := XF(Light + 2) - Position.Z;
+          Direction.X := TXFFloats(Registers)[Light] - Position.X;
+          Direction.Y := TXFFloats(Registers)[Light + 1] - Position.Y;
+          Direction.Z := TXFFloats(Registers)[Light + 2] - Position.Z;
           Direction := UnitVector(Direction);
           Coord := Result.TexCoords[Specification shr 12 and 7];
           Coord.S := Coord.S + Dot(Direction, Normals[1]);
@@ -2250,11 +2323,11 @@ begin
         end;
     end;
     var U := Integer(Raw.TextureMatrices[Index]) * 4;
-    Coord.S := Transform(U, A, B, C);
-    Coord.T := Transform(U + 4, A, B, C);
+    Coord.S := XFTransformRow(Registers, U, A, B, C);
+    Coord.T := XFTransformRow(Registers, U + 4, A, B, C);
     Coord.Q := 1;
     if Specification and 2 <> 0 then
-      Coord.Q := Transform(U + 8, A, B, C);
+      Coord.Q := XFTransformRow(Registers, U + 8, A, B, C);
     if Registers[$1012] and 1 <> 0 then
     begin
       var Post := Registers[$1050 + Index];
@@ -2272,9 +2345,9 @@ begin
         end;
       end;
       U := $500 + Integer(Post and 63) * 4;
-      Coord.S := Transform(U, A, B, C);
-      Coord.T := Transform(U + 4, A, B, C);
-      Coord.Q := Transform(U + 8, A, B, C);
+      Coord.S := XFTransformRow(Registers, U, A, B, C);
+      Coord.T := XFTransformRow(Registers, U + 4, A, B, C);
+      Coord.Q := XFTransformRow(Registers, U + 8, A, B, C);
     end;
     Result.TexCoords[Index] := Coord;
   end;
@@ -2282,20 +2355,20 @@ begin
   var VX := Position.X;
   var VY := Position.Y;
   var VZ := Position.Z;
-  var PX := VX * XF($1020);
-  var PY := VY * XF($1022);
-  var PZ := VZ * XF($1024) + XF($1025);
+  var PX := VX * TXFFloats(Registers)[$1020];
+  var PY := VY * TXFFloats(Registers)[$1022];
+  var PZ := VZ * TXFFloats(Registers)[$1024] + TXFFloats(Registers)[$1025];
   var W: Single := 1;
   if Registers[$1026] = 0 then
   begin
     W := -VZ;
-    PX := PX + VZ * XF($1021);
-    PY := PY + VZ * XF($1023);
+    PX := PX + VZ * TXFFloats(Registers)[$1021];
+    PY := PY + VZ * TXFFloats(Registers)[$1023];
   end
   else
   begin
-    PX := PX + XF($1021);
-    PY := PY + XF($1023);
+    PX := PX + TXFFloats(Registers)[$1021];
+    PY := PY + TXFFloats(Registers)[$1023];
   end;
   Result.X := PX;
   Result.Y := PY;
@@ -2309,6 +2382,17 @@ begin
     FDrawVertices[Index] := TransformVertex(FRawVertices[Index], Registers);
 end;
 
+procedure TGameCubeGX.PreserveDeferredXF;
+begin
+  // Only a snapshot needs the last deferred primitive on the CPU. Draws
+  // sharing XF state can keep using the live registers until the first write.
+  if (FDeferredVertexCount <> 0) and not FDeferredXFSaved then
+  begin
+    FDeferredXF := FXF;
+    FDeferredXFSaved := True;
+  end;
+end;
+
 procedure TGameCubeGX.FinishDraw;
 begin
   if not FPixelEventsPrepared and FCountFifoCycles then
@@ -2319,7 +2403,7 @@ begin
     Deferred, FDisplayDepth <> 0, MaterializeVertices) then
   begin
     FDeferredVertexCount := Length(FRawVertices);
-    FDeferredXF := FXF;
+    FDeferredXFSaved := False;
   end;
   FOpcode := 0;
 end;
@@ -2382,6 +2466,7 @@ function TGameCubeGX.TryDrawTriangleStrips(Data, Tail: PByte; ReadAddress: Cardi
 const
   MinStrips = 4;
   MaxStrips = 64;
+  MaxStripVertices = 16;
 begin
   Result := 0;
   var Opcode := Data^;
@@ -2395,7 +2480,9 @@ begin
   if MaxBytes < MinStrips * (3 + TriangleBytes) then
     Exit;
   {$IFDEF MSWINDOWS}
-  if VertexReadsPendingEFB(ReadAddress, Cardinal(MaxBytes)) then
+  if (ReadAddress <> FIFOLatched) and (FPendingEFBCopy <> nil) and
+    FPendingEFBCopy^.Intersects(ReadAddress, Cardinal(MaxBytes)) and
+    FRaster.PendingCopyTouches(ReadAddress, Cardinal(MaxBytes)) then
     Exit;
   {$ENDIF}
 
@@ -2408,7 +2495,7 @@ begin
   var GuestVertices := 0;
   var LastCount := 0;
   while (Limit - Next >= 3 + TriangleBytes) and (Next[0] = Opcode) and
-    (Next[1] = 0) and (Next[2] in [3, 4]) and (StripCount < MaxStrips) do
+    (Next[1] = 0) and (Next[2] in [3..MaxStripVertices]) and (StripCount < MaxStrips) do
   begin
     var StripVertices := Integer(Next[2]);
     var Bytes := 3 + StripVertices * FDrawSize;
@@ -2417,11 +2504,12 @@ begin
     var Vertices := Next + 3;
     Move(Vertices^, FStripRunInput[Written], TriangleBytes);
     Inc(Written, TriangleBytes);
-    if StripVertices = 4 then
+    for var C := 3 to StripVertices - 1 do
     begin
-      Move((Vertices + 2 * FDrawSize)^, FStripRunInput[Written], FDrawSize);
-      Move((Vertices + FDrawSize)^, FStripRunInput[Written + FDrawSize], FDrawSize);
-      Move((Vertices + 3 * FDrawSize)^, FStripRunInput[Written + 2 * FDrawSize], FDrawSize);
+      var Reverse := C and 1;
+      Move((Vertices + (C - 2 + Reverse) * FDrawSize)^, FStripRunInput[Written], FDrawSize);
+      Move((Vertices + (C - 1 - Reverse) * FDrawSize)^, FStripRunInput[Written + FDrawSize], FDrawSize);
+      Move((Vertices + C * FDrawSize)^, FStripRunInput[Written + 2 * FDrawSize], FDrawSize);
       Inc(Written, TriangleBytes);
     end;
     LastCount := StripVertices;
@@ -2435,6 +2523,10 @@ begin
   var VertexCount := Written div FDrawSize;
   if not FRaster.CanTransformVertices(VertexCount div 3, Stages, VertexCount, FXF, $90) then
     Exit;
+  {$IFDEF MSWINDOWS}
+  if VertexReadsPendingEFB(FIFOLatched, 0) and IndexedVerticesPending(@FStripRunInput[0], VertexCount) then
+    Exit;
+  {$ENDIF}
   SetLength(FStripRunRaw, VertexCount);
   FVertexLoad.Input := @FStripRunInput[0];
   FVertexLoad.Output := @FStripRunRaw[0];
@@ -2451,14 +2543,16 @@ begin
   // temporary triangle list sent to the backend.
   SetLength(FDrawVertices, LastCount);
   var First := VertexCount - 3 * (LastCount - 2);
-  for var Index := 0 to 2 do
-    FDrawVertices[Index] := TransformVertex(FStripRunRaw[First + Index], FXF);
-  if LastCount = 4 then
-    FDrawVertices[3] := TransformVertex(FStripRunRaw[VertexCount - 1], FXF);
+  SetLength(FRawVertices, LastCount);
+  Move(FStripRunRaw[First], FRawVertices[0], 3 * SizeOf(TGXRawVertex));
+  // Each additional vertex ends the next expanded triangle.
+  for var Index := 3 to LastCount - 1 do
+    FRawVertices[Index] := FStripRunRaw[First + (Index - 2) * 3 + 2];
+  FDeferredVertexCount := LastCount;
+  FDeferredXFSaved := False;
   Move((Next - FDrawSize)^, FDrawBuffer[0], FDrawSize);
   FPendingWord := Cardinal(LastCount);
   FDrawPos := 0;
-  FDeferredVertexCount := 0;
   Result := Next - Data;
 end;
 
@@ -2509,6 +2603,7 @@ begin
       var Words := Min(Min(Cardinal(Available div 4), FXFRemaining), $1009 - FXFAddress);
       if Live then
         FRaster.AccessRAM(ReadAddress + Cardinal(Data - Start), Words * 4);
+      PreserveDeferredXF;
       for var WordIndex := 1 to Words do
       begin
         FXF[FXFAddress] := SwapGekkoWord(PCardinal(Data)^);
@@ -3041,6 +3136,7 @@ begin
   var Count := ((Value shr 12) and 15) + 1;
   if (Address > Cardinal(FRAM.Size) - Count * 4) or (Dest + Count > Cardinal(Length(FXF))) then
     raise EGameCubeGX.Create('Invalid GameCube indexed XF load');
+  PreserveDeferredXF;
   if (Dest <= $1009) and (Dest + Count > $1009) then
     FVertexPlanValid := False;
   if FFifoSnapshot = nil then
@@ -3087,6 +3183,7 @@ begin
       begin
         if FXFAddress < Cardinal(Length(FXF)) then
         begin
+          PreserveDeferredXF;
           if (FXF[FXFAddress] <> Value) and
             ((FXFAddress = $1009) or ((FXFAddress >= $103F) and (FXFAddress <= $1047))) then
             FVertexPlanValid := False;
@@ -3249,7 +3346,10 @@ begin
   end
   else if FDeferredVertexCount <> 0 then
   begin
-    MaterializeVertices(FDeferredVertexCount, FDeferredXF);
+    if FDeferredXFSaved then
+      MaterializeVertices(FDeferredVertexCount, FDeferredXF)
+    else
+      MaterializeVertices(FDeferredVertexCount, FXF);
     FDeferredVertexCount := 0;
   end;
 

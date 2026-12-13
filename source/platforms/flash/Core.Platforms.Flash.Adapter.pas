@@ -131,8 +131,8 @@ implementation
 uses
   System.Hash, System.Diagnostics, System.IOUtils, System.NetEncoding,
   System.Math, System.UITypes, Core.Emulation.Config, SWF.Reader, SWF.Sound,
-  PCM.Audio, AVM2.Runtime, Core.Snapshots, Core.SavePaths, Flash.Replay,
-  SWF.State;
+  PCM.Audio, Core.Audio.Output, AVM2.Runtime, Core.Snapshots, Core.SavePaths,
+  Flash.Replay, SWF.State;
 
 constructor TFlashCoreAdapter.Create(Input: TStream; const Storage: IStorage; const RomName: string; const AudioFactory: TFlashAudioFactory; const FrameObserver: TFlashFrameObserver);
 var
@@ -1047,7 +1047,7 @@ var
   begin
     // Release the factory's interface reference before entering the worker loop.
     if not Assigned(FAudioFactory) then
-      Exit(TPCMAudio.Create(Format));
+      Exit(CreateGameAudio(Format));
     Backend := FAudioFactory(Format);
     Result := TPCMAudio.Create(Format, Backend);
   end;

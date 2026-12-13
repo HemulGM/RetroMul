@@ -23,6 +23,12 @@ type
 
   TGekkoRegisters = array[0..31] of Cardinal;
 
+  TGekkoRAMOverlap = function(Address, Count: Cardinal): Boolean of object;
+
+  TGekkoLockedCache = array[0..16383] of Byte;
+
+  PGekkoLockedCache = ^TGekkoLockedCache;
+
   TGekko = class
   private
     const
@@ -30,6 +36,7 @@ type
       HID0 = 1008;
       HID2 = 920;
       HID2PSE = $20000000;
+      HID2LCE = $10000000;
       HID2LSQE = $80000000;
       ProgramIllegal = $00080000;
       ProgramPrivileged = $00040000;
@@ -50,7 +57,7 @@ type
       DataCacheFlushAssist = $0040;
       InvalidInstructionTag = GekkoInvalidCacheTag;
       InstructionLineWords = GekkoInstructionLineWords;
-      NativeReturnSlots = 1024;
+      NativeIndirectSlots = 4096;
   private
     type
       TInstructionLine = record
@@ -60,7 +67,7 @@ type
 
       PInstructionLine = ^TInstructionLine;
 
-      TNativeReturnLink = record
+      TNativeIndirectLink = record
         PC: Cardinal;
         Bridge: Pointer;
       end;
@@ -96,7 +103,7 @@ type
     FNativeLinkEpoch: UInt64;
     FNativeExitIndex, FNativeExitPC: Cardinal;
     FNativeExitCode: Pointer;
-    FNativeReturnLinks: array[0..NativeReturnSlots - 1] of TNativeReturnLink;
+    FNativeIndirectLinks: array[0..NativeIndirectSlots - 1] of TNativeIndirectLink;
     FNativeCache: TGekkoCodeCache;
     FLastInstructionGeneration: PUInt64;
     FNativeRAMSize, FNativeCycleBudget, FNativeInstructionBudget: Cardinal;
@@ -113,6 +120,8 @@ type
     FNativeCacheOperation, FNativeCacheCommand: Byte;
     FFastmem: TGekkoFastmem;
     FNativeRAMBarrier: PGameCubeRAMRange;
+    FNativeRAMOverlap: TGekkoRAMOverlap;
+    FNativeLockedCache: PGekkoLockedCache;
     FNativeRAMVersions: PUInt64;
     FNativeRAMAccess, FNativeGatherBuffer: PByte;
     FNativeGatherCount: PInteger;
@@ -202,7 +211,8 @@ type
     procedure RunBatch(Instructions: Integer);
     function RunUntil(Deadline: UInt64; MaxInstructions: Integer = High(Integer)): Integer;
     procedure LimitRun(Deadline: UInt64); inline;
-    procedure SetNativeRAMBarrier(Barrier: PGameCubeRAMRange);
+    procedure SetNativeRAMBarrier(Barrier: PGameCubeRAMRange; Overlap: TGekkoRAMOverlap = nil);
+    procedure SetNativeLockedCache(Cache: PGekkoLockedCache);
     procedure SetNativeRAMVersions(Versions: PUInt64; AllowCacheWriteback: Boolean = False);
     procedure SetNativeRAMAccess(Access: PByte);
     procedure SetNativeRAMSection(Section: NativeUInt);
@@ -484,7 +494,7 @@ end;
 
 function TGekko.LockedCacheEnabled: Boolean;
 begin
-  Result := FSPR[HID2] and $10000000 <> 0;
+  Result := FSPR[HID2] and HID2LCE <> 0;
 end;
 
 function TGekko.TryTranslateData(Address, PhysicalRAMSize: Cardinal; Writing: Boolean; out PhysicalAddress: Cardinal): Boolean;
@@ -526,7 +536,7 @@ end;
 function TGekko.CacheRAMOffset(Physical, Count: Cardinal; out Offset: Cardinal): Boolean;
 begin
   // The physical and cached MEM1 aliases share tags. Uncached bus windows
-  // and the separate HID2 locked-cache window stay on the ordinary bus path.
+  // and the separate HID2 locked-cache window do not use MEM1 cache tags.
   Offset := Physical and $7FFFFFFF;
   var EndOfLine := (UInt64(Offset) + Count + GekkoCacheLineSize - 1) and not UInt64(GekkoCacheLineSize - 1);
   Result := EndOfLine <= FBus.PhysicalRAMSize;
@@ -1400,12 +1410,12 @@ end;
 
 function DoubleBits(const Value: Double): UInt64;
 begin
-  Move(Value, Result, SizeOf(Result));
+  Result := PUInt64(@Value)^;
 end;
 
 procedure SetDoubleBits(var Value: Double; Bits: UInt64);
 begin
-  Move(Bits, Value, SizeOf(Value));
+  PUInt64(@Value)^ := Bits;
 end;
 
 function SingleLoadBits(Value: Cardinal): UInt64;
@@ -1433,7 +1443,7 @@ end;
 
 function DoubleFromBits(Value: UInt64): Double;
 begin
-  Move(Value, Result, SizeOf(Result));
+  PUInt64(@Result)^ := Value;
 end;
 
 function QuantizedSize(Kind: Cardinal): Cardinal;
@@ -2809,8 +2819,17 @@ begin
   end;
 end;
 
-procedure TGekko.SetNativeRAMBarrier(Barrier: PGameCubeRAMRange);
+procedure TGekko.SetNativeLockedCache(Cache: PGekkoLockedCache);
 begin
+  if FNativeLockedCache = Cache then
+    Exit;
+  FNativeLockedCache := Cache;
+  ClearNativeCode;
+end;
+
+procedure TGekko.SetNativeRAMBarrier(Barrier: PGameCubeRAMRange; Overlap: TGekkoRAMOverlap);
+begin
+  FNativeRAMOverlap := Overlap;
   if FNativeRAMBarrier = Barrier then
     Exit;
   FNativeRAMBarrier := Barrier;
@@ -2832,7 +2851,7 @@ begin
   if FNative = nil then
     Exit;
   FNativeCache.Clear;
-  FillChar(FNativeReturnLinks, SizeOf(FNativeReturnLinks), 0);
+  FillChar(FNativeIndirectLinks, SizeOf(FNativeIndirectLinks), 0);
   {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
   if FFastmem.Arena <> nil then
     FFastmem.Arena.ClearFaultSites(FNative.Base);
@@ -2886,8 +2905,7 @@ end;
 
 procedure TGekko.EmitNativeBoundLine(Line: PNativeLineDependency; Hashed: Boolean; Miss: TJitLabel);
 begin
-  // The host validates the words and publishes new bindings when the guest
-  // refills a line into a different way. Linked exits guard the code identity.
+  // Each compiled fetch follows the way currently bound to this guest line.
   FNative.Move(jw64, JT6, JImm(NativeInt(Line)));
   if Miss >= 0 then
     FNative.Branch(jcEq, jw64, JMem(jrT6, NativeInt(@Line^.CacheLine) - NativeInt(Line)), JImm(0), Miss);
@@ -2912,6 +2930,29 @@ begin
   FNative.Bind(SameLine);
 end;
 
+function SameInstructionWords(A, B: PCardinal; Count: Integer): Boolean; inline;
+begin
+  // Each validated fragment is contained within a single eight-word line.
+  {$IFDEF CPUX64}
+  if Count = 1 then
+    Exit(A^ = B^);
+  if Count >= 2 then
+  begin
+    if PUInt64(A)^ <> PUInt64(B)^ then
+      Exit(False);
+    if Count > 4 then
+    begin
+      if PUInt64(PByte(A) + 8)^ <> PUInt64(PByte(B) + 8)^ then
+        Exit(False);
+      if (Count > 6) and (PUInt64(PByte(A) + 16)^ <> PUInt64(PByte(B) + 16)^) then
+        Exit(False);
+    end;
+    Exit(PUInt64(PByte(A) + (Count - 2) * 4)^ = PUInt64(PByte(B) + (Count - 2) * 4)^);
+  end;
+  {$ENDIF}
+  Result := CompareMem(A, B, Count * SizeOf(Cardinal));
+end;
+
 function TGekko.RebindNativeBlock(Block: PNativeBlock; Generation: PUInt64; Expected: UInt64; const ITLB: TGekkoITLBAccess): Boolean;
 var
   Bindings: array[0..NativeMaxLines - 2] of TNativeLineDependency;
@@ -2926,8 +2967,20 @@ begin
   var InstructionIndex := 0;
   var WordIndex := Integer(Block^.EntryPC shr 2 and (InstructionLineWords - 1));
   var Count := Min(Integer(Block^.Count), InstructionLineWords - WordIndex);
-  if not CompareMem(@Block^.Words[0], @FLastInstructionLine^.Words[WordIndex], Count * SizeOf(Cardinal)) then
+  if not SameInstructionWords(@Block^.Words[0], @FLastInstructionLine^.Words[WordIndex], Count) then
     Exit(False);
+  // With the same BAT mapping, native code checks each following line
+  // on first use. Rebinding only the entry preserves those fetch boundaries.
+  if (Block^.HashedLines = 0) and (Block^.LinkEpoch = FNativeLinkEpoch) and
+    (Block^.InstructionMode = (FMSR and (MSRInstructionRelocation or MSRProblemState))) then
+  begin
+    Block^.EntryGeneration := Generation;
+    Block^.EntryExpected := Expected;
+    Block^.EntryITLB := ITLB;
+    var EntryTag := FLastInstructionLine^.Tag;
+    Block^.EntryLine := BindNativeLine((EntryTag shr 5) and $7F, FindCachedInstructionWay(EntryTag), ITLB);
+    Exit(True);
+  end;
   Inc(InstructionIndex, Count);
   var Address := (Block^.EntryPC and not Cardinal(31)) + 32;
   FillChar(Bindings, SizeOf(Bindings), 0);
@@ -2946,7 +2999,7 @@ begin
     Bindings[Index] := BindNativeLine((Tag shr 5) and $7F, Way, Access);
     var Cached := PInstructionLine(Bindings[Index].CacheLine);
     Count := Min(Integer(Block^.Count) - InstructionIndex, InstructionLineWords);
-    if not CompareMem(@Block^.Words[InstructionIndex], @Cached^.Words[0], Count * SizeOf(Cardinal)) then
+    if not SameInstructionWords(@Block^.Words[InstructionIndex], @Cached^.Words[0], Count) then
       Exit(False);
     Inc(InstructionIndex, Count);
     Inc(Address, 32);
@@ -3061,7 +3114,7 @@ function ChangesNativeMSR(Instruction: Cardinal): Boolean; inline;
 begin
   var Op := Instruction shr 26;
   var XO := Instruction shr 1 and 1023;
-  Result := ((Op = 19) and (XO = 50)) or ((Op = 31) and (XO = 146));
+  Result := (Op = 17) or ((Op = 19) and (XO = 50)) or ((Op = 31) and (XO = 146));
 end;
 
 function EndsNativeState(Instruction: Cardinal): Boolean;
@@ -3074,7 +3127,7 @@ begin
     ((Op = 4) and (XO = 1014)) or ((Op = 31) and
     ((XO in [4, 146]) or (XO = 306) or (XO = 470) or (XO = 533) or
     (XO = 597) or (XO = 661) or (XO = 725) or (XO = 982) or (XO = 1014) or
-    ((XO = 467) and ((Spr = 22) or (Spr = 284) or (Spr = 285) or (Spr = TGekko.HID0) or (Spr = TGekko.MMCR0) or (Spr = TGekko.MMCR1)))));
+    ((XO = 467) and ((Spr = 22) or (Spr = 284) or (Spr = 285) or (Spr = TGekko.MMCR0) or (Spr = TGekko.MMCR1)))));
 end;
 
 function TGekko.AnalyzeNativeBlock(WordIndex: Integer; var Candidate: TNativeBlock; out Instructions: TNativeInstructions): Integer;
@@ -3201,13 +3254,21 @@ type
     RAM: PByte;
   end;
 
+function NativeLinePending(CPU: TGekko; Address: Cardinal): Boolean; inline;
+begin
+  // The bounding interval can span unrelated pages between queued EFB
+  // copies. Query the actual rows only when the interval test hits.
+  Result := (CPU.FNativeRAMBarrier <> nil) and CPU.FNativeRAMBarrier^.Intersects(Address, GekkoCacheLineSize) and
+    (not Assigned(CPU.FNativeRAMOverlap) or CPU.FNativeRAMOverlap(Address, GekkoCacheLineSize));
+end;
+
 function NativeCacheWriteTarget(CPU: TGekko; RAM: PByte; Address: Cardinal): PByte; inline;
 begin
   Result := nil;
   if CPU.FNativeCacheWriteback and CPU.FNativeDirectRAM and
     (UInt64(Address) + GekkoCacheLineSize <= CPU.FNativeRAMSize) and (CPU.FNativeRAMAccess <> nil) and
     (CPU.FNativeRAMAccess[Address shr GameCubeMIPageShift] and GameCubeRAMWrite <> 0) and
-    ((CPU.FNativeRAMBarrier = nil) or not CPU.FNativeRAMBarrier^.Intersects(Address, GekkoCacheLineSize)) then
+    not NativeLinePending(CPU, Address) then
     Result := RAM + Address;
 end;
 
@@ -3230,6 +3291,98 @@ begin
   end;
 end;
 
+// A BAT-mapped block can keep its translation when a guest instruction line
+// moves to another way. Bind only the line the guest has just reached.
+function GekkoNativeFetchLine(CPU: TGekko; Block: PNativeBlock; Index: Cardinal; RAM: PByte): Cardinal;
+begin
+  var PC := Block^.EntryPC + Index * 4;
+  var Physical: Cardinal;
+  var ITLB: TGekkoITLBAccess;
+  if not CPU.TryNativeInstructionAddress(PC, Physical, ITLB) or (ITLB.NextWay <> nil) then
+    Exit(0);
+  var Tag := Physical and $7FFFFFE0;
+  var CacheSet := Integer((Tag shr 5) and $7F);
+  var Way := CPU.FindCachedInstructionWay(Tag);
+  var First := Integer(Physical shr 2 and 7);
+  var Count := Min(Integer(Block^.Count - Index), TGekko.InstructionLineWords - First);
+  var Line: TGekko.PInstructionLine;
+  var Fetched: TGekkoInstructionWords;
+  var Words: PGekkoInstructionWords;
+  if Way >= 0 then
+    Words := @CPU.FInstructionCache[CacheSet, Way].Words
+  else
+  begin
+    if not CPU.FNativeDirectRAM or (RAM = nil) or
+      (CPU.FSPR[TGekko.HID0] and (TGekko.InstructionCacheLock or TGekko.InstructionCacheEnable) <> TGekko.InstructionCacheEnable) or
+      (UInt64(Tag) + GekkoCacheLineSize > CPU.FNativeRAMSize) or
+      ((CPU.FNativeRAMAccess <> nil) and (CPU.FNativeRAMAccess[Tag shr GameCubeMIPageShift] and GameCubeRAMRead = 0)) or
+      NativeLinePending(CPU, Tag) then
+      Exit(0);
+    var Bytes := PGekkoInstructionWords(RAM + Tag);
+    for var I := 0 to High(Fetched) do
+      Fetched[I] := SwapGekkoWord(Bytes^[I]);
+    Words := @Fetched;
+  end;
+  if not SameInstructionWords(@Words^[First], @Block^.Words[Index], Count) then
+  begin
+    // Linked callers guard Code. The current call can still retire its
+    // completed prefix before the host translates the changed instructions.
+    Block^.Code := nil;
+    Block^.Analyzed := False;
+    Exit(0);
+  end;
+  if Way < 0 then
+  begin
+    Way := 0;
+    while (Way < 8) and (CPU.FInstructionCache[CacheSet, Way].Tag <> TGekko.InvalidInstructionTag) do
+      Inc(Way);
+    if Way = 8 then
+      Way := GekkoCacheVictim(CPU.FInstructionLRU[CacheSet]);
+    Line := @CPU.FInstructionCache[CacheSet, Way];
+    Line^.Tag := Tag;
+    Line^.Words := Fetched;
+    Inc(CPU.FInstructionGeneration[CacheSet, Way]);
+  end
+  else
+    Line := @CPU.FInstructionCache[CacheSet, Way];
+  var Binding: PNativeLineDependency;
+  if Index = 0 then
+    Binding := @Block^.EntryLine
+  else
+    Binding := @Block^.Lines[(Integer(Index) + Integer(Block^.EntryPC shr 2 and 7)) div 8 - 1];
+  Binding^ := CPU.BindNativeLine(CacheSet, Way, ITLB);
+  if Index = 0 then
+  begin
+    Block^.EntryGeneration := Binding^.Generation;
+    Block^.EntryExpected := Binding^.Expected;
+    Block^.EntryPhysical := Physical;
+  end;
+  CPU.FInstructionLRU[CacheSet] := GekkoCacheTouch(CPU.FInstructionLRU[CacheSet], Way);
+  CPU.FLastInstructionLine := Line;
+  CPU.FLastInstructionGeneration := Binding^.Generation;
+  Result := 1;
+end;
+
+function GekkoNativeSelectDataMode(CPU: TGekko): Cardinal;
+begin
+  if not CPU.FFastmem.SelectCachedDataMode(CPU.FMSR) then
+    Exit(0);
+  CPU.FNativeMappingMode := CPU.FMSR and (MSRDataRelocation or MSRProblemState);
+  Result := 1;
+end;
+
+procedure EmitNativeDataModeGuard(Emitter: TJitAsm; CPU: TGekko; Fallback: TJitLabel);
+begin
+  var MSRValue := JMem(jrSelf, NativeInt(@CPU.FMSR) - NativeInt(CPU));
+  var Ready := Emitter.NewLabel;
+  Emitter.Move(jw32, JT0, MSRValue);
+  Emitter.Alu(jaAnd, jw32, JT0, JImm(MSRDataRelocation or MSRProblemState));
+  Emitter.Branch(jcEq, jw32, JT0, JMem(jrSelf, NativeInt(@CPU.FNativeMappingMode) - NativeInt(CPU)), Ready);
+  Emitter.Call(@GekkoNativeSelectDataMode, [JReg(jrSelf)]);
+  Emitter.Branch(jcEq, jw32, JT0, JImm(0), Fallback);
+  Emitter.Bind(Ready);
+end;
+
 function GekkoNativeDataLine(CPU: TGekko; Address: Cardinal; RAM: PByte; Writing: Cardinal): PByte;
 begin
   Result := CPU.FDCache.FindNativeLine(Address, Writing <> 0);
@@ -3238,7 +3391,7 @@ begin
   var Tag := Address and not Cardinal(GekkoCacheLineSize - 1);
   if not CPU.FNativeDirectRAM or (UInt64(Tag) + GekkoCacheLineSize > CPU.FNativeRAMSize) or
     ((CPU.FNativeRAMAccess <> nil) and (CPU.FNativeRAMAccess[Tag shr GameCubeMIPageShift] and GameCubeRAMRead = 0)) or
-    ((CPU.FNativeRAMBarrier <> nil) and CPU.FNativeRAMBarrier^.Intersects(Tag, GekkoCacheLineSize)) then
+    NativeLinePending(CPU, Tag) then
     Exit(nil);
   var HID := CPU.FSPR[TGekko.HID0];
   if HID and TGekko.DataCacheLock <> 0 then
@@ -3305,8 +3458,10 @@ var
   CR, XER, PC, LR, CTR, MSR, FPSCR, InstructionBudget: TJitOp;
   SlowPaths: array[0..NativeMaxLines * InstructionLineWords - 1] of TJitLabel;
   SlowOperations: array[0..High(SlowPaths)] of TNativeCacheOperation;
+  CheckedFP: Boolean;
   FPResumes: array[0..High(SlowPaths)] of TJitLabel;
   GatherPaths: array[0..High(SlowPaths)] of TJitLabel;
+  FetchResumes: array[0..NativeMaxLines - 1] of TJitLabel;
   LineMissPaths: array[0..High(SlowPaths)] of TJitLabel;
   CachedMemory: array[0..High(SlowPaths)] of record
     CheckBAT, Hit, OtherWay, Uncached, Resume: TJitLabel;
@@ -3331,6 +3486,17 @@ var
   Arena: TGekkoFastmemArena;
   Recoverable: Boolean;
   {$ENDIF}
+
+  procedure CheckFloatingPointEnabled(Slow: TJitLabel);
+  begin
+    // Changes to MSR end the native block. A disabled FP unit must
+    // still fault on the first floating instruction, after its prefix.
+    if not CheckedFP then
+    begin
+      AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+      CheckedFP := True;
+    end;
+  end;
 
   function GuestMemory(Index: Integer): TJitOp;
   begin
@@ -3511,11 +3677,19 @@ var
     end;
   end;
 
-  procedure TryNativeReturn;
+  procedure TryNativeIndirect;
   begin
     var Fallback := AsmCode.NewLabel;
-    // The guest LR is authoritative. A guest context switch can return to
-    // a different call stack while its cached destination remains valid.
+    if Candidate.ChangesMSR then
+    begin
+      var MSRValue := JMem(jrSelf, NativeInt(@FMSR) - NativeInt(Self));
+      EmitNativeDataModeGuard(AsmCode, Self, Fallback);
+      var Ready := AsmCode.NewLabel;
+      AsmCode.BranchTest(jcEq, jw32, MSRValue, JImm($8000), Ready);
+      AsmCode.Branch(jcNe, jw8, JMem(jrSelf, NativeInt(@FNativeInterruptPending) - NativeInt(Self)), JImm(0), Fallback);
+      AsmCode.Bind(Ready);
+    end;
+    // The branch or exception return has selected and aligned its destination.
     AsmCode.Move(jw32, JT0, PC);
     AsmCode.Alu(jaAdd, jw32, JT0, JImm(Count * 4));
 
@@ -3524,12 +3698,12 @@ var
     AsmCode.Move(jw32, JT1, JT0);
     AsmCode.Shift(jsShr, jw32, jrT1, 10);
     AsmCode.Alu(jaXor, jw32, JT2, JT1);
-    AsmCode.Alu(jaAnd, jw32, JT2, JImm(NativeReturnSlots - 1));
+    AsmCode.Alu(jaAnd, jw32, JT2, JImm(NativeIndirectSlots - 1));
     AsmCode.Shift(jsShl, jw32, jrT2, 3 + Ord(SizeOf(Pointer) = 8));
     AsmCode.Alu(jaAdd, jw64, JT2, JReg(jrSelf));
     AsmCode.Branch(jcNe, jw32, JT0,
-      JMem(jrT2, NativeInt(@FNativeReturnLinks[0].PC) - NativeInt(Self)), Fallback);
-    AsmCode.Move(jw64, JT6, JMem(jrT2, NativeInt(@FNativeReturnLinks[0].Bridge) - NativeInt(Self)));
+      JMem(jrT2, NativeInt(@FNativeIndirectLinks[0].PC) - NativeInt(Self)), Fallback);
+    AsmCode.Move(jw64, JT6, JMem(jrT2, NativeInt(@FNativeIndirectLinks[0].Bridge) - NativeInt(Self)));
     AsmCode.Branch(jcEq, jw64, JT6, JImm(0), Fallback);
     AsmCode.Move(jw32, JT4, JImm(Candidate.Cycles));
     AsmCode.Move(jw32, JT5, JImm(Count));
@@ -3570,7 +3744,7 @@ var
       CountEvent(PMC4, Cycles);
   end;
 
-  procedure LeaveBlock(const Value: TJitOp; Advance: Integer; LinkSlot: Integer = -1; IsReturn: Boolean = False);
+  procedure LeaveBlock(const Value: TJitOp; Advance: Integer; LinkSlot: Integer = -1; Indirect: Boolean = False);
   begin
     CountMonitorPrefix(Advance);
     for var Slot := 0 to CachedCount - 1 do
@@ -3582,8 +3756,8 @@ var
     if LinkSlot >= 0 then
     begin
       var Link: ^TNativeExit := @Candidate.Exits[LinkSlot];
-      Link^.IsReturn := IsReturn;
-      if not IsReturn then
+      Link^.Indirect := Indirect;
+      if not Indirect then
       begin
         Link^.Site := AsmCode.JumpSite(0);
         Link^.Stub := AsmCode.Offset;
@@ -3593,8 +3767,8 @@ var
       AsmCode.Move(jw32, JMem(jrSelf, NativeInt(@FNativeExitPC) - NativeInt(Self)), JImm(Integer(Candidate.EntryPC)));
       AsmCode.Move(jw64, JT6, JImm(NativeInt(Code)));
       AsmCode.Move(jw64, JMem(jrSelf, NativeInt(@FNativeExitCode) - NativeInt(Self)), JT6);
-      if IsReturn then
-        TryNativeReturn;
+      if Indirect then
+        TryNativeIndirect;
     end;
     AsmCode.Leave(Value);
   end;
@@ -3674,13 +3848,12 @@ var
     var DataOffset, DirtyOffset: Integer;
     FDCache.NativeLayout(Recent, DataOffset, DirtyOffset);
     AsmCode.Move(jw32, T2, T1);
-    AsmCode.Shift(jsShr, jw32, jrT2, 5);
-    AsmCode.Alu(jaAnd, jw32, T2, JImm(GekkoCacheSets - 1));
-    AsmCode.Shift(jsShl, jw32, jrT2, 3);
+    // Scale the set index to an eight-byte pointer in one shift.
+    AsmCode.Shift(jsShr, jw32, jrT2, 2);
+    AsmCode.Alu(jaAnd, jw32, T2, JImm((GekkoCacheSets - 1) shl 3));
     AsmCode.Move(jw64, JT6, JImm(NativeInt(Recent)));
     AsmCode.Alu(jaAdd, jw64, T2, JT6);
     AsmCode.Move(jw64, T2, JMem(jrT2, 0));
-    AsmCode.Branch(jcEq, jw64, T2, JImm(0), CheckWays);
     AsmCode.Move(jw32, T0, T1);
     AsmCode.Alu(jaAnd, jw32, T0, JImm(not (GekkoCacheLineSize - 1)));
     AsmCode.Branch(jcNe, jw32, T0, JMem(jrT2, 0), CheckWays);
@@ -4102,7 +4275,7 @@ var
     SlowOperations[Index] := ncoMemory;
     SlowPaths[Index] := AsmCode.NewLabel;
     if Floating then
-      AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), SlowPaths[Index]);
+      CheckFloatingPointEnabled(SlowPaths[Index]);
     AsmCode.Move(jw32, Address, GuestBase(RA));
     AsmCode.Alu(jaAdd, jw32, Address, Offset);
     var GatherDone: TJitLabel := -1;
@@ -4288,8 +4461,8 @@ var
       var LinkSlot := -1;
       if (Candidate.EntryGeneration <> nil) and not Candidate.SingleStepMonitor then
         LinkSlot := 1;
-      var IsReturn := (Op = 19) and (Instruction shr 1 and 1023 = 16) and (Instruction and 1 = 0);
-      LeaveBlock(JImm((Int64(Candidate.Cycles) shl 32) or Count), Count, LinkSlot, IsReturn);
+      var Indirect := Op = 19;
+      LeaveBlock(JImm((Int64(Candidate.Cycles) shl 32) or Count), Count, LinkSlot, Indirect);
     end;
     AsmCode.Bind(FallThrough);
   end;
@@ -4612,7 +4785,7 @@ var
       AsmCode.Jump(Slow);
       Exit;
     end;
-    AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+    CheckFloatingPointEnabled(Slow);
     Kind := JMem(jrSelf, NativeInt(@FNativePairKind) - NativeInt(Self));
     Scale := JMem(jrSelf, NativeInt(@FNativePairScale) - NativeInt(Self));
     Data := JMem(jrSelf, NativeInt(@FNativePairData) - NativeInt(Self));
@@ -4713,7 +4886,31 @@ var
     var SplitCachedAlias: TJitLabel := -1;
     if CachedData and (FixedWidth = 8) then
       SplitCachedAlias := AsmCode.NewLabel;
+    var LockedReady: TJitLabel := -1;
+    if CachedData and (FNativeLockedCache <> nil) and (FixedWidth = 0) then
+    begin
+      // HID2 maps the private 16 KiB window ahead of BAT translation.
+      // An access straddling its end still needs per-element bus handling.
+      var Ordinary := AsmCode.NewLabel;
+      LockedReady := AsmCode.NewLabel;
+      AsmCode.Move(jw32, T1, Address);
+      AsmCode.Alu(jaSub, jw32, T1, JImm(Integer($E0000000)));
+      AsmCode.Branch(jcAboveEq, jw32, T1, JImm(SizeOf(TGekkoLockedCache)), Ordinary);
+      AsmCode.BranchTest(jcEq, jw32, JMem(jrSelf, NativeInt(@FSPR[HID2]) - NativeInt(Self)), JImm(HID2LCE), Ordinary);
+      AsmCode.Move(jw32, T0, T1);
+      AsmCode.Alu(jaAdd, jw32, T0, PairWidth);
+      AsmCode.Branch(jcAbove, jw32, T0, JImm(SizeOf(TGekkoLockedCache)), Slow);
+      AsmCode.Move(jw64, T2, JImm(NativeInt(FNativeLockedCache)));
+      AsmCode.Alu(jaAdd, jw64, T1, T2);
+      // A locked store changes MEM1 only when DMA publishes it.
+      if not Loading and (FNativeRAMVersions <> nil) then
+        AsmCode.Move(jw32, T2, JImm(-1));
+      AsmCode.Jump(LockedReady);
+      AsmCode.Bind(Ordinary);
+    end;
     EmitFastmemAddress(Index, FixedWidth, not Loading, 1, False, False, FixedWidth <> 0, False, SplitCachedAlias);
+    if LockedReady >= 0 then
+      AsmCode.Bind(LockedReady);
     if not Loading then
       AsmCode.Move(jw64, T0, Data);
     var Mem := JMem(jrT1, 0);
@@ -5013,7 +5210,7 @@ var
     Slow := AsmCode.NewLabel;
     SlowPaths[Index] := Slow;
     SlowOperations[Index] := ncoExactFloat;
-    AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+    CheckFloatingPointEnabled(Slow);
     // NI only changes underflow handling. The input and result checks below
     // restrict this hardware path to normal values in the guest format.
     AsmCode.BranchTest(jcNe, jw32, FPSCR, JImm(3), Slow);
@@ -5148,7 +5345,7 @@ var
     Slow := AsmCode.NewLabel;
     SlowPaths[Index] := Slow;
     SlowOperations[Index] := ncoExactFloat;
-    AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+    CheckFloatingPointEnabled(Slow);
     AsmCode.BranchTest(jcNe, jw32, FPSCR, JImm(3), Slow);
     var Multiplier := JMem(jrSelf, NativeInt(@FNativeFusedAddend) - NativeInt(Self));
     for var Lane := 0 to Lanes - 1 do
@@ -5203,7 +5400,7 @@ var
     var Slow := AsmCode.NewLabel;
     SlowPaths[Index] := Slow;
     SlowOperations[Index] := ncoEstimate;
-    AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+    CheckFloatingPointEnabled(Slow);
     var RB := Integer(Instruction shr 11 and 31);
     AsmCode.Move(jw64, T0, FloatReg(RB, 0));
     AsmCode.Move(jw64, T2, T0);
@@ -5250,7 +5447,7 @@ var
     var Lanes := 1 + Ord(Paired);
     var Slow := AsmCode.NewLabel;
     SlowPaths[Index] := Slow;
-    AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+    CheckFloatingPointEnabled(Slow);
     if Paired and (XO and 31 = 20) and (RA = RB) then
     begin
       // In round-to-nearest mode finite x - x is +0 even with FPSCR.NI set.
@@ -5689,7 +5886,7 @@ var
     var Slow := AsmCode.NewLabel;
     SlowOperations[Index] := ncoExactFloat;
     SlowPaths[Index] := Slow;
-    AsmCode.BranchTest(jcEq, jw32, MSR, JImm(MSRFloatingPoint), Slow);
+    CheckFloatingPointEnabled(Slow);
     AsmCode.BranchTest(jcNe, jw32, MSR, JImm(MSRFloatingPointExceptions), Slow);
     AsmCode.Move(jw32, T1, JImm(Instructions[Index]));
     CallDataCache(@NativeExecuteFP, JReg(jrSelf), JImm(Index * 4), JImm(1), False);
@@ -5767,7 +5964,15 @@ var
     if Writing and (Spr = HID0) then
     begin
       AsmCode.Move(jw32, T0, GuestReg(RT));
-      EmitCacheOperation(ncoWriteHID0);
+      var Current := JMem(jrSelf, NativeInt(@FSPR[HID0]) - NativeInt(Self));
+      var Slow := AsmCode.NewLabel;
+      SlowPaths[Index] := Slow;
+      SlowOperations[Index] := ncoWriteHID0;
+      AsmCode.BranchTest(jcNe, jw32, T0, JImm(InstructionCacheInvalidate or DataCacheInvalidate), Slow);
+      AsmCode.Move(jw32, T1, Current);
+      AsmCode.Alu(jaXor, jw32, T1, T0);
+      AsmCode.BranchTest(jcNe, jw32, T1, JImm(InstructionCacheEnable or DataCacheEnable), Slow);
+      AsmCode.Move(jw32, Current, T0);
       Exit;
     end;
     var Offset := JMem(jrSelf, NativeInt(@FTimeBaseOffset) - NativeInt(Self));
@@ -6094,6 +6299,8 @@ begin
   FillChar(ProgramPaths, SizeOf(ProgramPaths), $FF);
   var GroupEnd := -1;
   var AfterGroup: TJitLabel := -1;
+  CheckedFP := False;
+  var CheckedHID2: Cardinal := 0;
   for var Index := 0 to Count - 1 do
   begin
     // Touch the resident line at the fetch boundary, including the instruction
@@ -6108,17 +6315,34 @@ begin
     begin
       LineMissPaths[Index] := AsmCode.NewLabel;
       var LineIndex := Position div InstructionLineWords - 1;
-      EmitNativeBoundLine(@Block^.Lines[LineIndex], Candidate.HashedLines and (2 shl LineIndex) <> 0, LineMissPaths[Index]);
+      if Candidate.HashedLines = 0 then
+      begin
+        var Binding: PNativeLineDependency := @Block^.Lines[LineIndex];
+        AsmCode.Move(jw64, JT6, JImm(NativeInt(Binding)));
+        AsmCode.Move(jw64, T1, JMem(jrT6, NativeInt(@Binding^.Generation) - NativeInt(Binding)));
+        AsmCode.Branch(jcEq, jw64, T1, JImm(0), LineMissPaths[Index]);
+        AsmCode.Move(jw64, T0, JMem(jrT6, NativeInt(@Binding^.Expected) - NativeInt(Binding)));
+        AsmCode.Branch(jcNe, jw64, T0, JMem(jrT1, 0), LineMissPaths[Index]);
+        EmitNativeBoundLine(@Block^.Lines[LineIndex], False);
+        FetchResumes[LineIndex] := AsmCode.NewLabel;
+        AsmCode.Bind(FetchResumes[LineIndex]);
+      end
+      else
+        EmitNativeBoundLine(@Block^.Lines[LineIndex], Candidate.HashedLines and (2 shl LineIndex) <> 0, LineMissPaths[Index]);
     end;
     var Instruction := Instructions[Index];
     var Op := Integer(Instruction shr 26);
     var RT := Integer(Instruction shr 21 and 31);
     var RA := Integer(Instruction shr 16 and 31);
     var Imm := Integer(SignedField(Instruction, 16));
-    var Required := RequiredHID2(Op);
+    // Guards dominate subsequent paired instructions up to the next mtspr HID2.
+    if (Op = 31) and (Instruction shr 1 and 1023 = 467) and (NativeSPRIndex(Instruction) = HID2) then
+      CheckedHID2 := 0;
+    var Required := RequiredHID2(Op) and not CheckedHID2;
     if Required <> 0 then
     begin
       ProgramPaths[Index] := AsmCode.NewLabel;
+      CheckedHID2 := CheckedHID2 or Required;
       ProgramCauses[Index] := ProgramIllegal;
       var HID2Register := JMem(jrSelf, NativeInt(@FSPR[HID2]) - NativeInt(Self));
       AsmCode.Move(jw32, T0, HID2Register);
@@ -6313,7 +6537,8 @@ begin
     if (Candidate.EntryGeneration <> nil) and not Candidate.SingleStepMonitor and
       (Candidate.ChangesMSR or CacheInvalidate or not EndsNativeState(Last)) then
       LinkSlot := 0;
-    LeaveBlock(JImm((Int64(Candidate.Cycles) shl 32) or Count), Count, LinkSlot);
+    LeaveBlock(JImm((Int64(Candidate.Cycles) shl 32) or Count), Count, LinkSlot,
+      (Last shr 26 = 19) and (Last shr 1 and 1023 = 50));
   end;
   for var Index := 0 to Count - 1 do
     if CachedMemory[Index].Resume >= 0 then
@@ -6358,7 +6583,13 @@ begin
       var Advance := Index;
       if SlowOperations[Index] <> ncoNone then
       begin
-        EmitDeferredInstruction(SlowOperations[Index], Instructions[Index]);
+        if SlowOperations[Index] = ncoWriteHID0 then
+        begin
+          AsmCode.Move(jw32, T0, GuestReg(Integer(Instructions[Index] shr 21 and 31)));
+          EmitCacheOperation(ncoWriteHID0);
+        end
+        else
+          EmitDeferredInstruction(SlowOperations[Index], Instructions[Index]);
         Inc(Advance);
       end;
       if LoopStart >= 0 then
@@ -6369,9 +6600,15 @@ begin
   for var Index := 0 to Count - 1 do
     if LineMissPaths[Index] >= 0 then
     begin
-      // Commit the completed prefix. The dispatcher will fetch the missing
-      // line at its real guest instruction boundary.
+      // Refill at the guest fetch boundary. If the code changed or the bus
+      // needs a fence, retire the prefix and let the dispatcher fetch it.
       AsmCode.Bind(LineMissPaths[Index]);
+      if Candidate.HashedLines = 0 then
+      begin
+        AsmCode.Move(jw64, T1, JImm(NativeInt(Block)));
+        CallDataCache(@GekkoNativeFetchLine, JReg(jrSelf), JImm(Index), JCtx, False);
+        AsmCode.Branch(jcNe, jw32, T0, JImm(0), FetchResumes[(WordIndex + Index) div InstructionLineWords - 1]);
+      end;
       if LoopStart >= 0 then
         LeaveLoop(Index)
       else
@@ -6592,24 +6829,33 @@ begin
     (Source^.MonitorControl <> Target^.MonitorControl) then
     Exit;
   var Link: ^TNativeExit := @Source^.Exits[FNativeExitIndex];
-  if (Link^.Site < 0) and not Link^.IsReturn then
+  if (Link^.Site < 0) and not Link^.Indirect then
     Exit;
-  var ReturnIndex := ((Target^.EntryPC shr 2) xor (Target^.EntryPC shr 10)) and (NativeReturnSlots - 1);
-  var ReturnLink: ^TNativeReturnLink := @FNativeReturnLinks[ReturnIndex];
+  var IndirectIndex := ((Target^.EntryPC shr 2) xor (Target^.EntryPC shr 10)) and (NativeIndirectSlots - 1);
+  var IndirectLink: ^TNativeIndirectLink := @FNativeIndirectLinks[IndirectIndex];
   var Mode := FMSR and (MSRInstructionRelocation or MSRProblemState);
   var ITLBGeneration := FMMU.InstructionGenerationAddress;
-  if (Link^.LinkedPC = Target^.EntryPC) and (Link^.LinkedMode = Mode) and
+  if (Target^.LinkEpoch <> FNativeLinkEpoch) or (Target^.InstructionMode <> Mode) then
+    Exit;
+  if Link^.Indirect and (Target^.IndirectBridge <> nil) and
+    (Target^.IndirectMode = Mode) and (Target^.IndirectEpoch = FNativeLinkEpoch) and
+    ((Target^.HashedLines = 0) or (Target^.IndirectITLBGeneration = ITLBGeneration^)) then
+  begin
+    IndirectLink^.PC := Target^.EntryPC;
+    IndirectLink^.Bridge := Target^.IndirectBridge;
+    Exit;
+  end;
+  if not Link^.Indirect and (Link^.LinkedPC = Target^.EntryPC) and (Link^.LinkedMode = Mode) and
     (Link^.LinkedEpoch = FNativeLinkEpoch) and
     (Link^.LinkedCode = Target^.Code) and
-    ((Target^.HashedLines = 0) or (Link^.LinkedITLBGeneration = ITLBGeneration^)) and
-    (not Link^.IsReturn or ((ReturnLink^.PC = Target^.EntryPC) and (ReturnLink^.Bridge = Link^.Bridge))) then
+    ((Target^.HashedLines = 0) or (Link^.LinkedITLBGeneration = ITLBGeneration^)) then
     Exit;
-  if not NativeBlockAddressesValid(Target) then
+  if (Target^.HashedLines <> 0) and not NativeBlockAddressesValid(Target) then
     Exit;
   FNative.ForgetLabels;
   if not FNative.BeginAuxiliary(1024) then
   begin
-    FillChar(FNativeReturnLinks, SizeOf(FNativeReturnLinks), 0);
+    FillChar(FNativeIndirectLinks, SizeOf(FNativeIndirectLinks), 0);
     FNativeCache.ClearBridges;
     if not FNative.BeginAuxiliary(1024) then
       Exit;
@@ -6622,11 +6868,11 @@ begin
     var InstructionBudget := JMem(jrSelf, NativeInt(@FNativeInstructionBudget) - NativeInt(Self));
     var SourceCycles := JImm(Source^.Cycles);
     var SourceCount := JImm(Source^.Count);
-    if Link^.IsReturn then
+    if Link^.Indirect then
     begin
       SourceCycles := JT4;
       SourceCount := JT5;
-      // The return table has already matched the full guest destination.
+      // Every caller of this target shares the bridge and supplies its own budgets.
       FNative.Move(jw32, JT0, SourceCycles);
       FNative.Alu(jaAdd, jw32, JT0, JImm(Target^.Cycles));
       FNative.Branch(jcBelow, jw32, CycleBudget, JT0, Fallback);
@@ -6636,7 +6882,7 @@ begin
     end
     else
     begin
-      if Source^.Words[Source^.Count - 1] shr 26 = 19 then
+      if Source^.Words[Source^.Count - 1] shr 26 in [17, 19] then
         FNative.Branch(jcNe, jw32, PC, JImm(Integer(Target^.EntryPC - Cardinal(Source^.Count * 4))), Fallback);
       FNative.Branch(jcBelow, jw32, CycleBudget, JImm(Source^.Cycles + Target^.Cycles), Fallback);
       FNative.Branch(jcBelow, jw32, InstructionBudget, JImm(Source^.Count + Target^.Count), Fallback);
@@ -6644,15 +6890,12 @@ begin
     FNative.Move(jw32, JT0, JMem(jrSelf, NativeInt(@FMSR) - NativeInt(Self)));
     FNative.Alu(jaAnd, jw32, JT0, JImm(MSRInstructionRelocation or MSRProblemState));
     FNative.Branch(jcNe, jw32, JT0, JImm(Mode), Fallback);
-    if Source^.ChangesMSR then
+    if not Link^.Indirect and Source^.ChangesMSR then
     begin
       // Like Dolphin's system-register exits, stay in JIT only when the current
       // data translation and interrupt checks are still valid for this run.
       var NextMSR := JMem(jrSelf, NativeInt(@FMSR) - NativeInt(Self));
-      var ActiveMapping := JMem(jrSelf, NativeInt(@FNativeMappingMode) - NativeInt(Self));
-      FNative.Move(jw32, JT0, NextMSR);
-      FNative.Alu(jaAnd, jw32, JT0, JImm(MSRDataRelocation or MSRProblemState));
-      FNative.Branch(jcNe, jw32, JT0, ActiveMapping, Fallback);
+      EmitNativeDataModeGuard(FNative, Self, Fallback);
       var NoInterrupt := FNative.NewLabel;
       FNative.BranchTest(jcEq, jw32, NextMSR, JImm($8000), NoInterrupt);
       FNative.Branch(jcNe, jw8, JMem(jrSelf, NativeInt(@FNativeInterruptPending) - NativeInt(Self)),
@@ -6670,31 +6913,54 @@ begin
       FNative.Move(jw64, JT1, JImm(Int64(ITLBGeneration^)));
       FNative.Branch(jcNe, jw64, JMem(jrT0, 0), JT1, Fallback);
     end;
-    // The target may have acquired new resident lines since this bridge was
-    // installed. Validate its current bindings without regenerating the bridge.
+    // Hashed blocks also guard the remaining TLB bindings. BAT blocks
+    // validate their internal lines when execution reaches each boundary.
     FNative.Move(jw64, JT6, JImm(NativeInt(Target)));
     FNative.Move(jw64, JT0, JMem(jrT6, NativeInt(@Target^.EntryGeneration) - NativeInt(Target)));
     FNative.Move(jw64, JT1, JMem(jrT6, NativeInt(@Target^.EntryExpected) - NativeInt(Target)));
-    FNative.Branch(jcNe, jw64, JMem(jrT0, 0), JT1, Fallback);
-    for var Index := 0 to Integer(Target^.LineCount) - 1 do
-    begin
-      var Line: PNativeLineDependency := @Target^.Lines[Index];
-      FNative.Move(jw64, JT0, JMem(jrT6, NativeInt(@Line^.Generation) - NativeInt(Target)));
-      FNative.Branch(jcEq, jw64, JT0, JImm(0), Fallback);
-      FNative.Move(jw64, JT1, JMem(jrT6, NativeInt(@Line^.Expected) - NativeInt(Target)));
-      FNative.Branch(jcNe, jw64, JMem(jrT0, 0), JT1, Fallback);
-    end;
+    var EntryMiss: TJitLabel := Fallback;
+    if Target^.HashedLines = 0 then
+      EntryMiss := FNative.NewLabel;
+    FNative.Branch(jcNe, jw64, JMem(jrT0, 0), JT1, EntryMiss);
+    if Target^.HashedLines <> 0 then
+      for var Index := 0 to Integer(Target^.LineCount) - 1 do
+      begin
+        var Line: PNativeLineDependency := @Target^.Lines[Index];
+        FNative.Move(jw64, JT0, JMem(jrT6, NativeInt(@Line^.Generation) - NativeInt(Target)));
+        FNative.Branch(jcEq, jw64, JT0, JImm(0), Fallback);
+        FNative.Move(jw64, JT1, JMem(jrT6, NativeInt(@Line^.Expected) - NativeInt(Target)));
+        FNative.Branch(jcNe, jw64, JMem(jrT0, 0), JT1, Fallback);
+      end;
     EmitNativeBoundLine(@Target^.EntryLine, Target^.HashedLines and 1 <> 0);
+    if EntryMiss <> Fallback then
+    begin
+      var Ready := FNative.NewLabel;
+      FNative.Jump(Ready);
+      FNative.Bind(EntryMiss);
+      if Link^.Indirect then
+      begin
+        FNative.Move(jw32, JMem(jrSelf, NativeInt(@FNativeCacheRetired) - NativeInt(Self)), SourceCount);
+        FNative.Move(jw32, JMem(jrSelf, NativeInt(@FNativeCacheBudget) - NativeInt(Self)), SourceCycles);
+      end;
+      FNative.Call(@GekkoNativeFetchLine, [JReg(jrSelf), JImm(NativeInt(Target)), JImm(0), JCtx]);
+      if Link^.Indirect then
+      begin
+        FNative.Move(jw32, SourceCount, JMem(jrSelf, NativeInt(@FNativeCacheRetired) - NativeInt(Self)));
+        FNative.Move(jw32, SourceCycles, JMem(jrSelf, NativeInt(@FNativeCacheBudget) - NativeInt(Self)));
+      end;
+      FNative.Branch(jcEq, jw32, JT0, JImm(0), Fallback);
+      FNative.Bind(Ready);
+    end;
 
     FNative.Move(jw32, PC, JImm(Integer(Target^.EntryPC)));
     FNative.Alu(jaSub, jw32, CycleBudget, SourceCycles);
     FNative.Alu(jaSub, jw32, InstructionBudget, SourceCount);
     FNative.Alu(jaAdd, jw64, JMem(jrSelf, NativeInt(@FTicks) - NativeInt(Self)), SourceCycles);
-    if Link^.IsReturn then
+    if Link^.Indirect then
       FNative.Move(jw32, JMem(jrSelf, NativeInt(@FNativeExitIndex) - NativeInt(Self)), JImm(-1));
     FNative.JumpTo(NativeInt(Target^.Code) - NativeInt(FNative.Base));
     FNative.Bind(Fallback);
-    if Link^.IsReturn then
+    if Link^.Indirect then
     begin
       FNative.Move(jw32, JT0, SourceCycles);
       FNative.Shift(jsShl, jw64, jrT0, 32);
@@ -6706,25 +6972,33 @@ begin
   finally
     FNative.EndAuxiliary;
   end;
-  if Link^.IsReturn then
+  if Link^.Indirect then
   begin
-    ReturnLink^.PC := Target^.EntryPC;
-    ReturnLink^.Bridge := FNative.Base + Bridge;
-    Link^.Bridge := ReturnLink^.Bridge;
+    IndirectLink^.PC := Target^.EntryPC;
+    IndirectLink^.Bridge := FNative.Base + Bridge;
+    Target^.IndirectBridge := IndirectLink^.Bridge;
+    Target^.IndirectMode := Mode;
+    Target^.IndirectEpoch := FNativeLinkEpoch;
+    Target^.IndirectITLBGeneration := ITLBGeneration^;
   end
   else
+  begin
     FNative.Redirect(Link^.Site, Bridge);
-  Link^.LinkedPC := Target^.EntryPC;
-  Link^.LinkedMode := Mode;
-  Link^.LinkedEpoch := FNativeLinkEpoch;
-  Link^.LinkedITLBGeneration := ITLBGeneration^;
-  Link^.LinkedCode := Target^.Code;
+    Link^.LinkedPC := Target^.EntryPC;
+    Link^.LinkedMode := Mode;
+    Link^.LinkedEpoch := FNativeLinkEpoch;
+    Link^.LinkedITLBGeneration := ITLBGeneration^;
+    Link^.LinkedCode := Target^.Code;
+  end;
 end;
 
 function TGekko.RunNativeBlock(Remaining: Integer; Block: PNativeBlock): Integer;
 begin
   Result := 0;
-  if (Block^.Code <> nil) and not NativeBlockAddressesValid(Block) and
+  if (Block^.Code <> nil) and
+    ((Block^.HashedLines <> 0) or (Block^.LinkEpoch <> FNativeLinkEpoch) or
+    (Block^.InstructionMode <> (FMSR and (MSRInstructionRelocation or MSRProblemState)))) and
+    not NativeBlockAddressesValid(Block) and
     not RebindNativeBlock(Block, Block^.EntryGeneration, Block^.EntryExpected, Block^.EntryITLB) then
   begin
     Block^.Analyzed := False;

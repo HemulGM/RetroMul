@@ -180,6 +180,9 @@ type
     FOps: TArray<TOp>;
     FPayload: TBytes;
     FOpCount, FPayloadSize: Integer;
+    FUploadPages: TArray<TVulkanBuffer>;
+    FUploadPage, FUploadOffset: Integer;
+    FUploadUnavailable: Boolean;
     function GetHandle: VkCommandBuffer;
     function AddOp(Kind: TOpKind): POp;
     function AddPayload(const Data; Size: Cardinal): Integer;
@@ -205,6 +208,7 @@ type
     procedure Fill(Buffer: TVulkanBuffer; Offset, Size: UInt64; Value: Cardinal);
     // At most 65536 bytes, a multiple of 4.
     procedure Update(Buffer: TVulkanBuffer; Offset: UInt64; const Data; Size: Cardinal);
+    function TryStage(Buffer: TVulkanBuffer; Offset: UInt64; const Data; Size: Cardinal): Boolean;
     procedure Barrier(SourceStage, SourceAccess, DestStage, DestAccess: Cardinal);
     // Shader and transfer writes are visible to later shaders, transfers and the host.
     procedure FullBarrier;
@@ -1435,6 +1439,8 @@ begin
       API.vkDestroyCommandPool(FOwner.Device, FPool, nil)
     else if FHandle <> nil then
       API.vkFreeCommandBuffers(FOwner.Device, FPool, 1, @FHandle);
+    for var Page in FUploadPages do
+      Page.Free;
   end;
   inherited;
 end;
@@ -1483,6 +1489,8 @@ procedure TVulkanCommands.Start(DeferRecording: Boolean);
 begin
   if FPending then
     Wait;
+  FUploadPage := 0;
+  FUploadOffset := 0;
   FDeferred := DeferRecording and (FWorker <> nil);
   if FDeferred then
   begin
@@ -1608,6 +1616,43 @@ begin
     Op^.Size := Size;
     Op^.X := Value;
   end;
+end;
+
+function TVulkanCommands.TryStage(Buffer: TVulkanBuffer; Offset: UInt64; const Data; Size: Cardinal): Boolean;
+const
+  PageSize = 2 * 1024 * 1024;
+  MaxPages = 8;
+begin
+  Result := False;
+  // Start waits for the previous submission before recycling its mapped pages.
+  if (Size < 4096) or (Size > PageSize) or ((Offset or Size) and 3 <> 0) or FUploadUnavailable then
+    Exit;
+  if Cardinal(FUploadOffset) + Size > PageSize then
+  begin
+    Inc(FUploadPage);
+    FUploadOffset := 0;
+  end;
+  if FUploadPage >= MaxPages then
+    Exit;
+  if FUploadPage = Length(FUploadPages) then
+    SetLength(FUploadPages, FUploadPage + 1);
+  if FUploadPages[FUploadPage] = nil then
+  begin
+    try
+      FUploadPages[FUploadPage] := FOwner.CreateBuffer(PageSize, vbkUpload, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    except
+      on EVulkanError do
+      begin
+        FUploadUnavailable := True;
+        Exit;
+      end;
+    end;
+  end;
+  var Source := FUploadPages[FUploadPage];
+  Source.Write(FUploadOffset, Data, Size);
+  Copy(Source, Buffer, FUploadOffset, Offset, Size);
+  Inc(FUploadOffset, (Size + 15) and not Cardinal(15));
+  Result := True;
 end;
 
 procedure TVulkanCommands.Update(Buffer: TVulkanBuffer; Offset: UInt64; const Data; Size: Cardinal);

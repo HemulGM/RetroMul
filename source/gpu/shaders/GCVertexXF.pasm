@@ -78,11 +78,18 @@ end;
 function LightGain(Control: Cardinal; Index: Integer; Position, Normal: Single3): Single;
 begin
   var Base := $600 + Index * 16;
-  var Direction := XFVector(Base + 10) - Position;
-  var DistanceSquared := DotSingle(Direction, Direction);
-  Direction := UnitVector(Direction);
   var Diffuse := Control shr 7 and 3;
   var Attenuation := Control shr 9 and 3;
+  if ((Attenuation and 1) = 0) and ((Diffuse = 0) or (Diffuse = 3)) then
+    Exit(1.0);
+  var Direction := XFVector(Base + 10) - Position;
+  var DistanceSquared := DotSingle(Direction, Direction);
+  if DistanceSquared > 0.0 then
+  begin
+    var Scale := 1.0d / Sqrt(Double(DistanceSquared));
+    Direction := Single3(Single(Double(Direction.X) * Scale), Single(Double(Direction.Y) * Scale),
+      Single(Double(Direction.Z) * Scale));
+  end;
   if (DistanceSquared = 0.0) and ((Attenuation = 0) or (Attenuation = 2)) then
     Direction := Normal;
   var NormalDot := DotSingle(Normal, Direction);
@@ -132,9 +139,21 @@ end;
 function LitColor(Channel: Integer; VertexColor: Cardinal; Position, Normal: Single3): Cardinal;
 begin
   Result := 0;
-  for var Portion := 0 to 1 do
+  var RGBControl := XFIndex($100E + Channel);
+  var AlphaControl := XFIndex($1010 + Channel);
+  // No light or ambient contribution when both channel enables are clear.
+  if ((RGBControl or AlphaControl) and 2) = 0 then
   begin
-    var Control := XFIndex($100E + Channel + Portion * 2);
+    var ConstantColor := XFColor($100C + Channel);
+    var RGB := if RGBControl and 1 <> 0 then VertexColor else ConstantColor;
+    var Alpha := if AlphaControl and 1 <> 0 then VertexColor else ConstantColor;
+    Exit((RGB and $00FFFFFF) or (Alpha and Cardinal($FF000000)));
+  end;
+  var Combined := RGBControl = AlphaControl;
+  var Portions := if Combined then 1 else 2;
+  for var Portion := 0 to Portions - 1 do
+  begin
+    var Control := if Portion = 0 then RGBControl else AlphaControl;
     var Material := if Control and 1 <> 0 then VertexColor else XFColor($100C + Channel);
     var Bits := if Portion = 0 then Cardinal($00FFFFFF) else Cardinal($FF000000);
     if Control and 2 = 0 then
@@ -143,7 +162,7 @@ begin
     begin
       var Ambient := if Control and $40 <> 0 then VertexColor else XFColor($100A + Channel);
       var First := Portion * 3;
-      var Last := 2 + Portion;
+      var Last := if Combined then 3 else 2 + Portion;
       var Lights := Default(TLights);
       for var Component := First to Last do
         Lights[Component] := Single(Ambient shr (Component * 8) and $FF);
@@ -206,7 +225,12 @@ begin
   var Channels := XFIndex($1009) and 3;
   if Channels <> 0 then
   begin
-    var Normal := UnitVector(TransformNormal(NormalBase, RawVector(Source + 3)));
+    var Normal := Single3(0.0, 0.0, 0.0);
+    var Controls := XFIndex($100E) or XFIndex($1010);
+    if Channels > 1 then
+      Controls := Controls or XFIndex($100F) or XFIndex($1011);
+    if ((Controls and 2) <> 0) and ((Controls and $783C) <> 0) then
+      Normal := UnitVector(TransformNormal(NormalBase, RawVector(Source + 3)));
     Color0 := LitColor(0, Color0, Position, Normal);
     if Channels > 1 then
       Color1 := LitColor(1, Color1, Position, Normal);

@@ -62,7 +62,7 @@ implementation
 
 uses
   SNES.Cartridge, Core.SavePaths, Core.PerformanceHints, System.IOUtils,
-  System.UITypes, System.Diagnostics, System.Math, PCM.Audio;
+  System.UITypes, System.Diagnostics, System.Math, PCM.Audio, Core.Audio.Output;
 
 { TSnesWorker }
 
@@ -448,7 +448,7 @@ begin
         if Enabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           var Samples: TArray<SmallInt>;
           SetLength(Samples, Console.SampleFrames * 2);
           for var i := 0 to High(Samples) do

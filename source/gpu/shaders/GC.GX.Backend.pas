@@ -221,7 +221,16 @@ type
 
   TGXGeometryPipeline = (Tiled, RasterTriangles, ClipCoordinates, TransformXF);
 
+  // Both spans are borrowed for the synchronous SubmitGeometry call.
+  TGXXFInput = record
+    Registers: PGXXFRegisters;
+    Vertices: ^TGXRawVertex;
+  end;
+
+  PGXXFInput = ^TGXXFInput;
+
   TGXGeometryBatch = record
+    XFInput: PGXXFInput;
     Pipeline: TGXGeometryPipeline;
     PacketWords, TileGroups, TriangleVertices, InputVertices: Integer;
     Fog: Boolean;
@@ -233,6 +242,9 @@ type
     procedure SerializeState(State: TStateArchive; PixelFormat: Cardinal = 0); virtual; abstract;
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); virtual; abstract;
     procedure ResolveMemoryCopy; virtual; abstract;
+    // Refine a possible overlap with the aggregate pending range. Backends
+    // without exact copy information conservatively retain the barrier.
+    function PendingCopyTouches(Address, Count: Cardinal): Boolean; virtual;
     procedure AccessRAM(Address, Count: Cardinal); virtual; abstract;
     procedure NoteRAMWrite(Address, Count: Cardinal); virtual; abstract;
     function Statistics: TGXBackendStatistics; virtual; abstract;
@@ -263,6 +275,7 @@ type
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); virtual;
     function BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): IGXDeviceFrame; virtual;
     procedure ResolveMemoryCopy; overload; virtual;
+    function PendingCopyTouches(Address, Count: Cardinal): Boolean; virtual;
     procedure ResolveMemoryCopy(Address, Count: Cardinal); overload; virtual;
     function CanUseTextureCopy(Address, Count: Cardinal): Boolean; virtual;
     procedure ResetDeviceCopies; virtual;
@@ -335,12 +348,37 @@ begin
   Result := nil;
 end;
 
+function TGXBackend.PendingCopyTouches(Address, Count: Cardinal): Boolean;
+begin
+  Result := True;
+end;
+
+function TGXDevice.PendingCopyTouches(Address, Count: Cardinal): Boolean;
+begin
+  Result := True;
+end;
+
 procedure TGXDevice.ResolveMemoryCopy;
 begin
 end;
 
 function TGXDevice.SubmitGeometry(const RAM: TGameCubeRAM; var Draw: TGXPointDraw; const Bounds: TGXPointBounds; const Batch: TGXGeometryBatch; const Packet: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXEFBWrite; const TLUT: TBytes; Primitive: UInt64): Boolean;
 begin
+  if Batch.XFInput <> nil then
+  begin
+    if (Batch.InputVertices <= 0) or (Batch.XFInput^.Registers = nil) or
+      (Batch.XFInput^.Vertices = nil) or (Length(Packet) < GXXFInputHeaderWords) or
+      (GXXFInputHeaderWords + GXXFRegisterCount + Int64(Batch.InputVertices) *
+      (SizeOf(TGXRawVertex) div SizeOf(Integer)) <> Batch.PacketWords) then
+      Exit(False);
+    var Words: TArray<Integer>;
+    SetLength(Words, Batch.PacketWords);
+    Move(Packet[0], Words[0], GXXFInputHeaderWords * SizeOf(Integer));
+    Move(Batch.XFInput^.Registers^, Words[GXXFInputHeaderWords], SizeOf(TGXXFRegisters));
+    Move(Batch.XFInput^.Vertices^, Words[GXXFInputHeaderWords + GXXFRegisterCount], Batch.InputVertices * SizeOf(TGXRawVertex));
+    Exit(DrawPoints(RAM, Draw, Bounds, 1, Words, Pixels, EFBWrite, Batch.PacketWords, TLUT, Primitive,
+        Batch.TileGroups, Batch.Fog, Batch.TriangleVertices, True, Batch.InputVertices));
+  end;
   Result := DrawPoints(RAM, Draw, Bounds, 1, Packet, Pixels, EFBWrite, Batch.PacketWords, TLUT,
     Primitive, Batch.TileGroups, Batch.Fog, Batch.TriangleVertices,
     Batch.Pipeline in [TGXGeometryPipeline.ClipCoordinates, TGXGeometryPipeline.TransformXF], Batch.InputVertices);

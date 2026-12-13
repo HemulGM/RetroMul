@@ -4,7 +4,7 @@ interface
 
 uses
   System.Classes, System.SyncObjs, System.SysUtils, PS2.HostTempo, PCM.Audio,
-  PCM.Audio.Backend;
+  Core.Audio.Output, PCM.Audio.Backend;
 
 type
   // One owner (the emulation worker). SPU2 produces 48000 Hz stereo, passed
@@ -84,7 +84,7 @@ constructor TPS2AudioPlayback.Create(const Backend: IPCMAudioBackend);
 begin
   inherited Create;
   if Backend = nil then
-    FAudio := TPCMAudio.Create(AudioFormat)
+    FAudio := CreateGameAudio(AudioFormat)
   else
     FAudio := TPCMAudio.Create(AudioFormat, Backend);
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}

@@ -148,8 +148,8 @@ begin
   FRAM := RAM;
   FBeforeRAM := BeforeRAM;
   FSendMail := SendMail;
-  FAX := TGameCubeAX.Create(RAM, ARAM);
-  FZelda := TGameCubeZeldaDSP.Create(RAM, ARAM, SendMail);
+  FAX := TGameCubeAX.Create(RAM, ARAM, BeforeRAM);
+  FZelda := TGameCubeZeldaDSP.Create(RAM, ARAM, SendMail, BeforeRAM);
 end;
 
 destructor TGameCubeDSPHLE.Destroy;
@@ -349,8 +349,6 @@ begin
   end;
   if FZeldaActive then
   begin
-    if Assigned(FBeforeRAM) then
-      FBeforeRAM(0, FRAM.Size);
     if not FZelda.Receive(Mail, Clock) then
     begin
       FZeldaActive := False;
@@ -363,8 +361,6 @@ begin
   begin
     if FAXCommandWords <> 0 then
     begin
-      if Assigned(FBeforeRAM) then
-        FBeforeRAM(0, FRAM.Size);
       FAX.Execute(Mail, FAXCommandWords);
       FAXCommandWords := 0;
       FAXWaitingTask := True;

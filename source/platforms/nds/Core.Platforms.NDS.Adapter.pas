@@ -125,7 +125,7 @@ implementation
 
 uses
   System.UITypes, System.Math, System.Diagnostics, System.Hash, NDS.Cartridge,
-  NDS.Sound, Core.SavePaths, Core.PerformanceHints, PCM.Audio;
+  NDS.Sound, Core.SavePaths, Core.PerformanceHints, PCM.Audio, Core.Audio.Output;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -484,7 +484,7 @@ begin
             Format.Channels := 2;
             Format.BlockFrames := 2048;
             Format.BlockCount := 4;
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           end;
           var Samples := Copy(FConsole.Sound.Samples, 0, FConsole.Sound.SampleFrames * 2);
           if Volume <> 1 then

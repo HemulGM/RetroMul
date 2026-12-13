@@ -9,11 +9,24 @@ type
   TWSSettings = class(TSettingsPlatform)
   public
     procedure PrepareSave(Draft: TMemIniFile); override;
+    procedure Configuration(Context: TSettingsPageBuilder); override;
     procedure Video(Context: TSettingsPageBuilder); override;
     procedure Audio(Context: TSettingsPageBuilder); override;
   end;
 
 implementation
+
+uses
+  RM.Styles, WS.Types;
+
+procedure TWSSettings.Configuration(Context: TSettingsPageBuilder);
+begin
+  inherited;
+  Context.Heading('GroupWSConfiguration', 'General');
+  Context.AddChoice('RowWSCoreMode', 'Emulation mode', WSEmulationModeDescription,
+    'Core', 'Mode', SettingChoices(['Cycle-accurate', 'Fast'], WS_EMULATION_MODE_KEYS),
+    WS_EMULATION_MODE_KEYS[WS_DEFAULT_EMULATION_MODE]);
+end;
 
 procedure TWSSettings.Video(Context: TSettingsPageBuilder);
 begin

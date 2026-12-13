@@ -4,7 +4,7 @@ interface
 
 uses
   Audio.Types, System.Classes, System.SysUtils, System.SyncObjs, Audio.Decoder,
-  Audio.Spectrum, PCM.Audio;
+  Audio.Spectrum, PCM.Audio, Core.Audio.Output;
 
 type
   TAudioOutputFactory = reference to function(const Format: TPCMAudioFormat): TPCMAudio;
@@ -429,7 +429,7 @@ begin
           if Assigned(FAudioFactory) then
             Audio := FAudioFactory(AudioFormat)
           else
-            Audio := TPCMAudio.Create(AudioFormat);
+            Audio := CreateGameAudio(AudioFormat);
         if (Audio.Error <> '') or not Audio.QueueState.DeviceOpen then
           raise EInvalidOpException.Create('PCM audio device: ' + Audio.Error);
         if DevicePaused then

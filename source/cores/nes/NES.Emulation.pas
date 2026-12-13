@@ -5,7 +5,7 @@ interface
 uses
   Core.Storage, Core.Microphone, Core.Emulation.Types, System.Classes,
   System.Types, System.SysUtils, System.SyncObjs, NES.Types, NES.Console,
-  NES.Input, PCM.Audio, NES.AudioDiagnostics, NES.Controller, Core.InputConfig,
+  NES.Input, PCM.Audio, Core.Audio.Output, NES.AudioDiagnostics, NES.Controller, Core.InputConfig,
   NES.FamicomKeyboardDevice, NES.FamicomDataRecorder, NES.MiraclePianoDevice,
   NES.Options, Core.Netplay, NES.Netplay;
 
@@ -1319,7 +1319,7 @@ begin
     try
       // Native backends may require initialization and teardown on the same thread.
       if FAudioEnabled then
-        FAudio := TPCMAudio.Create(FAudioFormat)
+        FAudio := CreateGameAudio(FAudioFormat)
       else
         FAudio := TPCMAudio.Create(FAudioFormat, TPCMAudioBackendNull.Create(FAudioFormat));
       try

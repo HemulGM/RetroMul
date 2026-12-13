@@ -75,12 +75,19 @@ const
   GXXFClipVertexWords = 30;
   GXDirectVaryingGroups = 14; // 44 triangle words plus one STQ triplet per vertex.
   GXDirectCachedVaryingGroups = 12; // 44 triangle words, three vertex offsets and the STQ map.
-  GXMaxCPUClipCheckVertices = 1024;
+  // Larger runs use the batch clip test and its exact clipped-index fallback.
+  GXMaxCPUClipCheckVertices = 48;
   GXHardwareCoordinateWords = 4 * GXMaxDrawCoordinateCount;
   // The vertex shader receives signed IDs: 3 * (packet * arena size + record) + corner.
   GXHardwareEncodedPackets = ( High(Integer) div 3 + 1) div GXHardwareCoordinateWords;
   GXBatchVertexOffsets = 3;
-  GXBatchInputStart = GXXFRegisterCount + GXHardwareEncodedPackets * GXBatchVertexOffsets;
+  // The XF vertex programs address these four windows. Matrix rows can
+  // extend up to eight words beyond the last selectable matrix index.
+  GXBatchNormalBase = $108;
+  GXBatchPostBase = GXBatchNormalBase + $68;
+  GXBatchControlBase = GXBatchPostBase + $180;
+  GXBatchRegisterWords = GXBatchControlBase + $58;
+  GXBatchInputStart = GXBatchRegisterWords + GXHardwareEncodedPackets * GXBatchVertexOffsets;
   GXHardwareIndexWords = ( GXHardwareCoordinateWords div 44) * 3;
   GXHardwareClipFlagWord = GXHardwareIndexWords + GXHardwareEncodedPackets * GXDrawIndirectWords;
   GXHardwareDirectCommandWord = GXHardwareClipFlagWord + GXHardwareEncodedPackets;
@@ -437,7 +444,7 @@ type
     procedure PrepareHardwareBatch;
     procedure PrepareHardwareBatchSet(Programmable: Boolean);
     procedure PrepareBatchGeometry;
-    procedure QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer);
+    procedure QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer; const Input: TGXXFInput);
     procedure FlushHardwareBatch;
     function CanQueueHardwareDraw(HasDepth, Programmable: Boolean; CoordinateWords, IndexWords: Integer): Boolean;
     function CreateRasterPipeline(DepthRule: Integer; const Code: TArray<Cardinal>; Cache: VkPipelineCache = 0; VertexModule: VkShaderModule = 0): VkPipeline;
@@ -504,7 +511,7 @@ type
     procedure DecodeCMPR(const Source; TilesX, TilesY: Integer; var Pixels: TArray<Cardinal>);
     procedure Decode(const Source; TilesX, TilesY: Integer; TextureFormat: TGXVulkanTextureFormat; var Pixels: TArray<Cardinal>);
     procedure PrepareDynamicMip;
-    function DrawPoints(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite = nil; ExtraCoordinateCount: Integer = 0; const TLUT: TBytes = nil; Primitive: UInt64 = 0; GeometryGroups: Integer = 0; GeometryFog: Boolean = False; GeometryVertices: Integer = 0; GeometrySetup: Boolean = False; XFVertexCount: Integer = 0): Boolean;
+    function DrawPoints(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite = nil; ExtraCoordinateCount: Integer = 0; const TLUT: TBytes = nil; Primitive: UInt64 = 0; GeometryGroups: Integer = 0; GeometryFog: Boolean = False; GeometryVertices: Integer = 0; GeometrySetup: Boolean = False; XFVertexCount: Integer = 0; XFInput: PGXXFInput = nil): Boolean;
     function CopyDisplay(const Blit: TGXVulkanEFBBlit; const Transfer: TGXVulkanEFBTransfer; const SourceRows: array of Integer; const RAM: TGameCubeRAM; Destination, Stride: Cardinal): Boolean;
     function CopyTexture(const Blit: TGXVulkanEFBBlit; const Transfer: TGXVulkanEFBTransfer; const RAM: TGameCubeRAM; Destination, Stride: Cardinal): Boolean;
     function PokeEFB(X, Y: Integer; Depth: Boolean; Value, PixelFormat, ColorMask, ZMode, BlendMode, DestAlpha, DepthFormat: Cardinal): Boolean;
@@ -550,6 +557,7 @@ type
     {$IFDEF MSWINDOWS}
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); override;
     procedure ResolveMemoryCopy; overload; override;
+    function PendingCopyTouches(Address, Count: Cardinal): Boolean; override;
     procedure ResolveMemoryCopy(Address, Count: Cardinal); overload; override;
     function CanUseTextureCopy(Address, Count: Cardinal): Boolean; override;
     procedure ResetDeviceCopies; override;
@@ -564,6 +572,10 @@ type
     function UsesPackedEFBReadback: Boolean; override;
     function Decode(const RAM: TGameCubeRAM; Address: Cardinal; TilesX, TilesY: Integer; TextureFormat: TGXVulkanTextureFormat = vtCMPR): PCardinal; override;
     procedure PrepareDynamicMip; override;
+  private
+    function DrawPacket(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite; ExtraCoordinateCount: Integer; const TLUT: TBytes; Primitive: UInt64; GeometryGroups: Integer; GeometryFog: Boolean; GeometryVertices: Integer; GeometrySetup: Boolean; XFVertexCount: Integer; XFInput: PGXXFInput): Boolean;
+  public
+    function SubmitGeometry(const RAM: TGameCubeRAM; var Draw: TGXPointDraw; const Bounds: TGXPointBounds; const Batch: TGXGeometryBatch; const Packet: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXEFBWrite; const TLUT: TBytes; Primitive: UInt64): Boolean; override;
     function DrawPoints(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite = nil; ExtraCoordinateCount: Integer = 0; const TLUT: TBytes = nil; Primitive: UInt64 = 0; GeometryGroups: Integer = 0; GeometryFog: Boolean = False; GeometryVertices: Integer = 0; GeometrySetup: Boolean = False; XFVertexCount: Integer = 0): Boolean; override;
     function CopyDisplay(const Blit: TGXVulkanEFBBlit; const Transfer: TGXVulkanEFBTransfer; const SourceRows: array of Integer; const RAM: TGameCubeRAM; Destination, Stride: Cardinal): Boolean; override;
     function CopyTexture(const Blit: TGXVulkanEFBBlit; const Transfer: TGXVulkanEFBTransfer; const RAM: TGameCubeRAM; Destination, Stride: Cardinal): Boolean; override;
@@ -930,6 +942,11 @@ function TGXVulkanTextures.BuildShaderCode(Kind: TGXShaderKind; Raster, Attachme
 begin
   var PointShader := Kind in [gsRaster..gsGeometryIndirectZMip];
   var Source := LoadTextureShader(ShaderResources[Kind], ShaderSources[Kind]);
+  if (Kind = gsVertexXF) and (Batched or (Direct and Raster)) then
+    Source := StringReplace(Source, 'InputWords[RegisterBase + Index]', Format(
+      'InputWords[RegisterBase + (if Index >= $1000 then Index - %d else if Index >= $500 then Index - %d ' +
+      'else if Index >= $400 then Index - %d else Index)]',
+      [$1000 - GXBatchControlBase, $500 - GXBatchPostBase, $400 - GXBatchNormalBase]), []);
   var Includes: TArray<TSourceText>;
   var Portable := not (FCompute.Features.Float64 and FCompute.Features.Int64);
   var TriangleSource := '';
@@ -1002,7 +1019,7 @@ begin
       // packet header, even though the triangle itself arrives as flat varyings.
       if Direct then
         DispatchSource := StringReplace(DispatchSource, 'BatchParams[PointDrawIndex()].CoordinateBase',
-          Format('Coordinates[%d + PointDrawIndex() * %d]', [GXXFRegisterCount, GXBatchVertexOffsets]), []);
+          Format('Coordinates[%d + PointDrawIndex() * %d]', [GXBatchRegisterWords, GXBatchVertexOffsets]), []);
     end;
     var GeometrySource :=
       'function GeometryUV(Stage: TPointStage; X, Y, Triangle: Integer): Integer2; begin Result := Integer2(0, 0); end;' +
@@ -1143,6 +1160,8 @@ begin
       '[Input, Builtin(VertexIndex)] NativeIndex: Integer; [Output, Builtin(Position)] NativePosition: Single4;' +
       TriangleBindings + InterpolantBindings, []);
     Source := Source + LoadTextureShader('GC_GEOMETRY_DIRECT_VERT', 'GCGeometryDirectVert.pasm');
+    Source := StringReplace(Source, '$1100 + Slot * 3',
+      Format('%d + Slot * %d', [GXBatchRegisterWords, GXBatchVertexOffsets]), []);
     var ExportWords := '';
     for var Group := 0 to DirectGroups - 1 do
       ExportWords := ExportWords + Format('TriangleWords%d := Integer4(OutputWords[%d], OutputWords[%d], OutputWords[%d], OutputWords[%d]); ',
@@ -2683,7 +2702,23 @@ begin
   FBatchInputCount := GXBatchInputStart;
 end;
 
-procedure TGXVulkanTextures.QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer);
+procedure TGXVulkanTextures.QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer; const Input: TGXXFInput);
+  function RegistersEqual(Base: Integer): Boolean;
+  begin
+    Result := CompareMem(@FBatchInputWords[Base], @Input.Registers^[0], GXBatchNormalBase * SizeOf(Integer)) and
+      CompareMem(@FBatchInputWords[Base + GXBatchNormalBase], @Input.Registers^[$400], $68 * SizeOf(Integer)) and
+      CompareMem(@FBatchInputWords[Base + GXBatchPostBase], @Input.Registers^[$500], $180 * SizeOf(Integer)) and
+      CompareMem(@FBatchInputWords[Base + GXBatchControlBase], @Input.Registers^[$1000], $58 * SizeOf(Integer));
+  end;
+
+  procedure CopyRegisters(Base: Integer);
+  begin
+    Move(Input.Registers^[0], FBatchInputWords[Base], GXBatchNormalBase * SizeOf(Integer));
+    Move(Input.Registers^[$400], FBatchInputWords[Base + GXBatchNormalBase], $68 * SizeOf(Integer));
+    Move(Input.Registers^[$500], FBatchInputWords[Base + GXBatchPostBase], $180 * SizeOf(Integer));
+    Move(Input.Registers^[$1000], FBatchInputWords[Base + GXBatchControlBase], $58 * SizeOf(Integer));
+  end;
+
 begin
   const RegisterEnd = GXXFInputHeaderWords + GXXFRegisterCount;
   var Packet: ^TRasterBatchEntry := @FHardwarePlan[Slot];
@@ -2695,21 +2730,19 @@ begin
   begin
     // Keep the first register snapshot at a stable offset across batches.
     FBatchRegisterBase := 0;
-    FBatchRegistersDirty := not FBatchRegistersValid or
-      not CompareMem(@FBatchInputWords[0], @Coordinates[GXXFInputHeaderWords], GXXFRegisterCount * SizeOf(Integer));
+    FBatchRegistersDirty := not FBatchRegistersValid or not RegistersEqual(0);
     if FBatchRegistersDirty then
-      Move(Coordinates[GXXFInputHeaderWords], FBatchInputWords[0], GXXFRegisterCount * SizeOf(Integer));
+      CopyRegisters(0);
   end
-  else if not CompareMem(@FBatchInputWords[FBatchRegisterBase], @Coordinates[GXXFInputHeaderWords],
-    GXXFRegisterCount * SizeOf(Integer)) then
+  else if not RegistersEqual(FBatchRegisterBase) then
   begin
     FBatchRegisterBase := FBatchInputCount;
-    Move(Coordinates[GXXFInputHeaderWords], FBatchInputWords[FBatchInputCount], GXXFRegisterCount * SizeOf(Integer));
-    Inc(FBatchInputCount, GXXFRegisterCount);
+    CopyRegisters(FBatchInputCount);
+    Inc(FBatchInputCount, GXBatchRegisterWords);
   end;
   Packet.RegisterBase := FBatchRegisterBase;
   Packet.VertexBase := FBatchInputCount;
-  Move(Coordinates[RegisterEnd], FBatchInputWords[FBatchInputCount], (Count - RegisterEnd) * SizeOf(Integer));
+  Move(Input.Vertices^, FBatchInputWords[FBatchInputCount], (Count - RegisterEnd) * SizeOf(Integer));
   Inc(FBatchInputCount, Count - RegisterEnd);
   Packet.ClipBase := FBatchClipCount;
   Inc(FBatchClipCount, Vertices * GXXFClipVertexWords);
@@ -2719,7 +2752,7 @@ function CanDrawDirectTriangles(const InputWords: TArray<Integer>; const Packet:
 const
   RawWords = 41;
 type
-  TXFFloats = array[0..GXXFRegisterCount - 1] of Single;
+  TXFFloats = array[0..GXBatchRegisterWords - 1] of Single;
 
   PXFFloats = ^TXFFloats;
 
@@ -2734,13 +2767,13 @@ begin
   if Vertices > (Length(InputWords) - Packet.VertexBase) div RawWords then
     Exit(False);
   var Registers: PXFFloats := @InputWords[Packet.RegisterBase];
-  var Ortho := InputWords[Packet.RegisterBase + $1026] <> 0;
-  var ProjectionX := Registers^[$1020];
-  var ProjectionY := Registers^[$1022];
-  var ProjectionZ := Registers^[$1024];
-  var BiasX := Registers^[$1021];
-  var BiasY := Registers^[$1023];
-  var BiasZ := Registers^[$1025];
+  var Ortho := InputWords[Packet.RegisterBase + GXBatchControlBase + $26] <> 0;
+  var ProjectionX := Registers^[GXBatchControlBase + $20];
+  var ProjectionY := Registers^[GXBatchControlBase + $22];
+  var ProjectionZ := Registers^[GXBatchControlBase + $24];
+  var BiasX := Registers^[GXBatchControlBase + $21];
+  var BiasY := Registers^[GXBatchControlBase + $23];
+  var BiasZ := Registers^[GXBatchControlBase + $25];
   for var Index := 0 to Vertices - 1 do
   begin
     var Source := Packet.VertexBase + Index * RawWords;
@@ -2810,7 +2843,7 @@ begin
     end;
     // Small runs can use a direct draw immediately. Large runs select dense or clipped indices on the GPU.
     var GPUClipCheck := False;
-    if (DirectMode = 1) or ((DirectMode = 0) and FDirectLargeRequested) then
+    if DirectMode >= 0 then
     begin
       var Vertices := 0;
       for var Slot := First to Next - 1 do
@@ -2913,7 +2946,7 @@ begin
       for var Slot := First to Next - 1 do
       begin
         var Packet: ^TRasterBatchEntry := @FHardwarePlan[Slot];
-        var Offsets := GXXFRegisterCount + Slot * GXBatchVertexOffsets;
+        var Offsets := GXBatchRegisterWords + Slot * GXBatchVertexOffsets;
         FBatchInputWords[Offsets] := Packet.HeaderBase;
         FBatchInputWords[Offsets + 1] := Packet.RegisterBase;
         FBatchInputWords[Offsets + 2] := Packet.VertexBase;
@@ -2954,7 +2987,7 @@ begin
             Packet.ClipFlagWord := GXHardwareClipFlagWord + First;
             Packet.DirectIndexBase := DenseIndex;
             Inc(DenseIndex, Packet.Triangles * 3);
-            var Offsets := GXXFRegisterCount + Slot * GXBatchVertexOffsets;
+            var Offsets := GXBatchRegisterWords + Slot * GXBatchVertexOffsets;
             FBatchInputWords[Offsets] := Packet.HeaderBase;
             // The cached vertex shader consumes the XF output base, not the register base.
             FBatchInputWords[Offsets + 1] := Packet.ClipBase;
@@ -3020,7 +3053,7 @@ begin
     VK_ACCESS_TRANSFER_WRITE_BIT or VK_ACCESS_SHADER_READ_BIT or VK_ACCESS_SHADER_WRITE_BIT);
   if FBatchClipKernel <> nil then
   begin
-    var FirstWord := GXXFRegisterCount;
+    var FirstWord := GXBatchRegisterWords;
     if FBatchRegistersDirty then
       FirstWord := 0;
     UpdateDeviceBuffer(FBatchInput, FirstWord * SizeOf(Integer), FBatchInputWords[FirstWord],
@@ -3619,7 +3652,7 @@ begin
     Result := Result or VK_PIPELINE_STAGE_VERTEX_SHADER_BIT or VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 end;
 
-function TGXVulkanTextures.DrawPoints(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite; ExtraCoordinateCount: Integer; const TLUT: TBytes; Primitive: UInt64; GeometryGroups: Integer; GeometryFog: Boolean; GeometryVertices: Integer; GeometrySetup: Boolean; XFVertexCount: Integer): Boolean;
+function TGXVulkanTextures.DrawPoints(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite; ExtraCoordinateCount: Integer; const TLUT: TBytes; Primitive: UInt64; GeometryGroups: Integer; GeometryFog: Boolean; GeometryVertices: Integer; GeometrySetup: Boolean; XFVertexCount: Integer; XFInput: PGXXFInput): Boolean;
 const
   TileHeight: array[0..15] of Integer = (8, 4, 4, 4, 4, 4, 4, 0, 8, 4, 4, 0, 0, 0, 8, 0);
   PaletteEntries: array[8..10] of Integer = (16, 256, 16384);
@@ -3723,14 +3756,30 @@ begin
   if (ExtraCoordinateCount < 0) or (ExtraCoordinateCount > GXMaxDrawCoordinateCount - CoordinateCount) then
     Exit(False);
   Inc(CoordinateCount, ExtraCoordinateCount);
-  if CoordinateCount > Length(Coordinates) then
+  if XFInput <> nil then
+  begin
+    if not FullXF or (Length(Coordinates) < GXXFInputHeaderWords) or
+      (XFInput^.Registers = nil) or (XFInput^.Vertices = nil) or
+      (CoordinateCount <> GXXFInputHeaderWords + GXXFRegisterCount +
+      Int64(XFVertexCount) * (SizeOf(TGXRawVertex) div SizeOf(Integer))) then
+      Exit(False);
+  end
+  else if CoordinateCount > Length(Coordinates) then
     Exit(False);
+  var Input: TGXXFInput;
   var IndexWord := -1;
   if FullXF then
   begin
     if (CoordinateCount <= GXXFInputHeaderWords + GXXFRegisterCount) or
       (Coordinates[GXXFInputVertexCountWord] <> XFVertexCount) then
       Exit(False);
+    if XFInput <> nil then
+      Input := XFInput^
+    else
+    begin
+      Input.Registers := @Coordinates[GXXFInputHeaderWords];
+      Input.Vertices := @Coordinates[GXXFInputHeaderWords + GXXFRegisterCount];
+    end;
     var Triangles := Coordinates[20];
     var Stride := Coordinates[0];
     if (Triangles <= 0) or (Triangles > GXMaxDrawCoordinateCount) or (Stride < 44) or
@@ -4228,7 +4277,7 @@ begin
       Inc(FHardwareIndexCount, IndexWords);
     end;
     if BatchGeometry then
-      QueueBatchGeometry(Slot, Coordinates, CoordinateCount, XFVertexCount)
+      QueueBatchGeometry(Slot, Coordinates, CoordinateCount, XFVertexCount, Input)
     else if BatchRaster and PreparedTriangles then
       UpdateDeviceBuffer(FHardwareCoordinates, CoordinateBase * SizeOf(Integer), Coordinates[0], CoordinateBytes)
     else if FullXF then
@@ -4237,13 +4286,13 @@ begin
       var XFBytes := SizeOf(FXFInputShadow);
       var VertexOffset := HeaderBytes + XFBytes;
       UpdateDeviceBuffer(FRasterSetupInput, 0, Coordinates[0], HeaderBytes);
-      if not FXFInputValid or not CompareMem(@FXFInputShadow[0], @Coordinates[GXXFInputHeaderWords], XFBytes) then
+      if not FXFInputValid or not CompareMem(@FXFInputShadow[0], Input.Registers, XFBytes) then
       begin
-        UpdateDeviceBuffer(FRasterSetupInput, HeaderBytes, Coordinates[GXXFInputHeaderWords], XFBytes);
-        Move(Coordinates[GXXFInputHeaderWords], FXFInputShadow[0], XFBytes);
+        UpdateDeviceBuffer(FRasterSetupInput, HeaderBytes, Input.Registers^, XFBytes);
+        Move(Input.Registers^, FXFInputShadow[0], XFBytes);
         FXFInputValid := True;
       end;
-      UpdateDeviceBuffer(FRasterSetupInput, VertexOffset, Coordinates[VertexOffset div SizeOf(Integer)],
+      UpdateDeviceBuffer(FRasterSetupInput, VertexOffset, Input.Vertices^,
         CoordinateBytes - VertexOffset);
     end
     else if GeometrySetup then
@@ -5538,6 +5587,8 @@ end;
 
 procedure TGXVulkanTextures.UpdateDeviceBuffer(Buffer: TVulkanBuffer; Offset: Integer; const Data; Size: Integer);
 begin
+  if FCommands.TryStage(Buffer, Offset, Data, Size) then
+    Exit;
   var Source := PByte(@Data);
   while Size > 0 do
   begin
@@ -5899,6 +5950,17 @@ end;
 
 function TGXVulkanTextureCache.DrawPoints(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite; ExtraCoordinateCount: Integer; const TLUT: TBytes; Primitive: UInt64; GeometryGroups: Integer; GeometryFog: Boolean; GeometryVertices: Integer; GeometrySetup: Boolean; XFVertexCount: Integer): Boolean;
 begin
+  Result := DrawPacket(RAM, Draw, Bounds, FragmentCount, Coordinates, Pixels, EFBWrite, ExtraCoordinateCount, TLUT, Primitive, GeometryGroups, GeometryFog, GeometryVertices, GeometrySetup, XFVertexCount, nil);
+end;
+
+function TGXVulkanTextureCache.SubmitGeometry(const RAM: TGameCubeRAM; var Draw: TGXPointDraw; const Bounds: TGXPointBounds; const Batch: TGXGeometryBatch; const Packet: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXEFBWrite; const TLUT: TBytes; Primitive: UInt64): Boolean;
+begin
+  Result := DrawPacket(RAM, Draw, Bounds, 1, Packet, Pixels, EFBWrite, Batch.PacketWords, TLUT, Primitive, Batch.TileGroups, Batch.Fog, Batch.TriangleVertices,
+    Batch.Pipeline in [TGXGeometryPipeline.ClipCoordinates, TGXGeometryPipeline.TransformXF], Batch.InputVertices, Batch.XFInput);
+end;
+
+function TGXVulkanTextureCache.DrawPacket(const RAM: TGameCubeRAM; var Draw: TGXVulkanPointDraw; const Bounds: TGXVulkanPointBounds; FragmentCount: Integer; const Coordinates: array of Integer; var Pixels: TArray<Cardinal>; EFBWrite: PGXVulkanEFBWrite; ExtraCoordinateCount: Integer; const TLUT: TBytes; Primitive: UInt64; GeometryGroups: Integer; GeometryFog: Boolean; GeometryVertices: Integer; GeometrySetup: Boolean; XFVertexCount: Integer; XFInput: PGXXFInput): Boolean;
+begin
   Result := False;
   {$IFDEF GC_VULKAN_TEXTURES}
   if FFailed or FDrawFailed or ((GeometryGroups = 0) and (GeometryVertices = 0) and (Draw.IndirectMode <> 0) and FIndirectDrawFailed) then
@@ -5908,7 +5970,7 @@ begin
       FDecoder := TGXVulkanTextures.Create(FShaderStorage{$IFDEF MSWINDOWS}, FDisplay, FPendingMemoryCopy, FRAMVersions{$ENDIF}, FShaderTitle);
     FDecoder.FTextureMemoryScoped := FTextureMemoryScoped;
     var PreviousSpans := FDecoder.FSpanDrawCount;
-    Result := FDecoder.DrawPoints(RAM, Draw, Bounds, FragmentCount, Coordinates, Pixels, EFBWrite, ExtraCoordinateCount, TLUT, Primitive, GeometryGroups, GeometryFog, GeometryVertices, GeometrySetup, XFVertexCount);
+    Result := FDecoder.DrawPoints(RAM, Draw, Bounds, FragmentCount, Coordinates, Pixels, EFBWrite, ExtraCoordinateCount, TLUT, Primitive, GeometryGroups, GeometryFog, GeometryVertices, GeometrySetup, XFVertexCount, XFInput);
     if Result then
     begin
       Inc(FDrawCount);
@@ -6134,6 +6196,16 @@ begin
     FPendingMemoryCopy := PendingMemoryCopy;
     FRAMVersions := RAMVersions;
   end;
+end;
+
+function TGXVulkanTextureCache.PendingCopyTouches(Address, Count: Cardinal): Boolean;
+begin
+  if FDecoder = nil then
+    Exit(True);
+  for var Index := 0 to FDecoder.FMemoryCopyCount - 1 do
+    if FDecoder.FMemoryCopies[Index].TouchesRAM(Address, Count) then
+      Exit(True);
+  Result := False;
 end;
 
 procedure TGXVulkanTextureCache.ResolveMemoryCopy;

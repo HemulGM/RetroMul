@@ -31,7 +31,7 @@ type
     FPendingMemoryCopy: TGameCubeRAMRange;
     FRAMVersions: TGameCubeRAMVersions;
     {$ENDIF}
-    FLockedCache: array[0..16383] of Byte;
+    FLockedCache: TGekkoLockedCache;
     FVideo: TGameCubeVideo;
     FDrive: TGameCubeDiscInterface;
     FSerial: TGameCubeSerialInterface;
@@ -223,12 +223,13 @@ begin
   begin
     UpdateMIPageAccess;
     FCPU.SetNativeRAMAccess(@FMIPageAccess[0]);
+    FCPU.SetNativeLockedCache(@FLockedCache);
     FCPU.SetNativeRAMSection(FMemory.Section);
   end;
   {$IFDEF MSWINDOWS}
   if VulkanTextures then
   begin
-    FCPU.SetNativeRAMBarrier(@FPendingMemoryCopy);
+    FCPU.SetNativeRAMBarrier(@FPendingMemoryCopy, FGX.PendingCopyTouches);
     FCPU.SetNativeRAMVersions(@FRAMVersions.Pages[0], True);
     FGX.ConfigureDisplay(nil, @FPendingMemoryCopy, @FRAMVersions);
   end;

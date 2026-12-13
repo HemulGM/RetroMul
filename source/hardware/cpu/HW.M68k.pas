@@ -35,6 +35,8 @@ type
 
   TInterruptAcknowledgeCallback = procedure(UserData: Pointer);
 
+  TPrefetchFlushCallback = procedure(UserData: Pointer);
+
   TM68kReadWriteCallbacks = record
     ReadCallback: TMemoryReadCallback;
     WriteCallback: TMemoryWriteCallback;
@@ -93,10 +95,13 @@ type
     ResultValue: Cardinal;
     StartingProgramCounter: Cardinal;
     TerminateEarly: Byte;
+    StackingGroup0, MovemWrite: Boolean;
     ProgramRead: TMemoryReadCallback;
+    FlushPrefetch: TPrefetchFlushCallback;
   end;
 
 const
+  M68kBusError = 2;
   INSTRUCTION_ABCD = 0;
   INSTRUCTION_ADD = INSTRUCTION_ABCD + 1;
   INSTRUCTION_ADDA = INSTRUCTION_ADD + 1;
@@ -278,7 +283,7 @@ procedure DoInterrupt(var Stuff: TInstructionContext; VectorOffset: Cardinal);
 
 procedure Group1Or2Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal);
 
-procedure Group0Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal; AccessAddress: Cardinal; IsARead: Byte);
+procedure Group0Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal; AccessAddress: Cardinal; IsARead: Byte; BusFunction: Byte = $E);
 
 procedure DecodeMemoryAddressMode(var Stuff: TInstructionContext; var DecodedMemoryAddressMode: TDecodedMemoryAddressMode; OperationSizeInBytes: Cardinal; AddressMode: Integer; AddressModeRegister: Cardinal);
 
@@ -584,7 +589,7 @@ procedure Clown68000Reset(var State: TM68kState; var Callbacks: TM68kReadWriteCa
 
 procedure Clown68000Interrupt(var State: TM68kState; Level: Cardinal);
 
-function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer = -1; ProgramRead: TMemoryReadCallback = nil): Cardinal;
+function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer = -1; ProgramRead: TMemoryReadCallback = nil; FlushPrefetch: TPrefetchFlushCallback = nil): Cardinal;
 
 implementation
 
@@ -1035,6 +1040,25 @@ begin
   Exit(Address);
 end;
 
+// A board can report an unmapped transfer through the existing callback result.
+procedure CheckBusError(var Stuff: TInstructionContext; Address: Cardinal; Reading: Byte; Space: Byte = 1); inline;
+begin
+  if Stuff.TerminateEarly = M68kBusError then
+  begin
+    Stuff.TerminateEarly := 0;
+    // MOVEM has already prefetched the following word before a register write hits the bus.
+    if Stuff.MovemWrite then
+    begin
+      Stuff.State^.ProgramCounter := Add32(Stuff.State^.ProgramCounter, 2);
+      Stuff.MovemWrite := False;
+    end;
+    var FC := Space;
+    if Stuff.State^.StatusRegister and STATUS_SUPERVISOR <> 0 then
+      FC := FC or 4;
+    Group0Exception(Stuff, 2, Address, Reading, FC);
+  end;
+end;
+
 function ReadByte(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
 begin
   var Callbacks := Stuff.Callbacks;
@@ -1048,6 +1072,7 @@ begin
     Stuff.CyclesDone,
     Stuff.TerminateEarly
   );
+  CheckBusError(Stuff, Address, 1);
 
   if not IsOdd then
     Result := Result shr 8;
@@ -1066,6 +1091,7 @@ begin
     1, 1,
     Stuff.CyclesDone,
     Stuff.TerminateEarly);
+  CheckBusError(Stuff, Address, 1);
 end;
 
 function ReadLongWord(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
@@ -1083,6 +1109,7 @@ begin
     Group0Exception(Stuff, 3, Address, 1);
   Result := Stuff.ProgramRead(Stuff.Callbacks^.UserData, (Address shr 1) and $7FFFFF,
     1, 1, Stuff.CyclesDone, Stuff.TerminateEarly);
+  CheckBusError(Stuff, Address, 1, 2);
 end;
 
 function ReadProgramLong(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
@@ -1111,6 +1138,7 @@ begin
     Stuff.CyclesDone,
     Stuff.TerminateEarly,
     (ByteValue or (ByteValue shl 8)));
+  CheckBusError(Stuff, Address, 0);
 end;
 
 procedure WriteWord(var Stuff: TInstructionContext; Address: Cardinal; Value: Cardinal);
@@ -1125,6 +1153,7 @@ begin
     Stuff.CyclesDone,
     Stuff.TerminateEarly,
     (Value and $FFFF));
+  CheckBusError(Stuff, Address, 0);
 end;
 
 procedure WriteLongWord(var Stuff: TInstructionContext; Address: Cardinal; Value: Cardinal);
@@ -1197,6 +1226,8 @@ begin
   WriteLongWordBackwards(Stuff, State^.AddressRegisters[7], State^.ProgramCounter);
   DecrementAddressRegister(State, 7, 2);
   WriteWord(Stuff, State^.AddressRegisters[7], CopyStatusRegister);
+  if Assigned(Stuff.FlushPrefetch) then
+    Stuff.FlushPrefetch(Stuff.Callbacks^.UserData);
   State^.ProgramCounter := ReadLongWord(Stuff, (Mul32(VectorOffset, 4)));
   Stuff.CyclesLeftInInstruction := Cardinal(Stuff.CyclesLeftInInstruction + 30);
 end;
@@ -1207,20 +1238,23 @@ begin
   raise ECPUException.CreateCode(2);
 end;
 
-procedure Group0Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal; AccessAddress: Cardinal; IsARead: Byte);
+procedure Group0Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal; AccessAddress: Cardinal; IsARead: Byte; BusFunction: Byte);
 begin
   var State: PM68kState := Stuff.State;
-  if (State^.AddressRegisters[7] and 1) <> 0 then
+  Stuff.MovemWrite := False;
+  if Stuff.StackingGroup0 or ((State^.AddressRegisters[7] and 1) <> 0) then
     State^.Halted := 1
   else
   begin
+    Stuff.StackingGroup0 := True;
     DoInterrupt(Stuff, VectorOffset);
     DecrementAddressRegister(State, 7, 2);
     WriteWord(Stuff, State^.AddressRegisters[7], State^.InstructionRegister);
     DecrementAddressRegister(State, 7, 4);
     WriteLongWordBackwards(Stuff, State^.AddressRegisters[7], AccessAddress);
     DecrementAddressRegister(State, 7, 2);
-    WriteWord(Stuff, State^.AddressRegisters[7], (((State^.InstructionRegister and $FFE0) or (IsARead shl 4)) or $E));
+    WriteWord(Stuff, State^.AddressRegisters[7], (((State^.InstructionRegister and $FFE0) or (IsARead shl 4)) or BusFunction));
+    Stuff.StackingGroup0 := False;
   end;
   raise ECPUException.CreateCode(1);
 end;
@@ -2343,6 +2377,8 @@ end;
 
 procedure ProgramCounterChanged(var Stuff: TInstructionContext);
 begin
+  if Assigned(Stuff.FlushPrefetch) then
+    Stuff.FlushPrefetch(Stuff.Callbacks^.UserData);
   var State: PM68kState := Stuff.State;
   var ProgramCounter: Cardinal := State^.ProgramCounter;
   if (ProgramCounter and 1) <> 0 then
@@ -2477,7 +2513,9 @@ begin
   var Memory: TDecodedMemoryAddressMode;
   Memory.Address := Address;
   Memory.AccessKind := AccessKind;
+  Stuff.MovemWrite := True;
   WriteDecodedMemory(Stuff, Memory, Value);
+  Stuff.MovemWrite := False;
 end;
 
 procedure ActionMOVEM(var Stuff: TInstructionContext);
@@ -3273,7 +3311,7 @@ begin
   StateRef^.PendingInterrupt := Byte(Level);
 end;
 
-function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer; ProgramRead: TMemoryReadCallback): Cardinal;
+function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer; ProgramRead: TMemoryReadCallback; FlushPrefetch: TPrefetchFlushCallback): Cardinal;
 begin
   var StateRef: PM68kState := @State;
   var CallbacksRef: PM68kReadWriteCallbacks := @Callbacks;
@@ -3286,6 +3324,7 @@ begin
   Stuff.State := StateRef;
   Stuff.Callbacks := CallbacksRef;
   Stuff.ProgramRead := ProgramRead;
+  Stuff.FlushPrefetch := FlushPrefetch;
   Stuff.CyclesLeftInInstruction := 0;
   Stuff.CyclesDone := 0;
   Stuff.TerminateEarly := 0;
@@ -3299,7 +3338,9 @@ begin
       PendingInterrupt := Cardinal(StateRef^.PendingInterrupt);
       InterruptMaskBefore := (Cardinal(StateRef^.StatusRegister) shr 8) and 7;
       Stuff.CyclesLeftInInstruction := 4;
+      Stuff.MovemWrite := False;
       Stuff.StartingProgramCounter := StateRef^.ProgramCounter;
+      var TraceInstruction := (StateRef^.Stopped = 0) and (StateRef^.StatusRegister and STATUS_TRACE <> 0);
       if StateRef^.Stopped = 0 then
       begin
         Instruction := DecodeOpcode(Stuff.OpCode, ReadProgramWord(Stuff, StateRef^.ProgramCounter));
@@ -4303,7 +4344,13 @@ begin
       var InterruptMask := (Cardinal(StateRef^.StatusRegister) shr 8) and 7;
       if (StateRef^.Stopped = 0) and (Stuff.OpCode.Raw = $4E73) and (InterruptMaskBefore > InterruptMask) then
         InterruptMask := InterruptMaskBefore;
-      if (PendingInterrupt = 7) or (PendingInterrupt > InterruptMask) then
+      if TraceInstruction then
+      begin
+        StateRef^.Stopped := 0;
+        DoInterrupt(Stuff, 9);
+        Inc(Stuff.CyclesLeftInInstruction, 4);
+      end
+      else if (PendingInterrupt = 7) or (PendingInterrupt > InterruptMask) then
       begin
         StateRef^.Stopped := 0;
         if InterruptVector >= 0 then

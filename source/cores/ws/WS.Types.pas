@@ -9,6 +9,13 @@ const
   WS_LINE_CLOCKS = 256;
 
 type
+  TWSEmulationMode = (CycleAccurate, Fast);
+
+const
+  WS_EMULATION_MODE_KEYS: array[TWSEmulationMode] of string = ('CycleAccurate', 'Fast');
+  WS_DEFAULT_EMULATION_MODE = TWSEmulationMode.CycleAccurate;
+
+type
   TWSRAM = array[0..$FFFF] of Byte;
 
   PWSRAM = ^TWSRAM;

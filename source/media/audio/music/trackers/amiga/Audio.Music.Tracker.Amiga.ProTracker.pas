@@ -183,6 +183,7 @@ begin
   end;
   Require(Header, Patterns * 64 * FChannels * 4);
   SetLength(FNotes, Patterns * 64 * FChannels);
+  var SoundTrackerSlides := False;
   for var i := 0 to High(FNotes) do
   begin
     var P := Header + i * 4;
@@ -194,8 +195,19 @@ begin
     if (N.Instrument > Instruments) or ((N.Period <> 0) and (N.Period < 28)) then
       raise EArgumentException.Create('Invalid MOD note/instrument');
 
+    // Early SoundTracker uses Dxy for volume slides. Repeated nonzero Dxy
+    // on adjacent rows of one channel distinguish slides from pattern breaks.
+    if (Instruments = 15) and (N.FX = $D) and (N.Param <> 0) and
+      ((i div FChannels) mod 64 <> 0) and (FNotes[i - FChannels].FX = $D) and
+      (FNotes[i - FChannels].Param <> 0) then
+      SoundTrackerSlides := True;
     FNotes[i] := N;
   end;
+  if SoundTrackerSlides then
+    for var i := 0 to High(FNotes) do
+      if FNotes[i].FX = $D then
+        FNotes[i].FX := $A;
+
   var Offset := Header + Length(FNotes) * 4;
   SetLength(FSamples, Instruments + 1);
   for var i := 1 to Instruments do
@@ -208,7 +220,10 @@ begin
     if (Data[P + 24] > 15) or (FSamples[i].Volume > 64) then
       raise EArgumentException.Create('Invalid MOD sample parameters');
 
-    FSamples[i].LoopStart := BE16(P + 26) * 2;
+    // SoundTracker stores the start in bytes. Both formats count length in words.
+    FSamples[i].LoopStart := BE16(P + 26);
+    if Instruments = 31 then
+      FSamples[i].LoopStart := FSamples[i].LoopStart * 2;
     FSamples[i].LoopLength := BE16(P + 28) * 2;
     if FSamples[i].LoopLength <= 2 then
     begin
@@ -218,11 +233,30 @@ begin
     else if (FSamples[i].LoopStart > Size) or (FSamples[i].LoopLength > Size - FSamples[i].LoopStart) then
       raise EArgumentException.Create('Invalid MOD sample loop');
 
-    Require(Offset, Size);
-    SetLength(FSamples[i].Original, Size);
-    for var J := 0 to Size - 1 do
+    var Available := Length(Data) - Offset;
+    if (Instruments = 31) and (Size > Available) and (FSamples[i].LoopLength = 0) then
     begin
-      var V := Integer(Data[Offset + J]);
+      // Some writers omit trailing silent one-word slots. Also allow up to
+      // two missing words at the end of an otherwise present one-shot sample.
+      if (Available = 0) and (Size = 2) and (FSamples[i].Volume = 0) then
+        Size := 0
+      else if (Available >= 4) and (Size - Available <= 4) then
+        Size := Available;
+    end;
+    Require(Offset, Size);
+    var Start := Offset;
+    var Count := Size;
+    if (Instruments = 15) and (FSamples[i].LoopLength > 0) then
+    begin
+      // SoundTracker plays only the loop, even on the first pass.
+      Inc(Start, FSamples[i].LoopStart);
+      Count := FSamples[i].LoopLength;
+      FSamples[i].LoopStart := 0;
+    end;
+    SetLength(FSamples[i].Original, Count);
+    for var J := 0 to Count - 1 do
+    begin
+      var V := Integer(Data[Start + J]);
       if V >= 128 then
         Dec(V, 256);
       FSamples[i].Original[J] := V;

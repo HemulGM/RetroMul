@@ -68,6 +68,7 @@ type
     destructor Destroy; override;
     procedure Invalidate;
     procedure Refresh(MSR, RAMSize: Cardinal; LockedCache, DataCacheEnabled: Boolean);
+    function SelectCachedDataMode(MSR: Cardinal): Boolean;
     function BATTableAddress: Pointer;
     function CachedAliasBytesAddress: Pointer;
     function PageTable: Pointer;
@@ -263,6 +264,26 @@ begin
 end;
 {$ENDIF}
 
+// With the data cache enabled, hashed accesses use the MMU directly and
+// the host arena is inactive. A previously built BAT view can be selected
+// without recreating either the page table or the arena at an exception.
+function TGekkoFastmem.SelectCachedDataMode(MSR: Cardinal): Boolean;
+begin
+  if FDirty or not FDataCacheEnabled then
+    Exit(False);
+  var Mode := MSR and (MSRDataRelocation or MSRProblemState);
+  var Bank := Ord(FLockedCache) * 4 or Ord(Mode and MSRDataRelocation <> 0) * 2 or
+    Ord(Mode and MSRProblemState <> 0);
+  var Info: ^TCachedBAT := @FCachedBAT[Bank];
+  if not Info^.Valid then
+    Exit(False);
+  FMode := Mode;
+  FBAT := Info^.Mappings;
+  FCachedAliasBytes := Info^.AliasBytes;
+  FGeneration := FMMU.DataTLBGeneration;
+  Result := True;
+end;
+
 procedure TGekkoFastmem.Refresh(MSR, RAMSize: Cardinal; LockedCache, DataCacheEnabled: Boolean);
 begin
   var Mode := MSR and (MSRDataRelocation or MSRProblemState);
@@ -270,6 +291,9 @@ begin
   var Rebuild := FDirty or (Mode <> FMode) or (RAMSize <> FRAMSize) or (LockedCache <> FLockedCache) or
     (DataCacheEnabled <> FDataCacheEnabled);
   if not Rebuild and (Generation = FGeneration) then
+    Exit;
+  if DataCacheEnabled and (RAMSize = FRAMSize) and (LockedCache = FLockedCache) and
+    SelectCachedDataMode(MSR) then
     Exit;
   if FDirty or (RAMSize <> FRAMSize) then
     for var Bank := Low(FCachedBAT) to High(FCachedBAT) do

@@ -5,7 +5,7 @@ interface
 uses
   Core.Emulation.Timing, System.SysUtils, System.Classes, System.SyncObjs,
   Core.Storage, Core.Emulation.Types, Core.InputConfig, Core.Snapshots,
-  WS.Console, WS.Cartridge;
+  WS.Console, WS.Cartridge, WS.Types;
 
 type
   TWSWorker = class(TAchievementWorker)
@@ -25,6 +25,7 @@ type
     FVolume: Single;
     FOrientation, FPalette: Integer;
     FHeadphones: Boolean;
+    FEmulationMode: TWSEmulationMode;
     FInput: TEmulatorInput;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
@@ -39,7 +40,7 @@ type
   public
     constructor Create(const ROM, BIOS, Identity: TBytes; const Storage: IStorage; Color: Boolean; const SystemId: string);
     destructor Destroy; override;
-    procedure Configure(const Input: TEmulatorInput; Paused, AudioEnabled: Boolean; Volume: Single; Orientation, Palette: Integer; Headphones: Boolean);
+    procedure Configure(const Input: TEmulatorInput; Paused, AudioEnabled: Boolean; Volume: Single; Orientation, Palette: Integer; Headphones: Boolean; EmulationMode: TWSEmulationMode);
     procedure RequestReset;
     procedure StopAndSave;
     procedure SaveSnapshot(const Name: string);
@@ -53,7 +54,7 @@ implementation
 
 uses
   System.Diagnostics, System.Math, Core.SavePaths, Core.PerformanceHints,
-  PCM.Audio;
+  PCM.Audio, Core.Audio.Output;
 
 function TWSWorker.GetInputPorts: TCoreInputPorts;
 begin
@@ -97,7 +98,7 @@ begin
   FLock.Free;
 end;
 
-procedure TWSWorker.Configure(const Input: TEmulatorInput; Paused, AudioEnabled: Boolean; Volume: Single; Orientation, Palette: Integer; Headphones: Boolean);
+procedure TWSWorker.Configure(const Input: TEmulatorInput; Paused, AudioEnabled: Boolean; Volume: Single; Orientation, Palette: Integer; Headphones: Boolean; EmulationMode: TWSEmulationMode);
 begin
   var Wake: Boolean;
   FLock.Acquire;
@@ -107,6 +108,7 @@ begin
     FOrientation := Orientation;
     FPalette := Palette;
     FHeadphones := Headphones;
+    FEmulationMode := EmulationMode;
     FPause := Paused;
     FAudioEnabled := AudioEnabled;
     FVolume := EnsureRange(Volume, 0.0, 1.0);
@@ -272,6 +274,7 @@ begin
         var Volume: Single;
         var Orientation, Palette: Integer;
         var Headphones: Boolean;
+        var EmulationMode: TWSEmulationMode;
         try
           Input := FInput;
           Paused := FPause;
@@ -282,6 +285,7 @@ begin
           Orientation := FOrientation;
           Palette := FPalette;
           Headphones := FHeadphones;
+          EmulationMode := FEmulationMode;
         finally
           FLock.Release;
         end;
@@ -309,6 +313,7 @@ begin
 
         Hints.BeginWork;
         Console.Configure(Orientation, Palette, Headphones);
+        Console.SetEmulationMode(EmulationMode);
         if InputPorts.Devices[0] = 'none' then
           Console.SetInput([])
         else
@@ -322,7 +327,7 @@ begin
         if Enabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           var Samples: TArray<SmallInt>;
           SetLength(Samples, Console.SampleFrames * 2);
           for var I := 0 to High(Samples) do

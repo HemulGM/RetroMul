@@ -56,7 +56,7 @@ implementation
 
 uses
   System.Diagnostics, System.Math, Core.SavePaths, Core.PerformanceHints,
-  PCM.Audio, Saturn.Audio;
+  PCM.Audio, Core.Audio.Output, Saturn.Audio;
 
 function TSaturnWorker.GetInputPorts: TCoreInputPorts;
 begin
@@ -449,7 +449,7 @@ begin
         try
           if Audio = nil then
           begin
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
             StartingPlayback := True;
             Audio.SetPaused(True);
             AudioEpoch := Audio.QueueState.SubmittedSamples;

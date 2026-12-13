@@ -15,6 +15,7 @@ type
       BusBytes = FrameSamples * 4;
   private
     FRAM: TGameCubeRAM;
+    FBeforeRAM: TGameCubeRAMAccess;
     FARAM: TBytes;
     FLegacy: Boolean;
     FCompressor: Word;
@@ -34,7 +35,7 @@ type
     procedure Output(Surround, Stereo: Cardinal);
   public
     procedure SerializeState(State: TStateArchive);
-    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes);
+    constructor Create(const RAM: TGameCubeRAM; const ARAM: TBytes; BeforeRAM: TGameCubeRAMAccess = nil);
     procedure Reset(Signature: Cardinal);
     procedure Execute(Address: Cardinal; Words: Word);
     class function Supports(Signature: Cardinal): Boolean; static;
@@ -54,10 +55,11 @@ begin
     (Signature = $3AD3B7AC) or (Signature = $3DAF59B9) or (Signature = $E2136399);
 end;
 
-constructor TGameCubeAX.Create(const RAM: TGameCubeRAM; const ARAM: TBytes);
+constructor TGameCubeAX.Create(const RAM: TGameCubeRAM; const ARAM: TBytes; BeforeRAM: TGameCubeRAMAccess);
 begin
   inherited Create;
   FRAM := RAM;
+  FBeforeRAM := BeforeRAM;
   FARAM := ARAM;
 end;
 
@@ -73,6 +75,8 @@ begin
   Result := Address and $3FFFFFFF;
   if UInt64(Result) + Count > UInt64(FRAM.Size) then
     raise EGameCubeAX.CreateFmt('Invalid GameCube AX RAM range %.8x + %d', [Address, Count]);
+  if Assigned(FBeforeRAM) and (Count <> 0) then
+    FBeforeRAM(Result, Count);
 end;
 
 function TGameCubeAX.ReadWord(Address: Cardinal): Word;

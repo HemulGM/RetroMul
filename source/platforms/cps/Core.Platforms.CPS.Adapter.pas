@@ -5,7 +5,7 @@ interface
 uses
   Core.Emulation.Types, System.SysUtils, System.Classes, System.SyncObjs,
   System.IniFiles, Core.Storage, Core.Emulation, CPS.Cartridge, CPS.RomSets,
-  Core.Snapshots, Core.CD.Disc, PCM.Audio;
+  Core.Snapshots, Core.CD.Disc, PCM.Audio, Core.Audio.Output;
 
 type
   TCPSKeys = array[TEmulatorButton] of UInt32;
@@ -608,7 +608,7 @@ begin
         try
           if Audio = nil then
           begin
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
             Audio.SetPaused(True);
           end;
           var Samples: TArray<SmallInt>;

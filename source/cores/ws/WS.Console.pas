@@ -58,6 +58,7 @@ type
     function ReadPort(Address: Cardinal): Byte;
     procedure WritePort(Address: Cardinal; Value: Byte);
     procedure SetInput(const Buttons: TEmulatorButtons);
+    procedure SetEmulationMode(Mode: TWSEmulationMode);
     procedure Configure(Orientation, Palette: Integer; Headphones: Boolean);
     procedure SerializeState(State: TStateArchive);
     procedure LoadBackup(const Data: TBytes);
@@ -816,6 +817,13 @@ begin
   repeat
     Step
   until FFrames <> Frame;
+end;
+
+procedure TWSConsole.SetEmulationMode(Mode: TWSEmulationMode);
+begin
+  var Fast := Mode = TWSEmulationMode.Fast;
+  FSound.FastMode := Fast;
+  FVideo.FastMode := Fast;
 end;
 
 procedure TWSConsole.Configure(Orientation, Palette: Integer; Headphones: Boolean);

@@ -5,7 +5,7 @@ interface
 uses
   Core.Emulation.Types, System.SysUtils, System.Classes, System.IniFiles,
   Core.Storage, Core.Emulation, WS.Console, WS.Emulation, Core.InputConfig,
-  WS.Cartridge;
+  WS.Cartridge, WS.Types;
 
 type
   TWSKeyMap = array[TEmulatorButton] of UInt32;
@@ -16,11 +16,13 @@ type
     FBIOSFile: string;
     FOrientation, FPalette, FModel: Integer;
     FHeadphones: Boolean;
+    FEmulationMode: TWSEmulationMode;
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
   public
     constructor Create(const FileName: string; const Storage: IStorage = nil);
+    property EmulationMode: TWSEmulationMode read FEmulationMode;
     property Model: Integer read FModel;
     property Orientation: Integer read FOrientation;
     property Palette: Integer read FPalette;
@@ -79,7 +81,8 @@ type
 implementation
 
 uses
-  RM.Platforms.WS, System.UITypes, System.IOUtils, System.Math, Core.Snapshots;
+  RM.Platforms.WS, System.StrUtils, System.UITypes, System.IOUtils, System.Math,
+  Core.Snapshots;
 
 const
   KeyNames: array[TEmulatorButton] of string = ('Up', 'Down', 'Left', 'Right', 'A', 'B', 'Select', 'Start', 'C', 'X', 'Y', 'Z', 'Mode');
@@ -96,12 +99,17 @@ const
 begin
   inherited Create(FileName, Storage);
   FHeadphones := True;
+  FEmulationMode := WS_DEFAULT_EMULATION_MODE;
   FKeys := Keys1;
   FKeys2 := Keys2;
 end;
 
 procedure TWSConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  var Mode := IndexText(Ini.ReadString('Core', 'Mode', ''), WS_EMULATION_MODE_KEYS);
+  FEmulationMode := WS_DEFAULT_EMULATION_MODE;
+  if Mode >= 0 then
+    FEmulationMode := TWSEmulationMode(Mode);
   FBIOSFile := Ini.ReadString('Hardware', 'BIOS', '');
   FModel := EnsureRange(Ini.ReadInteger('Hardware', 'Model', 0), 0, 2);
   FOrientation := EnsureRange(Ini.ReadInteger('Video', 'Orientation', 0), 0, 2);
@@ -116,6 +124,7 @@ end;
 
 procedure TWSConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  Ini.WriteString('Core', 'Mode', WS_EMULATION_MODE_KEYS[FEmulationMode]);
   Ini.WriteString('Hardware', 'BIOS', FBIOSFile);
   Ini.WriteInteger('Hardware', 'Model', FModel);
   Ini.WriteInteger('Video', 'Orientation', FOrientation);
@@ -175,7 +184,7 @@ procedure TWSCoreAdapter.ApplySettings;
 begin
   if FThread <> nil then
     FThread.Configure(GetInputState, FPaused, FConfig.AudioEnabled, FConfig.AudioVolume,
-      FConfigObject.Orientation, FConfigObject.Palette, FConfigObject.Headphones);
+      FConfigObject.Orientation, FConfigObject.Palette, FConfigObject.Headphones, FConfigObject.EmulationMode);
 end;
 
 procedure TWSCoreAdapter.Start;

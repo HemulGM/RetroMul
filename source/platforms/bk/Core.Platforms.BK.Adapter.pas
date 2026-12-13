@@ -101,7 +101,7 @@ implementation
 uses
   System.UITypes, System.Diagnostics, System.Hash, System.IOUtils, System.Math,
   BK.Floppy, Core.CD.Disc, Core.EmbeddedFirmware, Core.SavePaths,
-  Core.PerformanceHints, Core.EmulatorRegistry, PCM.Audio;
+  Core.PerformanceHints, Core.EmulatorRegistry, PCM.Audio, Core.Audio.Output;
 
 const
   FirmwareResources: array[Low(BKFirmwareNames)..High(BKFirmwareNames)] of string = (
@@ -464,7 +464,7 @@ begin
         if AudioEnabled and not AudioFailed then
         try
           if Audio = nil then
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
           for var Index := 0 to High(Samples) do
             Samples[Index] := Round(Samples[Index] * Volume);
           Audio.Submit(Samples, Length(Samples));

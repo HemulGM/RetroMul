@@ -5,7 +5,8 @@ interface
 uses
   Core.Emulation.Types, System.SysUtils, System.Classes, System.SyncObjs,
   System.IniFiles, System.Types, Core.Storage, Core.Emulation, Core.InputConfig,
-  S32.Cartridge, S32.RomSets, Core.Snapshots, Core.CD.Disc, PCM.Audio;
+  S32.Cartridge, S32.RomSets, Core.Snapshots, Core.CD.Disc, PCM.Audio,
+  Core.Audio.Output;
 
 type
   TS32Keys = array[TEmulatorButton] of UInt32;
@@ -518,7 +519,7 @@ begin
         try
           if Audio = nil then
           begin
-            Audio := TPCMAudio.Create(Format);
+            Audio := CreateGameAudio(Format);
             Audio.SetPaused(True);
           end;
           var Samples := Copy(Console.AudioSamples);

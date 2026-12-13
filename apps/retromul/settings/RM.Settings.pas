@@ -30,6 +30,7 @@ const
   SETTINGS_SIDE_PREVIEW_MIN_WIDTH = 850;
   AUTOSAVE_DEFAULT_MINUTES = 10;
   AUTOSAVE_MAX_MINUTES = 1440;
+  AUDIO_BACKEND_KEY = 'Backend';
   AUDIO_OUTPUT_DEVICE_KEY = 'OutputDevice';
   AUDIO_MICROPHONE_DEVICE_KEY = 'MicrophoneDevice';
 
@@ -313,7 +314,7 @@ uses
   System.StrUtils, RM.Input, FMX.OpenDialog, FMX.BehaviorManager, FMX.Graphics,
   FMX.SpinBox.Style, FMX.Presentation.Style, FMX.Presentation.Factory, RM.Icons,
   RM.SearchEdit, RM.Styles, RM.Dialogs, FMX.TextLayout, PCM.Audio.Backend,
-  PCM.Audio.Factory, RA.Http, RA.Session
+  PCM.Audio.Factory, Core.Audio.Output, RA.Http, RA.Session
   {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
 {$R *.fmx}
@@ -963,7 +964,7 @@ end;
 function AudioDeviceChoices(Kind: TAudioDeviceKind; const Selected: string): TArray<TSettingsChoiceItem>;
 begin
   Result := [SettingChoice('System default', '')];
-  var Devices := ListPlatformAudioDevices(Kind);
+  var Devices := ListPlatformAudioDevices(Kind, Selected);
   var Found := Selected = '';
   for var Index := 0 to High(Devices) do
   begin
@@ -1015,17 +1016,6 @@ begin
         'Save translation template', SaveTemplateClick);
       FContext.AddInformation('RowTheme', 'Theme',
         'RetroMul dark theme with a purple accent.', 'Dark · RetroMul');
-
-      if PlatformSupportsAudioDeviceSelection then
-      begin
-        Heading('GroupAudioDevices', 'Audio devices');
-        FContext.AddChoice('RowAudioOutputDevice', 'Audio output device',
-          'Plays RetroMul audio through the selected device.', 'Audio', AUDIO_OUTPUT_DEVICE_KEY,
-          AudioDeviceChoices(TAudioDeviceKind.Playback, FContext.Draft.ReadString('Audio', AUDIO_OUTPUT_DEVICE_KEY, '')), '');
-        FContext.AddChoice('RowMicrophoneDevice', 'Microphone device',
-          'Microphone input for supported games.', 'Audio', AUDIO_MICROPHONE_DEVICE_KEY,
-          AudioDeviceChoices(TAudioDeviceKind.Capture, FContext.Draft.ReadString('Audio', AUDIO_MICROPHONE_DEVICE_KEY, '')), '');
-      end;
 
       Heading('GroupDuringgameplay', 'During gameplay');
       Check('RowPausewhenfocusislost', 'Pause when focus is lost', 'When switching to another application.', 'General', 'PauseOnFocusLoss', True);
@@ -1161,6 +1151,33 @@ begin
         end;
         FGroup := AudioGroup;
         FContext.CurrentGroup := AudioDefinition;
+        var BackendItems: TArray<TSettingsChoiceItem> := nil;
+        for var Kind in AudioBackendChoices do
+        begin
+          var BackendName := AudioBackendName(Kind);
+          BackendItems := BackendItems + [SettingChoice(BackendName, BackendName)];
+        end;
+        if Length(BackendItems) = 1 then
+          BackendItems[0].Caption := '(Auto)';
+        FContext.Draft := FSession.Drafts['main'];
+        try
+          FContext.AddChoice('RowAudioBackend', 'Audio backend', 'Applies to all games.',
+            'Audio', AUDIO_BACKEND_KEY, BackendItems, 'Auto');
+          FFields.Last.Control.Enabled := Length(BackendItems) > 1;
+
+          if PlatformSupportsAudioDeviceSelection then
+          begin
+            FContext.AddChoice('RowAudioOutputDevice', 'Audio output device',
+              'Plays RetroMul audio through the selected device.', 'Audio', AUDIO_OUTPUT_DEVICE_KEY,
+              AudioDeviceChoices(TAudioDeviceKind.Playback, FContext.Draft.ReadString('Audio', AUDIO_OUTPUT_DEVICE_KEY, '')), '');
+            FContext.AddChoice('RowMicrophoneDevice', 'Microphone device',
+              'Microphone input for supported games.', 'Audio', AUDIO_MICROPHONE_DEVICE_KEY,
+              AudioDeviceChoices(TAudioDeviceKind.Capture, FContext.Draft.ReadString('Audio', AUDIO_MICROPHONE_DEVICE_KEY, '')), '');
+          end;
+        finally
+          FContext.Draft := FSession.Drafts[FPage];
+        end;
+
         FNextKind := TSettingsRowKind.Volume;
         FContext.AddSlider('RowVolume', 'Volume', 'Audio level for the selected platform.', 'Audio', 'Volume', DEFAULT_AUDIO_VOLUME, 0, 100, 100, False);
         var Volume := TTrackBar(FFields.Last.Control);
@@ -1327,7 +1344,7 @@ begin
         F.Definition.OnChange(Sender)
       else if Assigned(F.ChangeHandler) then
         F.ChangeHandler(Sender)
-      else
+      else if F.Definition.Draft = FSession.Drafts[FPage] then
       begin
         var SettingsPlatform := SettingsPlatforms.Find(FPage);
         if (SettingsPlatform <> nil) and SettingsPlatform.HasConfiguration then

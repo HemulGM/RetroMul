@@ -34,7 +34,9 @@ type
     FBus: TGekkoBus;
     FLines: array[0..GekkoCacheSets - 1] of TCacheSet;
     FLRU: array[0..GekkoCacheSets - 1] of Byte;
+    FMissingLine: TLine;
     FRecentLine: array[0..GekkoCacheSets - 1] of PLine;
+    procedure ResetRecent;
     function FindWay(CacheSet: Integer; Tag: Cardinal): Integer;
     function FindResident(Tag: Cardinal): PLine;
     function ReplacementWay(CacheSet: Integer; FlushAssist: Boolean): Integer; inline;
@@ -86,7 +88,7 @@ function TGekkoDataCache.FindResident(Tag: Cardinal): PLine;
 begin
   var CacheSet := (Tag div GekkoCacheLineSize) and (GekkoCacheSets - 1);
   Result := FRecentLine[CacheSet];
-  if (Result <> nil) and (Result^.Tag = Tag) then
+  if Result^.Tag = Tag then
     Exit;
   var Way := FindWay(CacheSet, Tag);
   if Way < 0 then
@@ -235,13 +237,22 @@ constructor TGekkoDataCache.Create(Bus: TGekkoBus);
 begin
   inherited Create;
   FBus := Bus;
+  ResetRecent;
+end;
+
+procedure TGekkoDataCache.ResetRecent;
+begin
+  // A line address is always aligned, so the invalid tag cannot match.
+  FMissingLine.Tag := GekkoInvalidCacheTag;
+  for var Index := 0 to High(FRecentLine) do
+    FRecentLine[Index] := @FMissingLine;
 end;
 
 procedure TGekkoDataCache.Reset;
 begin
   FillChar(FLines, SizeOf(FLines), 0);
   FillChar(FLRU, SizeOf(FLRU), 0);
-  FillChar(FRecentLine, SizeOf(FRecentLine), 0);
+  ResetRecent;
   for var CacheSet := 0 to GekkoCacheSets - 1 do
     for var Way := 0 to GekkoCacheWays - 1 do
       FLines[CacheSet, Way].Tag := GekkoInvalidCacheTag;
@@ -443,7 +454,7 @@ begin
   if not State.Loading then
     Exit;
   Move(StoredLines, FLines, SizeOf(FLines));
-  FillChar(FRecentLine, SizeOf(FRecentLine), 0);
+  ResetRecent;
   var Limit := FBus.PhysicalRAMSize;
   for var CacheSet := 0 to GekkoCacheSets - 1 do
   begin

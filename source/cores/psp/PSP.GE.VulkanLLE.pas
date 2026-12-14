@@ -32,11 +32,13 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.SysUtils, System.Types, System.Math, System.Diagnostics,
   System.Generics.Collections, PSP.Types, PSP.Memory, PSP.GE.Texture,
   PSP.GE.Raster, PSP.GE.Backend, PSP.GE.Workers, RM.Vulkan.Bindings,
-  RM.Vulkan.Loader, RM.Vulkan.Compute;
+  RM.Vulkan.Loader, RM.Vulkan.Compute, RM.Vulkan.Scanout, Core.Emulation.Types;
 
 const
   VRAMPageCount = PSPVRAMSize div PSPPageSize;
@@ -56,7 +58,9 @@ type
   end;
 
   TGEVulkanLLEMessage = reference to procedure(const Text: string);
+
   TGEVulkanLLEPageMask = array[0..VRAMPageCount - 1] of Boolean;
+
   PGEVulkanLLEPageMask = ^TGEVulkanLLEPageMask;
 
   TGEVulkanLLESpan = record
@@ -85,6 +89,7 @@ type
     Reads: TArray<TGEVulkanLLESpan>;
     ReadCount: Integer;
   end;
+
   PGEVulkanLLEPass = ^TGEVulkanLLEPass;
 
   TGEVulkanLLECheckPrim = record
@@ -103,6 +108,7 @@ type
     Busy: Boolean;
     Order: Int64;
   end;
+
   PGEVulkanLLESlot = ^TGEVulkanLLESlot;
 
   TGEVulkanLLEBackend = class(TGERasterBackend)
@@ -111,6 +117,9 @@ type
     FCompute: TVulkanCompute;
     FKernel: TVulkanKernel;
     FVRAM: TVulkanBuffer;
+    FScanout: TVulkanScanout;
+    FDisplayCmd: TVulkanCommands;
+    FPresentedSurface: IEmulationVideoSurface;
     FSlots: array[0..1] of TGEVulkanLLESlot;
     FNextSlot: Integer;
     FSubmitted: Int64;
@@ -210,6 +219,8 @@ type
     procedure Release; override;
     // Why primitives were drawn on the CPU and why passes were split, with counts.
     function Report: string;
+    function Present(Address, Format, Stride: Cardinal; var Frame: TEmulatorFrame): Boolean;
+    function TakeSurface: IEmulationVideoSurface;
     // Where the batch buffers are.
     function Describe: string;
     property Compute: TVulkanCompute read FCompute;
@@ -223,8 +234,7 @@ type
 function QualifyGEVulkanLLE(Compute: TVulkanCompute; out Error: string): Boolean;
 
 // A GPU backend, or False with the reason when there is no suitable device.
-function CreateGEVulkanLLEBackend(Memory: TPSPMemory; Check: Boolean; out Backend: TGEVulkanLLEBackend;
-  out Error: string; const DeviceName: string = ''; MaxAPIVersion: Cardinal = VK_API_VERSION_1_2): Boolean;
+function CreateGEVulkanLLEBackend(Memory: TPSPMemory; Check: Boolean; out Backend: TGEVulkanLLEBackend; out Error: string; const DeviceName: string = ''; MaxAPIVersion: Cardinal = VK_API_VERSION_1_2; AdapterLUID: UInt64 = 0): Boolean;
 
 implementation
 
@@ -238,7 +248,6 @@ const
   PageSize = 4096;
   VRAMPages = PSPVRAMSize div PageSize;
   VRAMMask = PSPVRAMSize - 1;
-
   KindTriangle = 0;
   KindSprite = 1;
   KindFragments = 2;
@@ -453,8 +462,7 @@ begin
   Result := Error = '';
 end;
 
-function CreateGEVulkanLLEBackend(Memory: TPSPMemory; Check: Boolean; out Backend: TGEVulkanLLEBackend;
-  out Error: string; const DeviceName: string; MaxAPIVersion: Cardinal): Boolean;
+function CreateGEVulkanLLEBackend(Memory: TPSPMemory; Check: Boolean; out Backend: TGEVulkanLLEBackend; out Error: string; const DeviceName: string; MaxAPIVersion: Cardinal; AdapterLUID: UInt64): Boolean;
 var
   Compute: TVulkanCompute;
   Taken: Boolean;
@@ -470,7 +478,17 @@ begin
   Error := 'The Win32/x87 raster reference is not qualified for GPU rendering; use Win64.';
   Exit(False);
 {$ENDIF}
-  if not TryCreateVulkanCompute(Compute, Error, DeviceName, False, False, MaxAPIVersion) then
+  Compute := nil;
+  {$IFDEF VULKAN_PRESENT}
+  if AdapterLUID <> 0 then
+  try
+    Compute := TVulkanCompute.CreateForPresentation(AdapterLUID);
+  except
+    on EVulkanError do
+      Compute := nil;
+  end;
+  {$ENDIF}
+  if (Compute = nil) and not TryCreateVulkanCompute(Compute, Error, DeviceName, False, False, MaxAPIVersion) then
     Exit(False);
   try
     if not QualifyGEVulkanLLE(Compute, Error) then
@@ -649,8 +667,7 @@ end;
 // The guest bytes the texture unit can read for the current level: Size from
 // Addr, and when unswizzled, only the first Width bytes of each of Rows rows
 // of Stride bytes (texel coordinates are wrapped or clamped into the level).
-function TextureBytes(const T: TGETexture; Level: Integer; out Addr, Size: Cardinal;
-  out Stride, Width, Rows: Int64): Boolean;
+function TextureBytes(const T: TGETexture; Level: Integer; out Addr, Size: Cardinal; out Stride, Width, Rows: Int64): Boolean;
 begin
   var L := T.Levels[Level];
   Addr := L.Addr;
@@ -730,8 +747,7 @@ const
 // that coordinates within MinS..MaxS, MinT..MaxT computed with rounding errors
 // can sample: two texels more either way for those and the bilinear
 // neighbours, and more for large coordinates.
-function TexelWindow(const S: TGERaster; MinS, MaxS, MinT, MaxT: Double;
-  const Full: TGEVulkanLLESpan): TGEVulkanLLESpan;
+function TexelWindow(const S: TGERaster; MinS, MaxS, MinT, MaxT: Double; const Full: TGEVulkanLLESpan): TGEVulkanLLESpan;
 begin
   Result := Full;
   var L: PGETexLevel := @S.Tex.Levels[S.Tex.Level];
@@ -770,8 +786,7 @@ end;
 // The texels a triangle can sample. Its pixels' S and T (GEDrawTriangle) are
 // combinations of the vertices' S/Q and T/Q with non-negative weights when
 // every vertex has positive Q and W.
-function TriangleTexels(const S: TGERaster; const V0, V1, V2: TGEVertex;
-  const Full: TGEVulkanLLESpan): TGEVulkanLLESpan;
+function TriangleTexels(const S: TGERaster; const V0, V1, V2: TGEVertex; const Full: TGEVulkanLLESpan): TGEVulkanLLESpan;
 begin
   Result := Full;
   var MinS: Double := 0;
@@ -840,8 +855,7 @@ end;
 // The texels an unprojected through-mode sprite (box PX1..PX2, PY1..PY2) can
 // sample. S and T are linear across the box, so every pixel's lie between
 // their values at the corner pixels (GEDrawSprite).
-function SpriteTexels(const S: TGERaster; const V0: TGEVertex; SX, SY, TX, TY: Single; PX1, PY1, PX2, PY2: Integer;
-  const Full: TGEVulkanLLESpan): TGEVulkanLLESpan;
+function SpriteTexels(const S: TGERaster; const V0: TGEVertex; SX, SY, TX, TY: Single; PX1, PY1, PX2, PY2: Integer; const Full: TGEVulkanLLESpan): TGEVulkanLLESpan;
 begin
   var MinS: Double := 0;
   var MaxS: Double := 0;
@@ -957,6 +971,13 @@ begin
   inherited Create;
   FMemory := Memory;
   FCompute := Compute;
+  {$IFDEF VULKAN_PRESENT}
+  if Compute.Presentation then
+  begin
+    FScanout := TVulkanScanout.Create(Compute);
+    FDisplayCmd := Compute.CreateCommands;
+  end;
+  {$ENDIF}
   FCheck := Check;
   FCheckPrims := TList<TGEVulkanLLECheckPrim>.Create;
   FReasons := TDictionary<string, Integer>.Create;
@@ -1018,7 +1039,11 @@ begin
     FSnapshots.Free;
     FReasons.Free;
     FCheckPrims.Free;
-    FCompute.Free;
+    FDisplayCmd.Free;
+    if FScanout <> nil then
+      FScanout.Free
+    else
+      FCompute.Free;
     inherited;
   end;
 end;
@@ -1045,7 +1070,8 @@ begin
   FVerifiedList[FVerifiedCount] := Page;
   Inc(FVerifiedCount);
   // A still-held page is authoritative on the GPU, not in guest memory.
-  if FHeld[Page] then Exit;
+  if FHeld[Page] then
+    Exit;
   Inc(FStats.ComparedPages);
   var Guest := @FMemory.VRAM[Page * PageSize];
   if not SameBytes(Guest, @FShadow[Page * PageSize], PageSize) then
@@ -1086,9 +1112,9 @@ end;
 procedure TGEVulkanLLEBackend.WatchVRAM(const Span: TGEVulkanLLESpan);
 const
   Linear0 = PSPVRAMBase shr PSPPageShift;
-  Linear2 = (PSPVRAMBase + 2 * PSPVRAMSize) shr PSPPageShift;
-  Odd1 = (PSPVRAMBase + PSPVRAMSize) shr PSPPageShift;
-  Odd3 = (PSPVRAMBase + 3 * PSPVRAMSize) shr PSPPageShift;
+  Linear2 = ( PSPVRAMBase + 2 * PSPVRAMSize) shr PSPPageShift;
+  Odd1 = ( PSPVRAMBase + PSPVRAMSize) shr PSPPageShift;
+  Odd3 = ( PSPVRAMBase + 3 * PSPVRAMSize) shr PSPPageShift;
 begin
   if Span.Len <= 0 then
     Exit;
@@ -1155,8 +1181,10 @@ end;
 procedure TGEVulkanLLEBackend.VRAMFault;
 begin
   Inc(FStats.AccessSyncs);
-  if FCheck or FQueued or (FMemory.SyncSize = 0) then Sync
-  else SyncRange(FMemory.SyncAddress, FMemory.SyncSize);
+  if FCheck or FQueued or (FMemory.SyncSize = 0) then
+    Sync
+  else
+    SyncRange(FMemory.SyncAddress, FMemory.SyncSize);
 end;
 
 procedure TGEVulkanLLEBackend.Split(const Why: string);
@@ -1579,8 +1607,7 @@ end;
 // Puts the next primitive (covering the box) into a pass. False when the
 // kernel cannot draw it exactly as the CPU does. Pixels of a box no wider
 // than the stride all have their own bytes, even past the stride's end.
-function TGEVulkanLLEBackend.Place(const S: TGERaster; State: Integer; const Tex: TGEVulkanLLEReads;
-  X1, Y1, X2, Y2: Integer): Boolean;
+function TGEVulkanLLEBackend.Place(const S: TGERaster; State: Integer; const Tex: TGEVulkanLLEReads; X1, Y1, X2, Y2: Integer): Boolean;
 begin
   var UsesZ := (S.ClearMode and S.ClearDepth) or (not S.ClearMode and S.DepthTest);
   // Within the last pass's box, with its buffers and textures it reads:
@@ -2200,18 +2227,15 @@ begin
   Record_(KindSprite, S, V0, V1, V1);
 end;
 
-function RasterRound(X: Double): Integer;
 {$IF Defined(CPUX64) and Defined(MSWINDOWS)}
-  assembler;
-{$ELSE}
-  inline;
-{$ENDIF}
-{$IF Defined(CPUX64) and Defined(MSWINDOWS)}
+function RasterRound(X: Double): Integer; assembler;
 asm
-  .NOFRAME
-  CVTSD2SI EAX, XMM0
+        .       NOFRAME
+        CVTSD2SI EAX, XMM0
 end;
 {$ELSE}
+
+function RasterRound(X: Double): Integer; inline;
 begin
   Result := Round(X);
 end;
@@ -2597,7 +2621,8 @@ procedure TGEVulkanLLEBackend.SyncRange(Address, Size: Cardinal);
 var
   Pages: TGEVulkanLLEPageMask;
 begin
-  if FSyncing then Exit;
+  if FSyncing then
+    Exit;
   FSyncing := True;
   try
     FillChar(Pages, SizeOf(Pages), 0);
@@ -2614,14 +2639,16 @@ begin
           ReadBack := ReadBack or FDrawn[Page];
         end;
       end;
-    if Pending then Inc(FStats.Syncs);
+    if Pending then
+      Inc(FStats.Syncs);
     // All preceding commands retain queue order, but only the requested
     // pages cross to the CPU. RAM texture snapshots need no GPU wait.
     Submit(ReadBack, @Pages);
     if ReadBack then
     begin
       var First := FNextSlot;
-      for var I := 0 to High(FSlots) do Complete((First + I) mod Length(FSlots));
+      for var I := 0 to High(FSlots) do
+        Complete((First + I) mod Length(FSlots));
     end;
     for var Page := 0 to VRAMPages - 1 do
       if Pages[Page] and FHeld[Page] and not FDrawn[Page] then
@@ -2632,12 +2659,70 @@ begin
     // Submitted RAM snapshots are immutable. New uses validate unheld pages;
     // the other dirty VRAM pages stay held and authoritative on the GPU.
     FMemory.ReleaseWatches;
-    for var I := 0 to FVerifiedCount - 1 do FVerified[FVerifiedList[I]] := False;
+    for var I := 0 to FVerifiedCount - 1 do
+      FVerified[FVerifiedList[I]] := False;
     FVerifiedCount := 0;
     FWatchedRAM := False;
     FillChar(FWatched, SizeOf(FWatched), 0);
     FillChar(FWatchedBanks, SizeOf(FWatchedBanks), 0);
-  finally FSyncing := False end;
+  finally
+    FSyncing := False
+  end;
+end;
+
+function TGEVulkanLLEBackend.TakeSurface: IEmulationVideoSurface;
+begin
+  Result := FPresentedSurface;
+  FPresentedSurface := nil;
+end;
+
+function TGEVulkanLLEBackend.Present(Address, Format, Stride: Cardinal; var Frame: TEmulatorFrame): Boolean;
+begin
+  Result := False;
+  FPresentedSurface := nil;
+  if (FScanout = nil) or FCheck or FQueued or (Format > 3) or (Stride < PSPFrameWidth) then
+    Exit;
+  var A := Address and $1FFFFFFF;
+  var Bpp := 2 + 2 * Ord(Format = 3);
+  var Bytes := (Int64(PSPFrameHeight - 1) * Stride + PSPFrameWidth) * Bpp;
+  // Nonlinear mirrors, wrapped rows and guest RAM use the normal display reader.
+  if (A < PSPVRAMBase) or (A >= PSPVRAMBase + 4 * PSPVRAMSize) or
+    ((A and PSPVRAMSize) <> 0) or (A mod Cardinal(Bpp) <> 0) then
+    Exit;
+  var Offset := Integer(A and VRAMMask);
+  if Offset + Bytes > PSPVRAMSize then
+    Exit;
+  var OnDevice := False;
+  for var Page := Offset div PageSize to Integer(Offset + Bytes - 1) div PageSize do
+    if FHeld[Page] then
+    begin
+      OnDevice := True;
+      Break;
+    end;
+  if not OnDevice then
+    Exit;
+  var P: TScanoutParams;
+  P.X := Offset div Bpp;
+  P.Y := Stride;
+  P.Width := PSPFrameWidth;
+  P.Height := PSPFrameHeight;
+  P.Format := Format;
+  P.Lines := 1;
+  FPresentedSurface := FScanout.Prepare(0, 0, P, FVRAM);
+  if FPresentedSurface = nil then
+    Exit;
+  // Held pages are authoritative. Verify and upload guest-written pages,
+  // then order the display read after the pending GE batch on this queue.
+  WatchVRAM(Span(Offset, Bytes));
+  Submit(False);
+  FDisplayCmd.Start;
+  FDisplayCmd.FullBarrier;
+  FScanout.RecordCopy(FDisplayCmd, P);
+  FDisplayCmd.Run;
+  Frame.Width := P.Width;
+  Frame.Height := P.Height;
+  Frame.Pixels := nil;
+  Result := True;
 end;
 
 procedure TGEVulkanLLEBackend.Sync;
@@ -2706,9 +2791,10 @@ begin
     begin
       var A := First and not 3;
       Message(Format('gpu check: batch %d (%d prims) differs in %d bytes, first at VRAM %.6x: cpu %.8x gpu %.8x',
-        [FStats.Batches, FCheckPrims.Count, Bad, First, PCardinal(CPU + A)^, PCardinal(GPU + A)^]));
+          [FStats.Batches, FCheckPrims.Count, Bad, First, PCardinal(CPU + A)^, PCardinal(GPU + A)^]));
     end;
   end;
 end;
 
 end.
+

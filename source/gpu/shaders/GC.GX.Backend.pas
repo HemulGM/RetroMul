@@ -274,6 +274,7 @@ type
   public
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); virtual;
     function BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): IGXDeviceFrame; virtual;
+    function UploadDisplayFrame(const Frame: TGameCubeXFBFrame): IGXDeviceFrame; virtual;
     procedure ResolveMemoryCopy; overload; virtual;
     function PendingCopyTouches(Address, Count: Cardinal): Boolean; virtual;
     procedure ResolveMemoryCopy(Address, Count: Cardinal); overload; virtual;
@@ -344,6 +345,11 @@ begin
 end;
 
 function TGXDevice.BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): IGXDeviceFrame;
+begin
+  Result := nil;
+end;
+
+function TGXDevice.UploadDisplayFrame(const Frame: TGameCubeXFBFrame): IGXDeviceFrame;
 begin
   Result := nil;
 end;

@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.SysUtils, Core.Snapshots, HW.JIT, GC.Memory.Types, GC.Gekko.CodeCache,
   GC.Gekko.Bus, GC.Gekko.MMU, GC.Gekko.Decoder, GC.Gekko.DCache,
@@ -230,7 +232,7 @@ implementation
 
 uses
   System.Math, GC.Gekko.Fused
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))},
+  {$IFDEF GC_FASTMEM_ARENA},
   GC.Gekko.Fastmem.Arena{$ENDIF};
 
 {$OVERFLOWCHECKS OFF}
@@ -2852,7 +2854,7 @@ begin
     Exit;
   FNativeCache.Clear;
   FillChar(FNativeIndirectLinks, SizeOf(FNativeIndirectLinks), 0);
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   if FFastmem.Arena <> nil then
     FFastmem.Arena.ClearFaultSites(FNative.Base);
   {$ENDIF}
@@ -2871,7 +2873,7 @@ end;
 
 procedure TGekko.SetNativeRAMSection(Section: NativeUInt);
 begin
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   if FFastmem <> nil then
   begin
     FFastmem.SetSection(Section);
@@ -3478,7 +3480,7 @@ var
   CachedGuests: array[0..High(CacheRegisters)] of Integer;
   WrittenGuests: set of 0..31;
   CachedCount: Integer;
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   FaultSites: array[0..High(SlowPaths)] of record
     Jump: NativeInt;
     Access: array[0..3] of Pointer;
@@ -3807,7 +3809,7 @@ var
 
   procedure MarkMemoryAccess(Index, Site: Integer);
   begin
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     if Recoverable then
       FaultSites[Index].Access[Site] := AsmCode.Here;
     {$ENDIF}
@@ -3960,7 +3962,7 @@ var
     end;
     if KeepPhysical or ((FNativeRAMVersions <> nil) and IsStore) then
       AsmCode.Move(jw32, T2, T1);
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     var PointerReady := -1;
     if not CachedData then
     begin
@@ -3974,11 +3976,11 @@ var
     end;
     {$ENDIF}
     AsmCode.Alu(jaAdd, jw64, T1, JCtx);
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     if PointerReady >= 0 then
       AsmCode.Bind(PointerReady);
     {$ENDIF}
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     if Recoverable then
     begin
       FaultSites[Index].Jump := AsmCode.JumpSite(0);
@@ -4064,14 +4066,14 @@ var
     AsmCode.Move(jw64, T2, JImm(NativeInt(FFastmem.BATTableAddress)));
     AsmCode.Move(jw64, T2, JMem(jrT2, 0));
     AsmCode.Alu(jaAdd, jw64, T2, T1);
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     if not CachedData then
     begin
       AsmCode.Move(jw64, JT6, JImm(NativeInt(FFastmem.ArenaBaseAddress)));
       AsmCode.Move(jw64, JT6, JMem(jrT6, 0));
     end;
     {$ENDIF}
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     if Recoverable and IsStore then
     begin
       var CheckPermission := AsmCode.NewLabel;
@@ -4094,7 +4096,7 @@ var
     begin
       AsmCode.Jump(CheckPhysical);
       AsmCode.Bind(CheckPage);
-      {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+      {$IFDEF GC_FASTMEM_ARENA}
       AsmCode.Move(jw32, JT6, JImm(0));
       {$ENDIF}
       AsmCode.Move(jw32, T1, Address);
@@ -4106,7 +4108,7 @@ var
       AsmCode.Alu(jaAdd, jw64, T2, T0);
       AsmCode.Branch(jcNe, jw32, T1, JMem(jrT2, 0), SlowPaths[Index]);
       AsmCode.BranchTest(jcEq, jw32, JMem(jrT2, 8), JImm(Access), SlowPaths[Index]);
-      {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+      {$IFDEF GC_FASTMEM_ARENA}
       var CheckPagePhysical := AsmCode.NewLabel;
       AsmCode.Branch(jcEq, jw32, JMem(jrT2, 12), JImm(0), CheckPagePhysical);
       AsmCode.Move(jw64, JT6, JImm(NativeInt(FFastmem.ArenaBaseAddress)));
@@ -6208,7 +6210,7 @@ var
 
 begin
   CachedData := DataCacheEnabled;
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   Arena := FFastmem.Arena;
   Recoverable := not CachedData and (Arena <> nil) and Arena.CanRecover;
   if Recoverable then
@@ -6563,7 +6565,7 @@ begin
     if SlowPaths[Index] >= 0 then
     begin
       AsmCode.Bind(SlowPaths[Index]);
-      {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+      {$IFDEF GC_FASTMEM_ARENA}
       if Recoverable then
         for var FaultAddress in FaultSites[Index].Access do
           if FaultAddress <> nil then
@@ -7048,7 +7050,7 @@ begin
   FNativeInterruptPending := FExternalInterrupt or FDecrementerPending or FPerformancePending;
   var ExitState: UInt64;
   RefreshNativeMemoryMapping;
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   if (FFastmem.Arena <> nil) and (FFastmem.Arena.Base <> nil) then
     ExitState := UInt64(FFastmem.Arena.Invoke(FNative, FNativeEntry, NativeUInt(Self), NativeUInt(RAM), NativeUInt(Block^.Code)))
   else

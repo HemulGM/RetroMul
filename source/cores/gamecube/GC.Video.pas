@@ -23,6 +23,8 @@ type
     FLayout: TGameCubeScanout;
   public
     class function Capture(const Memory: TGameCubeRAM; const Layout: TGameCubeScanout): TGameCubeXFBFrame; static;
+    property Layout: TGameCubeScanout read FLayout;
+    property YUYV: TBytes read FYUYV;
     function IsEmpty: Boolean; inline;
     function DecodePixels: TArray<TAlphaColor>;
     function SameImage(const Other: TGameCubeXFBFrame): Boolean;

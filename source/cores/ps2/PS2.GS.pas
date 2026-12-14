@@ -18,10 +18,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
-  PS2.Display.Pixels, System.SysUtils, System.Classes, System.Math,
-  System.SyncObjs, Core.Snapshots, PS2.Types, PS2.EE.Bus, PS2.GS.Memory,
-  PS2.GS.Raster;
+  Core.Emulation.Types, PS2.Display.Pixels, System.SysUtils, System.Classes,
+  System.Math, System.SyncObjs, Core.Snapshots, PS2.Types, PS2.EE.Bus,
+  PS2.GS.Memory, PS2.GS.Raster;
 
 type
   TPS2GSInterrupt = procedure of object;
@@ -52,7 +54,8 @@ type
         Number: Int64;
         Scale: Integer;
         Word: Cardinal;
-        WithWord: Boolean;
+        WithWord, OrderedCut: Boolean;
+        Surface: IEmulationVideoSurface;
         High1, High2: TArray<Cardinal>;
       end;
   private
@@ -76,8 +79,7 @@ type
     // hands it over (one thread at a time: the GS worker's or, with no copy
     // of it outstanding, the emulation thread).
     procedure Post(const Display: TPS2GSDisplay; const Pages: TPS2GSPages; Memory: TPS2GSMemory; Number: Int64; Word: Cardinal; WithWord: Boolean);
-    procedure PostPixels(const Display: TPS2GSDisplay; const Pages: TPS2GSPages; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; Word: Cardinal; const High1, High2: TArray<Cardinal>; WithWord: Boolean = True
-);
+    procedure PostPixels(const Display: TPS2GSDisplay; const Pages: TPS2GSPages; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; Word: Cardinal; const High1, High2: TArray<Cardinal>; WithWord: Boolean = True; const Surface: IEmulationVideoSurface = nil; OrderedCut: Boolean = False);
     // Waits until the jobs handed over are done.
     procedure Finish;
   end;
@@ -90,6 +92,11 @@ type
     FInterruptRaised: TPS2GSRaised;
     FInterruptsQuiet: Boolean;
     FFrame: TArray<Cardinal>;
+    FFrameSurface: IEmulationVideoSurface;
+    {$IFDEF VULKAN_PRESENT}
+    FScanout: IEmulationScanout;
+    FScanoutTried: Boolean;
+    {$ENDIF}
     FFrameWidth, FFrameHeight: Integer;
     FNativeFrameWidth, FNativeFrameHeight: Integer;
     FPresentedPAL: Boolean;
@@ -106,14 +113,14 @@ type
     FHighPosted, FHighDone: Int64;
     FInternalSink, FWasAsync, FClosedDisplayScope: Boolean;
     procedure SetPublicSink(const Handler: TPS2GSFrameEvent);
-    procedure PostHighCut(const D: TPS2GSDisplay; const Pages: TPS2GSPages; Number: Int64; Scale: Integer; First: Boolean; CSR: Cardinal);
+    procedure PostHighCut(const D: TPS2GSDisplay; const Pages: TPS2GSPages; Number: Int64; Scale: Integer; First, Direct: Boolean; CSR: Cardinal);
     procedure CheckInterrupt;
     class procedure CircuitSize(const D: TPS2GSDisplay; N: Integer; out W, H, DX, DY, MagH: Integer); static;
     class procedure ReadCircuit(const D: TPS2GSDisplay; Memory: TPS2GSMemory; N, W, H: Integer; out Pixels: TArray<Cardinal>); static;
     class procedure CircuitPages(const D: TPS2GSDisplay; N: Integer; var Pages: TPS2GSPages); static;
-    class procedure CircuitsRead(const D: TPS2GSDisplay; out Read1, Read2: Boolean); static;
+    class procedure CircuitsRead(const D: TPS2GSDisplay; out Read1, Read2, Direct: Boolean); static;
     procedure Compose(const D: TPS2GSDisplay; Memory: TPS2GSMemory; Number: Int64);
-    procedure ComposePixels(const D: TPS2GSDisplay; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; const High1, High2: TArray<Cardinal>);
+    procedure ComposePixels(const D: TPS2GSDisplay; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; const High1, High2: TArray<Cardinal>; const Surface: IEmulationVideoSurface);
     procedure SyncFrame;
     function GetFrame: TArray<Cardinal>;
     function GetFrameWidth: Integer;
@@ -160,6 +167,8 @@ type
     // The last picture asked for (they wait until it is built: emulation
     // thread).
     property Frame: TArray<Cardinal> read GetFrame;
+    // Borrowed by the internal display sink during the frame callback.
+    property FrameSurface: IEmulationVideoSurface read FFrameSurface;
     property FrameWidth: Integer read GetFrameWidth;
     property FrameHeight: Integer read GetFrameHeight;
     // Metadata of the frame being delivered; safe inside OnFrame (no wait).
@@ -189,7 +198,8 @@ type
 implementation
 
 uses
-  HW.HostFPU;
+  HW.HostFPU
+  {$IFDEF VULKAN_PRESENT}, PS2.GS.Scanout{$ENDIF};
 
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 const
@@ -292,6 +302,7 @@ begin
   FRaster.Reset;
   if FComposer <> nil then
     FComposer.Finish;
+  FFrameSurface := nil;
   FFrameWidth := 640;
   FFrameHeight := 448;
   FNativeFrameWidth := FFrameWidth;
@@ -547,12 +558,17 @@ end;
 
 // The circuits Compose reads: circuit 2 not under an opaque circuit 1
 // covering the picture, nor where it shows circuit 1's very rectangle.
-class procedure TPS2GS.CircuitsRead(const D: TPS2GSDisplay; out Read1, Read2: Boolean);
+class procedure TPS2GS.CircuitsRead(const D: TPS2GSDisplay; out Read1, Read2, Direct: Boolean);
 begin
   var En1 := (D.PMODE and 1) <> 0;
   var En2 := (D.PMODE and 2) <> 0;
   Read1 := En1;
   Read2 := False;
+  // A single circuit must cover the entire picture without PMODE mixing.
+  var Fixed := (D.PMODE and $20) <> 0;
+  var Opaque := (Fixed and (((D.PMODE shr 8) and $FF) >= 128)) or
+    (not Fixed and (Integer((D.DISPFB1 shr 15) and $1F) in [PSMCT32, PSMCT24]));
+  Direct := (En1 and Opaque) or (not En1 and En2 and ((D.PMODE and $80) = 0));
   if not En2 then
     Exit;
   var W1, H1, X1, Y1, M1, W2, H2, X2, Y2, M2: Integer;
@@ -575,21 +591,20 @@ begin
     OX1 := X1 div M1 - MinX;
     OY1 := Y1 - MinY;
   end;
-  var AlphaFixed := (D.PMODE and $20) <> 0;
-  var ALP := Integer((D.PMODE shr 8) and $FF);
-  var FrontPSM := Integer((D.DISPFB1 shr 15) and $1F);
-  var OpaqueFront := En1 and (OX1 = 0) and (OY1 = 0) and (W1 = W) and (H1 = H) and
-    ((AlphaFixed and (ALP >= 128)) or (not AlphaFixed and (FrontPSM in [PSMCT32, PSMCT24])));
+  var OpaqueFront := En1 and (OX1 = 0) and (OY1 = 0) and (W1 = W) and (H1 = H) and Opaque;
+  if En1 then
+    Direct := OpaqueFront;
   Read2 := not OpaqueFront and not (En1 and (D.DISPFB1 = D.DISPFB2) and (W1 = W2) and (H1 = H2));
 end;
 
-procedure TPS2GS.PostHighCut(const D: TPS2GSDisplay; const Pages: TPS2GSPages; Number: Int64; Scale: Integer; First: Boolean; CSR: Cardinal);
+procedure TPS2GS.PostHighCut(const D: TPS2GSDisplay; const Pages: TPS2GSPages; Number: Int64; Scale: Integer; First, Direct: Boolean; CSR: Cardinal);
 begin
   var Display := D;
   var Field := Number;
   var S := Scale;
   var Word := CSR;
   var Circuit := 2 - Ord(First);
+  var WantSurface := Direct;
   if FComposer = nil then
     FComposer := TPS2GSComposer.Create(Self);
   var Composer := FComposer;
@@ -607,6 +622,10 @@ begin
         if Circuit = 2 then
           FB := Display.DISPFB2;
         var P, P1, P2: TArray<Cardinal>;
+        var Surface: IEmulationVideoSurface;
+        var Output: PEmulationVideoSurface := nil;
+        if WantSurface then
+          Output := @Surface;
         Owner.HighCutPixels(
           Circuit,
           Cardinal(FB and $1FF) * 32,
@@ -617,7 +636,8 @@ begin
           W,
           H,
           P,
-          Certified
+          Certified,
+          Output
         );
         if Circuit = 1 then
           P1 := P
@@ -626,9 +646,9 @@ begin
         // The internal sink receives the real status left by the circuit
         // read. No predicted precision bit is installed on either worker.
         var NativePages := Default(TPS2GSPages);
-        if Length(P) <> W * H * S * S then
+        if (Surface = nil) and (Length(P) <> W * H * S * S) then
           CircuitPages(Display, Circuit, NativePages);
-        Composer.PostPixels(Display, NativePages, Memory, Field, S, DisplayControlWord, P1, P2);
+        Composer.PostPixels(Display, NativePages, Memory, Field, S, DisplayControlWord, P1, P2, True, Surface, True);
       finally
         RestoreDisplayWord(Prior);
       end;
@@ -640,6 +660,13 @@ begin
   if Assigned(FBeforeAccess) then
     FBeforeAccess;
   var D: TPS2GSDisplay;
+  {$IFDEF VULKAN_PRESENT}
+  if FInternalSink and not FScanoutTried and (FRaster.DisplayLUID <> 0) then
+  begin
+    FScanoutTried := True;
+    FScanout := FRaster.CreateDisplayScanout(GSScanShader, SizeOf(TGSScanParams));
+  end;
+  {$ENDIF}
   D.PMODE := PMODE;
   D.SMODE2 := SMODE2;
   D.DISPFB1 := DISPFB1;
@@ -652,8 +679,9 @@ begin
   // The pages of the circuits read.
   var Pages: TPS2GSPages;
   FillChar(Pages, SizeOf(Pages), 0);
-  var Read1, Read2: Boolean;
-  CircuitsRead(D, Read1, Read2);
+  var Read1, Read2, Direct: Boolean;
+  CircuitsRead(D, Read1, Read2, Direct);
+  Direct := Direct and FInternalSink and FRaster.HLE and (FRaster.DisplayLUID <> 0);
   if Read1 then
     CircuitPages(D, 1, Pages);
   if Read2 then
@@ -664,7 +692,7 @@ begin
     and ClosedDisplayScope
     and FInternalSink
     and FRaster.Async
-    and (Scale > 1)
+    and ((Scale > 1) or Direct)
     and (Read1 xor Read2)
     and ((DisplayControlWord and $1F80) = $1F80);
   if FWasAsync and not AsyncHigh then
@@ -676,7 +704,7 @@ begin
       FComposer.Finish;
   end;
   FWasAsync := AsyncHigh;
-  if (Scale > 1) and not AsyncHigh then
+  if ((Scale > 1) or Direct) and not AsyncHigh then
   begin
     SyncFrame;
     if FComposer <> nil then
@@ -693,15 +721,19 @@ begin
   var Number := FrameNumber;
   if AsyncHigh then
   begin
-    PostHighCut(D, Pages, Number, Scale, Read1, DisplayControlWord);
+    PostHighCut(D, Pages, Number, Scale, Read1, Direct, DisplayControlWord);
     Exit;
   end;
-  if Scale > 1 then
+  if (Scale > 1) or Direct then
   begin
     // Native memory remains coherent for guest reads; display pixels come
     // from the retained high-resolution targets, not that native resolve.
     var Memory := FRaster.MemoryFor(Pages, True);
     var P1, P2: TArray<Cardinal>;
+    var Surface: IEmulationVideoSurface;
+    var Output: PEmulationVideoSurface := nil;
+    if Direct then
+      Output := @Surface;
     for var N := 1 to 2 do
       if ((N = 1) and Read1) or ((N = 2) and Read2) then
       begin
@@ -720,14 +752,15 @@ begin
           Integer((FB shr 43) and $7FF),
           W,
           H,
-          Pixels
+          Pixels,
+          Output
         );
         if N = 1 then
           P1 := Pixels
         else
           P2 := Pixels;
       end;
-    ComposePixels(D, Memory, Number, Scale, P1, P2);
+    ComposePixels(D, Memory, Number, Scale, P1, P2, Surface);
     Exit;
   end;
   // No GS worker: the picture now, here. (After pictures still being built
@@ -761,12 +794,88 @@ end;
 
 procedure TPS2GS.Compose(const D: TPS2GSDisplay; Memory: TPS2GSMemory; Number: Int64);
 begin
-  ComposePixels(D, Memory, Number, 1, nil, nil);
+  ComposePixels(D, Memory, Number, 1, nil, nil, nil);
 end;
 
-procedure TPS2GS.ComposePixels(const D: TPS2GSDisplay; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; const High1, High2: TArray<Cardinal>);
+procedure TPS2GS.ComposePixels(const D: TPS2GSDisplay; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; const High1, High2: TArray<Cardinal>; const Surface: IEmulationVideoSurface);
 var
   Pixels: TArray<Cardinal>;
+
+  procedure Publish(const Output: IEmulationVideoSurface; W, H: Integer);
+  begin
+    FFrameSurface := Output;
+    FFrame := Pixels;
+    FFrameWidth := W;
+    FFrameHeight := H;
+    FNativeFrameWidth := W div Scale;
+    FNativeFrameHeight := H div Scale;
+    FPresentedPAL := D.PAL;
+    // (After the picture: the emulation thread reads it once it sees this.)
+    TInterlocked.Exchange(FFramesBuilt, FFramesBuilt + 1);
+    if Assigned(FOnFrame) then
+      FOnFrame(Pixels, W, H, Number);
+  end;
+
+  {$IFDEF VULKAN_PRESENT}
+  function Scanout(W, H, W1, H1, X1, Y1, W2, H2, X2, Y2: Integer): Boolean;
+  var
+    P: TGSScanParams;
+    Pages: TPS2GSPages;
+    Words: Integer;
+
+    procedure Source(var C: TGSScanCircuit; N, Width, Height, X, Y: Integer; FB: UInt64; const Detail: TArray<Cardinal>);
+    begin
+      if (Width <= 0) or (Height <= 0) then
+        Exit;
+      C.Width := Width * Scale;
+      C.Height := Height * Scale;
+      C.Left := X * Scale;
+      C.Top := Y * Scale;
+      C.FB := Integer(FB and $FFFFF);
+      C.DBX := Integer((FB shr 32) and $7FF);
+      C.DBY := Integer((FB shr 43) and $7FF);
+      C.Base := -1;
+      if Length(Detail) = C.Width * C.Height then
+      begin
+        C.Base := Words;
+        Inc(Words, Length(Detail));
+      end
+      else
+        CircuitPages(D, N, Pages);
+    end;
+
+  begin
+    Result := False;
+    if (FScanout = nil) or not FInternalSink then
+      Exit;
+    P := Default(TGSScanParams);
+    P.Width := W * Scale;
+    P.Height := H * Scale;
+    P.Scale := Scale;
+    P.Lines := 1 + Ord(H < 300);
+    P.Mode := Integer(D.PMODE and $FFFF);
+    var BG := Integer(D.BGCOLOR and $FFFFFF);
+    P.Background := ((BG and $FF) shl 16) or (BG and $FF00) or (BG shr 16);
+    Pages := Default(TPS2GSPages);
+    Words := GSScanHeaderWords;
+    Source(P.Front, 1, W1, H1, X1, Y1, D.DISPFB1, High1);
+    var Same := (D.DISPFB1 = D.DISPFB2) and (W1 = W2) and (H1 = H2);
+    if Same then
+    begin
+      P.Back := P.Front;
+      P.Back.Left := X2 * Scale;
+      P.Back.Top := Y2 * Scale;
+    end
+    else
+      Source(P.Back, 2, W2, H2, X2, Y2, D.DISPFB2, High2);
+
+    var Output := RenderGSScanout(FScanout, P, Pages, Memory.Data, High1, High2, nil);
+    if Output = nil then
+      Exit;
+    Publish(Output, P.Width, P.Height);
+    Result := True;
+  end;
+  {$ENDIF}
 
   procedure Circuit(N, W, H: Integer; const High: TArray<Cardinal>; out Result: TArray<Cardinal>);
   begin
@@ -812,8 +921,19 @@ begin
   var En2 := (PMODE and 2) <> 0;
   var W := FNativeFrameWidth;
   var H := FNativeFrameHeight;
-  if not En1 and not En2 then
+  if Surface <> nil then
   begin
+    var X, Y, M: Integer;
+    CircuitSize(D, 2 - Ord(En1), W, H, X, Y, M);
+    W := W * Scale;
+    H := H * Scale;
+  end
+  else if not En1 and not En2 then
+  begin
+    {$IFDEF VULKAN_PRESENT}
+    if Scanout(W, H, 0, 0, 0, 0, 0, 0, 0, 0) then
+      Exit;
+    {$ENDIF}
     // Black, the size as it was.
     W := W * Scale;
     H := H * Scale;
@@ -867,6 +987,15 @@ begin
       and (W1 = W)
       and (H1 = H)
       and ((AlphaFixed and (ALP >= 128)) or (not AlphaFixed and (FrontPSM in [PSMCT32, PSMCT24])));
+    {$IFDEF VULKAN_PRESENT}
+    if OpaqueFront or Slbg then
+    begin
+      if Scanout(W, H, W1, H1, OX1, OY1, 0, 0, 0, 0) then
+        Exit;
+    end
+    else if Scanout(W, H, W1, H1, OX1, OY1, W2, H2, OX2, OY2) then
+      Exit;
+    {$ENDIF}
     if En1 then
       Circuit(1, W1, H1, High1, P1);
     if En2 and not OpaqueFront then
@@ -940,16 +1069,7 @@ begin
         end;
     end;
   end;
-  FFrame := Pixels;
-  FFrameWidth := W;
-  FFrameHeight := H;
-  FNativeFrameWidth := W div Scale;
-  FNativeFrameHeight := H div Scale;
-  FPresentedPAL := D.PAL;
-  // (After the picture: the emulation thread reads it once it sees this.)
-  TInterlocked.Exchange(FFramesBuilt, FFramesBuilt + 1);
-  if Assigned(FOnFrame) then
-    FOnFrame(Pixels, W, H, Number);
+  Publish(Surface, W, H);
 end;
 
 procedure TPS2GS.FinishDisplay;
@@ -1006,7 +1126,7 @@ begin
   PostPixels(Display, Pages, Memory, Number, 1, Word, nil, nil, WithWord);
 end;
 
-procedure TPS2GSComposer.PostPixels(const Display: TPS2GSDisplay; const Pages: TPS2GSPages; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; Word: Cardinal; const High1, High2: TArray<Cardinal>; WithWord: Boolean);
+procedure TPS2GSComposer.PostPixels(const Display: TPS2GSDisplay; const Pages: TPS2GSPages; Memory: TPS2GSMemory; Number: Int64; Scale: Integer; Word: Cardinal; const High1, High2: TArray<Cardinal>; WithWord: Boolean; const Surface: IEmulationVideoSurface; OrderedCut: Boolean);
 begin
   // (The snapshot this one takes was the one before last's: done by now,
   // nearly always.)
@@ -1026,6 +1146,8 @@ begin
   FJobs[K].Word := Word;
   FJobs[K].High1 := High1;
   FJobs[K].High2 := High2;
+  FJobs[K].Surface := Surface;
+  FJobs[K].OrderedCut := OrderedCut;
   TInterlocked.Increment(FPosted);
   FWork.SetEvent;
 end;
@@ -1060,7 +1182,7 @@ begin
         var Previous := DisplayControlWord;
         RestoreDisplayWord(FJobs[K].Word);
         try
-          if FJobs[K].Scale <= 1 then
+          if not FJobs[K].OrderedCut then
             FGS.Compose(FJobs[K].Display, FSnapshots[K], FJobs[K].Number)
           else
             FGS.ComposePixels(
@@ -1069,7 +1191,8 @@ begin
               FJobs[K].Number,
               FJobs[K].Scale,
               FJobs[K].High1,
-              FJobs[K].High2
+              FJobs[K].High2,
+              FJobs[K].Surface
             );
         finally
           RestoreDisplayWord(Previous);
@@ -1085,7 +1208,8 @@ begin
     end;
     FJobs[K].High1 := nil;
     FJobs[K].High2 := nil;
-    if FJobs[K].Scale > 1 then
+    FJobs[K].Surface := nil;
+    if FJobs[K].OrderedCut then
       TInterlocked.Increment(FGS.FHighDone);
     TInterlocked.Increment(FDone);
     FFinished.SetEvent;
@@ -1095,6 +1219,15 @@ end;
 function TPS2GS.GetFrame: TArray<Cardinal>;
 begin
   SyncFrame;
+  if (FFrameSurface <> nil) and (FFrame = nil) then
+  begin
+    // Snapshot previews use the original field, before line doubling.
+    var Pixels := FFrameSurface.ReadPixels;
+    var Lines := 1 + Ord(FNativeFrameHeight < 300);
+    SetLength(FFrame, FFrameWidth * FFrameHeight);
+    for var Y := 0 to FFrameHeight - 1 do
+      Move(Pixels[Y * Lines * FFrameWidth], FFrame[Y * FFrameWidth], FFrameWidth * 4);
+  end;
   Result := FFrame;
 end;
 

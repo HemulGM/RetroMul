@@ -7,19 +7,14 @@ interface
 uses
   RM.BitmapShaders, RM.Platforms.Presentation, System.Classes, System.SysUtils,
   FMX.Types, Core.Emulation, Core.EmulatorRegistry, RM.Controllers.Base,
-  RM.Session.Runtime, RA.Connection, RA.Protocol, Core.Netplay
-  {$IFDEF MSWINDOWS}, Core.Emulation.Vulkan, RM.Vulkan.FMX.Windows{$ENDIF};
+  RM.Session.Runtime, RA.Connection, RA.Protocol, Core.Netplay,
+  Core.Emulation.Types, RM.VideoOutput;
 
 type
   TSessionController = class(TMainController)
   private
     FLoadingCore: Boolean;
-    {$IFDEF MSWINDOWS}
-    FVulkanDisplay: IInterface;
-    FVulkanBridge: TVulkanFMXTexture;
-    FVulkanBitmap: TObject;
-    FVulkanBridgeFailed: Boolean;
-    {$ENDIF}
+    FVideoOutput: TVideoOutput;
     FSelectingPlatform: Boolean;
     FStopping, FStopPending, FCloseAfterStop: Boolean;
     FForceCloseTimer: TTimer;
@@ -42,10 +37,6 @@ type
     FDiscProgress: TBytes;
     FDiscProgressUser: string;
     FDiscProgressGame: Cardinal;
-    {$IFDEF MSWINDOWS}
-    procedure ReleaseVulkanBridge;
-    function TryPresentVulkanFrame(const Frame: TEmulatorFrame): Boolean;
-    {$ENDIF}
     procedure DisconnectAchievements(KeepDiscProgress: Boolean = False);
     procedure PollAchievements;
     procedure OpenAchievementSession;
@@ -56,7 +47,7 @@ type
     procedure UpdateFrameRate(const Frame: TEmulatorFrame);
     procedure ExpireFrameRate;
     procedure ShowFrameRate(const Frame: TEmulatorFrame);
-    function PresentFrame(const Frame: TEmulatorFrame{$IFDEF MSWINDOWS}; const LoadPixels: TVulkanFrameFallback{$ENDIF}): Boolean;
+    function PresentFrame(var Video: TEmulationVideoFrame): Boolean;
     procedure EndCoreLoading;
     procedure CancelCoreLoading;
     procedure BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId: string = ''; const PreferredPlatformId: string = ''; OfferAutosave: Boolean = False; const ConfigureCore: TProc<IEmulationCore> = nil);
@@ -110,17 +101,16 @@ implementation
 
 uses
   System.SyncObjs, System.UITypes, RM.Input, System.IOUtils, System.Diagnostics,
-  System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.Graphics, FMX.OpenDialog,
-  Core.Storage, Core.EmulatorFactory, Core.InputConfig, Core.Platforms,
-  Core.CD.Physical, RM.Gamepad, RM.FrameUpload, RM.Dialogs, RM.Styles,
-  Core.SavePaths, Core.Emulation.Types, Core.PlatformServices, NES.Types,
-  RA.Account, RA.Console, RA.Hash, RA.Runtime, RA.Session,
+  System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.OpenDialog, Core.Storage,
+  Core.EmulatorFactory, Core.InputConfig, Core.Platforms, Core.CD.Physical,
+  RM.Gamepad, RM.Dialogs, RM.Styles, Core.SavePaths, Core.PlatformServices,
+  NES.Types, RA.Account, RA.Console, RA.Hash, RA.Runtime, RA.Session,
   {$IFDEF MSWINDOWS}
-  Winapi.Windows, RM.Vulkan.Compute, RM.Vulkan.Loader,
+  Winapi.Windows,
   {$ELSE}
   Posix.Unistd,
   {$ENDIF}
-  System.Math;
+  System.Math, RM.ShaderBitmap;
 
 function NewLoadCancellation(out CancelLoad: TProc): TProc;
 begin
@@ -142,9 +132,7 @@ end;
 
 destructor TSessionController.Destroy;
 begin
-  {$IFDEF MSWINDOWS}
-  ReleaseVulkanBridge;
-  {$ENDIF}
+  FVideoOutput.Free;
   FForceCloseTimer.Free;
   if Assigned(FCancelLoad) then
     FCancelLoad();
@@ -499,10 +487,10 @@ end;
 
 procedure TSessionController.DisconnectSession;
 begin
-  {$IFDEF MSWINDOWS}
-  ReleaseVulkanBridge;
-  FVulkanBridgeFailed := False;
-  {$ENDIF}
+  FState.Session.HasPresentedFrame := False;
+  FreeAndNil(FVideoOutput);
+  // Forced Vulkan also owns resources when the effect is off.
+  FView.ImageCanvas.Backend := vbAutomatic;
   FAchievementRefreshPending := False;
   DisconnectAchievements;
   DetachSessionTouch(RuntimeContext);
@@ -1474,18 +1462,7 @@ begin
     if FState.Mobile.ActivityPaused then
       FState.Session.Emulation.Pause;
     {$ENDIF}
-    {$IFDEF MSWINDOWS}
-    var Output: IEmulationVulkanOutput;
-    if Supports(NewEmulation, IEmulationVulkanOutput, Output) then
-    try
-      Output.ConfigureDirectOutput(TVulkanFMXTexture.Direct2DAdapterLUID);
-    except
-      on E: EVulkanError do
-        FVulkanBridgeFailed := True;
-      on E: EInvalidCast do
-        FVulkanBridgeFailed := True;
-    end;
-    {$ENDIF}
+    FVideoOutput := TVideoOutput.Create(NewEmulation, FView.ImageCanvas.Backend);
     FState.Session.Emulation.Start;
     RefreshAchievements;
     FState.Autosave.LastTick := FView.AutosaveClock;
@@ -1734,11 +1711,11 @@ begin
     (FState.Settings.View <> nil) then
     Exit;
   try
-    var Frame: TEmulatorFrame;
-    if FState.Session.Emulation.TryGetFrame(Frame) then
+    var Video: TEmulationVideoFrame;
+    if (FVideoOutput <> nil) and FVideoOutput.TryAcquire(Video) then
     begin
-      UpdateFrameRate(Frame);
-      PresentFrame(Frame);
+      UpdateFrameRate(Video.Frame);
+      PresentFrame(Video);
     end
     else
       ExpireFrameRate;
@@ -1758,22 +1735,15 @@ begin
   if FState.Session.Emulation = nil then
     Exit;
 
-  var Frame: TEmulatorFrame;
+  var Video: TEmulationVideoFrame;
   var NewFrame: Boolean;
-  {$IFDEF MSWINDOWS}
-  var LoadPixels: TVulkanFrameFallback;
-  var Output: IEmulationVulkanOutput;
-  if Supports(FState.Session.Emulation, IEmulationVulkanOutput, Output) then
-    NewFrame := Output.TryGetVulkanFrame(Frame, LoadPixels)
-  else
-  {$ENDIF}
   {$IF Defined(LINUX) and not Defined(ANDROID)}
   // The GLib source owns frame retrieval while it is active.
-    if FView.HasFramePoll then
+  if FView.HasFramePoll then
     NewFrame := False
   else
   {$ENDIF}
-    NewFrame := FState.Session.Emulation.TryGetFrame(Frame);
+    NewFrame := (FVideoOutput <> nil) and FVideoOutput.TryAcquire(Video);
   var AudioDiagnostics: IEmulationAudioDiagnostics;
   if Supports(FState.Session.Emulation, IEmulationAudioDiagnostics, AudioDiagnostics) then
   begin
@@ -1803,13 +1773,13 @@ begin
 
   if not FState.Session.EmulationFaulted then
     if NewFrame then
-      UpdateFrameRate(Frame)
+      UpdateFrameRate(Video.Frame)
     else
       ExpireFrameRate;
   PollAchievements;
   PlatformSessionHandler(FState.Input.SystemId).FrameStatus(RuntimeContext);
   if NewFrame then
-    Result := PresentFrame(Frame{$IFDEF MSWINDOWS}, LoadPixels{$ENDIF});
+    Result := PresentFrame(Video);
 end;
 
 procedure TSessionController.UpdateFrameRate(const Frame: TEmulatorFrame);
@@ -1845,93 +1815,14 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF MSWINDOWS}
-procedure TSessionController.ReleaseVulkanBridge;
+function TSessionController.PresentFrame(var Video: TEmulationVideoFrame): Boolean;
 begin
-  FreeAndNil(FVulkanBridge);
-  FVulkanDisplay := nil;
-  FVulkanBitmap := nil;
-end;
-
-function TSessionController.TryPresentVulkanFrame(const Frame: TEmulatorFrame): Boolean;
-begin
-  Result := False;
-  if FVulkanBridgeFailed then
-    Exit;
-  var Output: IEmulationVulkanOutput;
-  if not Supports(FState.Session.Emulation, IEmulationVulkanOutput, Output) then
-    Exit;
-  var Bitmap := FView.ImageCanvas.Bitmap;
-  var Width := Frame.Width;
-  var Height := Frame.Height;
-  Result := Output.TryPresentDirectFrame(Frame,
-    function(const Display: IInterface; Buffer: TVulkanBuffer): Boolean
-    begin
-      Result := False;
-      if (FVulkanDisplay <> Display) or (FVulkanBitmap <> Bitmap) or
-        ((FVulkanBridge <> nil) and ((FVulkanBridge.Width <> Width) or (FVulkanBridge.Height <> Height))) then
-        ReleaseVulkanBridge;
-      if FVulkanBridge <> nil then
-      try
-        FVulkanBridge.CheckContext;
-      except
-        on E: EVulkanError do
-          ReleaseVulkanBridge;
-      end;
-      try
-        if FVulkanBridge = nil then
-        begin
-          FVulkanBridge := TVulkanFMXTexture.Create(Bitmap, Width, Height, Buffer.Owner);
-          FVulkanBitmap := Bitmap;
-          FVulkanDisplay := Display;
-        end;
-        FVulkanBridge.CopyFromComputeBuffer(Buffer);
-        Result := True;
-      except
-        on E: EVulkanError do
-        begin
-          ReleaseVulkanBridge;
-          FVulkanBridgeFailed := True;
-        end;
-      end;
-    end);
-end;
-{$ENDIF}
-
-function TSessionController.PresentFrame(const Frame: TEmulatorFrame{$IFDEF MSWINDOWS}; const LoadPixels: TVulkanFrameFallback{$ENDIF}): Boolean;
-begin
-  if (FView.ImageCanvas.Bitmap.Width <> Frame.Width) or (FView.ImageCanvas.Bitmap.Height <> Frame.Height) then
-  begin
-    FView.ImageCanvas.Bitmap.SetSize(Frame.Width, Frame.Height);
-  end;
-  var Regions: IEmulationVideoRegions;
-  if Supports(FState.Session.Emulation, IEmulationVideoRegions, Regions) then
-    FView.ImageCanvas.ScreenRegions := Regions.GetVideoRegions
-  else
-    FView.ImageCanvas.ScreenRegions := nil;
-  {$IFDEF MSWINDOWS}
-  Result := Assigned(LoadPixels) and TryPresentVulkanFrame(Frame);
+  Result := (FVideoOutput <> nil) and FVideoOutput.Present(Video, FView.ImageCanvas);
   if Result then
-    FView.ImageCanvas.InvalidateFrame
-  else
-  {$ENDIF}
   begin
-    var Data: TBitmapData;
-    Result := FView.ImageCanvas.Bitmap.Map(TMapAccess.Write, Data);
-    if Result then
-    try
-      {$IFDEF MSWINDOWS}
-      if Assigned(LoadPixels) then
-        UploadFramePixels(LoadPixels(), Frame.Width, Frame.Height, Data)
-      else
-      {$ENDIF}
-        UploadFramePixels(Frame.Pixels, Frame.Width, Frame.Height, Data);
-    finally
-      FView.ImageCanvas.Bitmap.Unmap(Data);
-    end;
-    FView.ImageCanvas.Repaint;
+    FState.Session.HasPresentedFrame := True;
+    PlatformSessionHandler(FState.Input.SystemId).FramePresented(RuntimeContext);
   end;
-  PlatformSessionHandler(FState.Input.SystemId).FramePresented(RuntimeContext);
 end;
 
 procedure TSessionController.PauseClick(Sender: TObject);

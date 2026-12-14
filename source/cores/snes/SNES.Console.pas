@@ -2,9 +2,7 @@
 
 interface
 
-{$IF Defined(ANDROID) or Defined(IOS)}
-  {$DEFINE SNES_PARALLEL_WORKERS}
-{$ENDIF}
+{$I ..\..\Core.Definitions.Inc}
 
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,

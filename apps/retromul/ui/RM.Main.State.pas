@@ -41,6 +41,7 @@ type
     PendingAutosaveChoice: Boolean;
     PreserveOpeningAutosave: Boolean;
     EmulationFaulted: Boolean;
+    HasPresentedFrame: Boolean;
     UserPaused: Boolean;
     AutoPaused: Boolean;
     DialogWasPaused: Boolean;

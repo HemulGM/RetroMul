@@ -332,6 +332,7 @@ type
     procedure EmitFlags(Mask: Cardinal);
     procedure EmitStatus;
     procedure EmitMACGroups;
+    procedure EmitLazyMAC;
     procedure EmitLazyFlush;
     procedure EmitPrepare(const P: TPS2VUPair);
     procedure EmitFinish(const P: TPS2VUPair);
@@ -2022,6 +2023,12 @@ var
     end;
     var LastCycle := Plan.Issue[Block.PairCount - 1];
     DrainSymbols(LastCycle);
+    // Scheduled blocks enter with no pending branch. Only a branch just
+    // before the last pair can supply a delayed PC. Keep the general
+    // handling for fused regions, which also have an internal branch.
+    var BeforeLast := (Block.PairCount - 2) * 2;
+    var DelayedPC := (Region <> nil) or (((Block.Words[BeforeLast + 1] and $80000000) = 0)
+      and ((Block.Words[BeforeLast] shr 25) in [$20, $21, $24, $25, $28, $29, $2C..$2F]));
     // A run shorter than the four cycles events take to land leaves incoming
     // events in the queue: every event is replayed at run time (Generic).
     var Generic := LastCycle < 3;
@@ -2082,7 +2089,6 @@ var
       for var E := 0 to PrefixCount - 1 do
         Needed[E] := True;
     PC := Block.PC;
-    var Lazy := False;
     for var I := 0 to Block.PairCount - 1 do
     begin
       var P := PairAt(PC, I);
@@ -2092,11 +2098,7 @@ var
         NeedSymbol(Needed, FlagQ.Visible[I]);
       PC := NextPC(PC, I + 1);
     end;
-    for var K := 0 to EventCount - 1 do
-      Lazy := Lazy or not Needed[K];
     FLazyPending := False;
-    if Lazy then
-      J.Move(jw32, M(@FJitLazyMAC), JImm(0));
     if FVectorMemorySafe and J.HasVectors then
       KeepStart(J.VectorKeepCount);
     var Events := 0;
@@ -2135,7 +2137,7 @@ var
       // the last pair but one: the pending flag, clear on entry, is cleared
       // again only after it.)
       FEmitPC := Integer(PC);
-      if (I = Block.PairCount - 1) or ((Region <> nil) and (I = Region.Split - 1)) then
+      if DelayedPC and ((I = Block.PairCount - 1) or ((Region <> nil) and (I = Region.Split - 1))) then
       begin
         J.Move(jw32, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).PC))), JImm(PC));
         J.Move(jw8, JT0, M(@S.BranchPending));
@@ -2343,11 +2345,14 @@ var
     J.Alu(jaAdd, jw64, M(@FJitFastPairs), JImm(Block.PairCount));
     J.Alu(jaAdd, jw32, Count, JImm(Block.PairCount));
     J.Move(jw32, JT0, JImm(PC));
-    var Sequential := J.NewLabel;
-    J.Move(jw8, JT1, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Branching))));
-    J.Branch(jcEq, jw32, JT1, JImm(0), Sequential);
-    J.Move(jw32, JT0, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Target))));
-    J.Bind(Sequential);
+    if DelayedPC then
+    begin
+      var Sequential := J.NewLabel;
+      J.Move(jw8, JT1, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Branching))));
+      J.Branch(jcEq, jw32, JT1, JImm(0), Sequential);
+      J.Move(jw32, JT0, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Target))));
+      J.Bind(Sequential);
+    end;
     J.Move(jw32, M(@S.TPC), JT0);
     var Ending := (Block.Words[(Block.PairCount - 2) * 2 + 1] and $40000000) <> 0;
     J.Move(jw8, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Ending))), JImm(Ord(Ending)));
@@ -2574,35 +2579,14 @@ begin
   J.Move(jw64, JT1, M(@FBlockGens));
   var GenSlot := JMem(jrT1, GenIndex * 4);
   J.Move(jw32, JT0, M(@FCodeGen));
-  J.Branch(jcEq, jw32, JT0, GenSlot, CodeKnown);
-  J.Move(jw64, JT2, M(@FCode));
-  PC := Block.PC;
-  for var I := 0 to Block.PairCount - 1 do
-  begin
-    // Both words at once (lower, then upper). (A scheduled run takes all it
-    // knows of its pairs from when it was compiled, not their decoded
-    // metadata, which the general path checks for itself.)
-    J.Move(jw64, JT3, JImm(Int64(UInt64(Block.Words[I * 2]) or (UInt64(Block.Words[I * 2 + 1]) shl 32))));
-    J.Branch(jcNe, jw64, JMem(jrT2, Integer(PC)), JT3, Stale);
-    PC := NextPC(PC, I + 1);
-  end;
-  J.Move(jw32, GenSlot, JT0);
+  var ValidateCode := J.NewLabel;
+  J.Branch(jcNe, jw32, JT0, GenSlot, ValidateCode);
   J.Bind(CodeKnown);
-  // In the trace window (see the budget check): pair K at LoopTrace
-  // [Count + 64 - Limit + K].
+  var WriteTrace := J.NewLabel;
   var NoTrace := J.NewLabel;
   J.Move(jw32, JT0, Count);
-  J.Alu(jaAdd, jw32, JT0, JImm(64));
   J.Alu(jaSub, jw32, JT0, Limit);
-  J.Branch(jcLt, jw32, JT0, JImm(0), NoTrace);
-  J.Shift(jsShl, jw64, jrT0, 2);
-  J.Alu(jaAdd, jw64, JT0, JSelf);
-  PC := Block.PC;
-  for var I := 0 to Block.PairCount - 1 do
-  begin
-    J.Move(jw32, JMem(jrT0, M(@LoopTrace[0]).Disp + I * 4), JImm(PC));
-    PC := NextPC(PC, I + 1);
-  end;
+  J.Branch(jcGe, jw32, JT0, JImm(-64), WriteTrace);
   J.Bind(NoTrace);
   // (Flag reads: for the queues found on entry, else the general path.)
   if HasFlagReads and HaveHint then
@@ -2616,6 +2600,34 @@ begin
   end
   else
     EmitBody(FlagSeen, ClipSeen, HasFlagReads);
+
+  // EmitBody always jumps to the successor. Keep the per-pair code checks
+  // and trace stores out of the usual path through a scheduled block.
+  J.Bind(ValidateCode);
+  J.Move(jw64, JT2, M(@FCode));
+  PC := Block.PC;
+  for var I := 0 to Block.PairCount - 1 do
+  begin
+    // Both words at once (lower, then upper). (A scheduled run takes all it
+    // knows of its pairs from when it was compiled, not their decoded
+    // metadata, which the general path checks for itself.)
+    J.Move(jw64, JT3, JImm(Int64(UInt64(Block.Words[I * 2]) or (UInt64(Block.Words[I * 2 + 1]) shl 32))));
+    J.Branch(jcNe, jw64, JMem(jrT2, Integer(PC)), JT3, Stale);
+    PC := NextPC(PC, I + 1);
+  end;
+  J.Move(jw32, GenSlot, JT0);
+  J.Jump(CodeKnown);
+  J.Bind(WriteTrace);
+  J.Alu(jaAdd, jw32, JT0, JImm(64));
+  J.Shift(jsShl, jw64, jrT0, 2);
+  J.Alu(jaAdd, jw64, JT0, JSelf);
+  PC := Block.PC;
+  for var I := 0 to Block.PairCount - 1 do
+  begin
+    J.Move(jw32, JMem(jrT0, M(@LoopTrace[0]).Disp + I * 4), JImm(PC));
+    PC := NextPC(PC, I + 1);
+  end;
+  J.Jump(NoTrace);
 end;
 
 // Compile-time selection of the upper arithmetic. The exact PS2 SIMD
@@ -2822,8 +2834,7 @@ begin
   end;
   if FEmitLazyFlags then
   begin
-    J.Alu(jaOr, jw32, JMem(jrSelf, Integer(NativeInt(@FJitLazyMAC) - NativeInt(Self))), JT3);
-    FLazyPending := True;
+    EmitLazyMAC;
     Exit;
   end;
   J.Move(jw32, JMem(jrSelf, Integer(NativeInt(@S.MAC) - NativeInt(Self))), JT3);
@@ -2991,8 +3002,7 @@ begin
     end;
   if FEmitLazyFlags then
   begin
-    J.Alu(jaOr, jw32, JMem(jrSelf, Integer(NativeInt(@FJitLazyMAC) - NativeInt(Self))), JT3);
-    FLazyPending := True;
+    EmitLazyMAC;
     Exit;
   end;
   J.Move(jw32, JMem(jrSelf, Integer(NativeInt(@S.MAC) - NativeInt(Self))), JT3);
@@ -3030,6 +3040,19 @@ begin
   J.Alu(jaAdd, jw64, JT0, JT1);
   J.Move(jw8, JT1, JMem(jrT0, 0));
 end;
+
+// The first deferred result starts a new group. A plain store avoids both
+// clearing the accumulator on entry and reading back that zero to OR it.
+procedure TPS2VUCore.EmitLazyMAC;
+begin
+  var Lazy := JMem(jrSelf, Integer(NativeInt(@FJitLazyMAC) - NativeInt(Self)));
+  if FLazyPending then
+    FJit.Alu(jaOr, jw32, Lazy, JT3)
+  else
+    FJit.Move(jw32, Lazy, JT3);
+  FLazyPending := True;
+end;
+
 // The sticky bits of the events since the last worked-out status whose own
 // status nothing reads (FJitLazyMAC, see EmitBody) into S.Status: before the
 // next status is worked out or a helper may look at it. Their Z, S, U and O

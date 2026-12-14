@@ -3,9 +3,7 @@
 // Cartridge GPIO, S-3511A RTC and the documented Boktai/Yoshi/Wario sensors.
 // Hardware protocol: https://mgba-emu.github.io/gbatek/#gbacartioportgpio
 
-{$IF Defined(ANDROID) and Defined(CPUARM64) and not Defined(RETROMUL_GBA_NO_NATIVE_QUIET)}
-{$DEFINE RETROMUL_GBA_NATIVE_QUIET}
-{$ENDIF}
+{$I ..\..\Core.Definitions.Inc}
 
 interface
 

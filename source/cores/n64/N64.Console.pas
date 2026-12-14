@@ -59,6 +59,7 @@ type
     Frame: UInt64;
     Notify: Boolean;
     Output: TEmulatorFrame;
+    Surface: IEmulationVideoSurface;
     Error: string;
   end;
 
@@ -394,6 +395,7 @@ type
     FRSPStats: TN64RSPAheadStats;
     FLastLeft, FLastRight: SmallInt;
     FCurrentFrame: TEmulatorFrame;
+    FCurrentSurface: IEmulationVideoSurface;
     FVideoOutputEnabled: Boolean;
     FFrame: UInt64;
     FTick, FLine, FField: Integer;
@@ -544,6 +546,8 @@ type
     procedure RunCycles(Cycles: Cardinal);
     procedure RunFrame;
     function GetFrame: TEmulatorFrame;
+    procedure SetScanout(const Output: IEmulationScanout; const FillBatch: IEmulationRasterBatch = nil; const TextureBatch: IEmulationRasterBatch = nil);
+    function TryGetVideoFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     // Polls completed VI slots without waiting; returns the latest complete
     // frame (possibly the same frame as the previous poll).
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
@@ -859,6 +863,7 @@ begin
   FLastLeft := 0;
   FLastRight := 0;
   FCurrentFrame := Default(TEmulatorFrame);
+  FCurrentSurface := nil;
   for var I := 0 to High(FSP) do
     FSP[I] := 0;
   for var I := 0 to 63 do
@@ -2497,7 +2502,9 @@ begin
     Exit;
   end;
   // Render returns a fresh array, so frames already handed out stay intact.
-  FVI.Render(Registers, FCurrentFrame.Width, FCurrentFrame.Height, FCurrentFrame.Pixels);
+  FVI.RenderVideo(Registers, FCurrentFrame.Width, FCurrentFrame.Height, FCurrentFrame.Pixels, FCurrentSurface);
+  if Notify and Assigned(FOnFrame) and (FCurrentSurface <> nil) then
+    FCurrentFrame.Pixels := FCurrentSurface.ReadPixels;
   FCurrentFrame.FrameNumber := FFrame;
   FrameRendered(Notify);
 end;
@@ -2532,7 +2539,11 @@ begin
   if FVISlots[Slot].Error <> '' then
     raise EN64Unsupported.Create('VI thread: ' + FVISlots[Slot].Error);
   if FVISlots[Slot].Output.FrameNumber >= FCurrentFrame.FrameNumber then
+  begin
     FCurrentFrame := FVISlots[Slot].Output;
+    FCurrentSurface := FVISlots[Slot].Surface;
+  end;
+  FVISlots[Slot].Surface := nil;
 end;
 
 procedure TN64Console.SetVIThreaded(Value: Boolean);
@@ -2597,13 +2608,17 @@ begin
       FOwner.FVI.Source := FOwner.FVISlots[Slot].Bus;
       // Only this slot is written by VI. The emulation thread publishes it
       // after observing Done, so polling never races with a new scanout.
-      FOwner.FVI.Render(FOwner.FVISlots[Slot].Registers,
+      FOwner.FVI.RenderVideo(FOwner.FVISlots[Slot].Registers,
         FOwner.FVISlots[Slot].Output.Width, FOwner.FVISlots[Slot].Output.Height,
-        FOwner.FVISlots[Slot].Output.Pixels);
+        FOwner.FVISlots[Slot].Output.Pixels, FOwner.FVISlots[Slot].Surface);
       FOwner.FVISlots[Slot].Output.FrameNumber := FOwner.FVISlots[Slot].Frame;
       FOwner.FVISlots[Slot].Output.FramesPerSecond := FOwner.FramesPerSecond;
       if FOwner.FVISlots[Slot].Notify and Assigned(FOwner.FOnFrame) then
+      begin
+        if FOwner.FVISlots[Slot].Surface <> nil then
+          FOwner.FVISlots[Slot].Output.Pixels := FOwner.FVISlots[Slot].Surface.ReadPixels;
         FOwner.FOnFrame(FOwner.FVISlots[Slot].Output);
+      end;
     except
       on E: Exception do
         FOwner.FVISlots[Slot].Error := E.ClassName + ': ' + E.Message;
@@ -2897,18 +2912,39 @@ begin
     Result := 60;
 end;
 
+procedure TN64Console.SetScanout(const Output: IEmulationScanout; const FillBatch, TextureBatch: IEmulationRasterBatch);
+begin
+  WaitVI;
+  DrainRDP;
+  FRDP.FillBatch := FillBatch;
+  FRDP.TextureBatch := TextureBatch;
+  if FRDPWorker <> nil then
+    FRDPWorker.Resync;
+  FVI.Scanout := Output;
+end;
+
 function TN64Console.GetFrame: TEmulatorFrame;
 begin
   WaitVI;
-  if Length(FCurrentFrame.Pixels) = 0 then
+  if (Length(FCurrentFrame.Pixels) = 0) and (FCurrentSurface = nil) then
   begin
     RenderFrame(FField, False);
     WaitVI;
   end;
+  if (FCurrentSurface <> nil) and (FCurrentFrame.Pixels = nil) then
+    FCurrentFrame.Pixels := FCurrentSurface.ReadPixels;
   Result := FCurrentFrame;
 end;
 
 function TN64Console.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+begin
+  var Surface: IEmulationVideoSurface;
+  Result := TryGetVideoFrame(Frame, Surface);
+  if Result and (Surface <> nil) and (Frame.Pixels = nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TN64Console.TryGetVideoFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
 begin
   // Older first, as in WaitVI. Each Done is consumed exactly once.
   for var I := 0 to 1 do
@@ -2918,7 +2954,8 @@ begin
       CompleteVISlot(Slot);
   end;
   Frame := FCurrentFrame;
-  Result := Length(Frame.Pixels) <> 0;
+  Surface := FCurrentSurface;
+  Result := (Surface <> nil) or (Length(Frame.Pixels) <> 0);
 end;
 
 procedure TN64Console.SetInputs(const Inputs: TN64Pads);
@@ -3016,6 +3053,10 @@ begin
   State.Field(FCurrentFrame.FrameNumber, SizeOf(FCurrentFrame.FrameNumber));
   State.Field(FCurrentFrame.FramesPerSecond, SizeOf(FCurrentFrame.FramesPerSecond));
   // Length returns NativeInt; the v4 on-disk count is always signed 32-bit.
+  if State.Loading then
+    FCurrentSurface := nil
+  else if (FCurrentSurface <> nil) and (FCurrentFrame.Pixels = nil) then
+    FCurrentFrame.Pixels := FCurrentSurface.ReadPixels;
   var PixelCount: Integer := Length(FCurrentFrame.Pixels);
   State.Field(PixelCount, SizeOf(PixelCount));
   if State.Loading then
@@ -3248,6 +3289,14 @@ begin
   else
   begin
     DrainRDP;
+    // Execute runs on this thread alone, including during command tracing.
+    // Detach the bands before a primitive can reach a group barrier.
+    if FRDPWorker <> nil then
+    begin
+      FreeAndNil(FRDPWorker);
+      FRDPTiming.OnWords := nil;
+      FRDPTiming.OnDataOut := nil;
+    end;
     FRDPTimingStale := True;
     FullSync := FRDP.Execute(FReg[1, 2], FReg[1, 1], (FReg[1, 3] and 1) <> 0, Consumed);
     Clocks := FRDP.WorkClocks;

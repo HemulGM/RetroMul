@@ -2,7 +2,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  {$IFDEF VULKAN_PRESENT}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   Core.Emulation.Types, Core.InputConfig, System.SysUtils, System.Classes,
   System.IniFiles, System.SyncObjs, Core.Storage, Core.Emulation, Core.Snapshots,
   N64.Console, Core.Platforms.N64.Playback;
@@ -53,6 +58,10 @@ type
     FVolume: Single;
     FSaveType: TN64SaveType;
     FFrame: TEmulatorFrame;
+    FSurface: IEmulationVideoSurface;
+    {$IFDEF VULKAN_PRESENT}
+    FAdapterLUID: UInt64;
+    {$ENDIF}
     FPlaybackStats: TN64PlaybackStats;
     procedure SaveBattery(Console: TN64Console);
   protected
@@ -64,16 +73,22 @@ type
     procedure RequestReset;
     procedure StopAndSave;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     function TakeError(Audio: Boolean): string;
     function PlaybackStats: TN64PlaybackStats;
     procedure Snapshot(const Name: string; Loading: Boolean);
   end;
 
-  TN64CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IN64ControllerInput, IEmulationAchievements)
+  TN64CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IN64ControllerInput, IEmulationAchievements
+    {$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
     FWorker: TN64Worker;
+    {$IFDEF VULKAN_PRESENT}
+    FAdapterLUID: UInt64;
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FData: TBytes;
     FPendingSaveData: TBytes;
     FKeys: TN64KeyMap;
@@ -111,6 +126,11 @@ type
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+    {$IFDEF VULKAN_PRESENT}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function TakeError: string;
     function TakeAudioError: string;
     function GetConfig: IEmulatorConfig;
@@ -120,6 +140,8 @@ type
 implementation
 
 uses
+  {$IFDEF VULKAN_PRESENT}    RM.Vulkan.Scanout, N64.VI.Scanout, N64.RDP.Fill,
+N64.RDP.Texture, {$ENDIF}
   RM.Platforms.N64, System.Math, System.Diagnostics, System.UITypes,
   N64.RomFormat, Core.SavePaths, Core.PerformanceHints;
 
@@ -270,12 +292,21 @@ end;
 
 function TN64Worker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TN64Worker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FAvailable;
     if Result then
     begin
       Frame := FFrame;
+      Surface := FSurface;
       FAvailable := False
     end
   finally
@@ -412,7 +443,8 @@ var
   procedure PublishFrame;
   begin
     var Frame: TEmulatorFrame;
-    if not Console.TryGetFrame(Frame) then
+    var Surface: IEmulationVideoSurface;
+    if not Console.TryGetVideoFrame(Frame, Surface) then
       Exit;
     if HavePublished and (Frame.FrameNumber = LastPublished) then
       Exit;
@@ -422,6 +454,7 @@ var
     FLock.Acquire;
     try
       FFrame := Frame;
+      FSurface := Surface;
       FAvailable := True;
     finally
       FLock.Release
@@ -457,6 +490,12 @@ begin
   try
     try
       Console := TN64Console.Create(FData);
+      {$IFDEF VULKAN_PRESENT}
+      var Scanout := CreatePackedScanout(FAdapterLUID, VIScanShader, SizeOf(TVIScanParams));
+      var FillBatch := CreateRasterBatch(Scanout, RDPFillShader, SizeOf(TRDPFillParams));
+      var TextureBatch := CreateRasterBatch(Scanout, RDPTextureShader, SizeOf(TRDPTextureParams));
+      Console.SetScanout(Scanout, FillBatch, TextureBatch);
+      {$ENDIF}
       FLock.Acquire;
       try
         Console.ConfigureSaveType(FSaveType)
@@ -484,6 +523,9 @@ begin
                     Candidate.SerializeState(State);
                     TransferAchievementProgress(State)
                   end, FStorage);
+                {$IFDEF VULKAN_PRESENT}
+                Candidate.SetScanout(Scanout, FillBatch, TextureBatch);
+                {$ENDIF}
                 Console.Free;
                 Console := Candidate;
                 Candidate := nil;
@@ -492,9 +534,21 @@ begin
               end;
               if Audio <> nil then
                 Audio.Clear;
+              var Restored := Console.GetFrame;
+              var Picture: IEmulationVideoSurface;
+              {$IFDEF VULKAN_PRESENT}
+              Picture := RestoreVIFrame(Scanout, Restored);
+              if Picture <> nil then
+                Restored.Pixels := nil;
+              {$ENDIF}
               FLock.Acquire;
               try
-                FFrame := Console.GetFrame;
+                FFrame := Restored;
+                FSurface := Picture;
+                // The worker can poll the same saved frame again before VI
+                // finishes the next field. Keep its restored surface.
+                LastPublished := Restored.FrameNumber;
+                HavePublished := True;
                 FFrame.FramesPerSecond := 0;
                 FAvailable := True
               finally
@@ -514,7 +568,8 @@ begin
             end;
             Deadline := TStopwatch.GetTimeStamp;
             ClockGuest := Console.GuestTick;
-            HavePublished := False;
+            if not Loading then
+              HavePublished := False;
             Rate.Reset;
           end);
         var Inputs: TN64Pads;
@@ -752,11 +807,17 @@ begin
   end;
   FWorker := TN64Worker.Create(FData, FStorage, FSavePath, FSnapshotDirectory);
   Configure;
+  {$IFDEF VULKAN_PRESENT}
+  FWorker.FAdapterLUID := FAdapterLUID;
+  {$ENDIF}
   FWorker.Start;
 end;
 
 procedure TN64CoreAdapter.Stop;
 begin
+  {$IFDEF VULKAN_PRESENT}
+  FDirect.Clear;
+  {$ENDIF}
   if FWorker = nil then
   begin
     if Length(FPendingSaveData) > 0 then
@@ -922,10 +983,34 @@ begin
     FWorker.Snapshot(Name, True)
 end;
 
+{$IFDEF VULKAN_PRESENT}
+function TN64CoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  Result := (FWorker = nil) and (AdapterLUID <> 0);
+  if Result then
+    FAdapterLUID := AdapterLUID;
+end;
+
+function TN64CoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  Configure;
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TN64CoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
+
 function TN64CoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
   Configure;
-  Result := (FWorker <> nil) and FWorker.TryGetFrame(Frame)
+  Result := (FWorker <> nil) and FWorker.TryGetFrame(Frame);
 end;
 
 function TN64CoreAdapter.TakeError: string;

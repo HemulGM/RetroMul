@@ -1,8 +1,6 @@
 ﻿unit GBA.Console;
 
-{$IF Defined(ANDROID) and Defined(CPUARM64) and not Defined(RETROMUL_GBA_NO_NATIVE_QUIET)}
-{$DEFINE RETROMUL_GBA_NATIVE_QUIET}
-{$ENDIF}
+{$I ..\..\Core.Definitions.Inc}
 
 interface
 

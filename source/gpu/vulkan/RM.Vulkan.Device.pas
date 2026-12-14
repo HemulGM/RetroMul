@@ -12,6 +12,7 @@ type
 
   TVulkanDevice = class
   private
+    FBorrowed: Boolean;
     FAPI: TVulkanAPI;
     FInstance: VkInstance;
     FPhysicalDevice: VkPhysicalDevice;
@@ -36,6 +37,8 @@ type
     {$ELSEIF Defined(ANDROID)}
     constructor Create;
     {$ENDIF}
+    constructor Borrow(API: TVulkanAPI; Physical: VkPhysicalDevice; Handle: VkDevice;
+      Queue: VkQueue; Family: Cardinal);
     destructor Destroy; override;
     procedure WaitIdle;
     function MemoryType(Bits: Cardinal): Cardinal;
@@ -256,6 +259,19 @@ begin
   raise EVulkanError.Create('No compatible Vulkan memory type for the shared texture.');
 end;
 
+constructor TVulkanDevice.Borrow(API: TVulkanAPI; Physical: VkPhysicalDevice; Handle: VkDevice;
+  Queue: VkQueue; Family: Cardinal);
+begin
+  inherited Create;
+  FBorrowed := True;
+  FAPI := API;
+  FPhysicalDevice := Physical;
+  FHandle := Handle;
+  FQueue := Queue;
+  FQueueFamily := Family;
+  FAPI.vkGetPhysicalDeviceMemoryProperties(Physical,@FMemory);
+end;
+
 procedure TVulkanDevice.WaitIdle;
 begin
   if (FHandle <> nil) and Assigned(FAPI.vkDeviceWaitIdle) then
@@ -264,6 +280,7 @@ end;
 
 destructor TVulkanDevice.Destroy;
 begin
+  if FBorrowed then FAPI := nil;
   if FAPI <> nil then
   begin
     if (FHandle <> nil) and Assigned(FAPI.vkDestroyDevice) then

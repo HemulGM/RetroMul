@@ -204,10 +204,28 @@ end;
 
 function TSliderSettingsBinding.Pull: Boolean;
 begin
-  UpdateValueLabel;
   var Field := TSliderSetting(Definition);
-  var Value := TTrackBar(Control).Value;
-  Result := Abs(Field.Value - Value) > 0.0001;
+  var Slider := TTrackBar(Control);
+  var Value := Slider.Value;
+  if Field.Step > 0 then
+  begin
+    // FMX Frequency always rounds from zero, even for non-zero minima.
+    Value := Field.Snapped(Value);
+    if Value <> Slider.Value then
+    begin
+      var Change := Slider.OnChange;
+      Slider.OnChange := nil;
+      try
+        Slider.Value := Value;
+      finally
+        Slider.OnChange := Change;
+      end;
+    end;
+    Result := Abs(Field.Value - Value) > Field.Step * 0.0001;
+  end
+  else
+    Result := Abs(Field.Value - Value) > 0.0001;
+  UpdateValueLabel;
   if Result then
     Field.SetValue(Value);
 end;

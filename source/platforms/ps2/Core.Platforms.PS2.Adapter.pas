@@ -7,7 +7,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  {$IFDEF VULKAN_PRESENT}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   Core.Emulation.Types, System.UITypes, PS2.Display.Pixels, Core.InputConfig,
   System.SysUtils, System.Classes, System.IniFiles, System.SyncObjs,
   Core.Storage, Core.Emulation, Core.Snapshots, Core.CD.Disc, Core.DVD.Image,
@@ -99,6 +104,7 @@ type
     type
       TQueuedField = record
         Frame: TEmulatorFrame;
+        Surface: IEmulationVideoSurface;
         Earliest: Int64;
       end;
   private
@@ -126,6 +132,8 @@ type
     FAudioFailed: Boolean;
     FAudioError: string;
     FFrame: TEmulatorFrame;
+    FSurface: IEmulationVideoSurface;
+    FAdapterLUID: UInt64;
     FDisplayAttached, FResetScreen: Boolean;
     FQueuedFrames: TArray<TQueuedField>;
     FLastReady, FLastPeriod, FLastField, FPeriodNTSC, FPeriodPAL: Int64;
@@ -139,7 +147,7 @@ type
     FClockGuest: Int64;
     procedure CloseDisplayInterval(NextWork: Int64; KeepDelay: Boolean);
     procedure ClearFramesLocked;
-    procedure QueueFrameLocked(const Frame: TEmulatorFrame; Period: Int64);
+    procedure QueueFrameLocked(const Frame: TEmulatorFrame; const Surface: IEmulationVideoSurface; Period: Int64);
     function ReaderHasRoom: Boolean;
     procedure ReportError(const Text: string);
     procedure AudioFailure(E: Exception);
@@ -147,10 +155,9 @@ type
     procedure Restart;
     procedure Boot;
     procedure TransferSnapshot(const Name: string; Loading: Boolean);
-    procedure Publish(Console: TPS2Console);
     var
       FPublishBank: TPixelBank<TAlphaColor>;
-    procedure PublishPixels(const Source: TArray<Cardinal>; Width, Height: Integer; Number: Int64);
+    procedure PublishPixels(const Source: TArray<Cardinal>; Width, Height: Integer; Number: Int64; const Surface: IEmulationVideoSurface = nil);
     procedure LoadCards;
     procedure SaveCards;
     procedure SaveNVM;
@@ -162,6 +169,7 @@ type
     constructor Create(const ProgramData, Identity: TBytes; const ProgramName: string; const Base: TPS2ConsoleConfig; const Storage: IStorage; const SnapshotDirectory, CardFile1, CardFile2: string; Resolution: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ
     );
     destructor Destroy; override;
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     procedure Configure(const Inputs: TPS2PadInputs; Paused, AudioEnabled: Boolean; Volume: Single; GSThreads: Integer; GSAsync, Recompiler, Vulkan, HLE: Boolean);
     procedure RequestReset;
     procedure StopAndSave;
@@ -171,8 +179,13 @@ type
     procedure Snapshot(const Name: string; Loading: Boolean);
   end;
 
-  TPS2CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationSnapshotLocation, IPS2ControllerInput, IEmulationAudioDiagnostics, IEmulationAchievements)
+  TPS2CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationSnapshotLocation, IPS2ControllerInput, IEmulationAudioDiagnostics, IEmulationAchievements
+    {$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
+    FAdapterLUID: UInt64;
+    {$IFDEF VULKAN_PRESENT}
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
     FConfigObject: TPS2Config;
@@ -212,6 +225,11 @@ type
     class function TryCreateELF(Stream: TStream; const Storage: IStorage; const RomName: string): IEmulationCore; static;
     // Opens native or archived DVD media before other platforms probe it as a CD.
     class function TryCreateDVD(Stream: TStream; const Storage: IStorage; const RomName, SourceName: string): IEmulationCore; static;
+    {$IFDEF VULKAN_PRESENT}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function GetSystemId: string;
     function GetName: string;
     function GetSupportsSnapshots: Boolean;
@@ -262,13 +280,10 @@ const
 implementation
 
 uses
-{$IFDEF MSWINDOWS}
-  Winapi.MMSystem,
-{$ENDIF}
   System.Math, System.Diagnostics, System.Hash, System.IOUtils, System.StrUtils,
   RM.Platforms.PS2, Core.SavePaths, System.Generics.Collections, PS2.ELF,
   PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster, Core.Archive.Container,
-  Core.ArchiveStorage;
+  Core.ArchiveStorage, Core.PerformanceHints;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -527,6 +542,7 @@ begin
   end;
   FLastPeriod := 0;
   FFrame := Default(TEmulatorFrame);
+  FSurface := nil;
   FAvailable := False;
 end;
 
@@ -546,9 +562,10 @@ begin
       begin
         // A disconnected display no longer consumes its backlog. Keep the
         // newest field available through the ordinary one-shot core API.
-        var Last := FQueuedFrames[(FQueueFirst + FQueueCount - 1) mod Length(FQueuedFrames)].Frame;
+        var Last := FQueuedFrames[(FQueueFirst + FQueueCount - 1) mod Length(FQueuedFrames)];
         ClearFramesLocked;
-        FFrame := Last;
+        FFrame := Last.Frame;
+        FSurface := Last.Surface;
         FAvailable := True;
       end;
       FQueuedFrames := nil;
@@ -560,7 +577,7 @@ begin
   FWake.SetEvent;
 end;
 
-procedure TPS2Worker.QueueFrameLocked(const Frame: TEmulatorFrame; Period: Int64);
+procedure TPS2Worker.QueueFrameLocked(const Frame: TEmulatorFrame; const Surface: IEmulationVideoSurface; Period: Int64);
 begin
   if FQueueCount = Length(FQueuedFrames) then
   begin
@@ -573,6 +590,7 @@ begin
   end;
   var Index := (FQueueFirst + FQueueCount) mod Length(FQueuedFrames);
   FQueuedFrames[Index].Frame := Frame;
+  FQueuedFrames[Index].Surface := Surface;
   var Due: Int64 := 0;
   if Period > 0 then
   begin
@@ -602,6 +620,14 @@ end;
 
 function TPS2Worker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TPS2Worker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     if FResetScreen then
@@ -612,6 +638,7 @@ begin
       if (Due <> 0) and not FPause and not Terminated and (TStopwatch.GetTimeStamp < Due) then
         Exit(False);
       Frame := FQueuedFrames[FQueueFirst].Frame;
+      Surface := FQueuedFrames[FQueueFirst].Surface;
       FQueuedFrames[FQueueFirst] := Default(TQueuedField);
       FQueueFirst := (FQueueFirst + 1) mod Length(FQueuedFrames);
       Dec(FQueueCount);
@@ -623,6 +650,7 @@ begin
     if Result then
     begin
       Frame := FFrame;
+      Surface := FSurface;
       FAvailable := False;
     end;
   finally
@@ -733,18 +761,11 @@ begin
   end;
 end;
 
-// The console's last picture (after a snapshot load: the GS shows each
-// picture it builds itself, OnFrame).
-procedure TPS2Worker.Publish(Console: TPS2Console);
-begin
-  PublishPixels(Console.GS.Frame, Console.GS.FrameWidth, Console.GS.FrameHeight, Console.FrameCount);
-end;
-
 // A stable picture: a field (half height) is shown with doubled lines. (On
 // the GS worker's thread too.)
-procedure TPS2Worker.PublishPixels(const Source: TArray<Cardinal>; Width, Height: Integer; Number: Int64);
+procedure TPS2Worker.PublishPixels(const Source: TArray<Cardinal>; Width, Height: Integer; Number: Int64; const Surface: IEmulationVideoSurface);
 begin
-  if (Width <= 0) or (Height <= 0) or (Length(Source) < Width * Height) then
+  if (Width <= 0) or (Height <= 0) or ((Surface = nil) and (Length(Source) < Width * Height)) then
     Exit;
   var Lines := 1;
   if FConsole.GS.NativeFrameHeight < 300 then
@@ -753,25 +774,28 @@ begin
   Frame.Width := Width;
   Frame.Height := Height * Lines;
   var Scaled := FConsole.GS.Raster.FrameScale > 1;
-  if DisplayRows and Scaled then
+  if Surface = nil then
   begin
-    FLock.Acquire;
-    try
-      Frame.Pixels := FPublishBank.Acquire(Width * Height * Lines);
-    finally
-      FLock.Release;
-    end;
-  end
-  else
-    SetLength(Frame.Pixels, Width * Height * Lines);
-  if Lines = 1 then
-    Move(Source[0], Frame.Pixels[0], Width * Height * 4)
-  else
-  begin
-    for var Y := 0 to Height - 1 do
+    if DisplayRows and Scaled then
     begin
-      Move(Source[Y * Width], Frame.Pixels[Y * 2 * Width], Width * 4);
-      Move(Source[Y * Width], Frame.Pixels[(Y * 2 + 1) * Width], Width * 4);
+      FLock.Acquire;
+      try
+        Frame.Pixels := FPublishBank.Acquire(Width * Height * Lines);
+      finally
+        FLock.Release;
+      end;
+    end
+    else
+      SetLength(Frame.Pixels, Width * Height * Lines);
+    if Lines = 1 then
+      Move(Source[0], Frame.Pixels[0], Width * Height * 4)
+    else
+    begin
+      for var Y := 0 to Height - 1 do
+      begin
+        Move(Source[Y * Width], Frame.Pixels[Y * 2 * Width], Width * 4);
+        Move(Source[Y * Width], Frame.Pixels[(Y * 2 + 1) * Width], Width * 4);
+      end;
     end;
   end;
   Frame.FrameNumber := Number;
@@ -782,7 +806,8 @@ begin
     begin
       if FAvailable then
       begin
-        QueueFrameLocked(FFrame, 0);
+        QueueFrameLocked(FFrame, FSurface, 0);
+        FSurface := nil;
         FFrame := Default(TEmulatorFrame);
         FAvailable := False;
       end;
@@ -792,12 +817,13 @@ begin
           Period := FPeriodPAL
         else
           Period := FPeriodNTSC;
-      QueueFrameLocked(Frame, Period);
+      QueueFrameLocked(Frame, Surface, Period);
     end
     else
     begin
       FLastPeriod := 0;
       FFrame := Frame;
+      FSurface := Surface;
       FAvailable := True;
     end;
   finally
@@ -881,7 +907,11 @@ begin
     end;
     Console.IOP.Hardware.SPU2.TakeSamples;
     ClearAudio;
-    Publish(Console);
+    // Snapshots contain GS registers and VRAM, not the last host surface.
+    // Rebuild it from the restored state before the next emulated VBlank.
+    Console.GS.FrameNumber := Console.FrameCount;
+    Console.GS.BuildFrame;
+    Console.GS.FinishDisplay;
   end
   else
   begin
@@ -916,20 +946,19 @@ begin
   var PreviousAsync := False;
   var PreviousVulkan := False;
   var PreviousBands := -1;
-{$IFDEF MSWINDOWS}
-  var TimerSet := timeBeginPeriod(1) = TIMERR_NOERROR;
-{$ENDIF}
+  var TimerSet := TEmulationPerformanceHints.BeginTimerPeriod(1);
   try
     try
       var Config := FBase;
       if FBase.Disc = nil then
         Config.HostDirectory := ExtractFilePath(FProgramName);
       FConsole := TPS2Console.Create(Config);
+      FConsole.GS.Raster.DisplayLUID := FAdapterLUID;
       FConsole.GS.Raster.ConfigureHLE(FResolution, FTextureScale, FTextureFilter);
       FConsole.GS.SetInternalSink(
         procedure(const Pixels: TArray<Cardinal>; Width, Height: Integer; Number: Int64)
         begin
-          PublishPixels(Pixels, Width, Height, Number);
+          PublishPixels(Pixels, Width, Height, Number, FConsole.GS.FrameSurface);
         end);
       LoadCards;
       Boot;
@@ -1143,10 +1172,8 @@ begin
     CloseDisplayInterval(0, False);
     FreeAndNil(FAudio);
     FreeAndNil(FConsole);
-{$IFDEF MSWINDOWS}
     if TimerSet then
-      timeEndPeriod(1);
-{$ENDIF}
+      TEmulationPerformanceHints.EndTimerPeriod(1);
   end;
 end;
 
@@ -1511,6 +1538,7 @@ begin
     FConfigObject.TextureScale,
     FConfigObject.TextureFilter
   );
+  FWorker.FAdapterLUID := FAdapterLUID;
   FWorker.NVMFile := FNVMFile;
   FWorker.SetDisplayAttached(FDisplayAttached);
   Configure;
@@ -1519,6 +1547,9 @@ end;
 
 procedure TPS2CoreAdapter.Stop;
 begin
+  {$IFDEF VULKAN_PRESENT}
+  FDirect.Clear;
+  {$ENDIF}
   if FWorker = nil then
     Exit;
   FWorker.StopAndSave;
@@ -1619,6 +1650,30 @@ begin
   if FWorker <> nil then
     FWorker.Snapshot(Name, True);
 end;
+
+{$IFDEF VULKAN_PRESENT}
+function TPS2CoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  Result := (FWorker = nil) and (AdapterLUID <> 0);
+  if Result then
+    FAdapterLUID := AdapterLUID;
+end;
+
+function TPS2CoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  Configure;
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TPS2CoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
 
 function TPS2CoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin

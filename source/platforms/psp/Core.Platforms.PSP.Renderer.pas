@@ -4,8 +4,11 @@
 // this session; Reset and LoadExec keep the same GE engine and memory objects.
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
-  System.SysUtils, PSP.Console, PSP.GE.Backend, RM.Vulkan.TexScale;
+  System.SysUtils, Core.Emulation.Types, PSP.Console, PSP.GE.Backend,
+  RM.Vulkan.TexScale;
 
 type
   // CPU: PSP.GE.Raster, the reference. Vulkan LLE: the same pixel pipeline in
@@ -25,7 +28,8 @@ type
     // Scale: the Vulkan HLE renderer's internal resolution (1 to 8 times the PSP's);
     // TextureScale and TextureFilter: its texture scaling above 1x (0 none,
     // else 2 to 6).
-    constructor Create(Console: TPSPConsole; Renderer: TPSPRenderer; Scale: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ);
+    constructor Create(Console: TPSPConsole; Renderer: TPSPRenderer; Scale: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ; AdapterLUID: UInt64 = 0);
+    function TakeSurface: IEmulationVideoSurface;
     destructor Destroy; override;
     function Status: string;
   end;
@@ -40,8 +44,8 @@ implementation
 
 uses
   PSP.GE
-{$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
-    , PSP.GE.VulkanLLE, PSP.GE.VulkanHLE
+{$IFDEF PSP_VULKAN}
+    , RM.Vulkan.Bindings, PSP.GE.VulkanLLE, PSP.GE.VulkanHLE
 {$ENDIF}
 ;
 
@@ -67,7 +71,7 @@ begin
     Result := prCPU;
 end;
 
-constructor TPSPRendererSession.Create(Console: TPSPConsole; Renderer: TPSPRenderer; Scale, TextureScale: Integer; TextureFilter: TTexScaleFilter);
+constructor TPSPRendererSession.Create(Console: TPSPConsole; Renderer: TPSPRenderer; Scale, TextureScale: Integer; TextureFilter: TTexScaleFilter; AdapterLUID: UInt64);
 begin
   inherited Create;
   FConsole := Console;
@@ -75,11 +79,14 @@ begin
   if Renderer = prCPU then
     Exit;
   var Reason: string;
-{$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
+{$IFDEF PSP_VULKAN}
   if Renderer = prVulkanHLE then
   begin
     var Backend: TGEVulkanHLEBackend;
-    if CreateGEVulkanHLEBackend(Console.Memory, Backend, Reason, '', Scale) then
+    // On hybrid systems the display adapter may not support the requested
+    // renderer. Retry its normal device selection before falling back to CPU.
+    if CreateGEVulkanHLEBackend(Console.Memory, Backend, Reason, '', Scale, True, VK_API_VERSION_1_2, AdapterLUID)
+      or ((AdapterLUID <> 0) and CreateGEVulkanHLEBackend(Console.Memory, Backend, Reason, '', Scale)) then
     begin
       FBackend := Backend;
       FEngineBackend := Backend.EngineBackend;
@@ -104,11 +111,14 @@ begin
   else
   begin
     var Backend: TGEVulkanLLEBackend;
-    if CreateGEVulkanLLEBackend(Console.Memory, False, Backend, Reason) then
+    if CreateGEVulkanLLEBackend(Console.Memory, False, Backend, Reason, '', VK_API_VERSION_1_2, AdapterLUID)
+      or ((AdapterLUID <> 0) and CreateGEVulkanLLEBackend(Console.Memory, False, Backend, Reason)) then
     begin
       FBackend := Backend;
       FEngineBackend := Backend;
       FKind := prVulkanLLE;
+      if AdapterLUID <> 0 then
+        Console.OnPresent := Backend.Present;
       Backend.OnMessage :=
         procedure(const Text: string)
         begin
@@ -131,7 +141,7 @@ destructor TPSPRendererSession.Destroy;
 begin
   if FBackend <> nil then
   begin
-    if FKind = prVulkanHLE then
+    if FKind in [prVulkanHLE, prVulkanLLE] then
       FConsole.OnPresent := nil;
     var GE := TPSPGE(FConsole.System.Find(TPSPGE));
     if GE.Engine.Backend = FEngineBackend then
@@ -141,10 +151,21 @@ begin
   inherited;
 end;
 
+function TPSPRendererSession.TakeSurface: IEmulationVideoSurface;
+begin
+  Result := nil;
+  {$IFDEF PSP_VULKAN}
+  if FKind = prVulkanHLE then
+    Result := TGEVulkanHLEBackend(FBackend).TakeSurface
+  else if FKind = prVulkanLLE then
+    Result := TGEVulkanLLEBackend(FBackend).TakeSurface;
+  {$ENDIF}
+end;
+
 function TPSPRendererSession.Status: string;
 begin
   Result := FDescription;
-{$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
+{$IFDEF PSP_VULKAN}
   if FBackend = nil then
     Exit;
   if FKind = prVulkanHLE then

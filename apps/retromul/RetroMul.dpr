@@ -1,10 +1,14 @@
 ﻿program RetroMul;
 
+{$I ..\..\source\Core.Definitions.Inc}
+
 uses
   System.StartUpCopy,
   System.Classes,
   FMX.Forms,
-  {$IF Defined(ANDROID) or Defined(IOS)}
+  {$IFDEF LINUX}
+  RM.Vulkan.FMX.Linux.Canvas,
+  {$ELSEIF Defined(IOS)}
   FMX.Skia,
   {$ENDIF }
   Core.Input.Touch in '..\..\source\runtime\Core.Input.Touch.pas',
@@ -1049,7 +1053,7 @@ uses
   PSP.Crypto.ECDSA in '..\..\source\cores\psp\PSP.Crypto.ECDSA.pas',
   PSP.Crypto.Keys in '..\..\source\cores\psp\PSP.Crypto.Keys.pas',
   PSP.Crypto.Kirk in '..\..\source\cores\psp\PSP.Crypto.Kirk.pas',
-  {$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
+  {$IFDEF PSP_VULKAN}
   PSP.GE.PascalShaders in '..\..\source\gpu\shaders\PSP.GE.PascalShaders.pas',
   {$ENDIF }
   Saturn.Console in '..\..\source\cores\saturn\Saturn.Console.pas',
@@ -1170,7 +1174,7 @@ uses
   PS2.GS in '..\..\source\cores\ps2\PS2.GS.pas',
   PS2.GS.RaceCheck in '..\..\source\cores\ps2\PS2.GS.RaceCheck.pas',
   PS2.GS.Raster in '..\..\source\cores\ps2\PS2.GS.Raster.pas',
-  {$IF Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)}
+  {$IFDEF PS2_VULKAN}
   PS2.GS.PascalShaders in '..\..\source\gpu\shaders\PS2.GS.PascalShaders.pas',
   PS2.GS.Gpu in '..\..\source\cores\ps2\PS2.GS.Gpu.pas',
   PS2.GS.VulkanHLE in '..\..\source\cores\ps2\PS2.GS.VulkanHLE.pas',
@@ -1243,7 +1247,11 @@ uses
 {$R *.res}
 
 begin
-  {$IF Defined(ANDROID) or Defined(IOS)}
+  // GLES TBitmapCtx on Android and the OpenGL canvas on Linux expose the
+  // render target needed by external Vulkan images. Set before the first form.
+  {$IFDEF LINUX}
+  ConfigureFMXLinuxGPUCanvas;
+  {$ELSEIF Defined(IOS)}
   GlobalUseSkia := True;
   {$ENDIF}
   Application.Initialize;

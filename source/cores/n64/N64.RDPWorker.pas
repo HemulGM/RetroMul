@@ -1,4 +1,5 @@
 ﻿unit N64.RDPWorker;
+
 // Queue indices are masked; N64_CHECKED restores diagnostics in this hot path.
 // Keep hot paths optimized in application Debug builds as well.
 {$IFDEF N64_CHECKED}{$Q+}{$R+}{$ELSE}{$O+}{$Q-}{$R-}{$ENDIF}
@@ -25,7 +26,8 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, System.Diagnostics, System.Math, N64.Types, N64.RDP, N64.Host;
+  System.SysUtils, System.Classes, System.SyncObjs, System.Diagnostics,
+  System.Math, N64.Types, N64.RDP, N64.Host;
 
 type
   TN64RDPWorker = class
@@ -36,7 +38,8 @@ type
       RingMask = RingSize - 1;
     // Segment header: word count, first segment of a list, last segment,
     // a copy's (QueueCopy: a list of its own, no words).
-      CountMask = $1FFFFFFF;
+      CountMask = $0FFFFFFF;
+      CommitFlag = $10000000;
       CopyFlag = $20000000;
       FirstFlag = $40000000;
       LastFlag = $80000000;
@@ -65,6 +68,7 @@ type
       // the one it prefers (-1: none).
         FCPUs: TN64CPUSet;
         FPreferred: Integer;
+        procedure Complete(Position, List: Int64);
         function NextWord: Cardinal;
       protected
         procedure Execute; override;
@@ -116,6 +120,9 @@ type
   private
     // Written by the producer.
     FPublished: Int64;
+    // A wait can request stores while all bands are asleep at the tail.
+    // The following segment also carries that boundary for slower bands.
+    FCommitThrough: Int64;
     FMainWaiting: Integer;
   protected
     FPad1: array[0..7] of Int64;
@@ -208,6 +215,14 @@ begin
   Inc(FCursor);
 end;
 
+procedure TN64RDPWorker.TBand.Complete(Position, List: Int64);
+begin
+  // Never publish a consumed segment or completed list before its stores.
+  TInterlocked.Exchange(FOwner.FSlots[FIndex].Consumed, Position);
+  TInterlocked.Exchange(FOwner.FSlots[FIndex].Done, List);
+  Signal(FOwner.FMainWaiting, FOwner.FProgress);
+end;
+
 procedure TN64RDPWorker.TBand.Execute;
 begin
   if not FCPUs.IsEmpty then
@@ -218,8 +233,22 @@ begin
   if FPreferred >= 0 then
     PreferProcessor(FPreferred);
   var Position: Int64 := 0;
+  var List := FOwner.FSlots[FIndex].Done;
+  var Held := False;
   while not Terminated do
   begin
+    if Held and (TInterlocked.Read(FOwner.FCommitThrough) = Position) and not FOwner.Failed then
+    begin
+      try
+        FRDP.FinishTriangles;
+        Held := False;
+        Complete(Position, List);
+      except
+        on E: Exception do
+          FOwner.Fail(E.ClassName + ': ' + E.Message);
+      end;
+      Continue;
+    end;
     if (FOwner.published <= Position) or FOwner.Failed then
     begin
       // Idle (or stopped by an exception): spin a little, then sleep until
@@ -231,7 +260,8 @@ begin
         YieldProcessor;
       end;
       TInterlocked.Exchange(FOwner.FSlots[FIndex].Sleeping, 1);
-      if not Terminated and ((FOwner.published <= Position) or FOwner.Failed) then
+      if not Terminated and (FOwner.Failed or ((FOwner.published <= Position) and
+        (not Held or (TInterlocked.Read(FOwner.FCommitThrough) <> Position)))) then
         FOwner.FSlots[FIndex].DataReady.WaitFor(INFINITE)
       else
         TInterlocked.Exchange(FOwner.FSlots[FIndex].Sleeping, 0);
@@ -245,6 +275,19 @@ begin
     FCursor := Position + 1;
     FEnd := FCursor + Int64(Header and CountMask);
     try
+      if Held then
+      begin
+        // A VI snapshot and an explicit waiter must see all older writes.
+        // Submitted packets also replay before a new list resets clocks.
+        if (Header and (CopyFlag or CommitFlag)) <> 0 then
+        begin
+          FRDP.FinishTriangles;
+          Complete(Position, List);
+        end
+        else
+          FRDP.ResumeTriangles;
+      end;
+      Held := False;
       if (Header and CopyFlag) <> 0 then
         // (Its one word: the copy's slot.)
         FOwner.CopyAt(FRDP, Integer(FOwner.FRing[FCursor and RingMask]))
@@ -258,8 +301,16 @@ begin
           var W0 := FOwner.FRing[FCursor and RingMask];
           var W1 := FOwner.FRing[(FCursor + 1) and RingMask];
           Inc(FCursor, 2);
-          FRDP.Feed(W0, W1);
+          var NextHeader := Cardinal(0);
+          if FCursor < FEnd then
+            NextHeader := FOwner.FRing[FCursor and RingMask];
+          FRDP.Feed(W0, W1, NextHeader);
         end;
+        // A partial segment may be followed by a read from the same
+        // list. Only complete lists can lend their last draws to the next.
+        Held := ((Header and LastFlag) <> 0) and FRDP.HoldTriangles;
+        if not Held then
+          FRDP.FinishTriangles;
         FRDP.OnDataIn := nil;
       end;
     except
@@ -272,11 +323,10 @@ begin
       end;
     end;
     Position := FEnd;
-    // The counters move after the memory Feed wrote (full barriers).
-    TInterlocked.Exchange(FOwner.FSlots[FIndex].Consumed, Position);
     if (Header and LastFlag) <> 0 then
-      TInterlocked.Increment(FOwner.FSlots[FIndex].Done);
-    Signal(FOwner.FMainWaiting, FOwner.FProgress);
+      Inc(List);
+    if not Held then
+      Complete(Position, List);
   end;
 end;
 
@@ -491,7 +541,17 @@ begin
   while not Reached(Target, Value) do
   begin
     if Started = 0 then
+    begin
       Started := TStopwatch.GetTimeStamp;
+      // The producer cannot append a marker inside an open command. Wake
+      // every band at the published tail, including those already asleep.
+      if FRDPs[0].TextureBatch <> nil then
+      begin
+        TInterlocked.Exchange(FCommitThrough, published);
+        for var I := 0 to High(FSlots) do
+          Signal(FSlots[I].Sleeping, FSlots[I].DataReady);
+      end;
+    end;
     CheckFailure;
     if Spins < SpinRounds then
     begin
@@ -546,6 +606,10 @@ procedure TN64RDPWorker.Publish;
 begin
   // Band 0 only: the bands wake each other (WakeBands), so a publication
   // costs this thread one wake-up at most.
+  // A fast band might have honoured a wait before the producer resumed.
+  // Slower bands must make the identical split even after another wait.
+  if (FHeader <> 0) and (FHeader = FCommitThrough) then
+    FRing[FHeader and RingMask] := FRing[FHeader and RingMask] or CommitFlag;
   TInterlocked.Exchange(FPublished, FWrite);
   Signal(FSlots[0].Sleeping, FSlots[0].DataReady);
 end;

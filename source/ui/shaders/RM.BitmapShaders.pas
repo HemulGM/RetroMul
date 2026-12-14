@@ -511,8 +511,10 @@ begin
     FShaders[0] := FStandardShader;
   FOutputTarget.Ensure(Width, Height);
   FOutputValid := False;
-  if TCanvasStyle.NeedGPUSurface in Source.CanvasClass.GetCanvasStyle then
-    Input := TContextManager.DefaultContextClass.BitmapToTexture(Source)
+  // FMX Linux inherits BitmapToTexture, which allocates a separate texture
+  // even for GPU canvases. Borrow the canvas texture directly as GLES does.
+  if Source.CanvasClass.InheritsFrom(TCustomCanvasGpu) then
+    Input := TBitmapCtx(Source.Handle).PaintingTexture
   else
   begin
     // Non-GPU bitmap canvases return a NEW texture from BitmapToTexture.

@@ -91,6 +91,83 @@ type
     FramesPerSecond: Double;
   end;
 
+  TVideoFrameFallback = reference to function: TArray<TAlphaColor>;
+
+  // An immutable display frame. Legacy consumers and snapshot previews
+  // request pixels explicitly, even after the renderer has been replaced.
+  IEmulationVideoSurface = interface
+    ['{33068267-1DF8-430D-8CC3-B89A308CBBDE}']
+    function ReadPixels: TArray<TAlphaColor>;
+  end;
+
+  PEmulationVideoSurface = ^IEmulationVideoSurface;
+
+  // A synchronous GPU pass whose result the guest or the next CPU pipeline
+  // stage needs. Returning False leaves the caller free to run its CPU path.
+  IEmulationRasterBatch = interface
+    ['{48AFF208-C55C-48C0-BFFA-BE0AA8135F2A}']
+    function Run(Width, Height: Integer; const Params; Size: Integer; const Input; InputBytes: Integer; var Output; OutputBytes: Integer): Boolean;
+  end;
+
+  // Optional persistent input for raster batches. A contiguous header is
+  // followed by tightly packed rows, in increasing, disjoint destination
+  // order. Offsets and lengths are in bytes. Only supplied data may be read.
+  TEmulationRasterRange = record
+    Destination, Count: Integer;
+  end;
+
+  IEmulationRasterRegions = interface
+    ['{687009C3-98E3-4E4C-8E42-9C46A1B454B7}']
+    function RunRegions(Width, Height: Integer; const Params; Size: Integer; const Input; InputBytes, HeaderBytes, ResidentBytes: Integer; const Regions: array of TEmulationRasterRange; var Output; OutputBytes: Integer): Boolean;
+  end;
+
+  // A single consumer can poll or wait. The mapped bytes are read-only
+  // and valid until the last reference to the job is released.
+  IEmulationRasterJob = interface
+    ['{16057F6B-F843-4084-A6BF-3679F5D64009}']
+    function TryMap(Wait: Boolean; out Data: Pointer): Boolean;
+  end;
+
+  // Submit consumes the input before returning. Lane is a cache affinity
+  // hint, not an ordering constraint. Nil means the caller must replay on CPU.
+  IEmulationRasterQueue = interface
+    ['{04A4BC91-A608-4CE7-9DD9-2C7646CD6F34}']
+    function Submit(Width, Height: Integer; const Params; Size: Integer; const Input; InputBytes, HeaderBytes, ResidentBytes: Integer; const Regions: array of TEmulationRasterRange; OutputBytes, Lane: Integer): IEmulationRasterJob;
+  end;
+
+  // Ordered dispatches share device-local storage. Input[0..HeaderBytes)
+  // is read-only at binding 1. The remaining bytes initialize the scratch
+  // tail of binding 0, after the OutputBytes returned by a single map.
+  // Params points at Size bytes per pass, consumed before Submit returns.
+  TEmulationRasterPass = record
+    Width, Height: Integer;
+    Params: Pointer;
+  end;
+
+  IEmulationRasterPasses = interface
+    ['{AE94C39F-03A5-4A70-B828-E9BF176E6C7D}']
+    function SubmitPasses(const Passes: array of TEmulationRasterPass; Size: Integer; const Input; InputBytes, HeaderBytes, OutputBytes, Lane: Integer): IEmulationRasterJob;
+  end;
+
+  // Producer-thread scratch space for a packed guest framebuffer. An optional
+  // previous field initializes the destination before the scanout dispatch.
+  IEmulationScanout = interface
+    ['{93212DDC-EB80-4706-B197-21573BE7D653}']
+    function BeginUpload(Bytes: Integer): PByte;
+    function Render(Width, Height: Integer; const Params; Size: Integer; const Previous: IEmulationVideoSurface = nil): IEmulationVideoSurface;
+  end;
+
+  // One presentation, including its layout and optional device-local source.
+  // DirectId is a producer-local publication serial, never a guest frame number.
+  // Every direct frame also supplies Pixels or a decoder for that same frame.
+  TEmulationVideoFrame = record
+    Frame: TEmulatorFrame;
+    Regions: TArray<TRect>;
+    DirectId: UInt64;
+    LoadPixels: TVideoFrameFallback;
+    procedure ResolvePixels;
+  end;
+
   // Independent display regions in the most recently published frame.
   // Post-processing must isolate their source pixels and temporal histories.
   IEmulationVideoRegions = interface
@@ -328,6 +405,14 @@ function ReadAchievementMemoryBlock(Address: Cardinal; Buffer: PByte; Count: Car
 function ReadAchievementMemoryBlock(Address: Cardinal; Buffer: PByte; Count: Cardinal; const Memory: TBytes): Cardinal; overload;
 
 implementation
+
+procedure TEmulationVideoFrame.ResolvePixels;
+begin
+  if (Frame.Pixels = nil) and Assigned(LoadPixels) then
+    Frame.Pixels := LoadPixels();
+  LoadPixels := nil;
+  DirectId := 0;
+end;
 
 function ReadAchievementMemoryBlock(Address: Cardinal; Buffer: PByte; Count: Cardinal; Memory: PByte; Size, ByteXor: Cardinal): Cardinal;
 begin

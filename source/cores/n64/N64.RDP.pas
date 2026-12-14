@@ -3,12 +3,13 @@
 // Define N64_CHECKED to enable range and overflow checks for diagnostics.
 // Keep hot paths optimized in application Debug builds as well.
 {$IFDEF N64_CHECKED}{$Q+}{$R+}{$ELSE}{$O+}{$Q-}{$R-}{$ENDIF}
+{$POINTERMATH ON}
 
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Math, System.SyncObjs, N64.Types,
-  Core.Snapshots;
+  System.SysUtils, System.Classes, System.Math, System.SyncObjs, System.Diagnostics, N64.Types,
+  Core.Snapshots, Core.Emulation.Types, N64.RDP.Fill, N64.RDP.Texture;
 
 type
   TN64RDPCommandTrace = procedure(const Words: TArray<Cardinal>) of object;
@@ -101,6 +102,31 @@ type
     MemoTexel: TN64Texel;
   end;
 
+  PN64Primitive = ^TN64Primitive;
+  // Registers that can change without altering span ownership, image
+  // addresses or TMEM. The original values are needed for CPU replay too.
+  TN64Material = record
+    Primitive, Environment, PrimitiveLOD, Blend, Fog, CombineHi, CombineLo: Cardinal;
+    MinLevel: Integer;
+  end;
+
+  PN64TriangleDraw = ^TN64TriangleDraw;
+  TN64TriangleDraw = record
+    Prim: TN64Primitive;
+    Material: TN64Material;
+    Sequence: UInt64;
+    FirstRow, EndRow, Samples, Total, Pass: Integer;
+  end;
+
+  PN64TextureRow = ^TN64TextureRow;
+  TN64TextureRow = record
+    Y, Left, Width, UnscrX, Draw: Integer;
+    Owned: Boolean;
+    Attributes: array[0..7] of Int64;
+    Major, Minor: TN64Quarters;
+    Invalid: array[0..3] of Boolean;
+  end;
+
   // Blender inputs of the pixel being written (Pixel sets them, Blend and
   // BlendSource read them). Not serialized.
   TN64BlendState = record
@@ -116,6 +142,8 @@ type
   end;
 
   TN64RDP = class
+  private const
+    MaxTriangleDraws = 16;
   private
     FBus: TN64Bus;
     FTMEM: array[0..4095] of Byte;
@@ -130,6 +158,31 @@ type
     // image address, FRowBase + X * FRowBPP (see RowAddresses).
     FRowFirst, FRowLast, FRowBPP: Integer;
     FRowBase: Cardinal;
+    FTextureBatch: IEmulationRasterBatch;
+    FTextureRows: TArray<TN64TextureRow>;
+    // Buffered draws share image layout, other modes and TMEM.
+    FDraws: array[0..MaxTriangleDraws - 1] of TN64TriangleDraw;
+    FDrawCount, FFirstDraw, FLastDraw, FFirstRow, FPassCount: Integer;
+    FPreviousDraws: Integer;
+    FDeferReplay: Boolean;
+    FDeferredJob: IEmulationRasterJob;
+    FProbeStart: Int64;
+    FTextureRegions: array[0..1023] of TEmulationRasterRange;
+    FTextureInput: TArray<Cardinal>;
+    FTextureOutput: TArray<Cardinal>;
+    FTexturePixels: PCardinal;
+    FTextureStride: Integer;
+    FTextureCombine, FTextureNext, FTextureDepth, FTextureBlend: Boolean;
+    FImagePixels: PCardinal;
+    FImageStride, FTextureDZ: Integer;
+    FTextureZ: Cardinal;
+    FTextureCount, FTextureSamples, FTextureTotal, FTextureBase: Integer;
+    FTextureActive: Boolean;
+    FFillBatch: IEmulationRasterBatch;
+    FBatchFill: Boolean;
+    FFillRows, FFillWords, FFillWidth: Integer;
+    FFillSpans: array[0..1023] of TRDPFillSpan;
+    FFillOutput: TArray<Cardinal>;
     // Decoded texels by (tile, wrapped S, wrapped T). Entries from an older
     // generation are stale: tiles, TMEM or the TLUT mode changed since.
     FTexelGeneration: Cardinal;
@@ -221,6 +274,7 @@ type
     // (Y shr BandRowShift) mod FBands = FBand of band-safe primitives; band 0
     // draws the other ones (a serial stretch, between barriers) alone.
     FGroup: TN64RDPGroup;
+    FBandJob: IEmulationRasterJob;
     FBand, FBands: Integer;
     FSerialPrim, FInSerial, FBandDrawn: Boolean;
     FBandLayout: array[0..1] of UInt64;
@@ -291,6 +345,7 @@ type
     function LazyPrimitive: Boolean; inline;
     function BlendSource(Index, Cycle: Integer): Cardinal; inline;
     function Blend(Cycle: Integer; AlwaysBlend: Boolean): Cardinal;
+    procedure StorePixel(X, Y: Integer; A, Color: Cardinal; Cycle, FinalCoverage: Integer);
     procedure Pixel(X, Y: Integer; Color: Cardinal; Fill: Boolean = False; Depth: Integer = -1; Delta: Cardinal = 1; Coverage: Integer = 8; CoverageBit: Boolean = True);
     function Texture(Tile: Integer; S, T: Integer; Cycle: Integer; const Previous: TN64Texel): TN64Texel;
     procedure UpdateTileInfo(Tile: Integer);
@@ -314,9 +369,20 @@ type
     function EdgeQuantise(Value: Int64): Integer;
     function TextureDivide(Coordinate, W: Int64): Integer; inline;
     procedure RowAddresses(Y: Integer);
+    procedure CollectFill(Y, Left, Right, EndX: Integer);
+    procedure FlushFill;
+    procedure CollectTextureRow(Y: Integer);
+    procedure RunTextureBatch(out Job: IEmulationRasterJob; var Input: TArray<Cardinal>; Shared: Boolean);
+    function CanAppendCommand(Code, A, B: Cardinal): Boolean;
+    function IntersectRows(const A, B: TN64TriangleDraw): Boolean;
+    function CanKeepDepth: Boolean;
+    function CaptureMaterial: TN64Material; inline;
+    procedure ApplyMaterial(const M: TN64Material);
+    function SharedThreshold: Integer; inline;
+    procedure FlushTextureRows;
     procedure RasterRow(Y: Integer);
     procedure RasterPixel(X, Y, Mask, Coverage, Step: Integer);
-    procedure Triangle(Code: Cardinal);
+    procedure Triangle(Code: Cardinal; More: Boolean = False; MayContinue: Boolean = False);
     procedure SetCoefficient(Index: Integer; S, T: Int64);
     procedure Rectangle(Code: Cardinal);
     procedure WriteFramebuffer8(Address: Cardinal; Value: Byte);
@@ -350,7 +416,13 @@ type
     // RDP's Execute (OnWords): BeginList at the start of each Execute call,
     // then Feed for every word pair in order.
     procedure BeginList;
-    function Feed(W0, W1: Cardinal): Integer;
+    // Only the worker may defer triangles. Commit them before exposing memory.
+    function Feed(W0, W1: Cardinal; NextHeader: Cardinal = 0): Integer;
+    procedure FinishTriangles;
+    // At a complete list boundary, a true result withholds completion
+    // until a memory hazard, the next incompatible command or a drain.
+    function HoldTriangles: Boolean;
+    procedure ResumeTriangles;
     // Copies the complete state of Source (as SerializeState would).
     procedure Assign(Source: TN64RDP);
     // Draws only band Band of Bands from now on, with the other RDPs of
@@ -382,6 +454,8 @@ type
     property OnDataIn: TN64RDPWordIn read FOnDataIn write FOnDataIn;
     // Words of a command still incomplete at the end of the last Execute.
     property PendingWords: Integer read FCommandCount;
+    property TextureBatch: IEmulationRasterBatch read FTextureBatch write FTextureBatch;
+    property FillBatch: IEmulationRasterBatch read FFillBatch write FFillBatch;
     property TimingOnly: Boolean read FTimingOnly;
     // Timing RDP: WorkClocks matter only for a list with a Full Sync and for
     // a snapshot, the latest list's. Lazy, a primitive marks every row within
@@ -416,6 +490,8 @@ type
       BarrierSync = 0;  // all RDPs have finished everything before
       BarrierEnter = 1; // ... and band 0 takes over the per-pixel state
       BarrierLeave = 2; // ... and band 0 hands its state and TMEM to all
+      BarrierTexture = 3;
+      BarrierFill = 4;
   private
     const
       SpinRounds = 4000;
@@ -438,6 +514,14 @@ type
   private
     FMembers: TArray<TN64RDP>;
     FSlots: TArray<TSlot>;
+    FTextureQueue, FFillQueue: IEmulationRasterQueue;
+    // Cost per sample for small triangles, separately for Z and texture.
+    FCosts: array[Boolean] of record
+      GPU, CPU: Double;
+      Remaining: Integer;
+    end;
+    FTextureInput: TArray<Cardinal>;
+    FFillSpans: array[0..1023] of TRDPFillSpan;
     // Carries of the band primitives whose rows hand the memory colour on,
     // in two buffers that such primitives use in turn (the bands meet at
     // each one, so no band gets two ahead): per row, whether a pixel of it
@@ -448,6 +532,12 @@ type
     FCarryStates: array[0..1] of TArray<TCarryState>;
     FReleased: Int64;
     FAborted: Integer;
+    procedure BindRasterQueues;
+    procedure Publish(const Job: IEmulationRasterJob);
+    function UseGPU(Leader: TN64RDP): Boolean;
+    procedure EndProbe(Member: TN64RDP; GPU: Boolean);
+    procedure SubmitTexture;
+    procedure SubmitFill;
     procedure SetCarry(Seq: Int64; Y: Integer; Valid: Boolean; Color: Cardinal; Coverage: Integer); inline;
     function CarryValid(Seq: Int64; Y: Integer): Boolean; inline;
     procedure GetCarry(Seq: Int64; Y: Integer; var Color: Cardinal; var Coverage: Integer); inline;
@@ -544,6 +634,11 @@ end;
 
 procedure TN64RDP.Assign(Source: TN64RDP);
 begin
+  if not FTimingOnly then
+  begin
+    FFillBatch := Source.FFillBatch;
+    FTextureBatch := Source.FTextureBatch;
+  end;
   FBilinearFiltering := Source.FBilinearFiltering;
   var Stream := TMemoryStream.Create;
   try
@@ -1566,12 +1661,106 @@ begin
   end;
 end;
 
+const
+  Magic: array[0..15] of Byte = (0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0);
+  Bayer: array[0..15] of Byte = (0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2);
+
+procedure TN64RDP.StorePixel(X, Y: Integer; A, Color: Cardinal; Cycle, FinalCoverage: Integer);
+begin
+  if Cycle < 2 then
+  begin
+    var RGBDither := (FOtherHi shr 6) and 3;
+    if RGBDither <> 3 then
+    begin
+      var Index := ((Y and 3) shl 2) or (X and 3);
+      var DitherValue := Integer(Magic[Index]);
+      if RGBDither = 1 then
+        DitherValue := Bayer[Index];
+      if RGBDither = 2 then
+        DitherValue := FNoise;
+      {$IF Defined(CPU64BITS)}
+      // The three channels unrolled: blue (bits 8..15) takes the noise's bits
+      // 6..8, green 3..5, red 0..2.
+      var T1 := DitherValue;
+      var T2 := DitherValue;
+      var T3 := DitherValue;
+      if RGBDither = 2 then
+      begin
+        T1 := (DitherValue shr 6) and 7;
+        T2 := (DitherValue shr 3) and 7;
+        T3 := DitherValue and 7;
+      end;
+      var V1 := Integer((Color shr 8) and $FF);
+      var V2 := Integer((Color shr 16) and $FF);
+      var V3 := Integer(Color shr 24);
+      if (V1 and 7) > T1 then
+        V1 := Min(255, (V1 and $F8) + 8);
+      if (V2 and 7) > T2 then
+        V2 := Min(255, (V2 and $F8) + 8);
+      if (V3 and 7) > T3 then
+        V3 := Min(255, (V3 and $F8) + 8);
+      Color := (Color and $FF) or (Cardinal(V1) shl 8) or (Cardinal(V2) shl 16) or (Cardinal(V3) shl 24);
+      {$ELSE}
+      var Dithered := Color and $FF;
+      for var Channel := 1 to 3 do
+      begin
+        var V := Integer((Color shr (Channel * 8)) and $FF);
+        var Threshold := DitherValue;
+        if RGBDither = 2 then
+          Threshold := (DitherValue shr ((3 - Channel) * 3)) and 7;
+        if (V and 7) > Threshold then
+          V := Min(255, (V and $F8) + 8);
+        Dithered := Dithered or (Cardinal(V) shl (Channel * 8));
+      end;
+      Color := Dithered;
+      {$ENDIF}
+    end;
+  end;
+  case FColorSize of
+    0:
+      MemWrite8(A, 0);
+    1:
+      begin
+        var V := Byte((Color shr 24) and $FF);
+        if Odd(A) then
+          V := Byte((Color shr 16) and $FF);
+        WriteFramebuffer8(A, V);
+      end;
+    2:
+      begin
+        var V := Word(((Color shr 27) shl 11) or (((Color shr 19) and 31) shl 6) or
+          (((Color shr 11) and 31) shl 1) or Cardinal(FinalCoverage shr 2));
+        if Cycle = 2 then
+        begin
+          V := (V and $FFFE) or Word(Ord((Color and $FF) >= 128));
+          FinalCoverage := Integer(V and 1) * 3;
+        end;
+        if FColorFormat <> 0 then
+        begin
+          V := Word(((Color shr 24) shl 8) or Cardinal(FinalCoverage shl 5));
+          FinalCoverage := 0
+        end;
+        if Cycle = 2 then
+          WriteFramebuffer16(A, V)
+        else
+        begin
+          MemWrite16Hidden(A, V, Byte(FinalCoverage and 3));
+          SetHiddenOld((A div 2) and 7, Byte(FinalCoverage and 3));
+        end;
+      end;
+    3:
+      begin
+        var V := (Color and $FFFFFF00) or Cardinal(FinalCoverage shl 5);
+        MemWrite32Hidden(A, V, Byte(((Color shr 16) and 1) * 3), 0);
+        SetHiddenOld((A div 2) and 7, Byte(((Color shr 16) and 1) * 3));
+        SetHiddenOld(((A div 2) + 1) and 7, 0);
+      end;
+  end;
+end;
 procedure TN64RDP.Pixel(X, Y: Integer; Color: Cardinal; Fill: Boolean; Depth: Integer; Delta: Cardinal; Coverage: Integer; CoverageBit: Boolean);
 const
   ZShift: array[0..7] of Integer = (6, 5, 4, 3, 2, 1, 0, 0);
   ZBase: array[0..7] of Cardinal = (0, $20000, $30000, $38000, $3C000, $3E000, $3F000, $3F800);
-  Magic: array[0..15] of Byte = (0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0);
-  Bayer: array[0..15] of Byte = (0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2);
 var
   DZEncode, OldDZEncode: Integer;
 begin
@@ -1619,7 +1808,15 @@ begin
   // Without a read the memory colour keeps the previous pixel's RGB.
   var MemoryRead := ((FOtherLo and $40) <> 0) and (FColorSize >= 1);
   if MemoryRead then
-    ReadMemoryState(A, FBlend.MemoryColor, FBlend.MemoryCoverage);
+    // Ordered GPU passes update their own image. For those passes read
+    // the latch from the preceding guest stores during ordered replay.
+    if FTextureActive and FTextureBlend and (FImagePixels <> nil) then
+    begin
+      FBlend.MemoryColor := FImagePixels[(FTextureBase + X) * FImageStride];
+      FBlend.MemoryCoverage := (FBlend.MemoryColor shr 5) and 7;
+    end
+    else
+      ReadMemoryState(A, FBlend.MemoryColor, FBlend.MemoryCoverage);
   var Alpha := Integer(FBlend.InputColor and $FF);
   if Cycle < 2 then
   begin
@@ -1628,6 +1825,16 @@ begin
     FKeyMemory := FPixelKey;
     if MemoryRead then
       FKeyMemoryRGB := FPixelKey;
+  end;
+  // Update the memory latches and work clocks even for a rejected
+  // sample. Only the host writes guest memory and hidden-bit history.
+  if FTextureActive and FTextureBlend then
+  begin
+    if (Color and 8) = 0 then Exit;
+    if (FOtherLo and $20) <> 0 then
+      MemWrite16Hidden(FZAddress + Cardinal((Y * FColorWidth + X) * 2), FTextureZ, Byte(FTextureDZ and 3));
+    StorePixel(X, Y, A, Color, Cycle, Integer(Color and 7));
+    Exit;
   end;
   var AlphaProduct := 0;
   if Alpha = 255 then
@@ -1685,58 +1892,70 @@ begin
   if FBlend.BlendShiftB > 4 then
     FBlend.BlendShiftB := 4;
   if UseDepth and ((FOtherLo and $10) <> 0) then
-  begin
-    var ZA := Cardinal(ZAddress);
-    var Stored := MemRead16(ZA);
-    var Level := (Stored shr 13) and 7;
-    var OldZ := (((Stored shr 2) and $7FF) shl ZShift[Level]) + ZBase[Level];
-    OldDZEncode := Integer((Stored and 3) shl 2) or MemReadHidden(ZA);
-    var OldDZ := Cardinal(1) shl OldDZEncode;
-    var Coplanar := False;
-    if Level < 3 then
-      if OldDZ = $8000 then
-      begin
-        Coplanar := True;
-        OldDZ := $FFFF
-      end
-      else
-        OldDZ := Max(OldDZ * 2, Cardinal(16) shr Level);
-    var DZ := Cardinal(1) shl EncodedDZ((Delta or OldDZ) and $FFFF);
-    if (Delta or OldDZ) = 0 then
-      DZ := 0;
-    var Tolerance := DZ * 8;
-    var Farther := Coplanar or (Int64(Depth) + Tolerance >= OldZ);
-    var Nearer := Coplanar or (Int64(Depth) - Tolerance <= OldZ);
-    var InFront := Cardinal(Depth) < OldZ;
-    var IsMax := OldZ = $3FFFF;
-    {$IF Defined(CPU64BITS)}
-    FBlend.BlendShiftA := ClampTo(DZEncode - OldDZEncode, 0, 4);
-    FBlend.BlendShiftB := ClampTo(OldDZEncode - DZEncode, 0, 4);
-    {$ELSE}
-    FBlend.BlendShiftA := EnsureRange(DZEncode - OldDZEncode, 0, 4);
-    FBlend.BlendShiftB := EnsureRange(OldDZEncode - DZEncode, 0, 4);
-    {$ENDIF}
-    FBlend.BlendEnabled := ((FOtherLo and $4000) <> 0) or (((FOtherLo and 8) <> 0) and not FBlend.PreWrap and Farther);
-    case (FOtherLo shr 10) and 3 of
-      0:
-        if not IsMax and ((FBlend.PreWrap and not InFront) or (not FBlend.PreWrap and not Nearer)) then
-          Exit;
-      1:
-        if InFront and Farther and FBlend.PreWrap then
+    if FTextureActive and FTextureDepth then
+    begin
+      OldDZEncode := Integer((FTextureZ shr 16) and 15);
+      FBlend.BlendShiftA := EnsureRange(DZEncode - OldDZEncode, 0, 4);
+      FBlend.BlendShiftB := EnsureRange(OldDZEncode - DZEncode, 0, 4);
+      FBlend.BlendEnabled := ((FOtherLo and $4000) <> 0) or
+        (((FOtherLo and 8) <> 0) and not FBlend.PreWrap and ((FTextureZ and $400000) <> 0));
+      if (FTextureZ and (Cardinal($100000) shl Ord(FBlend.PreWrap))) = 0 then Exit;
+      if FBlend.PreWrap and ((FTextureZ and $800000) <> 0) then
+        Coverage := Integer((((FTextureZ shr 24) and 15) * Cardinal(Coverage) shr 3) and 15);
+    end
+    else
+    begin
+      var ZA := Cardinal(ZAddress);
+      var Stored := MemRead16(ZA);
+      var Level := (Stored shr 13) and 7;
+      var OldZ := (((Stored shr 2) and $7FF) shl ZShift[Level]) + ZBase[Level];
+      OldDZEncode := Integer((Stored and 3) shl 2) or MemReadHidden(ZA);
+      var OldDZ := Cardinal(1) shl OldDZEncode;
+      var Coplanar := False;
+      if Level < 3 then
+        if OldDZ = $8000 then
         begin
-          var Coefficient := ((OldZ shr EncodedDZ(DZ)) - (Cardinal(Depth) shr EncodedDZ(DZ))) and 15;
-          Coverage := Integer((Coefficient * Cardinal(Coverage) shr 3) and 15);
+          Coplanar := True;
+          OldDZ := $FFFF
         end
-        else if not IsMax and ((FBlend.PreWrap and not InFront) or (not FBlend.PreWrap and not Nearer)) then
-          Exit;
-      2:
-        if not InFront and not IsMax then
-          Exit;
-      3:
-        if not Farther or not Nearer or IsMax then
-          Exit;
+        else
+          OldDZ := Max(OldDZ * 2, Cardinal(16) shr Level);
+      var DZ := Cardinal(1) shl EncodedDZ((Delta or OldDZ) and $FFFF);
+      if (Delta or OldDZ) = 0 then
+        DZ := 0;
+      var Tolerance := DZ * 8;
+      var Farther := Coplanar or (Int64(Depth) + Tolerance >= OldZ);
+      var Nearer := Coplanar or (Int64(Depth) - Tolerance <= OldZ);
+      var InFront := Cardinal(Depth) < OldZ;
+      var IsMax := OldZ = $3FFFF;
+      {$IF Defined(CPU64BITS)}
+      FBlend.BlendShiftA := ClampTo(DZEncode - OldDZEncode, 0, 4);
+      FBlend.BlendShiftB := ClampTo(OldDZEncode - DZEncode, 0, 4);
+      {$ELSE}
+      FBlend.BlendShiftA := EnsureRange(DZEncode - OldDZEncode, 0, 4);
+      FBlend.BlendShiftB := EnsureRange(OldDZEncode - DZEncode, 0, 4);
+      {$ENDIF}
+      FBlend.BlendEnabled := ((FOtherLo and $4000) <> 0) or (((FOtherLo and 8) <> 0) and not FBlend.PreWrap and Farther);
+      case (FOtherLo shr 10) and 3 of
+        0:
+          if not IsMax and ((FBlend.PreWrap and not InFront) or (not FBlend.PreWrap and not Nearer)) then
+            Exit;
+        1:
+          if InFront and Farther and FBlend.PreWrap then
+          begin
+            var Coefficient := ((OldZ shr EncodedDZ(DZ)) - (Cardinal(Depth) shr EncodedDZ(DZ))) and 15;
+            Coverage := Integer((Coefficient * Cardinal(Coverage) shr 3) and 15);
+          end
+          else if not IsMax and ((FBlend.PreWrap and not InFront) or (not FBlend.PreWrap and not Nearer)) then
+            Exit;
+        2:
+          if not InFront and not IsMax then
+            Exit;
+        3:
+          if not Farther or not Nearer or IsMax then
+            Exit;
+      end;
     end;
-  end;
   if Cycle < 2 then
   begin
     FBlend.BlendedColor := FBlend.InputColor;
@@ -1751,52 +1970,6 @@ begin
       FBlend.MemoryCoverage := CurrentMemoryCoverage;
     end;
     Color := Blend(Integer(Cycle), False);
-    var RGBDither := (FOtherHi shr 6) and 3;
-    if RGBDither <> 3 then
-    begin
-      var Index := ((Y and 3) shl 2) or (X and 3);
-      var DitherValue := Integer(Magic[Index]);
-      if RGBDither = 1 then
-        DitherValue := Bayer[Index];
-      if RGBDither = 2 then
-        DitherValue := FNoise;
-      {$IF Defined(CPU64BITS)}
-      // The three channels unrolled: blue (bits 8..15) takes the noise's bits
-      // 6..8, green 3..5, red 0..2.
-      var T1 := DitherValue;
-      var T2 := DitherValue;
-      var T3 := DitherValue;
-      if RGBDither = 2 then
-      begin
-        T1 := (DitherValue shr 6) and 7;
-        T2 := (DitherValue shr 3) and 7;
-        T3 := DitherValue and 7;
-      end;
-      var V1 := Integer((Color shr 8) and $FF);
-      var V2 := Integer((Color shr 16) and $FF);
-      var V3 := Integer(Color shr 24);
-      if (V1 and 7) > T1 then
-        V1 := Min(255, (V1 and $F8) + 8);
-      if (V2 and 7) > T2 then
-        V2 := Min(255, (V2 and $F8) + 8);
-      if (V3 and 7) > T3 then
-        V3 := Min(255, (V3 and $F8) + 8);
-      Color := (Color and $FF) or (Cardinal(V1) shl 8) or (Cardinal(V2) shl 16) or (Cardinal(V3) shl 24);
-      {$ELSE}
-      var Dithered := Color and $FF;
-      for var Channel := 1 to 3 do
-      begin
-        var V := Integer((Color shr (Channel * 8)) and $FF);
-        var Threshold := DitherValue;
-        if RGBDither = 2 then
-          Threshold := (DitherValue shr ((3 - Channel) * 3)) and 7;
-        if (V and 7) > Threshold then
-          V := Min(255, (V and $F8) + 8);
-        Dithered := Dithered or (Cardinal(V) shl (Channel * 8));
-      end;
-      Color := Dithered;
-      {$ENDIF}
-    end;
   end;
   var FinalCoverage := 7;
   if Cycle < 2 then
@@ -1820,64 +1993,28 @@ begin
         FinalCoverage := FBlend.MemoryCoverage;
     end;
   if UseDepth and ((FOtherLo and $20) <> 0) then
-  begin
-    {$IF Defined(CPU64BITS)}
-    var Z := Cardinal(ClampTo(Depth, 0, $3FFFF));
-    {$ELSE}
-    var Z := Cardinal(EnsureRange(Depth, 0, $3FFFF));
-    {$ENDIF}
-    {$IF Defined(CPU64BITS)}
-    // The leading ones of bits 17..11 (Z < 2^18): the largest Level with
-    // ZBase[Level] <= Z.
-    var Level := Integer(LeadingOnes7[(Z shr 11) and $7F]);
-    {$ELSE}
-    var Level := 7;
-    while (Level > 0) and (Z < ZBase[Level]) do
-      Dec(Level);
-    {$ENDIF}
-    var Stored := Word((Cardinal(Level) shl 13) or (((Z - ZBase[Level]) shr ZShift[Level]) shl 2) or Cardinal(DZEncode shr 2));
-    MemWrite16Hidden(Cardinal(ZAddress), Stored, Byte(DZEncode and 3));
-  end;
-  case FColorSize of
-    0:
-      MemWrite8(A, 0);
-    1:
-      begin
-        var V := Byte((Color shr 24) and $FF);
-        if Odd(A) then
-          V := Byte((Color shr 16) and $FF);
-        WriteFramebuffer8(A, V);
-      end;
-    2:
-      begin
-        var V := Word(((Color shr 27) shl 11) or (((Color shr 19) and 31) shl 6) or
-          (((Color shr 11) and 31) shl 1) or Cardinal(FinalCoverage shr 2));
-        if Cycle = 2 then
-        begin
-          V := (V and $FFFE) or Word(Ord((Color and $FF) >= 128));
-          FinalCoverage := Integer(V and 1) * 3;
-        end;
-        if FColorFormat <> 0 then
-        begin
-          V := Word(((Color shr 24) shl 8) or Cardinal(FinalCoverage shl 5));
-          FinalCoverage := 0
-        end;
-        if Cycle = 2 then
-          WriteFramebuffer16(A, V)
-        else
-        begin
-          MemWrite16Hidden(A, V, Byte(FinalCoverage and 3));
-          SetHiddenOld((A div 2) and 7, Byte(FinalCoverage and 3));
-        end;
-      end;
-    3:
-      begin
-        var V := (Color and $FFFFFF00) or Cardinal(FinalCoverage shl 5);
-        MemWrite32Hidden(A, V, Byte(((Color shr 16) and 1) * 3), 0);
-        SetHiddenOld((A div 2) and 7, Byte(((Color shr 16) and 1) * 3));
-        SetHiddenOld(((A div 2) + 1) and 7, 0);
-      end;
-  end;
+    if FTextureActive and FTextureDepth then
+      MemWrite16Hidden(Cardinal(ZAddress), FTextureZ and $FFFF, Byte(DZEncode and 3))
+    else
+    begin
+      {$IF Defined(CPU64BITS)}
+      var Z := Cardinal(ClampTo(Depth, 0, $3FFFF));
+      {$ELSE}
+      var Z := Cardinal(EnsureRange(Depth, 0, $3FFFF));
+      {$ENDIF}
+      {$IF Defined(CPU64BITS)}
+      // The leading ones of bits 17..11 (Z < 2^18): the largest Level with
+      // ZBase[Level] <= Z.
+      var Level := Integer(LeadingOnes7[(Z shr 11) and $7F]);
+      {$ELSE}
+      var Level := 7;
+      while (Level > 0) and (Z < ZBase[Level]) do
+        Dec(Level);
+      {$ENDIF}
+      var Stored := Word((Cardinal(Level) shl 13) or (((Z - ZBase[Level]) shr ZShift[Level]) shl 2) or Cardinal(DZEncode shr 2));
+      MemWrite16Hidden(Cardinal(ZAddress), Stored, Byte(DZEncode and 3));
+    end;
+  StorePixel(X, Y, A, Color, Cycle, FinalCoverage);
 end;
 
 function WrapCoord(Value: Int64; Limit, Mask, Shift: Integer; Clamp, Mirror: Boolean): Integer;
@@ -2606,9 +2743,6 @@ const
   InTexelNext = 14;
 
 procedure TN64RDP.DecodeMode(Textured: Boolean);
-const
-  Magic: array[0..15] of Byte = (0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0);
-  Bayer: array[0..15] of Byte = (0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2);
 var
   Sources: array[0..5] of Integer;
 begin
@@ -3483,6 +3617,856 @@ begin
     FGroup.GetCarry(FCarrySeq, P, FMemoryColor, FMemoryCoverage);
 end;
 
+procedure TN64RDP.CollectFill(Y, Left, Right, EndX: Integer);
+begin
+  // Fill pixels never read the framebuffer. All their side effects other
+  // than the stores are the final dither, per-lane hidden history and time.
+  FKeyRaster := FPixelKey;
+  FLODFraction := 0;
+  if FMode.PixelSteps <> 0 then SkipNoise((Right - Left) * FMode.PixelSteps);
+  Dither(EndX, Y);
+  var Lo := Max(Left, FRowFirst);
+  var Hi := Min(Right, FRowLast);
+  if Lo > Hi then Exit;
+  var Address := FRowBase + Cardinal(Lo * FRowBPP);
+  var Bytes := (Hi - Lo + 1) * FRowBPP;
+  Inc(FTransferBits, Bytes * 8);
+  for var I := 0 to Min(7, Bytes div 2 - 1) do
+  begin
+    var Half := I;
+    if FRowBPP = 2 then Inc(Half, (Address shr 1) and 1);
+    var V := FFill;
+    if not Odd(Half) then V := V shr 16;
+    SetHiddenOld(((Address shr 1) + Cardinal(I)) and 7, Byte((V and 1) * 3));
+  end;
+  FFillSpans[FFillRows].Address := Address;
+  FFillSpans[FFillRows].Bytes := Bytes;
+  FFillSpans[FFillRows].Offset := FFillWords;
+  Inc(FFillRows);
+  var Blocks := (Bytes + 7) div 8;
+  Inc(FFillWords, Blocks * 3);
+  FFillWidth := Max(FFillWidth, Blocks);
+end;
+
+// The queue job has a single reader. Share its first completed map (or
+// terminal failure) and pin its slot until the last band finishes replay.
+type
+  TN64SharedRasterJob = class(TInterfacedObject, IEmulationRasterJob)
+  private
+    FJob: IEmulationRasterJob;
+    FResolved: Boolean;
+    FData: Pointer;
+  public
+    constructor Create(const Job: IEmulationRasterJob);
+    function TryMap(Wait: Boolean; out Data: Pointer): Boolean;
+  end;
+
+constructor TN64SharedRasterJob.Create(const Job: IEmulationRasterJob);
+begin
+  inherited Create;
+  FJob := Job;
+end;
+
+function TN64SharedRasterJob.TryMap(Wait: Boolean; out Data: Pointer): Boolean;
+begin
+  Data := nil;
+  if Wait then TMonitor.Enter(Self)
+  else if not TMonitor.TryEnter(Self) then Exit(False);
+  try
+    if not FResolved then
+    begin
+      var Mapped: Pointer;
+      if FJob.TryMap(Wait, Mapped) then
+      begin
+        FData := Mapped;
+        FResolved := True;
+      end
+      else
+        FResolved := Wait;
+    end;
+    Data := FData;
+    Result := Data <> nil;
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+// While the GPU is busy, the CPU may finish a prefix of independent
+// rows. Each row is committed exactly once. Never revisit an earlier row
+// after advancing noise, memory latches or the guest's hidden bits.
+procedure MapRasterRows(const Job: IEmulationRasterJob; Wait: Boolean; var Pending: Boolean; var Pixels: PCardinal);
+begin
+  var Data: Pointer;
+  if Job.TryMap(Wait, Data) then
+  begin
+    Pixels := Data;
+    Pending := False;
+  end
+  else if Wait then
+    Pending := False; // Readback failed. Continue with the software path.
+end;
+
+procedure TN64RDP.FlushFill;
+begin
+  var Shared := (FGroup <> nil) and not FSerialPrim and (FGroup.FFillQueue <> nil);
+  var Job: IEmulationRasterJob := nil;
+  // Even an empty band must join before the leader reads the spans.
+  if Shared then
+  begin
+    FGroup.Barrier(Self, TN64RDPGroup.BarrierFill);
+    Job := FBandJob;
+    FBandJob := nil;
+  end;
+  if FFillRows = 0 then Exit;
+  var P: TRDPFillParams;
+  P.Fill := FFill;
+  P.BPP := ColorBytes;
+  P.Rows := FFillRows;
+  var Pixels: PCardinal := nil;
+  if not Shared and (FFillWords >= 4096) then
+  begin
+    var Queue: IEmulationRasterQueue;
+    var Bytes := FFillRows * SizeOf(TRDPFillSpan);
+    if Supports(FFillBatch, IEmulationRasterQueue, Queue) then
+      Job := Queue.Submit(FFillWidth, FFillRows, P, SizeOf(P), FFillSpans[0],
+        Bytes, Bytes, Bytes, [], FFillWords * 4, FBand)
+    else
+    begin
+      if Length(FFillOutput) < FFillWords then SetLength(FFillOutput, FFillWords);
+      if FFillBatch.Run(FFillWidth, FFillRows, P, SizeOf(P), FFillSpans[0], Bytes, FFillOutput[0], FFillWords * 4) then
+        Pixels := @FFillOutput[0];
+    end;
+  end;
+  var Pending := Job <> nil;
+  for var I := 0 to FFillRows - 1 do
+  begin
+    var Span := FFillSpans[I];
+    if Pending and (((I and 3) = 0) or (I >= FFillRows div 4)) then
+      MapRasterRows(Job, I >= FFillRows div 4, Pending, Pixels);
+    if Pixels <> nil then
+    begin
+      var Hidden := Span.Offset + ((Span.Bytes + 7) div 8) * 2;
+      FBus.RDPWriteSpan(Span.Address, Span.Bytes, P.BPP,
+        @Pixels[Span.Offset], @Pixels[Hidden]);
+    end
+    else
+    begin
+      // A busy GPU or small clipped span only needs the original stores.
+      var A := Span.Address;
+      while A < Span.Address + Span.Bytes do
+      begin
+        if P.BPP = 4 then
+          MemWrite32Hidden(A, FFill, Byte(((FFill shr 16) and 1) * 3), Byte((FFill and 1) * 3))
+        else
+        begin
+          var V := FFill;
+          if (A and 2) = 0 then V := V shr 16;
+          MemWrite16Hidden(A, V and $FFFF, Byte((V and 1) * 3));
+        end;
+        Inc(A, P.BPP);
+      end;
+    end;
+  end;
+end;
+
+// Gather only visible rows. Keep non-owned rows in the replay so each
+// band advances noise, dither and hidden writes in the original order.
+procedure TN64RDP.CollectTextureRow(Y: Integer);
+begin
+  var L, H: Integer;
+  if not RowSpan(Y, L, H) then Exit;
+  var R: PN64TextureRow := @FTextureRows[FTextureCount];
+  Inc(FTextureCount);
+  R.Y := Y;
+  R.Draw := FDrawCount;
+  R.Left := L;
+  R.Width := H - L + 1;
+  R.UnscrX := FPrim.UnscrX;
+  Move(FPrim.SpanAttribute, R.Attributes, SizeOf(R.Attributes));
+  Move(FPrim.Major, R.Major, SizeOf(R.Major));
+  Move(FPrim.Minor, R.Minor, SizeOf(R.Minor));
+  Move(FPrim.Invalid, R.Invalid, SizeOf(R.Invalid));
+  Inc(FTextureTotal, R.Width);
+  R.Owned := OwnsRow(Y);
+  if R.Owned then Inc(FTextureSamples, R.Width);
+end;
+
+procedure TN64RDP.RunTextureBatch(out Job: IEmulationRasterJob; var Input: TArray<Cardinal>; Shared: Boolean);
+const
+  // Fixed start beyond the largest single-pass TMEM and span header.
+  DepthBase = RDPPrimitiveStart + MaxTriangleDraws * RDPPrimitiveStride + 1024 * RDPTextureStride;
+type
+  TLine = record
+    Left, Limit, Base: Integer;
+  end;
+var
+  Lines: array[0..1023] of TLine;
+  Passes: array[0..MaxTriangleDraws - 1] of TEmulationRasterPass;
+  Params: array[0..MaxTriangleDraws - 1] of TRDPTextureParams;
+
+  function LayoutLines: Integer;
+  begin
+    // Compact the shared Z/image by screen row. Gaps are never sampled.
+    // Repeated visits to the same pixel must address exactly the same word.
+    FillChar(Lines, SizeOf(Lines), 0);
+    for var I := FFirstRow to FTextureCount - 1 do
+    begin
+      var Row: PN64TextureRow := @FTextureRows[I];
+      var Y := Row.Y;
+      if (Lines[Y].Limit = 0) or (Row.Left < Lines[Y].Left) then Lines[Y].Left := Row.Left;
+      Lines[Y].Limit := Max(Lines[Y].Limit, Row.Left + Row.Width);
+    end;
+    Result := 0;
+    for var Y := 0 to High(Lines) do
+    begin
+      Lines[Y].Base := Result - Lines[Y].Left;
+      Inc(Result, Lines[Y].Limit - Lines[Y].Left);
+    end;
+  end;
+
+  procedure PackTile(Tile, Start: Integer);
+  begin
+    var T := FTiles[Tile];
+    var Info := FTileInfo[Tile];
+    var D: TRDPTileParams;
+    D.Base := T.TMEM * 8;
+    D.Pitch := T.Line * 8;
+    D.Format := T.Format;
+    D.Size := T.Size;
+    D.Palette := T.Palette;
+    D.Flags := Ord(Info.ClampS) or (Ord(Info.ClampT) shl 1) or (Ord(T.MirrorS) shl 2) or
+      (Ord(T.MirrorT) shl 3) or (Ord(FBilinearFiltering) shl 4);
+    D.SL := T.SL;
+    D.TL := T.TL;
+    D.SH := T.SH;
+    D.TH := T.TH;
+    D.LimitS := Info.LimitS;
+    D.LimitT := Info.LimitT;
+    D.ShiftS := T.ShiftS;
+    D.ShiftT := T.ShiftT;
+    D.MaskS := Info.MaskS;
+    D.MaskT := Info.MaskT;
+    Move(D, Input[Start], SizeOf(D));
+  end;
+
+  procedure PackPrimitive(const Prim: TN64Primitive; Base: Integer);
+  begin
+    for var J := 0 to 3 do
+    begin
+      Input[Base + J] := Cardinal(Prim.Coeff[1, J]);
+      Input[Base + 4 + J] := Cardinal(Prim.ShadeDX[J]);
+      Input[Base + 8 + J] := Cardinal(Prim.ShadeDY[J]);
+    end;
+    for var J := 0 to 2 do
+    begin
+      Input[Base + 12 + J] := Cardinal(Prim.Coeff[1, 4 + J]);
+      Input[Base + 15 + J] := Cardinal(Prim.Coeff[3, 4 + J]) and not Cardinal($7FFF);
+    end;
+    Input[Base + 18] := Cardinal(2 * Ord(Prim.Flip) - 1);
+    Input[Base + 19] := Cardinal(Prim.Coeff[1, 7]);
+    Input[Base + 20] := Cardinal(Prim.DepthDY);
+    var Delta := Cardinal(0);
+    if (FOtherLo and 4) <> 0 then Delta := FPrimitiveDelta
+    else if (Prim.Code and 1) <> 0 then Delta := Prim.DepthDelta;
+    Input[Base + 21] := Delta;
+    Input[Base + 22] := EncodedDZ(Delta);
+  end;
+
+  procedure CheckSource(Leg: Byte; var Params: TRDPTextureParams);
+  begin
+    case Leg shr 2 of
+      InShade: Params.Interpolate := 1;
+      InNoise: FTextureCombine := False;
+      InTexelNext: FTextureNext := True;
+    end;
+  end;
+
+  function MaterialOffset(Pass: Integer): Integer;
+  begin
+    if Pass = 0 then Exit(0);
+    Result := RDPPrimitiveStart + (FLastDraw - FFirstDraw + 1) * RDPPrimitiveStride
+      + (Pass - 1) * RDPMaterialStride - RDPTileStart;
+  end;
+
+  procedure PackMaterial(const Prim: TN64Primitive; Offset: Integer; var P: TRDPTextureParams);
+  begin
+    PackTile(Prim.Tile, Offset + RDPTileStart);
+    if Prim.Cycle = 1 then PackTile((Prim.Tile + 1) and 7, Offset + RDPTileStart + 16);
+    if FHasCombine then
+      for var C := FMode.FirstCycle to 1 do
+        for var J := 0 to 3 do
+        begin
+          CheckSource(FMode.LegA[C, J], P);
+          CheckSource(FMode.LegB[C, J], P);
+          CheckSource(FMode.LegC[C, J], P);
+          CheckSource(FMode.LegD[C, J], P);
+          Input[Offset + RDPLegStart + C * 4 + J] := Cardinal(FMode.LegA[C, J]) or
+            (Cardinal(FMode.LegB[C, J]) shl 8) or (Cardinal(FMode.LegC[C, J]) shl 16) or
+            (Cardinal(FMode.LegD[C, J]) shl 24);
+        end;
+    if FTextureCombine then Move(FIn.Flat, Input[Offset + RDPSourceStart], SizeOf(FIn.Flat));
+  end;
+
+begin
+  Job := nil;
+  var Samples := FTextureSamples;
+  if Shared then Samples := FTextureTotal;
+  if Samples < 4096 then Exit;
+  var P := Default(TRDPTextureParams);
+  P.RowStart := RDPPrimitiveStart + (FLastDraw - FFirstDraw + 1) * RDPPrimitiveStride;
+  P.Mode := Integer(FOtherHi);
+  P.MinLevel := FMinLevel;
+  P.MaxLevel := FPrim.MaxLevel;
+  // Only prefetch Z for disjoint, aligned images with independent rows.
+  // Overlaps must observe earlier writes from the same primitive.
+  FTextureDepth := ((FOtherLo and $30) <> 0) and (((FPrim.Code and 1) <> 0) or
+    ((FOtherLo and 4) <> 0)) and FBus.DirectMemory and (FColorSize >= 2) and
+    not Odd(FZAddress) and (FScissorX1 <= FColorWidth) and
+    (FZAddress + Cardinal(FScissorY1 * FColorWidth * 2) <= FBus.RAMSize) and
+    ((FZAddress + Cardinal(FScissorY1 * FColorWidth * 2) <= FColorAddress) or
+     (FColorAddress + Cardinal(FScissorY1 * FColorWidth * ColorBytes) <= FZAddress));
+  P.DepthOnly := Ord((FPrim.Code and 2) = 0);
+  if (P.DepthOnly <> 0) and not FTextureDepth then Exit;
+  var Live := FPassCount > 1;
+  var ImageSamples := Samples;
+  if Live then
+  begin
+    if not FTextureDepth then Exit;
+    ImageSamples := LayoutLines;
+    Inc(P.RowStart, (FPassCount - 1) * RDPMaterialStride);
+    // Format 1 only keeps Z. Formats 2 and 3 keep RGBA16 and RGBA32,
+    // respectively. Format 4 reads intensity from the high byte.
+    P.LiveFormat := 1;
+    if (FOtherLo and $40) <> 0 then
+    begin
+      P.LiveFormat := FColorSize;
+      if (FColorSize = 2) and (FColorFormat <> 0) then P.LiveFormat := 4;
+    end;
+    if P.DepthOnly = 1 then P.DepthOnly := 2; // Shade without fetching texels.
+  end;
+  var Header := P.RowStart + RDPTextureStride * (FTextureCount - FFirstRow);
+  var Count := Header;
+  var Cache: IEmulationRasterRegions := nil;
+  if FTextureDepth then
+  begin
+    P.DepthMode := Integer(FOtherLo and $C34);
+    if (FOtherLo and 4) <> 0 then P.PrimitiveZ := Integer(FPrimitiveDepth);
+    if (FOtherLo and 16) <> 0 then
+    begin
+      // Several draws can revisit earlier Y coordinates. Use a compact
+      // image for them; the resident cache requires sorted destinations.
+      if (FFirstDraw = FLastDraw) and Supports(FTextureBatch, IEmulationRasterRegions, Cache) then
+        P.ZBuffer := DepthBase
+      else
+        P.ZBuffer := Header;
+      Inc(Count, ImageSamples);
+    end;
+  end;
+  if Length(Input) < Count then SetLength(Input, Count);
+  if P.DepthOnly = 1 then
+  begin
+    FTextureCombine := False;
+    FTextureNext := False;
+    // Only interpenetrating Z comparisons can need the high coefficient
+    // nibble. Otherwise the mask fits in the unused byte of the Z result.
+    P.Stride := 1 + Ord((P.DepthMode and $C10) = $410);
+  end
+  else
+  begin
+    Move(FTMEM, Input[0], SizeOf(FTMEM));
+    for var I := 0 to 63 do
+      Input[1024 + I] := ReciprocalPoint[I] or ((ReciprocalSlope[I] and $3FF) shl 16);
+    FTextureCombine := FHasCombine and ((FOtherHi and $100) = 0);
+    FTextureNext := False;
+    PackMaterial(FPrim, 0, P);
+    if Live then
+    begin
+      // Only the tile descriptors, mux legs and constant slots vary.
+      // All passes read the same TMEM, reciprocal table and image.
+      var Pass := 0;
+      for var I := FFirstDraw to FLastDraw do
+        if FDraws[I].Pass <> Pass then
+        begin
+          Pass := FDraws[I].Pass;
+          ApplyMaterial(FDraws[I].Material);
+          PackMaterial(FDraws[I].Prim, MaterialOffset(Pass), P);
+        end;
+    end;
+    P.Combine := Ord(FTextureCombine);
+    P.LookAhead := Ord(FTextureNext);
+    P.Stride := 2 + Ord(FTextureDepth);
+    if not FTextureCombine then Inc(P.Stride, FPrim.Cycle + P.LookAhead);
+  end;
+  // The first blender cycle in two-cycle mode may consume the previous
+  // pixel's memory latch. Random alpha dither and thresholds also depend
+  // on the ordered pixel stream. Leave these equations to normal replay.
+  var Image := (FOtherLo and $40) <> 0;
+  FTextureBlend := FTextureCombine and (FTextureDepth or ((FOtherLo and $30) = 0)) and
+    not FMode.AlphaNoise and not FMode.CompareStep and
+    ((FPrim.Cycle = 0) or ((FMode.M1A[0] <> 1) and (FMode.M2A[0] <> 1) and (FMode.M2B[0] <> 1))) and
+    (not Image or (FBus.DirectMemory and (FColorSize >= 2) and (FScissorX1 <= FColorWidth) and
+      ((FColorAddress mod Cardinal(ColorBytes)) = 0) and
+      (FColorAddress + Cardinal(FScissorY1 * FColorWidth * ColorBytes) <= FBus.RAMSize)));
+  if Live and not FTextureBlend then Exit;
+  if FTextureBlend then
+  begin
+    P.Blender := 1;
+    if (FMode.M1B[0] = 2) or ((FPrim.Cycle = 1) and (FMode.M1B[1] = 2)) then P.Interpolate := 1;
+    P.Mux := FOtherLo;
+    P.BlendColour := FBlendColor;
+    P.FogColour := FFogColor;
+    P.MemoryColour := (FMemoryColor and $FFFFFF00) or $E0;
+    P.Stride := 2;
+    if Image then
+    begin
+      // Place the image next to Z, preserving the row cache and ensuring
+      // both the shader and the host replay observe the same image read.
+      P.ImageStride := 1 + Ord(P.ZBuffer > 0);
+      if P.ZBuffer = 0 then P.ZBuffer := Header;
+      FImageStride := P.ImageStride;
+      Inc(Count, ImageSamples);
+      if Length(Input) < Count then SetLength(Input, Count);
+      if not Live then FImagePixels := @Input[Header + P.ImageStride - 1];
+    end;
+  end;
+  if not FTextureCombine or ((FPrim.Code and 4) = 0) then P.Interpolate := 0;
+  if FDrawCount = 0 then
+    PackPrimitive(FPrim, RDPPrimitiveStart)
+  else
+    for var I := FFirstDraw to FLastDraw do
+      PackPrimitive(FDraws[I].Prim, RDPPrimitiveStart + (I - FFirstDraw) * RDPPrimitiveStride);
+  var InputStride := Max(1, P.ImageStride);
+  FTextureStride := P.Stride;
+  var Words := Samples * P.Stride;
+  if Words > 4 * 1024 * 1024 then Exit;
+  if Live then
+  begin
+    // Binding zero contains the replay records followed by the mutable
+    // image. Only the records are read back after the last dispatch.
+    P.ZBuffer := Words;
+    FillChar(Input[Header], (Count - Header) * SizeOf(Cardinal), 0);
+    for var I := 0 to FPassCount - 1 do
+    begin
+      Params[I] := P;
+      Passes[I] := Default(TEmulationRasterPass);
+      Passes[I].Params := @Params[I];
+    end;
+  end;
+  var Width := 0;
+  var N := P.RowStart;
+  var Cursor := 0;
+  for var I := FFirstRow to FTextureCount - 1 do
+  begin
+    var R: PN64TextureRow := @FTextureRows[I];
+    if Shared then
+    begin
+      // Only the owning band computes the attributes on 64-bit hosts.
+      var Owner := FGroup.FMembers[(R.Y shr BandRowShift) mod FBands];
+      if I >= Owner.FTextureCount then Exit;
+      var Row: PN64TextureRow := @Owner.FTextureRows[I];
+      if not Row.Owned or (Row.Y <> R.Y) or (Row.Width <> R.Width) or (Row.Left <> R.Left) then Exit;
+      R := Row;
+    end
+    else if not R.Owned then Continue;
+    var Prim: PN64Primitive := @FPrim;
+    if FDrawCount <> 0 then Prim := @FDraws[R.Draw].Prim;
+    Input[N + 17] := RDPPrimitiveStart + (R.Draw - FFirstDraw) * RDPPrimitiveStride;
+    var Offset := Cursor;
+    Inc(Cursor, R.Width);
+    Width := Max(Width, R.Width);
+    Inc(P.Rows);
+    Input[N] := R.Left;
+    Input[N + 1] := R.Width;
+    Input[N + 2] := Offset;
+    for var J := 4 to 6 do
+      Input[N + J - 1] := Cardinal((R.Attributes[J] + Prim.Coeff[1, J] * (R.Left - R.UnscrX)) and $FFFFFFFF);
+    for var Q := 0 to 3 do
+      if R.Invalid[Q] then Input[N + 6 + Q] := $FFFFFFFF
+      else if Prim.Flip then Input[N + 6 + Q] := R.Major[Q] or (R.Minor[Q] shl 16)
+      else Input[N + 6 + Q] := R.Minor[Q] or (R.Major[Q] shl 16);
+    Input[N + 10] := Cardinal((R.Attributes[7] + Prim.Coeff[1, 7] * (R.Left - R.UnscrX)) and $FFFFFFFF);
+    var ImageOffset := Offset;
+    if Live then
+    begin
+      var Pass := FDraws[R.Draw].Pass;
+      if Passes[Pass].Height = 0 then
+      begin
+        Params[Pass].RowStart := N;
+        Params[Pass].MaterialOffset := MaterialOffset(Pass);
+        Params[Pass].MinLevel := FDraws[R.Draw].Material.MinLevel;
+        Params[Pass].MaxLevel := Prim.MaxLevel;
+        Params[Pass].BlendColour := FDraws[R.Draw].Material.Blend;
+        Params[Pass].FogColour := FDraws[R.Draw].Material.Fog;
+      end;
+      Passes[Pass].Width := Max(Passes[Pass].Width, R.Width);
+      Inc(Passes[Pass].Height);
+      Inc(Params[Pass].Rows);
+      ImageOffset := Lines[R.Y].Base + R.Left;
+    end;
+    // Single draws keep comparisons at stable screen coordinates.
+    if Cache <> nil then
+    begin
+      var Start := (R.Y * 1024 + R.Left) * InputStride;
+      Input[N + 11] := Start;
+      FTextureRegions[P.Rows - 1].Destination := (DepthBase + Start) * SizeOf(Cardinal);
+      FTextureRegions[P.Rows - 1].Count := R.Width * InputStride * SizeOf(Cardinal);
+    end
+    else
+      Input[N + 11] := ImageOffset * InputStride;
+    if FTextureBlend then
+    begin
+      var DY := R.Y;
+      if FScissorField then DY := DY shr 1;
+      var D := (DY and 3) * 4;
+      Input[N + 12] := Cardinal(FMode.AlphaDither[D]) or (Cardinal(FMode.AlphaDither[D + 1]) shl 8) or
+        (Cardinal(FMode.AlphaDither[D + 2]) shl 16) or (Cardinal(FMode.AlphaDither[D + 3]) shl 24);
+      if Live and Image then
+        for var K := 0 to 3 do
+        begin
+          var Index := (R.Y and 3) * 4 + K;
+          var Threshold := 7;
+          case (FOtherHi shr 6) and 3 of
+            0: Threshold := Magic[Index];
+            1: Threshold := Bayer[Index];
+          end;
+          Input[N + 12] := Input[N + 12] or (Cardinal(Threshold) shl (K * 8 + 3));
+        end;
+    end;
+    if P.Interpolate <> 0 then
+      for var J := 0 to 3 do
+        Input[N + 13 + J] := Cardinal((R.Attributes[J] + Prim.Coeff[1, J] * (R.Left - R.UnscrX)) and $FFFFFFFF);
+    if (P.ZBuffer > 0) and (R.Y < FScissorY1) then
+      for var X := R.Left to Min(R.Left + R.Width, FScissorX1) - 1 do
+      begin
+        var PixelIndex := R.Y * FColorWidth + X;
+        var Dest := Header + (ImageOffset + X - R.Left) * InputStride;
+        if (P.DepthMode and 16) <> 0 then
+        begin
+          var A := FZAddress + Cardinal(PixelIndex * 2);
+          Input[Dest] := MemRead16(A) or (Cardinal(MemReadHidden(A)) shl 16);
+        end;
+        if P.ImageStride > 0 then
+        begin
+          var Cov := 7;
+          ReadMemoryState(FColorAddress + Cardinal(PixelIndex * ColorBytes), Input[Dest + InputStride - 1], Cov);
+        end;
+      end;
+    Inc(N, RDPTextureStride);
+  end;
+  if Live then
+  begin
+    var Queue: IEmulationRasterPasses;
+    if Supports(FTextureBatch, IEmulationRasterPasses, Queue) then
+      Job := Queue.SubmitPasses(Slice(Passes, FPassCount), SizeOf(P), Input[0],
+        Count * SizeOf(Cardinal), Header * SizeOf(Cardinal), Words * SizeOf(Cardinal), FBand);
+    Exit;
+  end;
+  var RegionCount := 0;
+  var Capacity := Count;
+  if Cache <> nil then
+  begin
+    RegionCount := P.Rows;
+    Capacity := DepthBase + 1024 * 1024 * InputStride;
+  end
+  else
+    Header := Count;
+  var Queue: IEmulationRasterQueue;
+  if Shared then Queue := FGroup.FTextureQueue
+  else Supports(FTextureBatch, IEmulationRasterQueue, Queue);
+  if Queue <> nil then
+  begin
+    Job := Queue.Submit(Width, P.Rows, P, SizeOf(P), Input[0], Count * SizeOf(Cardinal),
+      Header * SizeOf(Cardinal), Capacity * SizeOf(Cardinal), Slice(FTextureRegions, RegionCount),
+      Words * SizeOf(Cardinal), FBand);
+    Exit;
+  end;
+  var Ready: Boolean;
+  if Length(FTextureOutput) < Words then SetLength(FTextureOutput, Words);
+  if Cache <> nil then
+    Ready := Cache.RunRegions(Width, P.Rows, P, SizeOf(P), Input[0], Count * SizeOf(Cardinal),
+      Header * SizeOf(Cardinal), Capacity * SizeOf(Cardinal), Slice(FTextureRegions, RegionCount),
+      FTextureOutput[0], Words * SizeOf(Cardinal))
+  else
+    Ready := FTextureBatch.Run(Width, P.Rows, P, SizeOf(P), Input[0], Count * SizeOf(Cardinal),
+      FTextureOutput[0], Words * SizeOf(Cardinal));
+  if Ready then FTexturePixels := @FTextureOutput[0];
+end;
+
+function TN64RDP.CaptureMaterial: TN64Material;
+begin
+  Result.Primitive := FPrimitive;
+  Result.Environment := FEnvironment;
+  Result.PrimitiveLOD := FPrimitiveLOD;
+  Result.MinLevel := FMinLevel;
+  Result.Blend := FBlendColor;
+  Result.Fog := FFogColor;
+  Result.CombineHi := FCombineHi;
+  Result.CombineLo := FCombineLo;
+end;
+
+procedure TN64RDP.ApplyMaterial(const M: TN64Material);
+begin
+  FPrimitive := M.Primitive;
+  FEnvironment := M.Environment;
+  FPrimitiveLOD := M.PrimitiveLOD;
+  FMinLevel := M.MinLevel;
+  FBlendColor := M.Blend;
+  FFogColor := M.Fog;
+  FCombineHi := M.CombineHi;
+  FCombineLo := M.CombineLo;
+  DecodeMode((FPrim.Code and 2) <> 0);
+end;
+
+function TN64RDP.CanAppendCommand(Code, A, B: Cardinal): Boolean;
+begin
+  // Material commands change neither covered addresses nor the tile data.
+  // Reject a new random source before it can change band eligibility.
+  Result := False;
+  if FDrawCount >= Length(FDraws) then Exit;
+  if Code in [56..60] then
+  begin
+    if (Code = 60) and ((((A shr 5) and 15) = 7) or
+      ((FPrim.Cycle = 1) and (((A shr 20) and 15) = 7))) then Exit;
+    Exit(CanKeepDepth);
+  end;
+  if Code <> FPrim.Code then Exit;
+  var Tile := Integer((A shr 16) and 7);
+  if (Tile <> FPrim.Tile) or (Integer((A shr 19) and 7) <> FPrim.MaxLevel) then
+  begin
+    if not CanKeepDepth then Exit;
+    if ((Code and 2) <> 0) and ((FTiles[Tile].Format = 1) or
+      ((FPrim.Cycle = 1) and (FTiles[(Tile + 1) and 7].Format = 1))) then Exit;
+  end;
+  var YL := Integer(SignedValue(SX(A and $3FFF, 14)));
+  var YH := Integer(SignedValue(SX(B and $3FFF, 14)));
+  // Bound storage before walking the edges, including partial rows.
+  Result := (YL > YH) and (FTextureCount + (YL - YH + 6) div 4 <= 1024);
+end;
+
+function TN64RDP.IntersectRows(const A, B: TN64TriangleDraw): Boolean;
+begin
+  // Each draw visits Y in ascending order. Include partially covered
+  // edge pixels so a later compare never reads stale Z or image data.
+  var I := A.FirstRow;
+  var J := B.FirstRow;
+  while (I < A.EndRow) and (J < B.EndRow) do
+  begin
+    var L: PN64TextureRow := @FTextureRows[I];
+    var R: PN64TextureRow := @FTextureRows[J];
+    if L.Y = R.Y then
+    begin
+      if (L.Left < R.Left + R.Width) and (R.Left < L.Left + L.Width) then Exit(True);
+      Inc(I);
+      Inc(J);
+    end
+    else if L.Y < R.Y then Inc(I)
+    else Inc(J);
+  end;
+  Result := False;
+end;
+
+function TN64RDP.CanKeepDepth: Boolean;
+begin
+  // Only fully resolved pixels can feed a later Z test without replay.
+  // The fail-safe checks in RunTextureBatch also apply to this path.
+  Result := ((FOtherLo and $30) = $30) and (((FPrim.Code and 1) <> 0) or
+    ((FOtherLo and 4) <> 0)) and FBus.DirectMemory and FHasCombine and
+    ((FOtherHi and $100) = 0) and not FMode.NeedsNoise and not FMode.CompareStep and
+    (not FMode.RGBNoise or ((FOtherLo and $40) = 0)) and
+    ((FColorAddress mod Cardinal(ColorBytes)) = 0) and
+    (FColorAddress + Cardinal(FScissorY1 * FColorWidth * ColorBytes) <= FBus.RAMSize) and
+    (FZAddress + Cardinal(FScissorY1 * FColorWidth * 2) <= FBus.RAMSize) and
+    Supports(FTextureBatch, IEmulationRasterPasses);
+end;
+
+function TN64RDP.HoldTriangles: Boolean;
+begin
+  Result := (FDrawCount > 0) and (FDrawCount < MaxTriangleDraws) and
+    (FTextureCount < 1024) and (FCommandCount = 0) and CanKeepDepth;
+  if not Result or (FDrawCount < 2) then Exit;
+
+  // Small packets can still grow in the next list. Submit large packets
+  // immediately so the device can work while the producer runs ahead.
+  // Leave adaptive probes synchronous so their timing excludes idle time.
+  for var I := 0 to FDrawCount - 1 do
+    if FDraws[I].Total >= SharedThreshold then
+    begin
+      FDeferReplay := True;
+      try
+        FinishTriangles;
+      finally
+        FDeferReplay := False;
+      end;
+      Exit(FDeferredJob <> nil);
+    end;
+end;
+
+procedure TN64RDP.ResumeTriangles;
+begin
+  if FDeferredJob <> nil then FinishTriangles;
+end;
+
+procedure TN64RDP.FinishTriangles;
+begin
+  if FDrawCount = 0 then Exit;
+  var FinalMaterial := CaptureMaterial;
+  // Disjoint draws share one dispatch. A dependency starts an ordered
+  // dispatch on capable queues, or ends the packet on the legacy path.
+  // Every band makes the same decision, including bands with no rows.
+  // A submitted job already has its pass ranges and per-band counts.
+  if FDeferredJob <> nil then
+  begin
+    FlushTextureRows;
+    FFirstDraw := FLastDraw + 1;
+  end;
+  while FFirstDraw < FDrawCount do
+  begin
+    FFirstRow := FDraws[FFirstDraw].FirstRow;
+    var PassFirst := FFirstDraw;
+    FPassCount := 1;
+    FTextureSamples := 0;
+    FTextureTotal := 0;
+    for var I := FFirstDraw to FDrawCount - 1 do
+    begin
+      // A new material needs its own push constants even for disjoint
+      // geometry. Ignore empty draws when choosing a pass.
+      var Conflict := False;
+      if FDraws[I].Total > 0 then
+      begin
+        if FTextureTotal = 0 then PassFirst := I;
+        Conflict := (FDraws[I].Prim.Tile <> FDraws[PassFirst].Prim.Tile) or
+          (FDraws[I].Prim.MaxLevel <> FDraws[PassFirst].Prim.MaxLevel) or
+          not CompareMem(@FDraws[I].Material, @FDraws[PassFirst].Material, SizeOf(TN64Material));
+      end;
+      for var J := PassFirst to I - 1 do
+        if IntersectRows(FDraws[J], FDraws[I]) then
+        begin
+          Conflict := True;
+          Break;
+        end;
+      if Conflict then
+      begin
+        if (FPassCount = 1) and not CanKeepDepth then Break;
+        Inc(FPassCount);
+        PassFirst := I;
+      end;
+      FDraws[I].Pass := FPassCount - 1;
+      FLastDraw := I;
+      FTextureCount := FDraws[I].EndRow;
+      Inc(FTextureSamples, FDraws[I].Samples);
+      Inc(FTextureTotal, FDraws[I].Total);
+    end;
+    // A material command can be the last command before a sync. Use
+    // the draw's constants even when no triangle consumed the new ones.
+    var First := FFirstDraw;
+    while (First < FLastDraw) and (FDraws[First].Total = 0) do Inc(First);
+    FPrim := FDraws[First].Prim;
+    ApplyMaterial(FDraws[First].Material);
+    FlushTextureRows;
+    if FDeferredJob <> nil then
+    begin
+      ApplyMaterial(FinalMaterial);
+      Exit;
+    end;
+    FFirstDraw := FLastDraw + 1;
+  end;
+  // A fully clipped last triangle may have had no replay rows.
+  FPrim := FDraws[FDrawCount - 1].Prim;
+  ApplyMaterial(FinalMaterial);
+  FPrimSeq := FDraws[FDrawCount - 1].Sequence;
+  FDrawFlip := FPrim.Flip;
+  FFirstRow := 0;
+  FPassCount := 0;
+  FFirstDraw := 0;
+  FLastDraw := 0;
+  FDrawCount := 0;
+  FPreviousDraws := 0;
+end;
+
+function TN64RDP.SharedThreshold: Integer;
+begin
+  Result := 8192 * Min(FBands, 4);
+end;
+
+procedure TN64RDP.FlushTextureRows;
+begin
+  var Job: IEmulationRasterJob;
+  // All bands see the same geometry, including bands with no owned rows.
+  // Small primitives finish faster in parallel on the CPU than with a
+  // barrier, packing and readback. Cap the threshold for large groups.
+  var Shared := (FGroup <> nil) and not FSerialPrim and (FGroup.FTextureQueue <> nil);
+  var Resuming := FDeferredJob <> nil;
+  if Resuming then
+  begin
+    Job := FDeferredJob;
+    FDeferredJob := nil;
+  end
+  else if not Shared then
+    RunTextureBatch(Job, FTextureInput, False)
+  else if FTextureTotal >= SharedThreshold then
+  begin
+    FGroup.Barrier(Self, TN64RDPGroup.BarrierTexture);
+    Job := FBandJob;
+    FBandJob := nil;
+  end;
+  if FDeferReplay and (Job <> nil) then
+  begin
+    FDeferredJob := Job;
+    Exit;
+  end;
+  var Pending := Job <> nil;
+  var Cursor := 0;
+  // Don't poll the fence on every narrow scanline. Bound duplicated
+  // work to a quarter of the band and at most 2048 samples.
+  var Prefix := Min(2048, FTextureSamples div 4);
+  var NextPoll := 0;
+  var OwnedSamples := 0;
+  var Draw := -1;
+  try
+    for var I := FFirstRow to FTextureCount - 1 do
+    begin
+      var R: PN64TextureRow := @FTextureRows[I];
+      if Draw <> R.Draw then
+      begin
+        Draw := R.Draw;
+        if FDrawCount <> 0 then
+        begin
+          FPrim := FDraws[Draw].Prim;
+          if Resuming or (FPassCount > 1) then ApplyMaterial(FDraws[Draw].Material);
+          FPrimSeq := FDraws[Draw].Sequence;
+          FDrawFlip := FPrim.Flip;
+        end;
+        if (FOtherLo and 4) <> 0 then FTextureDZ := EncodedDZ(FPrimitiveDelta)
+        else FTextureDZ := EncodedDZ(FPrim.DepthDelta);
+      end;
+      FPrim.UnscrX := R.UnscrX;
+      Move(R.Attributes, FPrim.SpanAttribute, SizeOf(R.Attributes));
+      Move(R.Major, FPrim.Major, SizeOf(R.Major));
+      Move(R.Minor, FPrim.Minor, SizeOf(R.Minor));
+      Move(R.Invalid, FPrim.Invalid, SizeOf(R.Invalid));
+      if Pending and R.Owned and ((OwnedSamples >= NextPoll) or (OwnedSamples + R.Width > Prefix)) then
+      begin
+        MapRasterRows(Job, OwnedSamples + R.Width > Prefix, Pending, FTexturePixels);
+        NextPoll := OwnedSamples + 256;
+      end;
+      FTextureActive := (FTexturePixels <> nil) and R.Owned;
+      FTextureBase := Cursor - R.Left;
+      if R.Owned then Inc(OwnedSamples, R.Width);
+      if Shared or R.Owned then Inc(Cursor, R.Width);
+      // BeginList resets clocks, even when older draws are still queued.
+      var Clocks := FWorkClocks;
+      RasterRow(R.Y);
+      if Draw < FPreviousDraws then FWorkClocks := Clocks;
+    end;
+    if FProbeStart <> 0 then FGroup.EndProbe(Self, Job <> nil);
+  finally
+    FProbeStart := 0;
+    FTextureActive := False;
+    FTexturePixels := nil;
+    FImagePixels := nil;
+  end;
+end;
+
 procedure TN64RDP.RasterRow(Y: Integer);
 begin
   var Left, Right: Integer;
@@ -3512,6 +4496,23 @@ begin
     if FCarryPrim then
       LoadCarry(Y);
     RowAddresses(Y);
+    if FBatchFill then
+    begin
+      CollectFill(Y, Left, Right, EndX);
+      Exit;
+    end;
+    if FTextureActive then
+    begin
+      while True do
+      begin
+        var Mask := Integer(FTexturePixels[(FTextureBase + X) * FTextureStride] and 255);
+        if Mask <> 0 then RasterPixel(X, Y, Mask, PopCount8[Mask], Step);
+        if X = EndX then Break;
+        Inc(X, Step);
+      end;
+      CompleteDelayedHidden;
+      Exit;
+    end;
     // Strictly inside the span of every quarter line that has one, the mask
     // is the same.
     var InnerLo := -1;
@@ -3611,22 +4612,22 @@ begin
         (Cardinal(Clamp9(Integer((A2 shr 4) and $1FF))) shl 8) or Cardinal(Clamp9(Integer((A3 shr 4) and $1FF)));
     end;
   end;
-  if (FPrim.Code and 2) <> 0 then
+  if not FTextureActive and ((FPrim.Code and 2) <> 0) then
   begin
     Attributes[4] := Integer(Cardinal(FPrim.SpanAttribute[4] + FPrim.Coeff[1, 4] * SpanX));
     Attributes[5] := Integer(Cardinal(FPrim.SpanAttribute[5] + FPrim.Coeff[1, 5] * SpanX));
     Attributes[6] := Integer(Cardinal(FPrim.SpanAttribute[6] + FPrim.Coeff[1, 6] * SpanX));
   end;
-  if (FPrim.Code and 1) <> 0 then
+  if ((FPrim.Code and 1) <> 0) and not (FTextureActive and FTextureDepth) then
     Attributes[7] := Integer(Cardinal(FPrim.SpanAttribute[7] + FPrim.Coeff[1, 7] * SpanX));
   {$ELSE}
   if (FPrim.Code and 4) <> 0 then
     for var I := 0 to 3 do
       Attributes[I] := WrapSigned32(FPrim.SpanAttribute[I] + FPrim.Coeff[1, I] * SpanX);
-  if (FPrim.Code and 2) <> 0 then
+  if not FTextureActive and ((FPrim.Code and 2) <> 0) then
     for var I := 4 to 6 do
       Attributes[I] := WrapSigned32(FPrim.SpanAttribute[I] + FPrim.Coeff[1, I] * SpanX);
-  if (FPrim.Code and 1) <> 0 then
+  if ((FPrim.Code and 1) <> 0) and not (FTextureActive and FTextureDepth) then
     Attributes[7] := WrapSigned32(FPrim.SpanAttribute[7] + FPrim.Coeff[1, 7] * SpanX);
   var Shade: Cardinal := 0;
   if (FPrim.Code and 4) <> 0 then
@@ -3646,7 +4647,26 @@ begin
   // Without texture the combiner's texels are the shade (DecodeMode), and
   // so is a copied pixel.
   FLODFraction := 0;
-  if (FPrim.Code and 2) <> 0 then
+  if FTextureActive then
+  begin
+    var Sample := (FTextureBase + X) * FTextureStride;
+    if (FPrim.Code and 2) <> 0 then FLODFraction := Integer((FTexturePixels[Sample] shr 8) and $1FF);
+    if not FTextureCombine and ((FPrim.Code and 2) <> 0) then
+    begin
+      FIn.Slots[InTexel] := TexelFromRGBA(FTexturePixels[Sample + 1]);
+      if FPrim.Cycle = 1 then FIn.Slots[InTexel1] := TexelFromRGBA(FTexturePixels[Sample + 2]);
+      if FTextureNext then
+        FIn.Slots[InTexelNext] := TexelFromRGBA(FTexturePixels[Sample + 2 + FPrim.Cycle]);
+      if not FHasCombine then Shade := FTexturePixels[Sample + 1];
+    end;
+    if FTextureStride = 1 then
+      FTextureZ := FTexturePixels[Sample] shr 8
+    else if FTextureBlend then
+      FTextureZ := (FTexturePixels[Sample] shr 17) or ((FTexturePixels[Sample + 1] and 16) shl 11)
+    else if FTextureDepth then
+      FTextureZ := FTexturePixels[Sample + FTextureStride - 1];
+  end
+  else if (FPrim.Code and 2) <> 0 then
   begin
     // TextureDivide and Texture(.., 0, Default) are pure within a
     // primitive. The previous pixel's look-ahead (NextS/NextT and
@@ -3748,7 +4768,12 @@ begin
   end;
   var Depth := -1;
   var Delta: Cardinal := 1;
-  if (FPrim.Code and 1) <> 0 then
+  if FTextureActive and FTextureDepth then
+  begin
+    Depth := 0; // The compressed Z and test results are already in FTextureZ.
+    Delta := FPrim.DepthDelta;
+  end
+  else if (FPrim.Code and 1) <> 0 then
   begin
     var Z := ShiftRight(Attributes[7], 10) and $3FFFFF;
     if Coverage = 8 then
@@ -3790,11 +4815,19 @@ begin
     end;
     FIn.Slots[InNoise].C[0] := Integer(FNoise);
     FIn.Slots[InLOD].C[0] := FLODFraction;
-    Pixel(X, Y, Combine(Shade), False, Depth, Delta, Coverage, (Mask and $80) <> 0);
+    var Color: Cardinal;
+    if FTextureActive and FTextureCombine then
+    begin
+      FShadeAlpha := Min(255, Integer(Shade and $FF) + FAlphaDither);
+      FKeyShade := FPixelKey;
+      Color := FTexturePixels[(FTextureBase + X) * FTextureStride + 1];
+    end
+    else Color := Combine(Shade);
+    Pixel(X, Y, Color, False, Depth, Delta, Coverage, (Mask and $80) <> 0);
   end;
 end;
 
-procedure TN64RDP.Triangle(Code: Cardinal);
+procedure TN64RDP.Triangle(Code: Cardinal; More, MayContinue: Boolean);
 var
   XH, XM, XL, DH, DM, DL: Int64;
   YH, YM, YL, BaseY: Integer;
@@ -3916,6 +4949,40 @@ begin
       FPrim.DepthDelta := Bit shl 1;
     end;
   end;
+  // No delayed byte writes, texture fetches, colour carry or pipeline
+  // crash in this subset. Each band commits before the next primitive.
+  FBatchFill := (FFillBatch <> nil) and not FTimingOnly and (Code = 8) and
+    (FPrim.Cycle = 3) and (FColorSize in [2, 3]) and (FColorAddress and 1 = 0) and
+    ((FOtherLo and $70) = 0) and FBus.DirectMemory and not FCarryPrim and (YL - YH >= 128);
+  if FBatchFill then
+  begin
+    FFillRows := 0;
+    FFillWords := 0;
+    FFillWidth := 0;
+  end;
+  // The worker can keep a trailing eligible draw until the next material
+  // or a request for the affected memory. Synchronous Feed never does.
+  if MayContinue and not More and not FTimingOnly and
+    (FTextureBatch <> nil) and not FSerialPrim and not FCarryPrim and
+    (FPrim.Cycle < 2) and CanKeepDepth then More := True;
+  // Fixed tiles only. The second cycle samples the adjacent tile. YUV,
+  // convert-one and dynamic LOD selection retain the scalar pipeline.
+  // Even very short triangles can amortize a submission together.
+  var BatchTexture := (FTextureBatch <> nil) and not FTimingOnly and not FCarryPrim and
+    (FPrim.Cycle < 2) and ((YL - YH >= 64) or More or (FDrawCount > 0));
+  if BatchTexture then
+    if (Code and 2) = 0 then
+      BatchTexture := ((FOtherLo and $30) <> 0) and (((Code and 1) <> 0) or ((FOtherLo and 4) <> 0))
+    else
+      BatchTexture := ((FOtherHi and $10800) = $800) and (FTiles[FPrim.Tile].Format <> 1) and
+        ((FPrim.Cycle = 0) or (((FOtherHi and $600) = $400) and (FTiles[(FPrim.Tile + 1) and 7].Format <> 1)));
+  if BatchTexture then
+  begin
+    FTextureSamples := 0;
+    FTextureTotal := 0;
+    if FDrawCount = 0 then FTextureCount := 0;
+    if FTextureRows = nil then SetLength(FTextureRows, 1024);
+  end;
   BaseY := Integer(ShiftRight(YH, 2));
   var QuarterStart := BaseY * 4;
   var LastQuarter := Min(YL, FScissorQuarterY1) - 1;
@@ -4020,10 +5087,34 @@ begin
       end;
     end;
     if Q = 3 then
-      RasterRow(Y);
+      if BatchTexture then CollectTextureRow(Y) else RasterRow(Y);
     XMajor := WrapSigned32(XMajor + MajorStep);
     XMinor := WrapSigned32(XMinor + MinorStep);
   end;
+  if BatchTexture then
+  begin
+    // Only the worker owns a complete buffered command segment. A
+    // synchronous Execute must finish before fetching the next command.
+    if (FDrawCount > 0) or (More and not FSerialPrim and
+      (((FGroup <> nil) and (FGroup.FTextureQueue <> nil)) or
+       ((FGroup = nil) and not Traced and not Assigned(FOnPrimitive) and (BandReason(False) = 0)))) then
+    begin
+      var Draw: PN64TriangleDraw := @FDraws[FDrawCount];
+      Draw.Prim := FPrim;
+      Draw.Material := CaptureMaterial;
+      Draw.Sequence := FPrimSeq;
+      if FDrawCount = 0 then Draw.FirstRow := 0
+      else Draw.FirstRow := FDraws[FDrawCount - 1].EndRow;
+      Draw.EndRow := FTextureCount;
+      Draw.Samples := FTextureSamples;
+      Draw.Total := FTextureTotal;
+      Inc(FDrawCount);
+      if not More then FinishTriangles;
+    end
+    else
+      FlushTextureRows;
+  end;
+  if FBatchFill then FlushFill;
   if Assigned(FOnPrimitive) then
     FOnPrimitive(FPrimPixels);
 end;
@@ -4137,13 +5228,14 @@ end;
 
 procedure TN64RDP.BeginList;
 begin
+  FPreviousDraws := FDrawCount;
   FWorkClocks := 0;
   FTransferBits := 0;
   FLazyClocks := False;
   FCapturedCount := 0;
 end;
 
-function TN64RDP.Feed(W0, W1: Cardinal): Integer;
+function TN64RDP.Feed(W0, W1: Cardinal; NextHeader: Cardinal): Integer;
 begin
   Result := FeedNone;
   FCommand[FCommandCount] := W0;
@@ -4167,6 +5259,8 @@ begin
     Words := 4;
   if FCommandCount < Words then
     Exit;
+  if (FDrawCount <> 0) and not CanAppendCommand(Code, A, B) then
+    FinishTriangles;
   // Trace words live in a field: a managed local here would give Feed an
   // implicit try/finally and keep all of its variables in memory.
   if Assigned(FOnCommand) or Assigned(FOnCommandCompleted) then
@@ -4424,7 +5518,10 @@ begin
         FModeDirty := True;
       end;
     8..15:
-      Triangle(Code);
+      // A matching next header also allows ordinary single-material batching.
+      Triangle(Code, ((NextHeader xor A) and $3F3F0000) = 0,
+        Assigned(FOnDataIn) and ((NextHeader = 0) or (((NextHeader shr 24) and 63) = Code) or
+        (((NextHeader shr 24) and 63) in [56..60])));
   else
     raise EN64Unsupported.CreateFmt('RDP opcode %2.2x is not implemented', [Code]);
   end;
@@ -4592,10 +5689,139 @@ begin
     FSlots[I].Event := TEvent.Create(nil, False, False, '');
     Members[I].JoinGroup(Self, I, Length(Members));
   end;
+  BindRasterQueues;
+end;
+
+procedure TN64RDPGroup.BindRasterQueues;
+begin
+  FillChar(FCosts, SizeOf(FCosts), 0);
+  FTextureQueue := nil;
+  FFillQueue := nil;
+  if Length(FMembers) < 2 then Exit;
+  var Leader := FMembers[0];
+  for var Member in FMembers do
+    if (Member.FBus <> Leader.FBus) or (Member.FTextureBatch <> Leader.FTextureBatch) or
+      (Member.FFillBatch <> Leader.FFillBatch) then Exit;
+  if not Leader.Traced and not Assigned(Leader.FOnPrimitive) then
+    Supports(Leader.FTextureBatch, IEmulationRasterQueue, FTextureQueue);
+  Supports(Leader.FFillBatch, IEmulationRasterQueue, FFillQueue);
+end;
+
+procedure TN64RDPGroup.Publish(const Job: IEmulationRasterJob);
+begin
+  var Shared: IEmulationRasterJob := nil;
+  if Job <> nil then Shared := TN64SharedRasterJob.Create(Job);
+  for var Member in FMembers do Member.FBandJob := Shared;
+end;
+
+function TN64RDPGroup.UseGPU(Leader: TN64RDP): Boolean;
+begin
+  // Only tune packets that used to run entirely on the CPU. If one
+  // draw already warranted a submission, fold its neighbours into it.
+  Result := True;
+  if Leader.FFirstDraw = Leader.FLastDraw then Exit;
+  for var I := Leader.FFirstDraw to Leader.FLastDraw do
+    if Leader.FDraws[I].Total >= Leader.SharedThreshold then Exit;
+
+  var Textured := (Leader.FPrim.Code and 2) <> 0;
+  if FCosts[Textured].Remaining > 0 then
+  begin
+    Result := FCosts[Textured].GPU < FCosts[Textured].CPU;
+    Dec(FCosts[Textured].Remaining);
+    if FCosts[Textured].Remaining = 0 then FCosts[Textured].GPU := 0;
+    Exit;
+  end;
+
+  // Time one GPU packet including packing and one CPU packet. The busiest
+  // band records its own replay time before it can enter the next barrier.
+  var Probe := Leader;
+  for var Member in FMembers do
+    if Member.FTextureSamples > Probe.FTextureSamples then Probe := Member;
+  Probe.FProbeStart := TStopwatch.GetTimeStamp;
+  Result := FCosts[Textured].GPU = 0;
+end;
+
+procedure TN64RDPGroup.EndProbe(Member: TN64RDP; GPU: Boolean);
+begin
+  var Textured := (Member.FPrim.Code and 2) <> 0;
+  var Elapsed := TStopwatch.GetTimeStamp - Member.FProbeStart;
+  var Cost := Max(Int64(1), Elapsed) / Max(1, Member.FTextureSamples);
+  if GPU then
+    FCosts[Textured].GPU := Cost
+  else if FCosts[Textured].GPU > 0 then
+  begin
+    FCosts[Textured].CPU := Cost;
+    FCosts[Textured].Remaining := 512;
+  end;
+end;
+
+procedure TN64RDPGroup.SubmitTexture;
+begin
+  // The next shared packet cannot overwrite the image until all bands
+  // reach its barrier. Serial draws use the leader's private array.
+  var Leader := FMembers[0];
+  var Job: IEmulationRasterJob;
+  if UseGPU(Leader) then Leader.RunTextureBatch(Job, FTextureInput, True);
+  if Job <> nil then
+    for var I := 1 to High(FMembers) do
+    begin
+      var Member := FMembers[I];
+      Member.FTextureStride := Leader.FTextureStride;
+      Member.FTextureCombine := Leader.FTextureCombine;
+      Member.FTextureNext := Leader.FTextureNext;
+      Member.FTextureDepth := Leader.FTextureDepth;
+      Member.FTextureBlend := Leader.FTextureBlend;
+      Member.FImagePixels := Leader.FImagePixels;
+      Member.FImageStride := Leader.FImageStride;
+    end;
+  Publish(Job);
+end;
+
+procedure TN64RDPGroup.SubmitFill;
+begin
+  var Rows := 0;
+  var Width := 0;
+  var Words := 0;
+  for var Member in FMembers do
+  begin
+    if Rows + Member.FFillRows > Length(FFillSpans) then
+    begin
+      Publish(nil);
+      Exit;
+    end;
+    for var I := 0 to Member.FFillRows - 1 do
+    begin
+      Inc(Member.FFillSpans[I].Offset, Words);
+      FFillSpans[Rows] := Member.FFillSpans[I];
+      Inc(Rows);
+    end;
+    Inc(Words, Member.FFillWords);
+    Width := Max(Width, Member.FFillWidth);
+  end;
+  var Job: IEmulationRasterJob := nil;
+  if Words >= 4096 then
+  begin
+    var P: TRDPFillParams;
+    P.Fill := FMembers[0].FFill;
+    P.BPP := FMembers[0].ColorBytes;
+    P.Rows := Rows;
+    var Bytes := Rows * SizeOf(TRDPFillSpan);
+    Job := FFillQueue.Submit(Width, Rows, P, SizeOf(P), FFillSpans[0],
+      Bytes, Bytes, Bytes, [], Words * 4, 0);
+  end;
+  Publish(Job);
 end;
 
 destructor TN64RDPGroup.Destroy;
 begin
+  // The console keeps band zero when switching to a single worker or
+  // synchronous execution. It must no longer wait on the old group.
+  for var Member in FMembers do
+    if (Member <> nil) and (Member.FGroup = Self) then
+    begin
+      Member.FBandJob := nil;
+      Member.JoinGroup(nil, 0, 1);
+    end;
   for var I := 0 to High(FSlots) do
     FSlots[I].Event.Free;
   inherited;
@@ -4700,13 +5926,18 @@ begin
         RDP.MergeCarried(FMembers[I])
     else if Kind = BarrierLeave then
       for var I := 1 to High(FMembers) do
-        FMembers[I].CopyCarried(RDP);
+        FMembers[I].CopyCarried(RDP)
+    else if Kind = BarrierTexture then
+      SubmitTexture
+    else if Kind = BarrierFill then
+      SubmitFill;
     TInterlocked.Exchange(FReleased, Point);
     Wake;
   end
   else
     Wait(RDP.FBand, Point, True);
-  RDP.FBandDrawn := False;
+  // A submission barrier precedes the stores of the current primitive.
+  RDP.FBandDrawn := Kind in [BarrierTexture, BarrierFill];
 end;
 
 procedure TN64RDPGroup.SetCarry(Seq: Int64; Y: Integer; Valid: Boolean; Color: Cardinal; Coverage: Integer);
@@ -4763,6 +5994,7 @@ end;
 
 procedure TN64RDPGroup.Restart;
 begin
+  BindRasterQueues;
   TInterlocked.Exchange(FReleased, 0);
   for var I := 0 to High(FSlots) do
   begin

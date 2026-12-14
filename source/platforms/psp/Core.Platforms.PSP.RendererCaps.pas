@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   Core.Platforms.PSP.Renderer, RM.Vulkan.Bindings;
 
@@ -13,17 +15,19 @@ type
   end;
 
 function DetectPSPRendererSupport: TPSPRendererSupport;
+
 function PSPRendererSupport: TPSPRendererSupport;
+
 function AvailablePSPRenderers(const Support: TPSPRendererSupport): TArray<TPSPRenderer>;
 
 implementation
 
 uses
   System.SysUtils, System.SyncObjs
-  {$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
-  , RM.Vulkan.Compute, PSP.GE.VulkanLLE
+  {$IFDEF PSP_VULKAN}
+    , RM.Vulkan.Compute, PSP.GE.VulkanLLE
   {$ENDIF}
-  ;
+;
 
 var
   SupportLock: TCriticalSection;
@@ -39,7 +43,7 @@ begin
     Result := Result + [prVulkanHLE];
 end;
 
-{$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
+{$IFDEF PSP_VULKAN}
 function HLEFormatsSupported(Compute: TVulkanCompute): Boolean;
 begin
   var Properties: VkFormatProperties;
@@ -60,7 +64,7 @@ end;
 function DetectPSPRendererSupport: TPSPRendererSupport;
 begin
   Result := Default(TPSPRendererSupport);
-  {$IF (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)) and not Defined(CPUX86)}
+  {$IFDEF PSP_VULKAN}
   var Compute: TVulkanCompute;
   if TryCreateVulkanCompute(Compute, Result.HLEError, '', False, True) then
   try
@@ -114,3 +118,4 @@ finalization
   SupportLock.Free;
 
 end.
+

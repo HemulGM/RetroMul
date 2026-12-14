@@ -200,6 +200,7 @@ type
     constructor Create(Owner: TVulkanCompute; Timestamps: Cardinal = 0; DedicatedPool: Boolean = False; Worker: TVulkanCommandWorker = nil);
     destructor Destroy; override;
     procedure Start(DeferRecording: Boolean = True);
+    procedure DispatchSet(Kernel: TVulkanKernel; SetIndex: Integer; X, Y, Z: Cardinal; const Push; Size: Cardinal);
     procedure Dispatch(Kernel: TVulkanKernel; X, Y, Z: Cardinal); reintroduce; overload;
     procedure Dispatch(Kernel: TVulkanKernel; X, Y, Z: Cardinal; const Push; Size: Cardinal); reintroduce; overload;
     procedure DispatchIndirect(Kernel: TVulkanKernel; Args: TVulkanBuffer; Offset: UInt64; const Push; Size: Cardinal);
@@ -225,6 +226,7 @@ type
     procedure Wait;
     function Done: Boolean;
     procedure Run;
+    procedure RunInterop(WaitSemaphore, SignalSemaphore: VkSemaphore);
     // Nanoseconds between two timestamps of the last completed submission.
     function Elapsed(First, Last: Cardinal): Double;
     property Handle: VkCommandBuffer read GetHandle;
@@ -244,7 +246,7 @@ type
     FQueueGate: TCriticalSection;
     FQueueFamily: Cardinal;
     FPipelineCache: VkPipelineCache;
-    FPipelineCacheDirty: Boolean;
+    FPipelineCacheDirty: Integer;
     FProperties: VkPhysicalDeviceProperties;
     FMemory: VkPhysicalDeviceMemoryProperties;
     FFeatures: TVulkanComputeFeatures;
@@ -252,10 +254,8 @@ type
     FName: string;
     FValidation: Boolean;
     FGraphics: Boolean;
-    {$IFDEF MSWINDOWS}
-    FWin32Interop: Boolean;
+    FPresentation: Boolean;
     FAdapterLUID: UInt64;
-    {$ENDIF}
     FInstanceVersion, FAPIVersion: Cardinal;
     procedure Initialize(const DeviceName: string; Validation, Graphics: Boolean; MaxAPIVersion: Cardinal);
     procedure CreateInstance(Validation: Boolean; MaxAPIVersion: Cardinal);
@@ -266,9 +266,12 @@ type
   public
     // Graphics: the queue also renders (a family with graphics and compute).
     constructor Create(const DeviceName: string = ''; Validation: Boolean = False; Graphics: Boolean = False; MaxAPIVersion: Cardinal = VK_API_VERSION_1_2);
+    constructor CreateForPresentation(AdapterId: UInt64; Validation: Boolean = False; Graphics: Boolean = False);
+    property Presentation: Boolean read FPresentation;
+    property PresentationId: UInt64 read FAdapterLUID;
     {$IFDEF MSWINDOWS}
-    constructor CreateForWin32Interop(AdapterLUID: UInt64; Validation: Boolean = False; Graphics: Boolean = False);
-    property Win32Interop: Boolean read FWin32Interop;
+    class function CreateForWin32Interop(AdapterLUID: UInt64; Validation: Boolean = False; Graphics: Boolean = False): TVulkanCompute; static;
+    property Win32Interop: Boolean read FPresentation;
     property AdapterLUID: UInt64 read FAdapterLUID;
     {$ENDIF}
     destructor Destroy; override;
@@ -277,6 +280,7 @@ type
     function CreateBuffer(Size: UInt64; Kind: TVulkanBufferKind; Usage: Cardinal = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT): TVulkanBuffer;
     function CreatePipelineCache(const InitialData: TBytes): VkPipelineCache;
     procedure InitPipelineCache(const InitialData: TBytes);
+    function PipelineCacheForCreation: VkPipelineCache;
     function PipelineCacheData: TBytes; overload;
     function PipelineCacheData(Cache: VkPipelineCache): TBytes; overload;
     function CreateShaderModule(const Code: array of Cardinal): VkShaderModule;
@@ -288,6 +292,8 @@ type
     function TimelineValue(Semaphore: VkSemaphore): UInt64;
     procedure WaitTimeline(Semaphore: VkSemaphore; Value: UInt64);
     procedure WaitIdle;
+    function TryEnterQueue: Boolean;
+    procedure LeaveQueue;
     property API: TVulkanAPI read FAPI;
     property Instance: VkInstance read FInstance;
     property PhysicalDevice: VkPhysicalDevice read FPhysicalDevice;
@@ -330,16 +336,23 @@ begin
   Initialize(DeviceName, Validation, Graphics, MaxAPIVersion);
 end;
 
-{$IFDEF MSWINDOWS}
-constructor TVulkanCompute.CreateForWin32Interop(AdapterLUID: UInt64; Validation, Graphics: Boolean);
+constructor TVulkanCompute.CreateForPresentation(AdapterId: UInt64; Validation, Graphics: Boolean);
 begin
   inherited Create;
-  FWin32Interop := True;
+  FPresentation := True;
   FQueueGate := TCriticalSection.Create;
-  FAdapterLUID := AdapterLUID;
+  FAdapterLUID := AdapterId;
   Initialize('', Validation, Graphics, VK_API_VERSION_1_2);
 end;
 
+{$IFDEF MSWINDOWS}
+class function TVulkanCompute.CreateForWin32Interop(AdapterLUID: UInt64; Validation, Graphics: Boolean): TVulkanCompute;
+begin
+  Result := TVulkanCompute.CreateForPresentation(AdapterLUID, Validation, Graphics);
+end;
+{$ENDIF}
+
+{$IF Defined(MSWINDOWS) or Defined(LINUX)}
 function MatchesAdapter(API: TVulkanAPI; Device: VkPhysicalDevice; AdapterLUID: UInt64): Boolean;
 begin
   var Identity := Default(VkPhysicalDeviceIDProperties);
@@ -349,8 +362,14 @@ begin
   Properties.pNext := @Identity;
   API.vkGetPhysicalDeviceProperties2(Device, @Properties);
   var LUID: UInt64;
+  {$IFDEF MSWINDOWS}
   Move(Identity.deviceLUID[0], LUID, SizeOf(LUID));
   Result := (Identity.deviceLUIDValid <> 0) and (LUID = AdapterLUID);
+  {$ELSE}
+  // The GL bridge verifies both full UUIDs before importing any memory.
+  Move(Identity.deviceUUID[0], LUID, SizeOf(LUID));
+  Result := (LUID or 1) = AdapterLUID;
+  {$ENDIF}
 end;
 {$ENDIF}
 
@@ -419,10 +438,19 @@ begin
     FPipelineCache := CreatePipelineCache(InitialData);
 end;
 
+function TVulkanCompute.PipelineCacheForCreation: VkPipelineCache;
+begin
+  // The cache is created without EXTERNALLY_SYNCHRONIZED. Both graphics and
+  // compute pipeline creation may update it on compiler threads.
+  Result := FPipelineCache;
+  if Result <> 0 then
+    TInterlocked.Exchange(FPipelineCacheDirty, 1);
+end;
+
 function TVulkanCompute.PipelineCacheData: TBytes;
 begin
   Result := nil;
-  if FPipelineCacheDirty then
+  if TInterlocked.CompareExchange(FPipelineCacheDirty, 0, 0) <> 0 then
     Result := PipelineCacheData(FPipelineCache);
 end;
 
@@ -524,8 +552,8 @@ begin
     FAPI.vkGetPhysicalDeviceProperties(Device, @P);
     if P.apiVersion < VK_API_VERSION_1_1 then
       Continue;
-    {$IFDEF MSWINDOWS}
-    if FWin32Interop and not MatchesAdapter(FAPI, Device, FAdapterLUID) then
+    {$IF Defined(MSWINDOWS) or Defined(LINUX)}
+    if FPresentation and not MatchesAdapter(FAPI, Device, FAdapterLUID) then
       Continue;
     {$ENDIF}
     var DeviceText := string(UTF8String(PAnsiChar(@P.deviceName[0])));
@@ -550,7 +578,7 @@ begin
   if FPhysicalDevice = nil then
   begin
     {$IFDEF MSWINDOWS}
-    if FWin32Interop then
+    if FPresentation then
       raise EVulkanError.Create('No Vulkan compute device matches the Direct3D adapter.');
     {$ENDIF}
     if DeviceName <> '' then
@@ -604,7 +632,7 @@ var
   DeviceInfo: VkDeviceCreateInfo;
   PoolInfo: VkCommandPoolCreateInfo;
   Core12, HasStorage8, HasInt8, HasTimeline, HasControls: Boolean;
-  Extensions: array[0..7] of PAnsiChar;
+  Extensions: array[0..11] of PAnsiChar;
   ExtensionCount: Cardinal;
 
   procedure EnableExtension(Name: PAnsiChar);
@@ -787,11 +815,29 @@ begin
   if FFeatures.DynamicColor then
     EnableExtension('VK_EXT_extended_dynamic_state3');
   {$IFDEF MSWINDOWS}
-  if FWin32Interop then
+  if FPresentation then
   begin
     if not HasExtension('VK_KHR_external_memory_win32') then
       raise EVulkanError.Create('The Direct3D adapter does not support Vulkan Win32 memory import.');
     EnableExtension('VK_KHR_external_memory_win32');
+  end;
+  {$ELSEIF Defined(ANDROID) or Defined(LINUX)}
+  if FPresentation then
+  begin
+    if not HasExtension('VK_KHR_external_semaphore_fd') then
+      raise EVulkanError.Create('Vulkan external semaphore FDs unavailable');
+    EnableExtension('VK_KHR_external_semaphore_fd');
+    {$IFDEF ANDROID}
+    if not HasExtension('VK_ANDROID_external_memory_android_hardware_buffer') or
+      not HasExtension('VK_EXT_queue_family_foreign') then
+      raise EVulkanError.Create('Vulkan hardware buffer sharing unavailable');
+    EnableExtension('VK_ANDROID_external_memory_android_hardware_buffer');
+    EnableExtension('VK_EXT_queue_family_foreign');
+    {$ELSE}
+    if not HasExtension('VK_KHR_external_memory_fd') then
+      raise EVulkanError.Create('Vulkan external memory FDs unavailable');
+    EnableExtension('VK_KHR_external_memory_fd');
+    {$ENDIF}
   end;
   {$ENDIF}
   DeviceInfo.enabledExtensionCount := ExtensionCount;
@@ -800,8 +846,16 @@ begin
   CheckVulkan(FAPI.vkCreateDevice(FPhysicalDevice, @DeviceInfo, nil, @FDevice), 'vkCreateDevice');
   FAPI.LoadDevice(FDevice);
   {$IFDEF MSWINDOWS}
-  if FWin32Interop and not Assigned(FAPI.vkGetMemoryWin32HandlePropertiesKHR) then
+  if FPresentation and not Assigned(FAPI.vkGetMemoryWin32HandlePropertiesKHR) then
     raise EVulkanError.Create('The Vulkan driver does not expose Win32 memory import.');
+  {$ELSEIF Defined(ANDROID) or Defined(LINUX)}
+  if FPresentation and (not Assigned(FAPI.vkGetSemaphoreFdKHR) or
+    {$IFDEF ANDROID}
+    not Assigned(FAPI.vkImportSemaphoreFdKHR) or not Assigned(FAPI.vkGetAndroidHardwareBufferPropertiesANDROID)
+    {$ELSE}
+    not Assigned(FAPI.vkGetMemoryFdKHR)
+    {$ENDIF}
+    ) then raise EVulkanError.Create('Incomplete Vulkan external object support');
   {$ENDIF}
   FAPI.vkGetDeviceQueue(FDevice, FQueueFamily, 0, @FQueue);
   FFeatures.Timeline :=
@@ -914,7 +968,22 @@ end;
 
 procedure TVulkanCompute.WaitIdle;
 begin
-  CheckVulkan(FAPI.vkDeviceWaitIdle(FDevice), 'vkDeviceWaitIdle');
+  if FQueueGate <> nil then FQueueGate.Acquire;
+  try
+    CheckVulkan(FAPI.vkDeviceWaitIdle(FDevice), 'vkDeviceWaitIdle');
+  finally
+    LeaveQueue;
+  end;
+end;
+
+function TVulkanCompute.TryEnterQueue: Boolean;
+begin
+  Result := (FQueueGate <> nil) and FQueueGate.TryEnter;
+end;
+
+procedure TVulkanCompute.LeaveQueue;
+begin
+  if FQueueGate <> nil then FQueueGate.Release;
 end;
 
 { TVulkanBuffer }
@@ -1141,8 +1210,7 @@ begin
     end;
     PipelineInfo.layout := FLayout;
     PipelineInfo.basePipelineIndex := -1;
-    CheckVulkan(API.vkCreateComputePipelines(Device, FOwner.FPipelineCache, 1, @PipelineInfo, nil, @FPipeline), 'vkCreateComputePipelines');
-    FOwner.FPipelineCacheDirty := FOwner.FPipelineCache <> 0;
+    CheckVulkan(API.vkCreateComputePipelines(Device, FOwner.PipelineCacheForCreation, 1, @PipelineInfo, nil, @FPipeline), 'vkCreateComputePipelines');
   finally
     API.vkDestroyShaderModule(Device, Module, nil);
   end;
@@ -1523,7 +1591,15 @@ end;
 
 procedure TVulkanCommands.Dispatch(Kernel: TVulkanKernel; X, Y, Z: Cardinal; const Push; Size: Cardinal);
 begin
-  var Descriptors := Kernel.FSets[Kernel.FActive];
+  DispatchSet(Kernel, Kernel.FActive, X, Y, Z, Push, Size);
+end;
+
+// Independent command pools can record against different descriptor sets
+// of one pipeline without racing on the kernel's default set.
+procedure TVulkanCommands.DispatchSet(Kernel: TVulkanKernel; SetIndex: Integer; X, Y, Z: Cardinal;
+  const Push; Size: Cardinal);
+begin
+  var Descriptors := Kernel.FSets[SetIndex];
   if not FDeferred then
   begin
     RecordDispatch(Kernel.FPipeline, Kernel.FLayout, Descriptors, X, Y, Z, @Push, Size);
@@ -2001,6 +2077,30 @@ begin
   CheckVulkan(R, 'vkGetFenceStatus');
   Wait;
   Result := True;
+end;
+
+procedure TVulkanCommands.RunInterop(WaitSemaphore, SignalSemaphore: VkSemaphore);
+begin
+  if not FRecording or (FWorker <> nil) then
+    raise EVulkanError.Create('Interop requires immediate recording');
+  FRecording := False;
+  CheckVulkan(FOwner.API.vkEndCommandBuffer(FHandle), 'vkEndCommandBuffer');
+  var Info := Default(VkSubmitInfo);
+  Info.sType := VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  Info.commandBufferCount := 1;
+  Info.pCommandBuffers := @FHandle;
+  var Stage: VkPipelineStageFlags := VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+  if WaitSemaphore <> 0 then
+  begin
+    Info.waitSemaphoreCount := 1;
+    Info.pWaitSemaphores := @WaitSemaphore;
+    Info.pWaitDstStageMask := @Stage;
+  end;
+  Info.signalSemaphoreCount := 1;
+  Info.pSignalSemaphores := @SignalSemaphore;
+  FOwner.SubmitToQueue(Info, FFence);
+  FPending := True;
+  Wait;
 end;
 
 procedure TVulkanCommands.Run;

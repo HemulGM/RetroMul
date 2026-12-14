@@ -41,6 +41,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   PS2.GS.Scanout, System.SysUtils, System.Math, System.Diagnostics,
   Core.Emulation.Types, RM.Vulkan.PipelineState, RM.Vulkan.Bindings,
@@ -337,6 +339,10 @@ type
     FVertices: array[0..5] of TPS2HLEVertex;
     FDepthLoads, FTargetTextures, FCopies, FPartialStores, FSetups, FTargetReuses: Int64;
     FDisplay: array[1..2] of TPS2HLEDisplay;
+    {$IFDEF VULKAN_PRESENT}
+    FMixedScanout: IEmulationScanout;
+    FMixedTried: Boolean;
+    {$ENDIF}
     FStoreRow: TArray<Cardinal>;
     function FitsTarget(const D: TPS2GSDraw; LastY: Integer): Boolean;
     procedure StoreScaled(T: TPS2HLETarget; Color, Depth: Boolean);
@@ -375,7 +381,7 @@ type
     procedure SetupState(const D: TPS2GSDraw);
     function SourceFits(const D: TPS2GSDraw; V: PPS2HLEVertex; Count: Integer): Boolean;
     procedure ProtectRGB(BP, BW: Cardinal; X, Y, W, H: Integer; var Pixels: TArray<Cardinal>);
-    function ReadCircuitRaw(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean): Boolean;
+    function ReadCircuitRaw(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean; Direct: PEmulationVideoSurface): Boolean;
     procedure MarkStoreOwner(T: TPS2HLETarget; Depth: Boolean);
     procedure NoteDisplayStore(T: TPS2HLETarget; IsDepth: Boolean);
     function OwnsDisplayRect(T: TPS2HLETarget; X, Y, W, H: Integer; const Pages: TPS2GSPages): Boolean;
@@ -445,8 +451,7 @@ type
     function Describe: string;
     procedure BeginDisplayFence;
     procedure EndDisplayFence;
-    function ReadCircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean = False
-    ): Boolean;
+    function ReadCircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean = False; Direct: PEmulationVideoSurface = nil): Boolean;
     // Changes whenever what is held or watched may have.
     property Revision: Int64 read FRevision;
   end;
@@ -459,8 +464,7 @@ type
     FCalls: Integer;
     procedure Update; inline;
   public
-    constructor Create(Memory: TPS2GSMemory; Clut: PWord; Resolution: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ
-    );
+    constructor Create(Memory: TPS2GSMemory; Clut: PWord; Resolution: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ; AdapterLUID: UInt64 = 0);
     destructor Destroy; override;
     procedure Sync; override;
     procedure ReadPages(First, Last: Integer); override;
@@ -495,7 +499,8 @@ const
 implementation
 
 uses
-  HW.HostFPU;
+  HW.HostFPU
+  {$IFDEF VULKAN_PRESENT}, RM.Vulkan.Scanout{$ENDIF};
 
 const
   PageShift = 13;
@@ -1029,13 +1034,24 @@ end;
 
 { TPS2GSHLE }
 
-constructor TPS2GSHLE.Create(Memory: TPS2GSMemory; Clut: PWord; Resolution, TextureScale: Integer; TextureFilter: TTexScaleFilter);
+constructor TPS2GSHLE.Create(Memory: TPS2GSMemory; Clut: PWord; Resolution, TextureScale: Integer; TextureFilter: TTexScaleFilter; AdapterLUID: UInt64);
 var
   Compute: TVulkanCompute;
   Error: string;
 begin
   inherited Create;
-  if not TryCreateVulkanCompute(Compute, Error, '', GetEnvironmentVariable('PS2_HLEVALIDATE') = '1', True) then
+  var Validate := GetEnvironmentVariable('PS2_HLEVALIDATE') = '1';
+  Compute := nil;
+  {$IFDEF VULKAN_PRESENT}
+  if AdapterLUID <> 0 then
+  try
+    Compute := TVulkanCompute.CreateForPresentation(AdapterLUID, Validate, True);
+    if not Compute.Features.DualSrcBlend then FreeAndNil(Compute);
+  except
+    on EVulkanError do Compute := nil;
+  end;
+  {$ENDIF}
+  if (Compute = nil) and not TryCreateVulkanCompute(Compute, Error, '', Validate, True) then
     raise EVulkanError.Create(Error);
   if not Compute.Features.DualSrcBlend then
   begin
@@ -1174,10 +1190,10 @@ begin
   FMemory := Memory;
   FClut := Clut;
   FRevision := 1;
-  FLocalEdges := (Resolution = 2) and Compute.Features.PixelInterlock;
+  FLocalEdges := (Resolution <= 2) and Compute.Features.PixelInterlock;
   FNativeTextureView := True;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
-  FHostVertices := Resolution = 2;
+  FHostVertices := Resolution <= 2;
   FHybridAvailable :=
     (Resolution = 2)
     and (Compute.APIVersion >= VK_API_VERSION_1_2)
@@ -1203,7 +1219,7 @@ begin
     FDepthUsage := FDepthUsage or VK_IMAGE_USAGE_SAMPLED_BIT;
   FAPI.vkGetPhysicalDeviceFormatProperties(Compute.PhysicalDevice, VK_FORMAT_R8G8B8A8_UNORM, @Props);
   FTextureStore :=
-    (Resolution = 2)
+    (Resolution <= 2)
     and ((Props.optimalTilingFeatures and VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) <> 0)
     and SupportsImageUsage(
     Compute,
@@ -1445,10 +1461,12 @@ begin
     for var I := 0 to High(FPageOwners) do
       if FPageOwners[I].Target = T then
         FPageOwners[I].Target := nil;
+  end;
+  // The descriptor follows the image across same-size target reuse.
+  if FImageLoader <> nil then
     for var SlotId := 0 to High(FImageOwners) do
       if FImageOwners[SlotId] = T then
         FImageOwners[SlotId] := Replacement;
-  end;
   if T.InActiveTargets then
     for var I := 0 to FActiveCount - 1 do
       if FActiveTargets[I] = T then
@@ -2457,7 +2475,7 @@ const
 function TPS2GSVulkanHLE.LoadColorImage(T: TPS2HLETarget; Addr: Cardinal): Boolean;
 begin
   Result := False;
-  if not ImageLoadEnabled or (FScale <> 2) or not FShaderBlend then
+  if not ImageLoadEnabled or (FScale > 2) or not FShaderBlend then
     Exit;
   var Id := -1;
   var Free := -1;
@@ -2499,13 +2517,13 @@ begin
   P.Format := T.Format;
   P.Width := T.Width;
   P.Height := T.Height;
-  P.Scale := 2;
+  P.Scale := FScale;
   ImageBarrier;
   FImageLoader.ActiveSet := Id;
   Slot.Cmd.Dispatch(FImageLoader, (P.Width + 7) div 8, (P.Height + 7) div 8, 1, P, SizeOf(P));
   ImageBarrier;
   Inc(FDirectLoads);
-  Inc(FDirectPixels, Int64(P.Width) * P.Height * 4);
+  Inc(FDirectPixels, Int64(P.Width) * P.Height * FScale * FScale);
   Result := True;
 end;
 
@@ -3012,8 +3030,7 @@ begin
       Regions[1].imageExtent.depth := 1;
       FAPI.vkCmdCopyImageToBuffer(Cmd, T.Depth.Image, VK_IMAGE_LAYOUT_GENERAL, FReadback.Handle, 1, @Regions[1]);
     end;
-    HostReadBarrier;
-    WaitAll;
+    SubmitReadback;
     FReadback.Invalidate(0, UInt64(ColorBytes + Int64(ZW) * ZH * 4));
   end;
   if CW * CH > 0 then
@@ -4213,13 +4230,8 @@ begin
       FAPI.vkCmdCopyImageToBuffer(Cmd, Image, VK_IMAGE_LAYOUT_GENERAL, FReadback.Handle, 1, @Region);
     end;
   end;
-  if FScale > 1 then
-    SubmitReadback
-  else
-  begin
-    HostReadBarrier;
-    WaitAll;
-  end;
+  // All planes are in this submission on the same queue.
+  SubmitReadback;
   FReadback.Invalidate(0, Bytes);
   FStoreBatched := True;
   Result := True;
@@ -4267,7 +4279,7 @@ begin
         var Span := HeldColor(T);
         AddRange(Held, Span.Base, Span.Size);
         Color := Meets(Held, Pages);
-        if Color and (FScale > 1) then
+        if Color then
           NoteStoredPages(Span);
       end;
       if T.ZDirty and (T.ZHeldY1 <= T.ZHeldY2) then
@@ -4277,7 +4289,7 @@ begin
         var Size := Cardinal(T.ZHeldY2 - T.ZHeldY1 + 1) * T.ZRowBytes;
         AddRange(Held, First, Size);
         Depth := Meets(Held, Pages);
-        if Depth and (FScale > 1) then
+        if Depth then
           NoteStoredPages(PageSpan(First, Size));
       end;
       if not (Color or Depth) then
@@ -4793,7 +4805,7 @@ begin
     A.Init(Integer(D.TPSM), D.LevelTBP[L], D.LevelTBW[L]);
     // A rectangle of complete GS pages occupies a contiguous run of blocks
     // in each page row, independent of the within-page swizzle.
-    if (FScale > 1) and (((X0 or (X1 + 1)) and Integer(A.WMask)) = 0) and
+    if (((X0 or (X1 + 1)) and Integer(A.WMask)) = 0) and
       (((Y0 or (Y1 + 1)) and Integer(A.HMask)) = 0) then
     begin
       var FirstX := Cardinal(X0 shr A.WShift);
@@ -5011,6 +5023,9 @@ begin
   var BU0, BV0, BU1, BV1: Integer;
   var Box := (ScaleFor(Request.W, Request.H) = 1) and (Levels = 1) and
     (Request.W * Request.H >= 65536) and (FindTexture(Key) = nil) and
+    // At a one-page pitch successive strips alias. Decode their compact
+    // physical footprint once instead of resolving every growing strip.
+    (CompactTextureHeight(D, Request.W, Request.H, Levels) = 0) and
     TexelBox(D, V, Count, BU0, BV0, BU1, BV1);
   if Box then
   begin
@@ -5080,13 +5095,10 @@ begin
       AddRectPages(FTexPages, D.LevelTBP[L], D.LevelTBW[L], D.TPSM, 0, 0, Max(1, (1 shl D.TW) shr L) - 1,
         Max(1, (1 shl D.TH) shr L) - 1);
   if Meets(FTexPages, FHeld) and Meets(FTexPages, HeldFor(D.TPSM)) then
-    if FScale = 1 then
-      Flush(frTexture)
-    else
-    begin
-      Inc(FFlushes[frTexture]);
-      StoreOverlapping(FTexPages);
-    end;
+  begin
+    Inc(FFlushes[frTexture]);
+    StoreOverlapping(FTexPages);
+  end;
   Request.D := @D;
   Request.Levels := Levels;
   FTexGathered := False;
@@ -5131,7 +5143,7 @@ end;
 
 function TPS2GSVulkanHLE.TextureVerified(T: TVulkanHLETexture): Boolean;
 begin
-  if (FScale = 1) or (T.Verified < FTextureWatchRun) or not T.Checkable then
+  if (T.Verified < FTextureWatchRun) or not T.Checkable then
     Exit(False);
   for var I := 0 to High(FTexPages) do
   begin
@@ -6573,13 +6585,14 @@ begin
   FRGBLease.Pages := Good;
 end;
 
-function TPS2GSVulkanHLE.ReadCircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean): Boolean;
+function TPS2GSVulkanHLE.ReadCircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean; Direct: PEmulationVideoSurface): Boolean;
 begin
   FReadSurface := nil;
-  Result := ReadCircuitRaw(Circuit, BP, BW, PSM, X, Y, W, H, Pixels, Certified);
+  if Direct <> nil then Direct^ := nil;
+  Result := ReadCircuitRaw(Circuit, BP, BW, PSM, X, Y, W, H, Pixels, Certified, Direct);
   if not TrackDisplayRGB then
     Exit;
-  if Result and (Circuit = 1) and (PSM = PSMCT32) then
+  if Result and (Pixels <> nil) and (Circuit = 1) and (PSM = PSMCT32) then
     ProtectRGB(BP, BW, X, Y, W, H, Pixels)
   else
   begin
@@ -6588,7 +6601,7 @@ begin
   end;
 end;
 
-function TPS2GSVulkanHLE.ReadCircuitRaw(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean): Boolean;
+function TPS2GSVulkanHLE.ReadCircuitRaw(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean; Direct: PEmulationVideoSurface): Boolean;
 var
   Region: VkBufferImageCopy;
 begin
@@ -6622,6 +6635,9 @@ begin
     OX := TX;
     OY := TY;
   end;
+  // At native resolution there is no scaled CPU composition to replace.
+  // Only an exact, coherent match may stand in for the native page reader.
+  if (FScale = 1) and (Direct <> nil) and ((Found = nil) or Is16(PSM)) then Exit;
   var Extra := Found = nil;
   if Certified and (PSM = PSMCT32) and (Found = nil) and (FDisplayStoreCount > 0) then
   begin
@@ -6715,6 +6731,47 @@ begin
     end;
   if Found = nil then
     Exit;
+  if Direct <> nil then
+  begin
+    var Scaled := DirectFrame(Found, OX * FScale, OY * FScale, W * FScale, H * FScale,
+      3, 1 + Ord(H < 300));
+    if not Mixed then
+      Direct^ := Scaled
+    {$IFDEF VULKAN_PRESENT}
+    else if (Scaled <> nil) and (Scanout <> nil) then
+    begin
+      // Only certified PSMCT32 pages are retained. The remaining pages
+      // come from the same ordered GS memory cut as the software resolve.
+      if not FMixedTried then
+      begin
+        FMixedTried := True;
+        FMixedScanout := CreatePackedScanout(Compute.PresentationId, GSScanShader, SizeOf(TGSScanParams), Scanout);
+      end;
+      if FMixedScanout <> nil then
+      begin
+        var Needed := Default(TPS2GSPages);
+        AddRectPages(Needed, BP, BW, PSM, X, Y, X + W - 1, Y + H - 1);
+        for var I := 0 to High(Needed) do
+          Needed[I] := Needed[I] and not Allowed[I];
+        var P := Default(TGSScanParams);
+        P.Width := W * FScale;
+        P.Height := H * FScale;
+        P.Scale := FScale;
+        P.Lines := 1 + Ord(H < 300);
+        P.Mode := 1;
+        P.Front.Width := P.Width;
+        P.Front.Height := P.Height;
+        P.Front.FB := Integer(Address shr PageShift) or (Integer(BW) shl 9);
+        P.Front.DBX := X;
+        P.Front.DBY := Y;
+        P.Front.Base := -2;
+        Direct^ := RenderGSScanout(FMixedScanout, P, Needed, FMemory.Data, nil, nil, Scaled);
+      end;
+    end
+    {$ENDIF};
+    if Direct^ <> nil then Exit(True);
+    if FScale = 1 then Exit;
+  end;
   FReadSurface := Found;
   var Cache: PPS2HLEDisplay := @FDisplay[Circuit];
   if not Mixed

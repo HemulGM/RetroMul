@@ -18,18 +18,21 @@
 {$POINTERMATH ON}
 {$EXCESSPRECISION OFF}
 
-{$IF Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)}
-  {$DEFINE PS2_VULKAN}
-{$ENDIF}
+{$I ..\..\Core.Definitions.Inc}
 
 interface
 
 uses
-  PS2.GS.Scanout, System.SysUtils, System.Classes, System.Math, System.SyncObjs,
-  Core.Snapshots, PS2.Types, PS2.GS.Memory, RM.Vulkan.TexScale;
+  Core.Emulation.Types, PS2.GS.Scanout, System.SysUtils, System.Classes,
+  System.Math, System.SyncObjs, Core.Snapshots, PS2.Types, PS2.GS.Memory,
+  RM.Vulkan.TexScale;
 
 const
-  PS2VulkanSupported = {$IFDEF PS2_VULKAN}True{$ELSE}False{$ENDIF};
+ {$IFDEF PS2_VULKAN}
+  PS2VulkanSupported = True;
+  {$ELSE}
+  PS2VulkanSupported = False;
+  {$ENDIF}
 
   GSRegPRIM = $00;
   GSRegRGBAQ = $01;
@@ -442,6 +445,7 @@ type
     FAccelerator: TPS2GSAccelerator;
     FVulkan, FHLE: Boolean;
     FHLEResolution, FHLETextureScale: Integer;
+    FDisplayLUID: UInt64;
     FHLETextureFilter: TTexScaleFilter;
     FVulkanError: string;
     // Something queued since the last Sync; the 8 KiB pages queued
@@ -598,12 +602,16 @@ type
     procedure QueueRead(const Pages: TPS2GSPages; const Read: TPS2GSRead);
     // Waits until the reads queued have run.
     procedure QueueHighCut(const Pages: TPS2GSPages; const Capture: TPS2HighCut);
-    function HighCutPixels(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean): Boolean;
+    function HighCutPixels(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean; Direct: PEmulationVideoSurface = nil): Boolean;
     procedure FinishReads;
     // Host-only HLE options: never serialized into guest snapshots.
     procedure ConfigureHLE(Resolution, TextureScale: Integer; TextureFilter: TTexScaleFilter);
+    {$IFDEF PS2_VULKAN}
+    function CreateDisplayScanout(const Source: string; PushSize: Integer): IEmulationScanout;
+    {$ENDIF}
+    property DisplayLUID: UInt64 read FDisplayLUID write FDisplayLUID;
     function FrameScale: Integer;
-    function ReadHLECircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>): Boolean;
+    function ReadHLECircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Direct: PEmulationVideoSurface = nil): Boolean;
     // Band threads drawing (0 or 1: none, everything drawn at once on the
     // caller's thread). The memory and timing are the same either way.
     property Threads: Integer read FThreads write SetThreads;
@@ -847,8 +855,10 @@ implementation
 {$IF Defined(PS2_VULKAN)}
 uses
   PS2.GS.Gpu, PS2.GS.VulkanHLE
+  {$IFDEF PS2_VULKAN}, RM.Vulkan.Scanout{$ENDIF}
   {$IFDEF GS_RACECHECK}, PS2.GS.RaceCheck{$ENDIF};
 {$ELSEIF Defined(GS_RACECHECK)}
+
 uses
   PS2.GS.RaceCheck;
 {$ENDIF}
@@ -1052,6 +1062,7 @@ end;
 procedure TPS2GSRaster.CopyStateFrom(Source: TPS2GSRaster);
 begin
   FHLEResolution := Source.FHLEResolution;
+  FDisplayLUID := Source.FDisplayLUID;
   FHLETextureScale := Source.FHLETextureScale;
   FHLETextureFilter := Source.FHLETextureFilter;
   Regs := Source.Regs;
@@ -1322,7 +1333,7 @@ begin
   FXferGPURevision := -1;
   if Value then
   try
-    FAccelerator := TPS2GSHLE.Create(FMemory, @FClut[0], FHLEResolution, FHLETextureScale, FHLETextureFilter);
+    FAccelerator := TPS2GSHLE.Create(FMemory, @FClut[0], FHLEResolution, FHLETextureScale, FHLETextureFilter, FDisplayLUID);
     if FUncounted then
       TPS2GSHLE(FAccelerator).Renderer.BindWorkerState(@FD, @FScopedFresh, @FPending, @FXferRunCount);
     if FRoundingKnown then
@@ -1386,7 +1397,21 @@ begin
     Result := FHLEResolution;
 end;
 
-function TPS2GSRaster.ReadHLECircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>): Boolean;
+{$IFDEF PS2_VULKAN}
+function TPS2GSRaster.CreateDisplayScanout(const Source: string; PushSize: Integer): IEmulationScanout;
+begin
+  var Shared: TVulkanScanout := nil;
+  if FHLE then
+  begin
+    var R := Drawing;
+    if R.FHLE and (R.FAccelerator <> nil) then
+      Shared := TPS2GSHLE(R.FAccelerator).Renderer.Scanout;
+  end;
+  Result := CreatePackedScanout(FDisplayLUID, Source, PushSize, Shared);
+end;
+{$ENDIF}
+
+function TPS2GSRaster.ReadHLECircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Direct: PEmulationVideoSurface): Boolean;
 begin
   Result := False;
   Pixels := nil;
@@ -1422,7 +1447,7 @@ begin
           W,
           H,
           Pixels,
-          (FWorker <> nil) and (FWorker.DisplayFence = FWorker.Written));
+          (FWorker <> nil) and (FWorker.DisplayFence = FWorker.Written), Direct);
   finally
     ChannelDamage := nil;
     GSDisplayPageTimes := nil;
@@ -1545,9 +1570,9 @@ begin
   FillChar(FPendingWrites, SizeOf(FPendingWrites), 0);
   FillChar(FPendingReads, SizeOf(FPendingReads), 0);
   FBands.Sync;
-{$IFDEF GS_RACECHECK}
+  {$IFDEF GS_RACECHECK}
   RaceBarrier(FBands.Position);
-{$ENDIF}
+  {$ENDIF}
   // CLUTs loaded on the band threads.
   if (FClutSlot >= 0) and not FClutChanged then
   begin
@@ -1575,9 +1600,11 @@ procedure TPS2GSRaster.FlushTransfer;
 begin
   if FXferRunCount = 0 then
     Exit;
-  {$IFDEF GS_RACECHECK}    RaceBarrier(FBands.Position);
+  {$IFDEF GS_RACECHECK}
+  RaceBarrier(FBands.Position);
   RaceBarrier(FBands.Position + 1);
-  RaceDescribe(FBands.Position, 'xfer');{$ENDIF}
+  RaceDescribe(FBands.Position, 'xfer');
+  {$ENDIF}
   var C := FBands.Next;
   C.Op := coSoloWrite;
   C.Rounding := GetRoundMode;
@@ -2506,14 +2533,14 @@ begin
   FWorker.PutRead(Read, PagesNeed(Pages), Pages);
 end;
 
-function TPS2GSRaster.HighCutPixels(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean): Boolean;
+function TPS2GSRaster.HighCutPixels(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean; Direct: PEmulationVideoSurface): Boolean;
 begin
   Pixels := nil;
 {$IFDEF PS2_VULKAN}
   Result :=
     FHLE
     and (FAccelerator <> nil)
-    and TPS2GSHLE(FAccelerator).Renderer.ReadCircuit(Circuit, BP, BW, PSM, X, Y, W, H, Pixels, Certified);
+    and TPS2GSHLE(FAccelerator).Renderer.ReadCircuit(Circuit, BP, BW, PSM, X, Y, W, H, Pixels, Certified, Direct);
 {$ELSE}
   Result := False;
 {$ENDIF}
@@ -2881,6 +2908,7 @@ end;
 {$ENDIF}
 
 // The pages a queued primitive writes, until the next Sync.
+
 procedure TPS2GSRaster.MarkPendingDraw(const F: TPS2GSFootprint);
 begin
   for var I := 0 to High(FPendingWrites) do
@@ -6568,8 +6596,10 @@ begin
         if GetRoundMode <> Rounding then
           raise Exception.Create('GS band rounding state changed');
         {$ENDIF}
-        {$IFDEF GS_RACECHECK}                RaceBandPlus1 := FIndex + 1;
-        RaceCmd := Position;{$ENDIF}
+        {$IFDEF GS_RACECHECK}
+        RaceBandPlus1 := FIndex + 1;
+        RaceCmd := Position;
+        {$ENDIF}
         case Command.Op of
           coDraw:
             FDrawer.Draw(Command^);

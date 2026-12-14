@@ -7,7 +7,8 @@ interface
 
 uses
   System.SysUtils, System.Messaging, FMX.Graphics, FMX.Types3D,
-  RM.Vulkan.Bindings, RM.Vulkan.Device, RM.Vulkan.OpenGL.Linux;
+  RM.Vulkan.Compute, RM.Vulkan.FMX.Transfer, RM.Vulkan.Bindings,
+  RM.Vulkan.Device, RM.Vulkan.OpenGL.Linux;
 
 type
   TVulkanFMXTexture = class
@@ -15,6 +16,7 @@ type
     FBitmap: TBitmap; // Borrowed.
     FBitmapTexture: TTexture; // Borrowed from TBitmapCtx.
     FDevice: TVulkanDevice;
+    FTransfer: TVulkanBitmapTransfer;
     FGL: TVulkanOpenGL;
     FSharedContext: Pointer;
     FBitmapHandle: NativeUInt;
@@ -39,7 +41,10 @@ type
     procedure CopyToBitmap;
     procedure ImportSemaphore(Semaphore: VkSemaphore; var GLSemaphore: Cardinal);
   public
-    constructor Create(Bitmap: TBitmap; Width, Height: Integer);
+    constructor Create(Bitmap: TBitmap; Width, Height: Integer); overload;
+    constructor Create(Bitmap: TBitmap; Width, Height: Integer; Compute: TVulkanCompute; const SwapCode: TArray<Cardinal>); overload;
+    class function PresentationAdapter: UInt64; static;
+    procedure CopyFromComputeBuffer(Source: TVulkanBuffer);
     destructor Destroy; override;
     procedure CheckContext;
     procedure SubmitAndCopy(CommandBuffer: VkCommandBuffer; Fence: VkFence);
@@ -72,7 +77,39 @@ begin
   TCustomContextOpenGL.Valid;
 end;
 
+class function TVulkanFMXTexture.PresentationAdapter: UInt64;
+begin
+  if not TCanvasManager.DefaultCanvas.InheritsFrom(TCustomCanvasGpu) or
+    not TContextManager.DefaultContextClass.InheritsFrom(TCustomContextOpenGL) or
+    (TCustomContextOpenGL.SharedContext = nil) then
+    raise EVulkanError.Create('Vulkan sharing requires the FMXLinux GPU canvas');
+  FmuxMakeCurrentContext(TCustomContextOpenGL.SharedContext);
+  try
+    var GL := TVulkanOpenGL.Create;
+    try
+      var Count: Integer := 0;
+      GL.GetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, @Count);
+      if Count <> 1 then
+        raise EVulkanError.Create('Expected a single OpenGL device');
+      var ID: TVulkanUUID;
+      GL.GetUnsignedByteiv(GL_DEVICE_UUID_EXT, 0, @ID[0]);
+      GL.Check('Query OpenGL device UUID');
+      Move(ID[0], Result, SizeOf(Result));
+      Result := Result or 1;
+    finally
+      GL.Free;
+    end;
+  finally
+    TCustomContextOpenGL.Valid;
+  end;
+end;
+
 constructor TVulkanFMXTexture.Create(Bitmap: TBitmap; Width, Height: Integer);
+begin
+  Create(Bitmap, Width, Height, nil, nil);
+end;
+
+constructor TVulkanFMXTexture.Create(Bitmap: TBitmap; Width, Height: Integer; Compute: TVulkanCompute; const SwapCode: TArray<Cardinal>);
 var
   DeviceUUID, DriverUUID: TVulkanUUID;
   DeviceCount: Integer;
@@ -104,7 +141,24 @@ begin
     FGL.GetUnsignedByteiv(GL_DEVICE_UUID_EXT, 0, @DeviceUUID[0]);
     FGL.GetUnsignedBytev(GL_DRIVER_UUID_EXT, @DriverUUID[0]);
     FGL.Check('Query OpenGL device/driver UUID');
-    FDevice := TVulkanDevice.Create(DeviceUUID, DriverUUID);
+    if Compute = nil then
+      FDevice := TVulkanDevice.Create(DeviceUUID, DriverUUID)
+    else
+    begin
+      var ID := Default(VkPhysicalDeviceIDProperties);
+      ID.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+      var Props := Default(VkPhysicalDeviceProperties2);
+      Props.sType := VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+      Props.pNext := @ID;
+      Compute.API.vkGetPhysicalDeviceProperties2(Compute.PhysicalDevice, @Props);
+      if not CompareMem(@ID.deviceUUID[0], @DeviceUUID[0], SizeOf(DeviceUUID)) or
+        not CompareMem(@ID.driverUUID[0], @DriverUUID[0], SizeOf(DriverUUID)) then
+        raise EVulkanError.Create('OpenGL and Vulkan device or driver UUID mismatch');
+      if Length(SwapCode) = 0 then
+        raise EVulkanError.Create('Missing BGRA conversion');
+      FTransfer := TVulkanBitmapTransfer.Create(Compute, Width, Height, SwapCode);
+      FDevice := FTransfer.BorrowDevice;
+    end;
     CreateImage;
     CreateSemaphores;
     FBitmap.SetSize(Width, Height);
@@ -148,6 +202,8 @@ begin
   FormatInfo.&type := VK_IMAGE_TYPE_2D;
   FormatInfo.tiling := VK_IMAGE_TILING_OPTIMAL;
   FormatInfo.usage := VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_SAMPLED_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  if FTransfer <> nil then
+    FormatInfo.usage := FormatInfo.usage or VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   ExternalProperties := Default(VkExternalImageFormatProperties);
   ExternalProperties.sType := VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
   FormatProperties := Default(VkImageFormatProperties2);
@@ -324,6 +380,9 @@ procedure TVulkanFMXTexture.CopyToBitmap;
 var
   Layout: Cardinal;
 begin
+  // The destination may still be sampled by the active FMX form context.
+  TCustomContextOpenGL.Valid;
+  FGL.Finish;
   MakeCurrent;
   try
     Layout := GL_LAYOUT_GENERAL_EXT;
@@ -337,6 +396,21 @@ begin
     FGL.Check('Wait, blit and release Vulkan/OpenGL texture');
   finally
     RestoreContext;
+  end;
+end;
+
+procedure TVulkanFMXTexture.CopyFromComputeBuffer(Source: TVulkanBuffer);
+begin
+  CheckContext;
+  if FTransfer = nil then
+    raise EVulkanError.Create('No shared Vulkan compute device');
+  try
+    FTransfer.Copy(Source, FImage, InitialQueueFamily, ExternalQueueFamily, FReady, FDone, FSubmitted);
+    CopyToBitmap;
+    FSubmitted := True;
+  except
+    FValid := False;
+    raise;
   end;
 end;
 
@@ -401,7 +475,9 @@ begin
   end;
   if FDevice <> nil then
   begin
-    FDevice.API.vkDeviceWaitIdle(FDevice.Handle);
+    // Borrowed submissions are synchronous. Never idle the producer's queue.
+    if FTransfer = nil then
+      FDevice.API.vkDeviceWaitIdle(FDevice.Handle);
     if FReady <> 0 then
       FDevice.API.vkDestroySemaphore(FDevice.Handle, FReady, nil);
     if FDone <> 0 then
@@ -413,6 +489,7 @@ begin
     if FMemory <> 0 then
       FDevice.API.vkFreeMemory(FDevice.Handle, FMemory, nil);
   end;
+  FTransfer.Free;
   FDevice.Free;
   FGL.Free;
   inherited;

@@ -2,7 +2,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  {$IFDEF VULKAN_PRESENT}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   Core.Emulation.Types, Core.Input.Keyboard, Core.InputConfig, System.SysUtils,
   System.Classes, System.IniFiles, System.SyncObjs, System.Threading,
   Core.Storage, Core.Emulation, Core.Snapshots, Core.CD.Disc, DC.Types, DC.Flash,
@@ -115,6 +120,10 @@ type
     FPause, FReset, FAudioEnabled, FAvailable, FRumbleEnabled, FRecompiler: Boolean;
     FVolume: Single;
     FFrame: TEmulatorFrame;
+    FSurface: IEmulationVideoSurface;
+    {$IFDEF VULKAN_PRESENT}
+    FAdapterLUID: UInt64;
+    {$ENDIF}
     FRumbleLevel: Byte;
     FVMUScreen: TBytes;
     FVMUChanged: Boolean;
@@ -161,6 +170,7 @@ type
     procedure RequestReset;
     procedure StopAndSave;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     function TakeError(Audio: Boolean): string;
     procedure Snapshot(const Name: string; Loading: Boolean);
     function RumbleLevel: Byte;
@@ -172,12 +182,17 @@ type
     property InputPorts: TCoreInputPorts read GetInputPorts write SetInputPorts;
   end;
 
-  TDCCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IEmulationRumbleOutput, IDCControllerInput, IDCVMUScreen, IEmulationDiscControl, IEmulationKeyboard, IEmulationMouseInput, IEmulationPointerInput, IEmulationAchievements)
+  TDCCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IEmulationRumbleOutput, IDCControllerInput, IDCVMUScreen, IEmulationDiscControl, IEmulationKeyboard, IEmulationMouseInput, IEmulationPointerInput, IEmulationAchievements
+    {$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
     FConfigObject: TDCConfig;
     FWorker: TDCWorker;
+    {$IFDEF VULKAN_PRESENT}
+    FAdapterLUID: UInt64;
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FDisc: TCDDisc;
     // Discs of the session (an M3U playlist, else the started image and any
     // opened later); FDiscIndex is -1 with the lid open and no disc.
@@ -236,6 +251,11 @@ type
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+    {$IFDEF VULKAN_PRESENT}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function TakeError: string;
     function TakeAudioError: string;
     function GetConfig: IEmulatorConfig;
@@ -261,6 +281,7 @@ type
 implementation
 
 uses
+  {$IFDEF VULKAN_PRESENT}        RM.Vulkan.Scanout, DC.PVR.Scanout, {$ENDIF}
   RM.Platforms.DC, Core.Platforms.DC.Keyboard, System.Math, System.Diagnostics,
   System.UITypes, System.IOUtils, System.DateUtils, Core.SavePaths,
   Core.PerformanceHints, DC.Disc, DC.ELF;
@@ -540,12 +561,21 @@ end;
 
 function TDCWorker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TDCWorker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FAvailable;
     if Result then
     begin
       Frame := FFrame;
+      Surface := FSurface;
       FAvailable := False;
     end;
   finally
@@ -605,10 +635,14 @@ begin
   var Frame: TEmulatorFrame;
   Frame.Width := FConsole.PVR.FrameWidth;
   Frame.Height := FConsole.PVR.FrameHeight;
-  SetLength(Frame.Pixels, Frame.Width * Frame.Height);
-  var Source := FConsole.PVR.Frame;
-  if Length(Source) >= Length(Frame.Pixels) then
-    Move(Source[0], Frame.Pixels[0], Length(Frame.Pixels) * SizeOf(Cardinal));
+  var Surface := FConsole.PVR.Surface;
+  if Surface = nil then
+  begin
+    SetLength(Frame.Pixels, Frame.Width * Frame.Height);
+    var Source := FConsole.PVR.Frame;
+    if Length(Source) >= Length(Frame.Pixels) then
+      Move(Source[0], Frame.Pixels[0], Length(Frame.Pixels) * SizeOf(Cardinal));
+  end;
   Frame.FrameNumber := FConsole.FrameCount;
   Frame.FramesPerSecond := FRate.Sample;
   // Port A's VMU display for the frontend overlay, turned upright: the unit
@@ -636,6 +670,7 @@ begin
   FLock.Acquire;
   try
     FFrame := Frame;
+    FSurface := Surface;
     FAvailable := True;
     FRumbleLevel := Level;
     if Changed then
@@ -904,6 +939,11 @@ begin
     try
       ApplyPorts(InputPorts);
       FConsole := TDCConsole.Create(FConfig);
+      {$IFDEF VULKAN_PRESENT}
+      var Scanout := CreatePackedScanout(FAdapterLUID, PVRScanShader, SizeOf(TPVRScanParams));
+      FConsole.PVR.SetScanout(Scanout, False);
+      FConsole.Renderer.ISP := CreateRasterBatch(Scanout, PVRISPShader, SizeOf(TPVRISPParams), True);
+      {$ENDIF}
       StartMachine;
       Restart;
       while not Terminated do
@@ -1456,11 +1496,17 @@ begin
   FWorker.InputPorts := FPorts;
   Configure;
   PushPeripherals;
+  {$IFDEF VULKAN_PRESENT}
+  FWorker.FAdapterLUID := FAdapterLUID;
+  {$ENDIF}
   FWorker.Start;
 end;
 
 procedure TDCCoreAdapter.Stop;
 begin
+  {$IFDEF VULKAN_PRESENT}
+  FDirect.Clear;
+  {$ENDIF}
   WaitDiscTask;
   if FWorker = nil then
     Exit;
@@ -1682,6 +1728,30 @@ begin
   if FWorker <> nil then
     FWorker.Snapshot(Name, True);
 end;
+
+{$IFDEF VULKAN_PRESENT}
+function TDCCoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  Result := (FWorker = nil) and (AdapterLUID <> 0);
+  if Result then
+    FAdapterLUID := AdapterLUID;
+end;
+
+function TDCCoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  Configure;
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TDCCoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
 
 function TDCCoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin

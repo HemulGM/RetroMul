@@ -2,12 +2,14 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.Classes, System.SysUtils, System.IniFiles, System.SyncObjs,
   Core.Emulation, Core.Emulation.Types, Core.Storage, Core.InputConfig,
   Core.PerformanceHints, Core.Snapshots, PCM.Audio, Core.Audio.Output,
   GC.Machine, GC.Disc, GC.Video, GC.Interfaces, GC.EXI, GC.Broadband, GC.GBA,
-  Core.Microphone, Core.Input.Keyboard, GC.GX.Backend{$IFDEF MSWINDOWS},
+  Core.Microphone, Core.Input.Keyboard, GC.GX.Backend{$IFDEF VULKAN_PRESENT},
   GC.GX.VulkanTextures, RM.Vulkan.Compute, Core.Emulation.Vulkan{$ENDIF};
 
 const
@@ -89,7 +91,7 @@ type
     procedure SetMicrophoneButton(Pressed: Boolean);
   end;
 
-  TGameCubeCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IGameCubeControllerInput, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationRumblePorts, IEmulationLiveSettings, IEmulationAchievements, IEmulationMicrophoneInput, IGameCubeMicrophoneButton, IEmulationKeyboard, IEmulationDiscControl{$IFDEF MSWINDOWS}, IEmulationVulkanOutput{$ENDIF})
+  TGameCubeCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IGameCubeControllerInput, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationRumblePorts, IEmulationLiveSettings, IEmulationAchievements, IEmulationMicrophoneInput, IGameCubeMicrophoneButton, IEmulationKeyboard, IEmulationDiscControl{$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
     type
       TMedia = record
@@ -119,8 +121,8 @@ type
         procedure CheckSnapshotTerminated;
         function ScanFrame(Machine: TGameCubeMachine; out Frame: TEmulatorFrame): Boolean;
         procedure PublishFrame(const Frame: TEmulatorFrame); overload;
-      {$IFDEF MSWINDOWS}
-        procedure PublishFrame(const Frame: TEmulatorFrame; const PackedXFB: TGameCubeXFBFrame); overload;
+      {$IFDEF VULKAN_PRESENT}
+        procedure PublishFrame(const Frame: TEmulatorFrame; const PackedXFB: TGameCubeXFBFrame; DirectId: UInt64); overload;
       {$ENDIF}
         procedure PresentVideoField(Machine: TGameCubeMachine);
         procedure Snapshot(const Name: string; Loading: Boolean);
@@ -162,10 +164,10 @@ type
     FIntegratedGBA: TGameCubeLocalGBA;
     FJoyBusROM, FJoyBusBIOS: TBytes;
     FFrame: TEmulatorFrame;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     FDisplay: IGameCubeDisplayDevice;
     FDirectSurface: IGXDeviceFrame;
-    FDirectFrameNumber: UInt64;
+    FDirectId, FPendingDirectId: UInt64;
     FPendingXFB: TGameCubeXFBFrame;
     {$ENDIF}
     FFramePending, FPaused, FReset: Boolean;
@@ -179,9 +181,6 @@ type
     FRumbleEnabled, FRumbleFlush: Boolean;
     FRumbleSample: TGameCubeMotorSample;
     FTranslate: TGameCubeTranslate;
-    {$IFDEF MSWINDOWS}
-    function TryGetOutputFrame(out Frame: TEmulatorFrame; out PackedXFB: TGameCubeXFBFrame): Boolean;
-    {$ENDIF}
     procedure SetInputPortsLocked(const Ports: TCoreInputPorts);
     procedure RebuildKeyboardReport;
     procedure FlushCards;
@@ -229,10 +228,10 @@ type
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
-    function TryGetVulkanFrame(out Frame: TEmulatorFrame; out LoadPixels: TVulkanFrameFallback): Boolean;
-    function TryPresentDirectFrame(const Frame: TEmulatorFrame; const Consumer: TVulkanFrameConsumer): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
     {$ENDIF}
     function TakeError: string;
     function TakeAudioError: string;
@@ -246,7 +245,7 @@ implementation
 
 uses
   GC.DSP.LLE,
-  {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+  {$IF (Defined(MSWINDOWS) or Defined(LINUX)) and Defined(CPUX64)}
   RM.Vulkan.Loader,
   {$ENDIF}
   System.UITypes, System.Math, System.Diagnostics, System.IOUtils, System.Hash,
@@ -589,8 +588,8 @@ end;
 
 procedure TGameCubeCoreAdapter.TWorker.PublishFrame(const Frame: TEmulatorFrame);
 begin
-  {$IFDEF MSWINDOWS}
-  PublishFrame(Frame, Default(TGameCubeXFBFrame));
+  {$IFDEF VULKAN_PRESENT}
+  PublishFrame(Frame, Default(TGameCubeXFBFrame), 0);
   {$ELSE}
   FOwner.FLock.Acquire;
   try
@@ -602,13 +601,14 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF MSWINDOWS}
-procedure TGameCubeCoreAdapter.TWorker.PublishFrame(const Frame: TEmulatorFrame; const PackedXFB: TGameCubeXFBFrame);
+{$IFDEF VULKAN_PRESENT}
+procedure TGameCubeCoreAdapter.TWorker.PublishFrame(const Frame: TEmulatorFrame; const PackedXFB: TGameCubeXFBFrame; DirectId: UInt64);
 begin
   FOwner.FLock.Acquire;
   try
     FOwner.FFrame := Frame;
     FOwner.FPendingXFB := PackedXFB;
+    FOwner.FPendingDirectId := DirectId;
     FOwner.FFramePending := (Length(Frame.Pixels) <> 0) or not PackedXFB.IsEmpty;
   finally
     FOwner.FLock.Release;
@@ -620,7 +620,7 @@ procedure TGameCubeCoreAdapter.TWorker.PresentVideoField(Machine: TGameCubeMachi
 var
   Frame: TEmulatorFrame;
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   var Owner := FOwner;
   if Owner.FDisplay <> nil then
   begin
@@ -641,8 +641,14 @@ begin
           Frame.FramesPerSecond := FOutputRate.Update(Frame, Scanout.PackedXFB,
             TStopwatch.GetTimeStamp, TStopwatch.Frequency);
           Owner.FDirectSurface := Scanout.Surface;
-          Owner.FDirectFrameNumber := Frame.FrameNumber;
-          PublishFrame(Frame, Scanout.PackedXFB);
+          // A reset or snapshot can reuse the same emulated field number.
+          var DirectId: UInt64 := 0;
+          if Scanout.Surface <> nil then
+          begin
+            Inc(Owner.FDirectId);
+            DirectId := Owner.FDirectId;
+          end;
+          PublishFrame(Frame, Scanout.PackedXFB, DirectId);
           Exit;
         end;
       end;
@@ -658,9 +664,9 @@ begin
     PublishFrame(Frame);
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFDEF VULKAN_PRESENT}
 type
-  TGameCubeDisplayDevice = class(TInterfacedObject, IGameCubeDisplayDevice)
+  TGameCubeDisplayDevice = class(TInterfacedObject, IGameCubeDisplayDevice, IEmulationVulkanQueue)
   private
     FCompute: TVulkanCompute;
     FGate: TCriticalSection;
@@ -679,13 +685,13 @@ begin
   FGate := TCriticalSection.Create;
   {$IFDEF CPUX64}
   try
-    FCompute := TVulkanCompute.CreateForWin32Interop(AdapterLUID, False, True);
+    FCompute := TVulkanCompute.CreateForPresentation(AdapterLUID, False, True);
   except
     on E: EVulkanError do
-      FCompute := TVulkanCompute.CreateForWin32Interop(AdapterLUID);
+      FCompute := TVulkanCompute.CreateForPresentation(AdapterLUID);
   end;
   {$ELSE}
-  FCompute := TVulkanCompute.CreateForWin32Interop(AdapterLUID);
+  FCompute := TVulkanCompute.CreateForPresentation(AdapterLUID);
   {$ENDIF}
 end;
 
@@ -774,13 +780,13 @@ begin
     SaveCoreSnapshotHash(Path, GCCoreId, Owner.FImageHash,
       procedure(State: TStateArchive)
       begin
-        {$IFDEF MSWINDOWS}
+        {$IFDEF VULKAN_PRESENT}
         if Owner.FDisplay <> nil then
           Owner.FDisplay.Enter;
         try
         {$ENDIF}
           Owner.FMachine.SerializeState(State);
-        {$IFDEF MSWINDOWS}
+        {$IFDEF VULKAN_PRESENT}
             finally
           if Owner.FDisplay <> nil then
             Owner.FDisplay.Leave;
@@ -814,7 +820,7 @@ begin
       Candidate.ConnectJoyBus(Owner.FJoyBusPort - 1, CandidateJoyBus);
     if Length(Owner.FDSPROM) <> 0 then
       Candidate.DSP.InstallLLE(Owner.FDSPROM, Owner.FDSPCoef, Owner.FSettings.FDSPRecompiler, Owner.FSettings.FDSPThread);
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     Candidate.ConfigureDisplay(Owner.FDisplay);
     {$ENDIF}
     var Progress: TBytes;
@@ -826,7 +832,10 @@ begin
       end, Owner.FStorage);
     if Candidate.BootEntry = 0 then
       raise EReadError.Create('GameCube snapshot has no booted game.');
-    ScanFrame(Candidate, Frame);
+    {$IFDEF VULKAN_PRESENT}
+    if Owner.FDisplay = nil then
+    {$ENDIF}
+      ScanFrame(Candidate, Frame);
     CheckSnapshotTerminated;
     Owner.FlushCards;
     ClearAudio;
@@ -844,7 +853,7 @@ begin
         not CompareMem(@Before.Data[0], @After.Data[0], Length(After.Data))) then
         Owner.FVolatileCards[Slot] := True;
     end;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     if Owner.FDisplay <> nil then
       Owner.FDisplay.Enter;
     try
@@ -856,7 +865,7 @@ begin
       Owner.FJoyBusLink := CandidateJoyBus;
       Candidate := nil;
       Previous.Free;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     finally
       if Owner.FDisplay <> nil then
         Owner.FDisplay.Leave;
@@ -869,7 +878,16 @@ begin
       Owner.FLock.Release;
     end;
     RestoreAchievementProgress(Progress);
-    PublishFrame(Frame);
+    {$IFDEF VULKAN_PRESENT}
+    if Owner.FDisplay <> nil then
+    begin
+      // Do not leave an old pending frame when the restored VI is disabled.
+      PublishFrame(Default(TEmulatorFrame));
+      PresentVideoField(Owner.FMachine);
+    end
+    else
+    {$ENDIF}
+      PublishFrame(Frame);
   finally
     Candidate.Free;
   end;
@@ -1028,7 +1046,7 @@ begin
       if BootNeeded then
       begin
         ClearAudio;
-        {$IFDEF MSWINDOWS}
+        {$IFDEF VULKAN_PRESENT}
         if Owner.FDisplay <> nil then
         begin
           Owner.FDisplay.Enter;
@@ -1316,13 +1334,13 @@ destructor TGameCubeCoreAdapter.Destroy;
 begin
   if FLifecycle <> nil then
     Stop;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FDisplay <> nil then
     FDisplay.Enter;
   try
   {$ENDIF}
     FMachine.Free;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   finally
     if FDisplay <> nil then
       FDisplay.Leave;
@@ -1532,7 +1550,7 @@ begin
     try
       FReset := False;
       FFramePending := False;
-      {$IFDEF MSWINDOWS}
+      {$IFDEF VULKAN_PRESENT}
       FPendingXFB := Default(TGameCubeXFBFrame);
       {$ENDIF}
       FError := '';
@@ -1829,11 +1847,12 @@ end;
 
 function TGameCubeCoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
-  {$IFDEF MSWINDOWS}
-  var PackedXFB: TGameCubeXFBFrame;
-  Result := TryGetOutputFrame(Frame, PackedXFB);
-  if Result and not PackedXFB.IsEmpty then
-    Frame.Pixels := PackedXFB.DecodePixels;
+  {$IFDEF VULKAN_PRESENT}
+  var Video: TEmulationVideoFrame;
+  Result := TryGetVideoFrame(Video);
+  if Result then
+    Video.ResolvePixels;
+  Frame := Video.Frame;
   {$ELSE}
   Frame := Default(TEmulatorFrame);
   FLock.Acquire;
@@ -1848,38 +1867,39 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF MSWINDOWS}
-function TGameCubeCoreAdapter.TryGetOutputFrame(out Frame: TEmulatorFrame; out PackedXFB: TGameCubeXFBFrame): Boolean;
+{$IFDEF VULKAN_PRESENT}
+function XFBFallback(PackedXFB: TGameCubeXFBFrame): TVideoFrameFallback;
 begin
-  Frame := Default(TEmulatorFrame);
-  PackedXFB := Default(TGameCubeXFBFrame);
+  // Capture the packed copy only, never the worker or a borrowed GPU surface.
+  Result :=
+    function: TArray<TAlphaColor>
+    begin
+      Result := PackedXFB.DecodePixels;
+    end;
+end;
+
+function TGameCubeCoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  var PackedXFB: TGameCubeXFBFrame;
   FLock.Acquire;
   try
     Result := FFramePending;
     if Result then
     begin
-      Frame := FFrame;
+      Video.Frame := FFrame;
+      Video.DirectId := FPendingDirectId;
       PackedXFB := FPendingXFB;
       FFrame := Default(TEmulatorFrame);
       FPendingXFB := Default(TGameCubeXFBFrame);
+      FPendingDirectId := 0;
       FFramePending := False;
     end;
   finally
     FLock.Release;
   end;
-end;
-
-function TGameCubeCoreAdapter.TryGetVulkanFrame(out Frame: TEmulatorFrame; out LoadPixels: TVulkanFrameFallback): Boolean;
-begin
-  LoadPixels := nil;
-  var PackedXFB: TGameCubeXFBFrame;
-  Result := TryGetOutputFrame(Frame, PackedXFB);
   if Result and not PackedXFB.IsEmpty then
-    LoadPixels :=
-      function: TArray<TAlphaColor>
-      begin
-        Result := PackedXFB.DecodePixels;
-      end;
+    Video.LoadPixels := XFBFallback(PackedXFB);
 end;
 
 function TGameCubeCoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
@@ -1900,14 +1920,14 @@ begin
   end;
 end;
 
-function TGameCubeCoreAdapter.TryPresentDirectFrame(const Frame: TEmulatorFrame; const Consumer: TVulkanFrameConsumer): Boolean;
+function TGameCubeCoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
 begin
   Result := False;
-  if (FDisplay = nil) or not FDisplay.TryEnter then
+  if (DirectId = 0) or (FDisplay = nil) or not FDisplay.TryEnter then
     Exit;
   try
     var VulkanFrame: IGXVulkanFrame;
-    if (FDirectFrameNumber = Frame.FrameNumber) and Supports(FDirectSurface, IGXVulkanFrame, VulkanFrame) then
+    if (FDirectId = DirectId) and Supports(FDirectSurface, IGXVulkanFrame, VulkanFrame) then
       Result := Consumer(FDisplay, VulkanFrame.Buffer);
   finally
     FDisplay.Leave;

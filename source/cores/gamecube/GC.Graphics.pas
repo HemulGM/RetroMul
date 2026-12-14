@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   Core.Storage.Types, System.Classes, System.Generics.Collections, System.Math,
   System.SyncObjs, System.SysUtils, GC.Raster, GC.GX.Backend, Core.Snapshots,
@@ -137,7 +139,7 @@ type
     FFifoInFlight, FPixelEventsPrepared: Boolean;
     FQueuedVertexBytes: Integer;
     FFifoRAMFirst, FFifoRAMLimit: Cardinal;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     FPendingEFBCopy: PGameCubeRAMRange;
     {$ENDIF}
     FOpcode, FVertexIndex: Byte;
@@ -180,7 +182,7 @@ type
     procedure PrepareVertexLoader(const Format: TVertexFormat);
     function CompileVertexLoader: Pointer;
     function LoadNativeVertices(Data: PByte; Count: Integer; ReadAddress: Cardinal): Integer;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     function VertexReadsPendingEFB(ReadAddress, Count: Cardinal): Boolean;
     function IndexedVerticesPending(Data: PByte; Count: Integer): Boolean;
     {$ENDIF}
@@ -228,7 +230,7 @@ type
     procedure SerializeState(State: TStateArchive);
     constructor Create(const RAM: TGameCubeRAM; VulkanTextures: Boolean = False; const ShaderStorage: IStorage = nil; const ShaderTitle: string = ''; Backend: TGXBackend = nil);
     destructor Destroy; override;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil);
     procedure ResolveMemoryCopy;
     procedure AccessRAM(Address, Count: Cardinal);
@@ -586,7 +588,7 @@ end;
 procedure TGameCubeGX.UpdateFifoReadAllowance;
 begin
   FQueuedVertexBytes := 0;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   // A continuation that fetches indexed vertices can publish a pending copy.
   if (FPendingEFBCopy <> nil) and (FPendingEFBCopy^.Limit <> 0) then
     Exit;
@@ -721,7 +723,7 @@ begin
   Result := FPI[Index];
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFDEF VULKAN_PRESENT}
 procedure TGameCubeGX.ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange; RAMVersions: PGameCubeRAMVersions);
 begin
   SynchronizeFifo;
@@ -1251,7 +1253,7 @@ begin
   var VertexBytes := FVerticesLeft * FDrawSize - FDrawPos - 1;
   if VertexBytes > 0 then
     Result := Min(MaxBytes, Cardinal(VertexBytes)) and not Cardinal(SizeOf(TGatherBurst) - 1);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if (Result <> 0) and VertexReadsPendingEFB(ReadAddress, Result) then
     Result := 0;
   {$ENDIF}
@@ -1838,7 +1840,7 @@ begin
   Jit.Flush;
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFDEF VULKAN_PRESENT}
 function TGameCubeGX.IndexedVerticesPending(Data: PByte; Count: Integer): Boolean;
 begin
   // The maximum span of a 16-bit index often crosses a pending EFB copy
@@ -1887,7 +1889,7 @@ function TGameCubeGX.LoadNativeVertices(Data: PByte; Count: Integer; ReadAddress
 var
   Raw: array[0..15] of TGXRawVertex;
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   // An overlapping array read can publish a copy into another vertex.
   // Keep the interpreter's per-read ordering when either input can overlap.
   var InputBytes := Cardinal(Count * FDrawSize);
@@ -2478,7 +2480,7 @@ begin
   var MaxBytes := Min(Tail - Data, MaxStrips * (3 + 4 * FDrawSize));
   if MaxBytes < MinStrips * (3 + TriangleBytes) then
     Exit;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if (ReadAddress <> FIFOLatched) and (FPendingEFBCopy <> nil) and
     FPendingEFBCopy^.Intersects(ReadAddress, Cardinal(MaxBytes)) and
     FRaster.PendingCopyTouches(ReadAddress, Cardinal(MaxBytes)) then
@@ -2522,7 +2524,7 @@ begin
   var VertexCount := Written div FDrawSize;
   if not FRaster.CanTransformVertices(VertexCount div 3, Stages, VertexCount, FXF, $90) then
     Exit;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if VertexReadsPendingEFB(FIFOLatched, 0) and IndexedVerticesPending(@FStripRunInput[0], VertexCount) then
     Exit;
   {$ENDIF}
@@ -2742,7 +2744,7 @@ begin
   Result := False;
   if FFifoInFlight and not FFifoProducerActive and not TrySynchronizeFifo then
     Exit;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   // Publishing a burst must not resolve an EFB copy on the CPU producer.
   if (FPendingEFBCopy <> nil) and FPendingEFBCopy^.Intersects(FPI[2], SizeOf(TGatherBurst)) then
     Exit;
@@ -2861,7 +2863,7 @@ const
       Exit(False);
     if Size <> 0 then
     begin
-      {$IFDEF MSWINDOWS}
+      {$IFDEF VULKAN_PRESENT}
       if PublishAhead and (FPendingEFBCopy <> nil) and FPendingEFBCopy^.Intersects(Address, Size) then
         Exit(False);
       {$ENDIF}
@@ -2962,7 +2964,7 @@ begin
         end;
       $41:
         begin
-          {$IFDEF MSWINDOWS}
+          {$IFDEF VULKAN_PRESENT}
           // Leaving a nested list may flush queued raster work.
           if PublishAhead and (FPendingEFBCopy <> nil) and (FPendingEFBCopy^.Limit <> 0) then
             Exit(False);

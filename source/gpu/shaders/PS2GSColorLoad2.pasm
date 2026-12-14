@@ -72,6 +72,11 @@ begin
   var C :=
     Single4(Single(Value and 255), Single((Value shr 8) and 255), Single((Value shr 16) and 255), Single(Value shr 24))
       / 255.0;
+  if PC.Scale = 1 then
+  begin
+    ImageStore(OutputImage, Integer2(Integer(Q.X), Integer(Q.Y)), C);
+    Exit;
+  end;
   var P := Integer2(Integer(Q.X shl 1), Integer(Q.Y shl 1));
   ImageStore(OutputImage, P, C);
   ImageStore(OutputImage, P + Integer2(1, 0), C);

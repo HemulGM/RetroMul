@@ -95,9 +95,12 @@ type
   TSliderSetting = class(TSettingsFieldDefinition)
   public
     Min, Max, Scale: Single;
+    // Fractional stepped controls use locale-independent values in the draft.
+    Step: Single;
     IntegerStorage: Boolean;
     DecimalDigits: Integer;
     UnitCaption: string;
+    function Snapped(Position: Single): Single;
     function Value: Single;
     procedure SetValue(Value: Single);
   end;
@@ -137,6 +140,7 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Clear;
+    procedure RemoveField(Field: TSettingsFieldDefinition);
     procedure Validate;
     property Groups: TObjectList<TSettingsGroup> read FGroups;
     property Fields: TObjectList<TSettingsFieldDefinition> read FFields;
@@ -173,7 +177,7 @@ type
     function AddInteger(const Id, Caption, Description, Section, Key: string; Default, Maximum: Integer; SingleLineDescription: Boolean = False): TIntegerSetting;
     function AddText(const Id, Caption, Description, Section, Key, Default: string; SingleLineDescription: Boolean = False): TTextSetting;
     function AddPath(const Id, Caption, Description, Section, Key, Default: string; Folder: Boolean; SingleLineDescription: Boolean = False): TPathSetting;
-    function AddSlider(const Id, Caption, Description, Section, Key: string; Default, Minimum, Maximum, Scale: Single; IntegerStorage: Boolean): TSliderSetting;
+    function AddSlider(const Id, Caption, Description, Section, Key: string; Default, Minimum, Maximum, Scale: Single; IntegerStorage: Boolean; Step: Single = 0): TSliderSetting;
     procedure AddBlock(Block: TSettingsBlockDefinition; const Id, Caption, Description: string);
     function AddInformation(const Id, Caption, Description, Text: string): TSettingsInformation;
     function AddAction(const Id, Caption, Description, ActionCaption: string; OnExecute: TNotifyEvent): TSettingsAction;
@@ -308,6 +312,18 @@ begin
   Draft.WriteString(Section, Key, Value);
 end;
 
+function TSliderSetting.Snapped(Position: Single): Single;
+begin
+  if (Step <= 0) or (Position <= Min) or (Position >= Max) then
+    Exit(EnsureRange(Position, Min, Max));
+  // Some shader defaults sit between two regular steps. Keep the exact
+  // default accessible without changing the rest of the grid.
+  var Initial := StrToFloatDef(DefaultValue, Min, TFormatSettings.Invariant);
+  Result := EnsureRange(Min + Round((Double(Position) - Min) / Step) * Double(Step), Double(Min), Double(Max));
+  if Abs(Initial - Position) < Abs(Result - Position) then
+    Result := Initial;
+end;
+
 function TSliderSetting.Value: Single;
 var
   Number: Double;
@@ -315,6 +331,13 @@ begin
   Number := StrToFloatDef(DefaultValue, 0, TFormatSettings.Invariant);
   if IntegerStorage then
     Number := Draft.ReadInteger(Section, Key, Round(Number))
+  else if Step > 0 then
+  begin
+    var Saved: Single;
+    if TryStrToFloat(Draft.ReadString(Section, Key, ''), Saved, TFormatSettings.Invariant) and
+      not IsNan(Saved) and not IsInfinite(Saved) then
+      Number := Saved;
+  end
   else
     Number := Draft.ReadFloat(Section, Key, Number);
   Result := EnsureRange(Number * Scale, Min, Max);
@@ -324,6 +347,8 @@ procedure TSliderSetting.SetValue(Value: Single);
 begin
   if IntegerStorage then
     Draft.WriteInteger(Section, Key, Round(Value / Scale))
+  else if Step > 0 then
+    Draft.WriteString(Section, Key, FloatToStrF(Value / Scale, ffFixed, 9, DecimalDigits, TFormatSettings.Invariant))
   else
     Draft.WriteFloat(Section, Key, Value / Scale);
 end;
@@ -372,6 +397,12 @@ begin
   FBlocks.Clear;
   FFields.Clear;
   FGroups.Clear;
+end;
+
+procedure TSettingsPageDefinition.RemoveField(Field: TSettingsFieldDefinition);
+begin
+  FItems.Remove(Field);
+  FFields.Remove(Field);
 end;
 
 procedure TSettingsPageDefinition.Validate;
@@ -560,9 +591,10 @@ begin
   Add(Result, Id, Caption, Description, Section, Key, Default);
 end;
 
-function TSettingsPageBuilder.AddSlider(const Id, Caption, Description, Section, Key: string; Default, Minimum, Maximum, Scale: Single; IntegerStorage: Boolean): TSliderSetting;
+function TSettingsPageBuilder.AddSlider(const Id, Caption, Description, Section, Key: string; Default, Minimum, Maximum, Scale: Single; IntegerStorage: Boolean; Step: Single): TSliderSetting;
 begin
-  if IsNan(Scale) or IsInfinite(Scale) or (Scale <= 0) or
+  if IsNan(Step) or IsInfinite(Step) or (Step < 0) or
+    IsNan(Scale) or IsInfinite(Scale) or (Scale <= 0) or
     IsNan(Minimum) or IsInfinite(Minimum) or IsNan(Maximum) or IsInfinite(Maximum) or
     (Minimum > Maximum) or IsNan(Default) or IsInfinite(Default) then
     raise EArgumentException.Create('Invalid settings slider range or scale: ' + Id);
@@ -571,9 +603,12 @@ begin
   Result.Min := Minimum;
   Result.Max := Maximum;
   Result.Scale := Scale;
+  Result.Step := Step;
   Result.IntegerStorage := IntegerStorage;
-  Add(Result, Id, Caption, Description, Section, Key,
-    FloatToStr(Default, TFormatSettings.Invariant));
+  var Initial := FloatToStr(Default, TFormatSettings.Invariant);
+  if Step > 0 then
+    Initial := FloatToStrF(Default, ffGeneral, 7, 0, TFormatSettings.Invariant);
+  Add(Result, Id, Caption, Description, Section, Key, Initial);
 end;
 
 procedure TSettingsPageBuilder.PalettePreview(Palette: TChoiceSetting);
@@ -596,3 +631,4 @@ begin
 end;
 
 end.
+

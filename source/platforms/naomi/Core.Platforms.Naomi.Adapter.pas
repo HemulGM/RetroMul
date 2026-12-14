@@ -2,7 +2,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  {$IFDEF VULKAN_PRESENT}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   Core.Emulation.Types, System.SysUtils, System.Classes, System.SyncObjs,
   System.IniFiles, System.Types, Core.Storage, Core.Emulation, Core.InputConfig,
   Core.Archive.Container, Core.Snapshots, Naomi.Console, Naomi.Media,
@@ -39,9 +44,13 @@ type
     FCoins: array[0..1] of Boolean;
     FPause, FReset, FAvailable: Boolean;
     FFrame: TEmulatorFrame;
+    FSurface: IEmulationVideoSurface;
+    {$IFDEF VULKAN_PRESENT}
+    FAdapterLUID: UInt64;
+    {$ENDIF}
     FOutputRate: TEmulationFrameRate;
     FError: string;
-    function CopyFrame(out Frame: TEmulatorFrame): Boolean;
+    function CopyFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
   protected
     procedure Execute; override;
   public
@@ -51,12 +60,14 @@ type
     procedure InsertCoin(Player: Integer);
     procedure Stop;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     procedure Snapshot(const Name: string; Loading: Boolean);
     function TakeAudioError: string;
     function TakeError: string;
   end;
 
-  TNaomiCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationVirtualControls, IEmulationInputPorts, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationAchievements, IEmulationArcadeAchievements)
+  TNaomiCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationLiveSettings, IEmulationVirtualControls, IEmulationInputPorts, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationAchievements, IEmulationArcadeAchievements
+    {$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
     FConsole: TNaomiConsole;
     FSetName: string;
@@ -64,6 +75,10 @@ type
     FIdentity: TBytes;
     FSavePath, FSnapshotDirectory: string;
     FWorker: TNaomiWorker;
+    {$IFDEF VULKAN_PRESENT}
+    FAdapterLUID: UInt64;
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FConfig: IEmulatorConfig;
     FOptions: TNaomiConfig;
     FKeyboard, FGamepad: TEmulatorInput;
@@ -98,6 +113,11 @@ type
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
+    {$IFDEF VULKAN_PRESENT}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function TakeError: string;
     function TakeAudioError: string;
     function GetConfig: IEmulatorConfig;
@@ -108,6 +128,9 @@ type
 implementation
 
 uses
+  {$IFDEF VULKAN_PRESENT}
+  RM.Vulkan.Scanout, DC.PVR.Scanout,
+  {$ENDIF}
   System.UITypes, System.Diagnostics, System.Math, Core.SavePaths;
 
 const
@@ -219,12 +242,21 @@ end;
 
 function TNaomiWorker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TNaomiWorker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FAvailable;
     if Result then
     begin
       Frame := FFrame;
+      Surface := FSurface;
       FAvailable := False;
     end;
   finally
@@ -270,29 +302,32 @@ begin
     Result := Result or Mask[B];
 end;
 
-function TNaomiWorker.CopyFrame(out Frame: TEmulatorFrame): Boolean;
+function TNaomiWorker.CopyFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
 begin
   var PVR := FConsole.Machine.PVR;
   var W := PVR.FrameWidth;
   var H := PVR.FrameHeight;
-  Result := (W > 0) and (H > 0) and (Int64(W) * H = Length(PVR.Frame));
-  if not Result then
-    Exit;
-  SetLength(Frame.Pixels, Length(PVR.Frame));
+  Frame.Width := W;
+  Frame.Height := H;
   if FConsole.Vertical then
   begin
     Frame.Width := H;
     Frame.Height := W;
+  end;
+  Surface := PVR.Surface;
+  if Surface <> nil then
+    Exit(True);
+  var Pixels := PVR.Frame;
+  Result := (W > 0) and (H > 0) and (Int64(W) * H = Length(Pixels));
+  if not Result then
+    Exit;
+  SetLength(Frame.Pixels, Length(Pixels));
+  if FConsole.Vertical then
     for var X := 0 to W - 1 do
       for var Y := 0 to H - 1 do
-        Frame.Pixels[(W - 1 - X) * H + Y] := PVR.Frame[Y * W + X];
-  end
+        Frame.Pixels[(W - 1 - X) * H + Y] := Pixels[Y * W + X]
   else
-  begin
-    Frame.Width := W;
-    Frame.Height := H;
-    Move(PVR.Frame[0], Frame.Pixels[0], Length(PVR.Frame) * SizeOf(Cardinal));
-  end;
+    Move(Pixels[0], Frame.Pixels[0], Length(Pixels) * SizeOf(Cardinal));
 end;
 
 procedure TNaomiWorker.Execute;
@@ -364,7 +399,8 @@ begin
     procedure(Running: Boolean)
     begin
       var Frame: TEmulatorFrame;
-      if not CopyFrame(Frame) then
+      var Surface: IEmulationVideoSurface;
+      if not CopyFrame(Frame, Surface) then
         Exit;
       Frame.FrameNumber := FConsole.Machine.FrameCount;
       Frame.FramesPerSecond := 0;
@@ -373,6 +409,7 @@ begin
       FLock.Acquire;
       try
         FFrame := Frame;
+        FSurface := Surface;
         FAvailable := True;
       finally
         FLock.Release;
@@ -384,6 +421,11 @@ begin
   BatteryReady := False;
   FillChar(PreviousCoin, SizeOf(PreviousCoin), 0);
   var Console := FConsole.Machine;
+  {$IFDEF VULKAN_PRESENT}
+  var Scanout := CreatePackedScanout(FAdapterLUID, PVRScanShader, SizeOf(TPVRScanParams));
+  Console.PVR.SetScanout(Scanout, FConsole.Vertical);
+  Console.Renderer.ISP := CreateRasterBatch(Scanout, PVRISPShader, SizeOf(TPVRISPParams), True);
+  {$ENDIF}
   var ReadMemory: TEmulationAchievementRead :=
     function(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal
     begin
@@ -422,8 +464,13 @@ begin
             begin
               SaveCoreSnapshot(Path, FCoreId, FIdentity, Transfer, FStorage);
               var Preview: TEmulatorFrame;
-              if CopyFrame(Preview) then
+              var Surface: IEmulationVideoSurface;
+              if CopyFrame(Preview, Surface) then
+              begin
+                if Surface <> nil then
+                  Preview.Pixels := Surface.ReadPixels;
                 SaveSnapshotPreview(Path, Preview.Width, Preview.Height, Preview.Width, @Preview.Pixels[0], FStorage);
+              end;
             end;
             Deadline := TStopwatch.GetTimeStamp;
           end);
@@ -526,6 +573,9 @@ begin
         end;
       end;
     finally
+      Console.Renderer.Wait;
+      Console.Renderer.ISP := nil;
+      Console.PVR.SetScanout(nil, False);
       Audio.Free;
     end;
   end;
@@ -569,11 +619,17 @@ begin
   // Preserve that request; only Resume should release an existing pause.
   FWorker := TNaomiWorker.Create(FConsole, FStorage, FIdentity, FSavePath, FSnapshotDirectory, GetSystemId);
   Configure;
+  {$IFDEF VULKAN_PRESENT}
+  FWorker.FAdapterLUID := FAdapterLUID;
+  {$ENDIF}
   FWorker.Start;
 end;
 
 procedure TNaomiCoreAdapter.Stop;
 begin
+  {$IFDEF VULKAN_PRESENT}
+  FDirect.Clear;
+  {$ENDIF}
   if FWorker = nil then
     Exit;
 
@@ -718,6 +774,30 @@ function TNaomiCoreAdapter.IsPaused: Boolean;
 begin
   Result := FPaused;
 end;
+
+{$IFDEF VULKAN_PRESENT}
+function TNaomiCoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  Result := (FWorker = nil) and (AdapterLUID <> 0);
+  if Result then
+    FAdapterLUID := AdapterLUID;
+end;
+
+function TNaomiCoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  Configure;
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TNaomiCoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
 
 function TNaomiCoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin

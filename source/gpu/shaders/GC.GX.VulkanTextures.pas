@@ -2,14 +2,11 @@
 
 interface
 
-{$IF Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID)}
-  {$DEFINE GC_VULKAN_TEXTURES}
-{$ENDIF}
+{$I ..\..\Core.Definitions.Inc}
 
 uses
   System.SysUtils, Core.Storage.Types, GC.GX.Backend, GC.Memory.Types
-  {$IFDEF MSWINDOWS}, GC.Video
-  {$ENDIF}{$IFDEF GC_VULKAN_TEXTURES}, System.Classes, System.SyncObjs,
+  {$IFDEF GC_VULKAN_TEXTURES}, GC.Video, System.Classes, System.SyncObjs,
   RM.Vulkan.Compute, RM.Vulkan.Bindings{$ENDIF};
 
 const
@@ -146,7 +143,7 @@ type
     gsGrouped, gsGroupedMip, gsGeometry, gsGeometryMip, gsGeometryFog, gsGeometryFogMip, gsGeometryIndirect, gsGeometryIndirectMip,
     gsGeometryIndirectFog, gsGeometryIndirectFogMip, gsGeometryFogZ, gsGeometryFogZMip,
     gsGeometryIndirectFogZ, gsGeometryIndirectFogZMip, gsGeometryZ, gsGeometryZMip, gsGeometryIndirectZ,
-    gsGeometryIndirectZMip, gsRasterVertex, gsRasterSetup, gsVertexXF, gsRasterClip, gsRasterCompact, gsRasterBatchCompact, gsAttachmentTransfer, gsAttachmentImageTransfer{$IFDEF MSWINDOWS}, gsVI{$ENDIF});
+    gsGeometryIndirectZMip, gsRasterVertex, gsRasterSetup, gsVertexXF, gsRasterClip, gsRasterCompact, gsRasterBatchCompact, gsAttachmentTransfer, gsAttachmentImageTransfer, gsVI);
 
   TGXGeometryShaderKind = gsGeometry..gsGeometryIndirectZMip;
 
@@ -157,13 +154,13 @@ const
   GXTevObservationSlots = 256;
   GXTevQueueLimit = 4;
   GXTevProfileLimit = 16;
-  {$IFDEF MSWINDOWS}
   MaxPendingEFBCopies = 8;
   EFBTextureSlots = 8;
   EFBTextureSlotBytes = 2 * 1024 * 1024;
-  EFBTextureSetBase = 2;
+  // VI can still be scanning the previous XFB while GX draws the next one.
+  XFBSlots = 3;
+  EFBTextureSetBase = 1 + XFBSlots;
   MaxXFBBytes = 640 * 2 * 1024;
-  {$ENDIF}
 
 type
   TGXEFBImage = record
@@ -174,7 +171,6 @@ type
 
   PGXEFBImage = ^TGXEFBImage;
 
-  {$IFDEF MSWINDOWS}
   IGameCubeDisplayDevice = interface(IGXDisplayDevice)
     ['{F41740D0-17EF-4A51-8474-95763425D6F1}']
     function GetCompute: TVulkanCompute;
@@ -187,6 +183,13 @@ type
     property Buffer: TVulkanBuffer read GetBuffer;
   end;
 
+  PGXCapturedXFB = ^TGXCapturedXFB;
+
+  TGXCapturedXFB = record
+    Address, Stride, RowBytes, Rows: Cardinal;
+    Readback: TVulkanBuffer;
+  end;
+
   PGXResidentEFBTexture = ^TGXResidentEFBTexture;
 
   TGXResidentEFBTexture = record
@@ -196,7 +199,6 @@ type
     LastUse: UInt64;
     RAMPublished: Boolean;
   end;
-  {$ENDIF}
 
   TPointPush = record
     Bounds: TGXVulkanPointBounds;
@@ -216,10 +218,8 @@ type
     Size, Offset: Integer;
     Primitive, ValidationEpoch, RAMVersion: UInt64;
     IsPalette, ShadowValid: Boolean;
-    {$IFDEF MSWINDOWS}
     OverlayEpoch: UInt64;
     Overlay: TGameCubeRAMRange;
-    {$ENDIF}
   end;
 
   TGroupedPoint = record
@@ -227,7 +227,6 @@ type
     CoordinateBase: Integer;
   end;
 
-  {$IFDEF MSWINDOWS}
   PGXPendingEFBCopy = ^TGXPendingEFBCopy;
 
   TGXPendingEFBCopy = record
@@ -241,7 +240,6 @@ type
     IsTexture: Boolean;
     function TouchesRAM(Address, Count: Cardinal): Boolean;
   end;
-  {$ENDIF}
 
   PGXTevProgram = ^TGXTevProgram;
 
@@ -271,6 +269,44 @@ type
 
   TGXVulkanTextures = class;
 
+  // One immutable request per kernel or graphics pipeline. Only the GX thread
+  // touches descriptors and command buffers. The worker publishes completed
+  // objects, which stay owned by the job until the next matching draw.
+  TGXPipelineJob = record
+    Kind: TGXShaderKind;
+    DepthRule: Integer;
+    Graphics, resident, Batched: Boolean;
+    Path: TGXRasterPath;
+    Vertex: VkShaderModule;
+    Kernel: TVulkanKernel;
+    Pipeline: VkPipeline;
+    Submitted: Boolean;
+    Done: Integer;
+  end;
+
+  PGXPipelineJob = ^TGXPipelineJob;
+
+  TGXPipelineCompiler = class(TThread)
+  private
+    const
+      DepthRules = EFBAttachmentProgrammable + 1;
+      LastSlot = DepthRules * (2 + Ord(High(TGXRasterPath))) - 1;
+  private
+    FOwner: TGXVulkanTextures;
+    FWake: TEvent;
+    FJobs: array[gsRaster..gsRasterClip, -3..LastSlot] of TGXPipelineJob;
+    FQueue: array[0..(Ord(gsRasterClip) - Ord(gsRaster) + 1) * (LastSlot + 4) - 1] of PGXPipelineJob;
+    FCount: Integer;
+    function Request(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0; Path: TGXRasterPath = rpBase): PGXPipelineJob;
+    function RequestKernel(Kind: TGXShaderKind; Alternate: Boolean): PGXPipelineJob;
+    function TakeRaster(Kind: TGXShaderKind; DepthRule: Integer; Batched: Boolean; Vertex: VkShaderModule; Path: TGXRasterPath = rpBase): VkPipeline;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(Owner: TGXVulkanTextures);
+    destructor Destroy; override;
+  end;
+
   TGXTevCompiler = class(TThread)
   private
     FOwner: TGXVulkanTextures;
@@ -288,9 +324,11 @@ type
   TGXVulkanTextures = class
   private
     FCompute: TVulkanCompute;
-    {$IFDEF MSWINDOWS}
     FDisplay: IGameCubeDisplayDevice;
-    FXFB, FXFBReadback, FXFBSyncReadback, FDisplayPixels: TVulkanBuffer;
+    FXFB, FDisplayPixels, FDisplayUpload, FDisplaySource: TVulkanBuffer;
+    FXFBSyncReadbacks: array[0..XFBSlots - 1] of TVulkanBuffer;
+    FXFBCaptures: array[0..XFBSlots - 1] of TGXCapturedXFB;
+    FXFBNext: Integer;
     FDisplayCommands: TVulkanCommands;
     FMemoryCopies: array[0..MaxPendingEFBCopies - 1] of TGXPendingEFBCopy;
     FMemoryCopyCount: Integer;
@@ -301,13 +339,11 @@ type
     FResidentEFBRange: TGameCubeRAMRange;
     FResidentEFBClock, FResidentEFBHits, FCopyEpoch: UInt64;
     // The scanout may hold on to the last XFB after it has left the queue.
-    FMemoryReadbacks: array[0..MaxPendingEFBCopies] of TVulkanBuffer;
+    FMemoryReadbacks: array[0..MaxPendingEFBCopies + XFBSlots - 1] of TVulkanBuffer;
     FPendingMemoryCopy: PGameCubeRAMRange;
     FRAMVersions: PGameCubeRAMVersions;
     FDisplayKernel: TVulkanKernel;
-    FXFBAddress, FXFBStride, FXFBRowBytes, FXFBRows: Cardinal;
     FDisplayFailed: Boolean;
-    {$ENDIF}
     FShaderStorage: IStorage;
     FPipelineCacheFile: string;
     FPipelineCacheKey: TBytes;
@@ -345,6 +381,7 @@ type
     FBatchInputCount, FBatchClipCount, FBatchRegisterBase, FBatchXFGroups, FBatchClipGroups: Integer;
     FHardwareTev: TArray<TGXTevKey>;
     FTevEnabled: Boolean;
+    FPipelineCompiler: TGXPipelineCompiler;
     FTevCompiler: TGXTevCompiler;
     FTevProfileFile: string;
     FTevProfileKey: TBytes;
@@ -423,9 +460,8 @@ type
     FFullXFFailed: Boolean;
     FRasterPipelines: array[TGXGeometryShaderKind] of VkPipeline;
     FRasterFailed: Boolean;
-    {$IFDEF MSWINDOWS}
-    function CaptureXFB(RowBytes, Rows, Stride: Cardinal): Boolean;
-    {$ENDIF}
+    procedure BindXFB(Kernel: TVulkanKernel);
+    function CaptureXFB(Destination, RowBytes, Rows, Stride: Cardinal): Integer;
     function PrepareSmallDraws(UsesMip, resident: Boolean): Boolean;
     procedure BeginResidentDispatch(UsesDepth: Boolean);
     procedure EndResidentDispatch;
@@ -438,8 +474,8 @@ type
     function PrepareSpanPipeline(Kind: TGXShaderKind): Boolean;
     procedure RecordSpan(Kind: TGXShaderKind; const Push: TPointPush; const Bounds: TGXVulkanPointBounds);
     procedure BindRasterDescriptors(Descriptors: VkDescriptorSet; Programmable: Boolean; Batched: Boolean = False; Direct: Boolean = False; CachedXF: Boolean = False);
-    procedure PrepareDirectRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer; CachedXF: Boolean = False; Interpolate: Boolean = False);
-    procedure PrepareInterpolatedRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer);
+    function PrepareDirectRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer; CachedXF: Boolean = False; Interpolate: Boolean = False): Boolean;
+    function PrepareInterpolatedRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer): Boolean;
     procedure QueueDirectIndices(Slot, Primitive, Triangles: Integer);
     procedure PrepareHardwareBatch;
     procedure PrepareHardwareBatchSet(Programmable: Boolean);
@@ -454,7 +490,7 @@ type
     procedure LoadTevProfile(const Title: string);
     procedure SaveTevProfile;
     procedure PrewarmTev(DepthRule: Integer; Batched: Boolean; Path: TGXRasterPath = rpBase; Vertex: VkShaderModule = 0);
-    procedure PrepareRasterPipeline(Kind: TGXGeometryShaderKind; DepthRule: Integer = -1; Batched: Boolean = False);
+    function PrepareRasterPipeline(Kind: TGXGeometryShaderKind; DepthRule: Integer = -1; Batched: Boolean = False): Boolean;
     procedure PrepareAttachments;
     procedure FlushAttachments(KeepResident: Boolean = False);
     procedure ExtendAttachments(const Bounds: TGXVulkanPointBounds);
@@ -465,13 +501,17 @@ type
     procedure MoveResidentDepth(ToImage: Boolean);
     procedure TransferAttachments(const Bounds: TGXVulkanPointBounds; ToAttachments, HasDepth, DepthInImage: Boolean);
     procedure RecordRaster(Kind: TGXGeometryShaderKind; Vertices: Integer; const Push: TPointPush; const Bounds: TGXVulkanPointBounds; DepthRule, Slot, IndexWord: Integer; const Tev: TGXTevProgram; DirectMode: ShortInt = -1);
-    procedure PrepareFullXF;
+    function PrepareFullXF: Boolean;
     function DeviceShaderStages: Cardinal;
     procedure LoadPipelineCache;
     procedure SavePipelineCache;
     procedure BindPointDeviceSet;
     procedure BindDeviceKernel(Kernel: TVulkanKernel);
-    procedure PrepareDeviceKernel(var Kernel: TVulkanKernel; Kind: TGXShaderKind; resident: Boolean = False);
+    function CreateSetupKernel(Kind: TGXShaderKind; Batched: Boolean): TVulkanKernel;
+    function TakeSetupKernel(Kind: TGXShaderKind; Batched: Boolean): TVulkanKernel;
+    function CreateDrawKernel(Kind: TGXShaderKind; resident: Boolean): TVulkanKernel;
+    function TakeDrawKernel(Kind: TGXShaderKind; resident: Boolean): TVulkanKernel;
+    function PrepareDeviceKernel(var Kernel: TVulkanKernel; Kind: TGXShaderKind; resident: Boolean = False): Boolean;
     procedure WaitDrawCommands(Commands: TVulkanCommands);
     procedure SubmitDraws(WaitForCompletion: Boolean; RetireAll: Boolean = True);
     procedure SubmitFullBatch;
@@ -479,7 +519,6 @@ type
     procedure PrepareEFBBlitKernel(var Kernel: TVulkanKernel; resident: Boolean);
     procedure BindBlitOutput(Kernel: TVulkanKernel; SetIndex: Integer; Buffer: TVulkanBuffer; Offset: UInt64 = 0; Size: UInt64 = VK_WHOLE_SIZE);
     function BeginEFBBlit(out Kernel: TVulkanKernel; KeepResident: Boolean = False): Boolean;
-    {$IFDEF MSWINDOWS}
     function AcquireMemoryReadback(ReplacesAddress: Cardinal = 0; ReplacesBytes: Cardinal = 0): TVulkanBuffer;
     function SelectEFBTextureSlot(Address, Size: Cardinal): Integer;
     function FindEFBTexture(const RAM: TGameCubeRAM; Address, Size: Cardinal): Integer;
@@ -488,7 +527,6 @@ type
     procedure CommitMemoryCopies(Selected: Cardinal);
     function TextureCopySequence(Address, Count: Cardinal): UInt64;
     procedure UploadTextureCopy(Address: Cardinal; Size, Offset: Integer);
-    {$ENDIF}
     procedure DispatchEFBBlit(Kernel: TVulkanKernel; const Blit: TGXVulkanEFBBlit; Columns: Integer);
     function ClearResidentEFB(const Blit: TGXVulkanEFBBlit): Boolean;
     function CacheDeviceTexture(const Data: TGameCubeRAM; Address: Cardinal; Size: Integer; IsPalette: Boolean; Primitive: UInt64; var UploadedBytes: Integer): Integer;
@@ -499,15 +537,14 @@ type
     function GetDeviceName: string;
     function GetKernel(TextureFormat: TGXVulkanTextureFormat): TVulkanKernel;
   public
-    constructor Create(const ShaderStorage: IStorage = nil{$IFDEF MSWINDOWS}; const Display: IGameCubeDisplayDevice = nil; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil{$ENDIF}; const ShaderTitle: string = '');
+    constructor Create(const ShaderStorage: IStorage = nil; const Display: IGameCubeDisplayDevice = nil; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil; const ShaderTitle: string = '');
     destructor Destroy; override;
-    {$IFDEF MSWINDOWS}
     procedure ResolveMemoryCopy; overload;
     procedure ResolveMemoryCopy(Address, Count: Cardinal); overload;
     function CanUseTextureCopy(Address, Count: Cardinal): Boolean;
     procedure DiscardXFB;
     function BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): TVulkanBuffer;
-    {$ENDIF}
+    function ConvertDisplay(const Layout: TGameCubeScanout; const Bytes: TBytes; PendingCapture: Boolean): TVulkanBuffer;
     procedure DecodeCMPR(const Source; TilesX, TilesY: Integer; var Pixels: TArray<Cardinal>);
     procedure Decode(const Source; TilesX, TilesY: Integer; TextureFormat: TGXVulkanTextureFormat; var Pixels: TArray<Cardinal>);
     procedure PrepareDynamicMip;
@@ -541,11 +578,9 @@ type
     FDecoder: TGXVulkanTextures;
     FShaderStorage: IStorage;
     FShaderTitle: string;
-    {$IFDEF MSWINDOWS}
     FDisplay: IGameCubeDisplayDevice;
     FPendingMemoryCopy: PGameCubeRAMRange;
     FRAMVersions: PGameCubeRAMVersions;
-    {$ENDIF}
     FEntries: array[0..63] of TEntry;
     FUseCounter: UInt64;
     FBytes: Integer;
@@ -554,7 +589,7 @@ type
   {$ENDIF}
   public
     constructor Create(const ShaderStorage: IStorage = nil; const ShaderTitle: string = '');
-    {$IFDEF MSWINDOWS}
+    {$IFDEF GC_VULKAN_TEXTURES}
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); override;
     procedure ResolveMemoryCopy; overload; override;
     function PendingCopyTouches(Address, Count: Cardinal): Boolean; override;
@@ -562,8 +597,7 @@ type
     function CanUseTextureCopy(Address, Count: Cardinal): Boolean; override;
     procedure ResetDeviceCopies; override;
     function BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): IGXDeviceFrame; override;
-    {$ENDIF}
-    {$IFDEF GC_VULKAN_TEXTURES}
+    function UploadDisplayFrame(const Frame: TGameCubeXFBFrame): IGXDeviceFrame; override;
     destructor Destroy; override;
     {$ENDIF}
     procedure Synchronize; override;
@@ -613,7 +647,7 @@ uses
 const
   // Binding 1 is the CPU color output in the single path and the per-draw parameters in a batch.
   SingleDispatchVars =
-    '[Binding(0, 1), WriteOnly] Pixels: array of Cardinal; [PushConstant] DispatchParams: TPointParams;';
+        '[Binding(0, 1), WriteOnly] Pixels: array of Cardinal; [PushConstant] DispatchParams: TPointParams;';
   GroupDispatchVars = '[Binding(0, 1), ReadOnly] Grouped: array of TGroupedPoint;';
   RasterBatchDispatchVars =
     '[Binding(0, 1), ReadOnly] BatchParams: array of TGroupedPoint; [PushConstant] DispatchParams: TPointParams;';
@@ -692,27 +726,17 @@ const
     ('GC_CMPR_DECODE', 'GC_INTENSITY_DECODE', 'GC_EFB_TRANSFER', 'GC_POINT_RASTER',
     'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER',
     'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER',
-    'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_GEOMETRY_VERT', 'GC_GEOMETRY_SETUP', 'GC_VERTEX_XF', 'GC_GEOMETRY_CLIP', 'GC_GEOMETRY_COMPACT', 'GC_GEOMETRY_BATCH_COMPACT', 'GC_EFB_ATTACHMENT_TRANSFER', 'GC_EFB_ATTACHMENT_TRANSFER'
-
-
-    {$IFDEF MSWINDOWS}
-    , 'GC_VI_CONVERT'
-    {$ENDIF});
+    'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_POINT_RASTER', 'GC_GEOMETRY_VERT', 'GC_GEOMETRY_SETUP', 'GC_VERTEX_XF', 'GC_GEOMETRY_CLIP', 'GC_GEOMETRY_COMPACT', 'GC_GEOMETRY_BATCH_COMPACT', 'GC_EFB_ATTACHMENT_TRANSFER', 'GC_EFB_ATTACHMENT_TRANSFER', 'GC_VI_CONVERT');
   ShaderSources: array[TGXShaderKind] of string =
     ('GCCMPRDecode.pasm', 'GCIntensityDecode.pasm', 'GCEFBTransfer.pasm', 'GCPointRaster.pasm',
     'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm',
     'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm',
-    'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCGeometryVert.pasm', 'GCGeometrySetup.pasm', 'GCVertexXF.pasm', 'GCGeometryClip.pasm', 'GCGeometryCompact.pasm', 'GCGeometryBatchCompact.pasm', 'GCEFBAttachmentTransfer.pasm', 'GCEFBAttachmentTransfer.pasm'
-
-
-    {$IFDEF MSWINDOWS}
-    , 'GCVIConvert.pasm'
-    {$ENDIF});
+    'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCPointRaster.pasm', 'GCGeometryVert.pasm', 'GCGeometrySetup.pasm', 'GCVertexXF.pasm', 'GCGeometryClip.pasm', 'GCGeometryCompact.pasm', 'GCGeometryBatchCompact.pasm', 'GCEFBAttachmentTransfer.pasm', 'GCEFBAttachmentTransfer.pasm', 'GCVIConvert.pasm');
   ShaderNames: array[TGXShaderKind] of string = ('cmpr', 'intensity', 'efb-transfer', 'raster', 'indirect',
     'mip', 'dynamic-mip', 'grouped', 'grouped-mip', 'geometry', 'geometry-mip', 'geometry-fog', 'geometry-fog-mip', 'geometry-indirect',
     'geometry-indirect-mip', 'geometry-indirect-fog', 'geometry-indirect-fog-mip',
     'geometry-fog-z', 'geometry-fog-z-mip', 'geometry-indirect-fog-z', 'geometry-indirect-fog-z-mip',
-    'geometry-z', 'geometry-z-mip', 'geometry-indirect-z', 'geometry-indirect-z-mip', 'geometry-vertex', 'geometry-setup', 'vertex-xf', 'geometry-clip', 'geometry-compact', 'geometry-batch-compact', 'efb-attachment-transfer', 'efb-attachment-image-transfer'{$IFDEF MSWINDOWS}, 'vi'{$ENDIF});
+    'geometry-z', 'geometry-z-mip', 'geometry-indirect-z', 'geometry-indirect-z-mip', 'geometry-vertex', 'geometry-setup', 'vertex-xf', 'geometry-clip', 'geometry-compact', 'geometry-batch-compact', 'efb-attachment-transfer', 'efb-attachment-image-transfer', 'vi');
   ShaderCacheSchema = 'RetroMul GameCube SPIR-V cache v1';
   OptimizeShaders = True;
   ShaderDigestSize = 32;
@@ -944,9 +968,9 @@ begin
   var Source := LoadTextureShader(ShaderResources[Kind], ShaderSources[Kind]);
   if (Kind = gsVertexXF) and (Batched or (Direct and Raster)) then
     Source := StringReplace(Source, 'InputWords[RegisterBase + Index]', Format(
-      'InputWords[RegisterBase + (if Index >= $1000 then Index - %d else if Index >= $500 then Index - %d ' +
-      'else if Index >= $400 then Index - %d else Index)]',
-      [$1000 - GXBatchControlBase, $500 - GXBatchPostBase, $400 - GXBatchNormalBase]), []);
+        'InputWords[RegisterBase + (if Index >= $1000 then Index - %d else if Index >= $500 then Index - %d ' +
+        'else if Index >= $400 then Index - %d else Index)]',
+        [$1000 - GXBatchControlBase, $500 - GXBatchPostBase, $400 - GXBatchNormalBase]), []);
   var Includes: TArray<TSourceText>;
   var Portable := not (FCompute.Features.Float64 and FCompute.Features.Int64);
   var TriangleSource := '';
@@ -1381,15 +1405,134 @@ end;
 
 function TGXVulkanTextures.ShaderCode(Kind: TGXShaderKind; Raster, Attachments, Programmable, Batched: Boolean): TArray<Cardinal>;
 begin
+  var Portable := not (FCompute.Features.Float64 and FCompute.Features.Int64);
+  var Code: ^TArray<Cardinal> := @CompiledShaders[Kind, Raster, Attachments, Programmable, Batched, Portable];
   ShaderCacheLock.Acquire;
   try
-    var Portable := not (FCompute.Features.Float64 and FCompute.Features.Int64);
-    var Code: ^TArray<Cardinal> := @CompiledShaders[Kind, Raster, Attachments, Programmable, Batched, Portable];
+    if Length(Code^) <> 0 then
+      Exit(Code^);
+  finally
+    ShaderCacheLock.Release;
+  end;
+  // Do not block VI or texture decoding while a draw variant is compiling.
+  var Compiled := BuildShaderCode(Kind, Raster, Attachments, Programmable, Batched, nil);
+  ShaderCacheLock.Acquire;
+  try
     if Length(Code^) = 0 then
-      Code^ := BuildShaderCode(Kind, Raster, Attachments, Programmable, Batched, nil);
+      Code^ := Compiled;
     Result := Code^;
   finally
     ShaderCacheLock.Release;
+  end;
+end;
+
+constructor TGXPipelineCompiler.Create(Owner: TGXVulkanTextures);
+begin
+  FOwner := Owner;
+  FWake := TEvent.Create(nil, False, False, '');
+  inherited Create(False);
+  {$IFDEF MSWINDOWS}
+  Priority := tpLower;
+  {$ENDIF}
+end;
+
+destructor TGXPipelineCompiler.Destroy;
+begin
+  Terminate;
+  if FWake <> nil then
+    FWake.SetEvent;
+  inherited;
+  FWake.Free;
+  for var Index := 0 to FCount - 1 do
+  begin
+    var Job := FQueue[Index];
+    Job.Kernel.Free;
+    if Job.Pipeline <> 0 then
+      FOwner.FCompute.API.vkDestroyPipeline(FOwner.FCompute.Device, Job.Pipeline, nil);
+  end;
+end;
+
+function TGXPipelineCompiler.RequestKernel(Kind: TGXShaderKind; Alternate: Boolean): PGXPipelineJob;
+begin
+  // Compute slots -2 and -3 are single/batched for vertex setup and
+  // ordinary/resident for drawing.
+  Result := Request(Kind, -2 - Ord(Alternate));
+end;
+
+function TGXPipelineCompiler.TakeRaster(Kind: TGXShaderKind; DepthRule: Integer; Batched: Boolean; Vertex: VkShaderModule; Path: TGXRasterPath): VkPipeline;
+begin
+  // Slot -1 has no attachments. Each block after the single-draw rules
+  // represents the attachment rules for one batched vertex path.
+  var Slot := DepthRule;
+  if Batched then
+    Inc(Slot, (1 + Ord(Path)) * DepthRules);
+  var Job := Request(Kind, Slot, Vertex, Path);
+  if Job = nil then
+    Exit(0);
+  Result := Job.Pipeline;
+  Job.Pipeline := 0;
+end;
+
+function TGXPipelineCompiler.Request(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule; Path: TGXRasterPath): PGXPipelineJob;
+begin
+  Result := @FJobs[Kind, Slot];
+  if not Result.Submitted then
+  begin
+    Result.Kind := Kind;
+    Result.resident := (Slot = -3) and (Kind < gsRasterVertex);
+    Result.Graphics := Slot >= -1;
+    Result.Batched := (Slot >= DepthRules) or ((Slot = -3) and (Kind >= gsRasterVertex));
+    Result.DepthRule := Slot mod DepthRules;
+    Result.Path := Path;
+    Result.Vertex := Vertex;
+    Result.Submitted := True;
+    FQueue[FCount] := Result;
+    TInterlocked.Increment(FCount);
+    FWake.SetEvent;
+  end;
+  if TInterlocked.CompareExchange(Result.Done, 0, 0) = 0 then
+    Exit(nil);
+  if (Result.Kernel = nil) and (Result.Pipeline = 0) then
+    raise EVulkanError.Create('GameCube pipeline creation failed');
+end;
+
+procedure TGXPipelineCompiler.Execute;
+begin
+  var Next := 0;
+  while not Terminated do
+  begin
+    if Next = TInterlocked.CompareExchange(FCount, 0, 0) then
+    begin
+      FWake.WaitFor(INFINITE);
+      Continue;
+    end;
+    var Job := FQueue[Next];
+    try
+      if Job.Graphics then
+      begin
+        var Programmable := Job.DepthRule = EFBAttachmentProgrammable;
+        var Code: TArray<Cardinal>;
+        if Job.Path = rpBase then
+          Code := FOwner.ShaderCode(Job.Kind, True, (Job.DepthRule >= 0) and not Programmable,
+            Programmable, Job.Batched)
+        else
+          Code := FOwner.BuildShaderCode(Job.Kind, True, True, False, True, nil,
+            Job.Path in [rpDirect, rpCached, rpCachedInterpolated], Job.Path in [rpInterpolated, rpCachedInterpolated],
+            Job.Path in [rpCached, rpCachedInterpolated]);
+        if not Terminated then
+          Job.Pipeline := FOwner.CreateRasterPipeline(Job.DepthRule, Code, 0, Job.Vertex);
+      end
+      else if Job.Kind >= gsRasterVertex then
+        Job.Kernel := FOwner.CreateSetupKernel(Job.Kind, Job.Batched)
+      else
+        Job.Kernel := FOwner.CreateDrawKernel(Job.Kind, Job.resident);
+    except
+      // An empty completed job goes through the normal per-variant failure path.
+      on E: Exception do
+        ;
+    end;
+    TInterlocked.Exchange(Job.Done, 1);
+    Inc(Next);
   end;
 end;
 
@@ -1552,9 +1695,10 @@ end;
 
 function CanSpecializeTev(const Key: TGXTevKey): Boolean; inline;
 begin
-  // Compiling this batched variant can stall shutdown on some drivers.
-  // The universal pipeline already evaluates indirect sampling, fog and mipmaps.
-  Result := not (Key.Batched and (Key.Kind = gsGeometryIndirectFogMip));
+  // Both single and batched specializations can take tens of seconds in the
+  // driver, even delaying shutdown. Keep the universal indirect mip sampler.
+  Result := not (Key.Kind in [gsGeometryIndirectMip, gsGeometryIndirectFogMip,
+      gsGeometryIndirectFogZMip, gsGeometryIndirectZMip]);
 end;
 
 function TGXVulkanTextures.SpecializeTev(const Key: TGXTevKey; Universal: VkPipeline; Vertex: VkShaderModule): VkPipeline;
@@ -1718,7 +1862,7 @@ begin
   end;
 end;
 
-constructor TGXVulkanTextures.Create(const ShaderStorage: IStorage{$IFDEF MSWINDOWS}; const Display: IGameCubeDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange; RAMVersions: PGameCubeRAMVersions{$ENDIF}; const ShaderTitle: string);
+constructor TGXVulkanTextures.Create(const ShaderStorage: IStorage; const Display: IGameCubeDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange; RAMVersions: PGameCubeRAMVersions; const ShaderTitle: string);
 begin
   inherited Create;
   FShaderStorage := ShaderStorage;
@@ -1731,14 +1875,12 @@ begin
   FNativeInterpolation := GetEnvironmentVariable('RETROMUL_GC_NATIVE_INTERPOLATION') = '1';
   FTevEnabled := GetEnvironmentVariable('RETROMUL_GC_TEV_SPECIALIZATION') <> '0';
   {$ENDIF}
-  {$IFDEF MSWINDOWS}
   FDisplay := Display;
   FPendingMemoryCopy := PendingMemoryCopy;
   FRAMVersions := RAMVersions;
   if FDisplay <> nil then
     FCompute := FDisplay.Compute
   else
-  {$ENDIF}
   try
     FCompute := TVulkanCompute.Create('', False, True);
   except
@@ -1765,24 +1907,32 @@ begin
   for var Index := 0 to High(FDrawCommands) do
     FDrawCommands[Index] := TVulkanCommands.Create(FCompute, 0, False, FCommandWorker);
   FCommands := FDrawCommands[0];
+  if FDisplay <> nil then
+  try
+    FPipelineCompiler := TGXPipelineCompiler.Create(Self);
+  except
+    on E: EThread do
+      FPipelineCompiler := nil;
+  end;
 end;
 
 destructor TGXVulkanTextures.Destroy;
 begin
+  FPipelineCompiler.Free;
   FTevCompiler.Free;
   SaveTevProfile;
   for var Commands in FDrawCommands do
     Commands.Free;
   FCommandWorker.Free;
-  {$IFDEF MSWINDOWS}
   FDisplayCommands.Free;
   FDisplayKernel.Free;
   FDisplayPixels.Free;
-  FXFBSyncReadback.Free;
+  FDisplayUpload.Free;
+  for var Readback in FXFBSyncReadbacks do
+    Readback.Free;
   for var Readback in FMemoryReadbacks do
     Readback.Free;
   FXFB.Free;
-  {$ENDIF}
   FDirectIndexBuffer.Free;
   FBatchClipKernel.Free;
   FBatchXFKernel.Free;
@@ -1913,9 +2063,7 @@ begin
   FOutput.Free;
   FInput.Free;
   SavePipelineCache;
-  {$IFDEF MSWINDOWS}
   if FDisplay = nil then
-  {$ENDIF}
     FCompute.Free;
   inherited;
 end;
@@ -2001,12 +2149,37 @@ begin
   Kernel.Bind(4, FEFB);
 end;
 
-procedure TGXVulkanTextures.PrepareDeviceKernel(var Kernel: TVulkanKernel; Kind: TGXShaderKind; resident: Boolean);
+function TGXVulkanTextures.CreateDrawKernel(Kind: TGXShaderKind; resident: Boolean): TVulkanKernel;
+begin
+  var PushSize := SizeOf(TPointPush);
+  if Kind in [gsGrouped, gsGroupedMip] then
+    PushSize := 0;
+  var Sets := 1;
+  if (Kind = gsRaster) and not resident then
+    Sets := 2;
+  Result := TVulkanKernel.Create(FCompute, ShaderCode(Kind, False, False, resident),
+    5 + Ord(resident), PushSize, [], Sets, EntryPoint, Ord(resident));
+end;
+
+function TGXVulkanTextures.TakeDrawKernel(Kind: TGXShaderKind; resident: Boolean): TVulkanKernel;
+begin
+  if FPipelineCompiler = nil then
+    Exit(CreateDrawKernel(Kind, resident));
+  var Job := FPipelineCompiler.RequestKernel(Kind, resident);
+  if Job = nil then
+    Exit(nil);
+  Result := Job.Kernel;
+  Job.Kernel := nil;
+end;
+
+function TGXVulkanTextures.PrepareDeviceKernel(var Kernel: TVulkanKernel; Kind: TGXShaderKind; resident: Boolean): Boolean;
 begin
   if Kernel <> nil then
-    Exit;
-  var Candidate := TVulkanKernel.Create(FCompute, ShaderCode(Kind, False, False, resident),
-    5 + Ord(resident), SizeOf(TPointPush), [], 1, EntryPoint, Ord(resident));
+    Exit(True);
+  var Candidate := TakeDrawKernel(Kind, resident);
+  if Candidate = nil then
+    Exit(False);
+  Result := True;
   try
     if FEFB <> nil then
       BindDeviceKernel(Candidate);
@@ -2051,8 +2224,9 @@ begin
     var Kind := gsGrouped;
     if UsesMip then
       Kind := gsGroupedMip;
-    var Kernel := TVulkanKernel.Create(FCompute, ShaderCode(Kind, False, False, resident),
-      5 + Ord(resident), 0, [], 1, EntryPoint, Ord(resident));
+    var Kernel := TakeDrawKernel(Kind, resident);
+    if Kernel = nil then
+      Exit(False);
     try
       Kernel.Bind(0, FDeviceInput);
       Kernel.Bind(1, FGroupParamsBuffer);
@@ -2383,7 +2557,14 @@ begin
     PrepareRasterResources;
     if FSpanVertex = 0 then
       FSpanVertex := FCompute.CreateShaderModule(ShaderWords(CompileShader(VertexSource, 'GCSpanVertex.pasm', nil)));
-    FSpanPipelines[Kind] := CreateRasterPipeline(-1, ShaderCode(Kind, True), 0, FSpanVertex);
+    if FPipelineCompiler = nil then
+      FSpanPipelines[Kind] := CreateRasterPipeline(-1, ShaderCode(Kind, True), 0, FSpanVertex)
+    else
+    begin
+      FSpanPipelines[Kind] := FPipelineCompiler.TakeRaster(Kind, -1, False, FSpanVertex);
+      if FSpanPipelines[Kind] = 0 then
+        Exit(False);
+    end;
   except
     on E: EVulkanError do
     begin
@@ -2414,8 +2595,9 @@ begin
   Inc(FSpanDrawCount);
 end;
 
-procedure TGXVulkanTextures.PrepareRasterPipeline(Kind: TGXGeometryShaderKind; DepthRule: Integer; Batched: Boolean);
+function TGXVulkanTextures.PrepareRasterPipeline(Kind: TGXGeometryShaderKind; DepthRule: Integer; Batched: Boolean): Boolean;
 begin
+  Result := True;
   var Programmable := DepthRule = EFBAttachmentProgrammable;
   var Attachments := (DepthRule >= 0) and not Programmable;
   var Pipeline: PVkPipeline := @FRasterPipelines[Kind];
@@ -2442,7 +2624,14 @@ begin
     PrepareHardwareBatchSet(Programmable);
   if FRasterVertex = 0 then
     FRasterVertex := FCompute.CreateShaderModule(ShaderCode(gsRasterVertex));
-  Pipeline^ := CreateRasterPipeline(DepthRule, ShaderCode(Kind, True, Attachments, Programmable, Batched));
+  if FPipelineCompiler = nil then
+    Pipeline^ := CreateRasterPipeline(DepthRule, ShaderCode(Kind, True, Attachments, Programmable, Batched))
+  else
+  begin
+    Pipeline^ := FPipelineCompiler.TakeRaster(Kind, DepthRule, Batched, FRasterVertex);
+    if Pipeline^ = 0 then
+      Exit(False);
+  end;
   PrewarmTev(DepthRule, Batched);
 end;
 
@@ -2531,25 +2720,36 @@ begin
     if Attachments then
       Info.renderPass := FAttachmentPass[HasDepth];
     Info.basePipelineIndex := -1;
+    if Cache = 0 then
+      Cache := FCompute.PipelineCacheForCreation;
     CheckVulkan(API.vkCreateGraphicsPipelines(Device, Cache, 1, @Info, nil, @Result), 'GameCube raster pipeline');
   finally
     API.vkDestroyShaderModule(Device, Fragment, nil);
   end;
 end;
 
-procedure TGXVulkanTextures.PrepareInterpolatedRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer);
+function TGXVulkanTextures.PrepareInterpolatedRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer): Boolean;
 begin
+  Result := True;
   if FNativePipelines[Kind, DepthRule] <> 0 then
     Exit;
   if FNativeVertex = 0 then
     FNativeVertex := FCompute.CreateShaderModule(BuildShaderCode(gsRasterVertex, False, False, False, False, nil, False, True));
-  FNativePipelines[Kind, DepthRule] := CreateRasterPipeline(DepthRule,
-      BuildShaderCode(Kind, True, True, False, True, nil, False, True), 0, FNativeVertex);
+  if FPipelineCompiler = nil then
+    FNativePipelines[Kind, DepthRule] := CreateRasterPipeline(DepthRule,
+        BuildShaderCode(Kind, True, True, False, True, nil, False, True), 0, FNativeVertex)
+  else
+  begin
+    FNativePipelines[Kind, DepthRule] := FPipelineCompiler.TakeRaster(Kind, DepthRule, True, FNativeVertex, rpInterpolated);
+    if FNativePipelines[Kind, DepthRule] = 0 then
+      Exit(False);
+  end;
   PrewarmTev(DepthRule, True, rpInterpolated, FNativeVertex);
 end;
 
-procedure TGXVulkanTextures.PrepareDirectRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer; CachedXF, Interpolate: Boolean);
+function TGXVulkanTextures.PrepareDirectRaster(Kind: TGXGeometryShaderKind; DepthRule: Integer; CachedXF, Interpolate: Boolean): Boolean;
 begin
+  Result := True;
   if FDirectPipelines[Kind, DepthRule, CachedXF, Interpolate] <> 0 then
     Exit;
   if FDirectVertex[CachedXF, Interpolate] = 0 then
@@ -2569,13 +2769,21 @@ begin
       'GameCube direct XF descriptor set');
     BindRasterDescriptors(FDirectSets[CachedXF], False, True, True, CachedXF);
   end;
-  FDirectPipelines[Kind, DepthRule, CachedXF, Interpolate] := CreateRasterPipeline(DepthRule,
-      BuildShaderCode(Kind, True, True, False, True, nil, True, Interpolate, CachedXF), 0, FDirectVertex[CachedXF, Interpolate]);
   var Path := rpDirect;
   if Interpolate then
     Path := rpCachedInterpolated
   else if CachedXF then
     Path := rpCached;
+  var Pipeline: PVkPipeline := @FDirectPipelines[Kind, DepthRule, CachedXF, Interpolate];
+  if FPipelineCompiler = nil then
+    Pipeline^ := CreateRasterPipeline(DepthRule,
+      BuildShaderCode(Kind, True, True, False, True, nil, True, Interpolate, CachedXF), 0, FDirectVertex[CachedXF, Interpolate])
+  else
+  begin
+    Pipeline^ := FPipelineCompiler.TakeRaster(Kind, DepthRule, True, FDirectVertex[CachedXF, Interpolate], Path);
+    if Pipeline^ = 0 then
+      Exit(False);
+  end;
   PrewarmTev(DepthRule, True, Path, FDirectVertex[CachedXF, Interpolate]);
 end;
 
@@ -2687,12 +2895,12 @@ begin
     Exit;
   FBatchInput := FCompute.CreateBuffer(GXHardwareInputWords * SizeOf(Integer), vbkDevice);
   FBatchClipVertices := FCompute.CreateBuffer(GXHardwareInputWords * SizeOf(Integer), vbkDevice);
-  FBatchXFKernel := FCompute.CreateKernel(ShaderCode(gsVertexXF, False, False, False, True), 4, SizeOf(Integer), EntryPoint);
+  FBatchXFKernel := TakeSetupKernel(gsVertexXF, True);
   FBatchXFKernel.Bind(0, FBatchInput);
   FBatchXFKernel.Bind(1, FBatchClipVertices);
   FBatchXFKernel.Bind(2, FHardwarePlanBuffer);
   FBatchXFKernel.Bind(3, FHardwareIndices);
-  FBatchClipKernel := FCompute.CreateKernel(ShaderCode(gsRasterClip, False, False, False, True), 5, SizeOf(Integer), EntryPoint);
+  FBatchClipKernel := TakeSetupKernel(gsRasterClip, True);
   FBatchClipKernel.Bind(0, FBatchInput);
   FBatchClipKernel.Bind(1, FBatchClipVertices);
   FBatchClipKernel.Bind(2, FHardwareCoordinates);
@@ -2703,6 +2911,7 @@ begin
 end;
 
 procedure TGXVulkanTextures.QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer; const Input: TGXXFInput);
+
   function RegistersEqual(Base: Integer): Boolean;
   begin
     Result := CompareMem(@FBatchInputWords[Base], @Input.Registers^[0], GXBatchNormalBase * SizeOf(Integer)) and
@@ -2881,7 +3090,7 @@ begin
     try
       if LargeInterpolated then
       try
-        PrepareDirectRaster(Key.Kind, Key.DepthRule, True, True);
+        LargeInterpolated := PrepareDirectRaster(Key.Kind, Key.DepthRule, True, True);
       except
         on E: EVulkanError do
         begin
@@ -2890,7 +3099,7 @@ begin
         end;
       end;
       if not LargeInterpolated then
-        PrepareDirectRaster(Key.Kind, Key.DepthRule, True);
+        LargeVertexXF := PrepareDirectRaster(Key.Kind, Key.DepthRule, True);
     except
       on E: EVulkanError do
       begin
@@ -2906,7 +3115,7 @@ begin
       (FCompute.Properties.limits.maxFragmentInputComponents >= InterpolantWords + 1);
     if Interpolate then
     try
-      PrepareInterpolatedRaster(Key.Kind, Key.DepthRule);
+      Interpolate := PrepareInterpolatedRaster(Key.Kind, Key.DepthRule);
     except
       on E: EVulkanError do
       begin
@@ -2918,7 +3127,7 @@ begin
     var Dense := not LargeVertexXF and ((DirectMode = 1) or GPUClipCheck or (Interpolate and (DirectMode = 0)));
     if VertexXF then
     try
-      PrepareDirectRaster(Key.Kind, Key.DepthRule);
+      VertexXF := PrepareDirectRaster(Key.Kind, Key.DepthRule);
     except
       on E: EVulkanError do
       begin
@@ -3597,8 +3806,27 @@ begin
   FAttachmentDirty := KeepResident;
 end;
 
-procedure TGXVulkanTextures.PrepareFullXF;
+function TGXVulkanTextures.CreateSetupKernel(Kind: TGXShaderKind; Batched: Boolean): TVulkanKernel;
 begin
+  var Code := ShaderCode(Kind, False, False, False, Batched);
+  if Kind = gsVertexXF then
+    Result := FCompute.CreateKernel(Code, 2 + 2 * Ord(Batched), SizeOf(Integer) * Ord(Batched), EntryPoint)
+  else
+    Result := FCompute.CreateKernel(Code, 3 + 2 * Ord(Batched), SizeOf(Integer), [], 2 - Ord(Batched), EntryPoint);
+end;
+
+function TGXVulkanTextures.TakeSetupKernel(Kind: TGXShaderKind; Batched: Boolean): TVulkanKernel;
+begin
+  if FPipelineCompiler = nil then
+    Exit(CreateSetupKernel(Kind, Batched));
+  var Job := FPipelineCompiler.RequestKernel(Kind, Batched);
+  Result := Job.Kernel;
+  Job.Kernel := nil;
+end;
+
+function TGXVulkanTextures.PrepareFullXF: Boolean;
+begin
+  Result := True;
   if FCompactKernel <> nil then
     Exit;
   try
@@ -3614,7 +3842,23 @@ begin
       FreeAndNil(FHardwareDrawData);
     end;
   end;
+  if FPipelineCompiler <> nil then
+  begin
+    var XF := FPipelineCompiler.RequestKernel(gsVertexXF, False);
+    var Clip := FPipelineCompiler.RequestKernel(gsRasterClip, False);
+    if (XF = nil) or (Clip = nil) then
+      Exit(False);
+  end;
   try
+    {$IFNDEF GC_DISABLE_GX_BATCH_PREP}
+    if FHardwareBatchReady and (FPipelineCompiler <> nil) then
+    begin
+      var BatchXF := FPipelineCompiler.RequestKernel(gsVertexXF, True);
+      var BatchClip := FPipelineCompiler.RequestKernel(gsRasterClip, True);
+      if (BatchXF = nil) or (BatchClip = nil) then
+        Exit(False);
+    end;
+    {$ENDIF}
     PrepareBatchGeometry;
   except
     on E: EVulkanError do
@@ -3627,10 +3871,10 @@ begin
   end;
   var Sets := 1 + Ord(FHardwareBatchReady);
   FClipVertices := FCompute.CreateBuffer(GXMaxDrawCoordinateCount * SizeOf(Integer), vbkDevice);
-  FXFKernel := FCompute.CreateKernel(ShaderCode(gsVertexXF), 2, 0, EntryPoint);
+  FXFKernel := TakeSetupKernel(gsVertexXF, False);
   FXFKernel.Bind(0, FRasterSetupInput);
   FXFKernel.Bind(1, FClipVertices);
-  FClipKernel := FCompute.CreateKernel(ShaderCode(gsRasterClip), 3, SizeOf(Integer), [], Sets, EntryPoint);
+  FClipKernel := TakeSetupKernel(gsRasterClip, False);
   FCompactKernel := FCompute.CreateKernel(ShaderCode(gsRasterCompact), 2, 0, EntryPoint);
   FCompactKernel.Bind(0, FRasterSetupInput);
   FCompactKernel.Bind(1, FDeviceCoordinates);
@@ -3899,19 +4143,18 @@ begin
   end;
   if (HasDynamicMip and FDynamicMipFailed) or (HasMip and not HasDynamicMip and FMipFailed) then
     Exit(False);
-  {$IFDEF MSWINDOWS}
   if FMemoryCopyCount <> 0 then
     for var Index := 0 to UploadCount - 1 do
       if not Uploads[Index].IsPalette and
         FPendingMemoryCopy^.Intersects(Uploads[Index].Address, Uploads[Index].Size) and
         ((EFBWrite = nil) or not CanUseTextureCopy(Uploads[Index].Address, Uploads[Index].Size)) then
         ResolveMemoryCopy(Uploads[Index].Address, Uploads[Index].Size);
-  {$ENDIF}
   if not Geometry and (FDrawKernel = nil) then
   begin
+    FDrawKernel := TakeDrawKernel(gsRaster, False);
+    if FDrawKernel = nil then
+      Exit(False);
     FDrawInput := FCompute.CreateBuffer(SizeOf(Draw), vbkUpload);
-    FDrawKernel := FCompute.CreateKernel(ShaderCode(gsRaster),
-      5, SizeOf(TPointPush), [], 2, EntryPoint);
     FDrawKernel.Bind(0, FInput);
     FDrawKernel.Bind(1, FOutput);
     FDrawKernel.Bind(2, FDrawInput);
@@ -3938,7 +4181,6 @@ begin
       if FDeviceInput = nil then
       begin
         SetLength(FDeviceTextureShadow, DeviceTextureBudget);
-        {$IFDEF MSWINDOWS}
         const CachedBytes = DeviceTextureBudget + EFBTextureSlots * EFBTextureSlotBytes;
         if (FPendingMemoryCopy <> nil) and (FCompute.Properties.limits.maxStorageBufferRange >= CachedBytes) and
           (EFBTextureSlotBytes mod FCompute.Properties.limits.minStorageBufferOffsetAlignment = 0) then
@@ -3949,7 +4191,6 @@ begin
           on E: EVulkanError do
             FResidentEFBEnabled := False;
         end;
-        {$ENDIF}
         if FDeviceInput = nil then
           FDeviceInput := FCompute.CreateBuffer(DeviceTextureBudget, vbkDevice);
       end;
@@ -4005,7 +4246,8 @@ begin
             AttachmentDepthRule := EFBAttachmentProgrammable;
           if AttachmentDepthRule >= 0 then
           try
-            PrepareRasterPipeline(GeometryKind, AttachmentDepthRule);
+            if not PrepareRasterPipeline(GeometryKind, AttachmentDepthRule) then
+              Exit(False);
           except
             on E: EVulkanError do
             begin
@@ -4021,7 +4263,8 @@ begin
         begin
           if not FCompute.Features.PixelInterlock then
             Exit(False);
-          PrepareRasterPipeline(GeometryKind);
+          if not PrepareRasterPipeline(GeometryKind) then
+            Exit(False);
         end;
       except
         on E: EVulkanError do
@@ -4039,9 +4282,11 @@ begin
         AttachmentContains(Bounds.Left, Bounds.Top, Bounds.Width, Bounds.Height) and
         not UploadTouchesAttachments(EFBWrite.Upload) and not FResidentDrawFailed[Kind] then
       try
-        PrepareDeviceKernel(FResidentDrawKernels[Kind], Kind, True);
-        Kernel := FResidentDrawKernels[Kind];
-        ResidentDraw := True;
+        if PrepareDeviceKernel(FResidentDrawKernels[Kind], Kind, True) then
+        begin
+          Kernel := FResidentDrawKernels[Kind];
+          ResidentDraw := True;
+        end;
       except
         on E: EVulkanError do
           FResidentDrawFailed[Kind] := True;
@@ -4053,20 +4298,22 @@ begin
             Kernel.ActiveSet := 1;
           gsIndirect:
             begin
-              PrepareDeviceKernel(FIndirectKernel, gsIndirect);
+              if not PrepareDeviceKernel(FIndirectKernel, gsIndirect) then
+                Exit(False);
               Kernel := FIndirectKernel;
             end;
           gsDynamicMip:
             begin
               PrepareDynamicMip;
-              if FDynamicMipFailed then
+              if FDynamicMipFailed or (FDynamicMipKernel = nil) then
                 Exit(False);
               Kernel := FDynamicMipKernel;
             end;
           gsMip:
             begin
               try
-                PrepareDeviceKernel(FMipKernel, gsMip);
+                if not PrepareDeviceKernel(FMipKernel, gsMip) then
+                  Exit(False);
               except
                 on E: EVulkanError do
                 begin
@@ -4079,7 +4326,8 @@ begin
         else
           begin
             try
-              PrepareDeviceKernel(FGeometryKernels[GeometryKind], GeometryKind);
+              if not PrepareDeviceKernel(FGeometryKernels[GeometryKind], GeometryKind) then
+                Exit(False);
             except
               on E: EVulkanError do
               begin
@@ -4098,7 +4346,10 @@ begin
         if FRasterSetupInput = nil then
           FRasterSetupInput := FCompute.CreateBuffer(GXMaxDrawCoordinateCount * SizeOf(Integer), vbkDevice);
         if FullXF then
-          PrepareFullXF
+        begin
+          if not PrepareFullXF then
+            Exit(False);
+        end
         else if FRasterSetup = nil then
         begin
           FRasterSetup := FCompute.CreateKernel(ShaderCode(gsRasterSetup), 2, SizeOf(Integer), [], 2, EntryPoint);
@@ -4149,7 +4400,7 @@ begin
       BatchRaster := FHardwareBatchReady;
       if BatchRaster then
       begin
-        PrepareRasterPipeline(GeometryKind, AttachmentDepthRule, True);
+        BatchRaster := PrepareRasterPipeline(GeometryKind, AttachmentDepthRule, True);
         if SetupTriangles and not FRasterSetupBatchBound then
         begin
           FRasterSetup.ActiveSet := 1;
@@ -4432,12 +4683,10 @@ begin
   Result := True;
 end;
 
-{$IFDEF MSWINDOWS}
 function EFBTextureSlotOffset(Slot: Integer): Integer; inline;
 begin
   Result := DeviceTextureBudget + Slot * EFBTextureSlotBytes;
 end;
-{$ENDIF}
 
 procedure TGXVulkanTextures.BindBlitOutput(Kernel: TVulkanKernel; SetIndex: Integer; Buffer: TVulkanBuffer; Offset, Size: UInt64);
 begin
@@ -4450,11 +4699,7 @@ procedure TGXVulkanTextures.PrepareEFBBlitKernel(var Kernel: TVulkanKernel; resi
 begin
   if Kernel <> nil then
     Exit;
-  {$IFDEF MSWINDOWS}
   var BlitSets := EFBTextureSetBase + EFBTextureSlots * Ord(FResidentEFBEnabled);
-  {$ELSE}
-  const BlitSets = 1;
-  {$ENDIF}
   var Code := ShaderCode(gsEFBTransfer, False, resident);
   if resident then
     Kernel := TVulkanKernel.Create(FCompute, Code, 4, SizeOf(TGXVulkanEFBBlit) + 5 * SizeOf(Integer), [], BlitSets, EntryPoint, 1)
@@ -4462,13 +4707,10 @@ begin
     Kernel := FCompute.CreateKernel(Code, 3, SizeOf(TGXVulkanEFBBlit), [], BlitSets, EntryPoint);
   try
     BindBlitOutput(Kernel, 0, FOutput);
-    {$IFDEF MSWINDOWS}
-    if FXFB <> nil then
-      BindBlitOutput(Kernel, 1, FXFB);
+    BindXFB(Kernel);
     if FResidentEFBEnabled then
       for var Slot := 0 to High(FResidentEFBTextures) do
         BindBlitOutput(Kernel, EFBTextureSetBase + Slot, FDeviceInput, EFBTextureSlotOffset(Slot), EFBTextureSlotBytes);
-    {$ENDIF}
     if resident then
       for var SetIndex := 0 to BlitSets - 1 do
       begin
@@ -4565,58 +4807,54 @@ begin
   var RowBytes := Pairs * SizeOf(Cardinal);
   var OutputBytes := RowBytes * Blit.Height;
   var Output := FOutput;
+  var OutputOffset := 0;
   var Readback := FReadback;
-  {$IFDEF MSWINDOWS}
   if FPendingMemoryCopy <> nil then
   begin
     Readback := AcquireMemoryReadback;
     if Readback = nil then
       Exit(False);
   end;
-  {$ENDIF}
   var Kernel: TVulkanKernel;
   if not BeginEFBBlit(Kernel, not UploadTouchesAttachments(Transfer)) then
     Exit(False);
   UploadEFB(Transfer);
   UpdateDeviceBuffer(FDeviceDraw, 0, SourceRows[0], Blit.Height * SizeOf(Integer));
-  {$IFDEF MSWINDOWS}
-  var Captured := CaptureXFB(RowBytes, Blit.Height, Stride);
-  if Captured then
+  var Slot := CaptureXFB(Destination, RowBytes, Blit.Height, Stride);
+  if Slot >= 0 then
   begin
-    Kernel.ActiveSet := 1;
+    Kernel.ActiveSet := 1 + Slot;
     Output := FXFB;
+    OutputOffset := Slot * MaxXFBBytes;
     if FPendingMemoryCopy = nil then
-      Readback := FXFBSyncReadback;
+      Readback := FXFBSyncReadbacks[Slot];
   end;
-  {$ENDIF}
   DispatchEFBBlit(Kernel, Blit, Pairs);
   FCommands.Barrier(DeviceShaderStages or VK_PIPELINE_STAGE_TRANSFER_BIT,
     VK_ACCESS_SHADER_WRITE_BIT or VK_ACCESS_TRANSFER_READ_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT or VK_ACCESS_TRANSFER_WRITE_BIT);
-  FCommands.Copy(Output, Readback, 0, 0, OutputBytes);
+  FCommands.Copy(Output, Readback, OutputOffset, 0, OutputBytes);
   FCommands.Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
     VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-  {$IFDEF MSWINDOWS}
-  if Captured then
+  if Slot >= 0 then
   begin
-    FXFBAddress := Destination;
-    FXFBStride := Stride;
-    FXFBRowBytes := RowBytes;
-    FXFBRows := Blit.Height;
-    FXFBReadback := Readback;
+    var Capture: PGXCapturedXFB := @FXFBCaptures[Slot];
+    Capture.Address := Destination;
+    Capture.Stride := Stride;
+    Capture.RowBytes := RowBytes;
+    Capture.Rows := Blit.Height;
+    Capture.Readback := Readback;
   end;
   if FPendingMemoryCopy <> nil then
   begin
     QueueMemoryCopy(Readback, RAM, Destination, Stride, RowBytes, Blit.Height, False);
     Exit(True);
   end;
-  {$ENDIF}
   FlushDraws;
   ReadCopyRows(Readback, RAM, Destination, Stride, RowBytes, Blit.Height);
   Result := True;
 end;
 
-{$IFDEF MSWINDOWS}
 function TGXPendingEFBCopy.TouchesRAM(Address, Count: Cardinal): Boolean;
 begin
   if not Range.Intersects(Address, Count) then
@@ -4645,7 +4883,15 @@ begin
         Empty := Slot;
       Continue;
     end;
-    if Result = FXFBReadback then
+    // Published XFBs still need their original bytes to detect CPU writes.
+    var Pinned := False;
+    for var Capture in FXFBCaptures do
+      if Capture.Readback = Result then
+      begin
+        Pinned := True;
+        Break;
+      end;
+    if Pinned then
       Continue;
     var Index := 0;
     while (Index < FMemoryCopyCount) and (Result <> FMemoryCopies[Index].Readback) do
@@ -5021,111 +5267,185 @@ end;
 procedure TGXVulkanTextures.DiscardXFB;
 begin
   ResolveMemoryCopy;
-  FXFBStride := 0;
-  FXFBReadback := nil;
+  FillChar(FXFBCaptures, SizeOf(FXFBCaptures), 0);
+  FXFBNext := 0;
 end;
 
-function TGXVulkanTextures.CaptureXFB(RowBytes, Rows, Stride: Cardinal): Boolean;
+procedure TGXVulkanTextures.BindXFB(Kernel: TVulkanKernel);
 begin
-  Result := False;
-  if (FDisplay = nil) or FDisplayFailed or (RowBytes > Stride) or
-    (RowBytes * Rows > MaxXFBBytes) then
+  if (Kernel = nil) or (FXFB = nil) then
+    Exit;
+  // Separate descriptor sets keep already recorded copies bound to their slot.
+  for var Slot := 0 to High(FXFBCaptures) do
+    BindBlitOutput(Kernel, 1 + Slot, FXFB, Slot * MaxXFBBytes, MaxXFBBytes);
+end;
+
+function TGXVulkanTextures.CaptureXFB(Destination, RowBytes, Rows, Stride: Cardinal): Integer;
+begin
+  Result := -1;
+  if (FDisplay = nil) or FDisplayFailed or (RowBytes = 0) or (Rows = 0) or
+    (RowBytes > Stride) or (UInt64(RowBytes) * Rows > MaxXFBBytes) then
     Exit;
   try
     if FXFB = nil then
     begin
-      FXFB := FCompute.CreateBuffer(MaxXFBBytes, vbkDevice);
-      if FPendingMemoryCopy = nil then
-        FXFBSyncReadback := FCompute.CreateBuffer(MaxXFBBytes, vbkReadback);
-      if FBlitKernel <> nil then
-        BindBlitOutput(FBlitKernel, 1, FXFB);
-      if FResidentBlitKernel <> nil then
-        BindBlitOutput(FResidentBlitKernel, 1, FXFB);
+      FXFB := FCompute.CreateBuffer(XFBSlots * MaxXFBBytes, vbkDevice);
+      BindXFB(FBlitKernel);
+      BindXFB(FResidentBlitKernel);
     end;
-    Result := True;
+    for var Slot := 0 to High(FXFBCaptures) do
+    begin
+      var Capture: PGXCapturedXFB := @FXFBCaptures[Slot];
+      if Capture.Readback = nil then
+        Continue;
+      if Capture.Address = Destination then
+        Result := Slot
+      else if (Capture.Address < Destination + (Rows - 1) * Stride + RowBytes) and
+        (Destination < Capture.Address + (Capture.Rows - 1) * Capture.Stride + Capture.RowBytes) then
+        Capture.Readback := nil;
+    end;
+    if Result < 0 then
+    begin
+      Result := FXFBNext;
+      FXFBNext := (FXFBNext + 1) mod XFBSlots;
+    end;
+    if (FPendingMemoryCopy = nil) and (FXFBSyncReadbacks[Result] = nil) then
+      FXFBSyncReadbacks[Result] := FCompute.CreateBuffer(MaxXFBBytes, vbkReadback);
   except
     on E: EVulkanError do
     begin
       FDisplayFailed := True;
-      FXFBStride := 0;
-      FXFBReadback := nil;
+      Result := -1;
     end;
   end;
 end;
 
 function TGXVulkanTextures.BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): TVulkanBuffer;
-type
-  TVIPush = record
-    Top, Bottom, Stride, XOffset, Width, Height, Interlaced: Cardinal;
-  end;
 var
-  Top, Bottom: Cardinal;
+  Capture: PGXCapturedXFB;
+  Top, Bottom, Step: Cardinal;
 
   function FindRow(Address: Cardinal; out Row: Cardinal): Boolean;
   begin
-    if Address < FXFBAddress then
+    if Address < Capture.Address then
       Exit(False);
-    var Delta := Address - FXFBAddress;
-    Row := Delta div FXFBStride;
-    Result := (Row < FXFBRows) and (Delta mod FXFBStride = 0);
+    var Delta := Address - Capture.Address;
+    Row := Delta div Capture.Stride;
+    Result := (Row < Capture.Rows) and (Delta mod Capture.Stride = 0);
+  end;
+
+  function MatchesLayout: Boolean;
+  begin
+    if (Capture.Readback = nil) or (Cardinal(Layout.Stride) mod Capture.Stride <> 0) or
+      (Cardinal(Layout.Width + Layout.XOffset) * 2 > Capture.RowBytes) or not FindRow(Layout.Top, Top) then
+      Exit(False);
+    Bottom := Top;
+    if Layout.Interlaced and not FindRow(Layout.Bottom, Bottom) then
+      Exit(False);
+    Step := Cardinal(Layout.Stride) div Capture.Stride;
+    var Last := Cardinal((Layout.Height shr Ord(Layout.Interlaced)) - 1) * Step;
+    Result := (Top + Last < Capture.Rows) and (Bottom + Last < Capture.Rows);
   end;
 
 begin
   Result := nil;
-  if FDisplayFailed or (FXFBStride = 0) or (Cardinal(Layout.Stride) mod FXFBStride <> 0) or
-    (Cardinal(Layout.Width + Layout.XOffset) * 2 > FXFBRowBytes) or not FindRow(Layout.Top, Top) then
+  if FDisplayFailed then
     Exit;
-  Bottom := Top;
-  if Layout.Interlaced and not FindRow(Layout.Bottom, Bottom) then
-    Exit;
-  var Step := Cardinal(Layout.Stride) div FXFBStride;
-  var Last := Cardinal((Layout.Height shr Ord(Layout.Interlaced)) - 1) * Step;
-  if (Top + Last >= FXFBRows) or (Bottom + Last >= FXFBRows) then
+  var Slot := 0;
+  while Slot < XFBSlots do
+  begin
+    Capture := @FXFBCaptures[Slot];
+    if MatchesLayout then
+      Break;
+    Inc(Slot);
+  end;
+  if Slot = XFBSlots then
     Exit;
 
   // A later copy can overwrite the captured XFB before scanout.
   var PendingCapture := False;
-  var CopyBytes := (FXFBRows - 1) * FXFBStride + FXFBRowBytes;
+  var CopyBytes := (Capture.Rows - 1) * Capture.Stride + Capture.RowBytes;
   for var Index := FMemoryCopyCount - 1 downto 0 do
   begin
     var Entry: PGXPendingEFBCopy := @FMemoryCopies[Index];
-    if Entry.Readback = FXFBReadback then
+    if Entry.Readback = Capture.Readback then
     begin
       PendingCapture := True;
       if (Entry.Submission <> nil) and Entry.Submission.Recording then
         SubmitDraws(False);
       Break;
     end;
-    if Entry.Range.Intersects(FXFBAddress, CopyBytes) then
+    if Entry.Range.Intersects(Capture.Address, CopyBytes) then
     begin
-      ResolveMemoryCopy(FXFBAddress, CopyBytes);
+      ResolveMemoryCopy(Capture.Address, CopyBytes);
       Break;
     end;
   end;
   if not PendingCapture then
-    for var Line := 0 to Layout.Height - 1 do
+  begin
+    var LineBytes := Cardinal(Layout.Width + Layout.XOffset) * 2;
+    if (LineBytes = Capture.Stride) and (Step = Cardinal(1 shl Ord(Layout.Interlaced))) and
+      (not Layout.Interlaced or (Bottom = Top + 1)) then
     begin
-      var Row := Top + Cardinal(Line shr Ord(Layout.Interlaced)) * Step;
-      if Layout.Interlaced and Odd(Line) then
-        Row := Bottom + Cardinal(Line shr 1) * Step;
-      if not CompareMem(@RAM.Data[FXFBAddress + Row * FXFBStride], @FXFBReadback.Data[Row * FXFBRowBytes],
-        (Layout.Width + Layout.XOffset) * 2) then
+      if not CompareMem(@RAM.Data[Layout.Top], @Capture.Readback.Data[Top * LineBytes],
+        Cardinal(Layout.Height) * LineBytes) then
         Exit;
-    end;
+    end
+    else
+      for var Line := 0 to Layout.Height - 1 do
+      begin
+        var Row := Top + Cardinal(Line shr Ord(Layout.Interlaced)) * Step;
+        if Layout.Interlaced and Odd(Line) then
+          Row := Bottom + Cardinal(Line shr 1) * Step;
+        if not CompareMem(@RAM.Data[Capture.Address + Row * Capture.Stride], @Capture.Readback.Data[Row * Capture.RowBytes],
+          LineBytes) then
+          Exit;
+      end;
+  end;
 
+  var Source := Layout;
+  Source.Top := Cardinal(Slot) * MaxXFBBytes + Top * Capture.RowBytes;
+  Source.Bottom := Cardinal(Slot) * MaxXFBBytes + Bottom * Capture.RowBytes;
+  Source.Stride := Step * Capture.RowBytes;
+  Result := ConvertDisplay(Source, nil, PendingCapture);
+end;
+
+function TGXVulkanTextures.ConvertDisplay(const Layout: TGameCubeScanout; const Bytes: TBytes; PendingCapture: Boolean): TVulkanBuffer;
+type
+  TVIPush = record
+    Top, Bottom, Stride, XOffset, Width, Height, Interlaced: Cardinal;
+  end;
+begin
+  Result := nil;
+  if FDisplayFailed or (FDisplay = nil) then
+    Exit;
   try
     if FDisplayKernel = nil then
     begin
       FDisplayPixels := FCompute.CreateBuffer(720 * 1152 * SizeOf(Cardinal), vbkDevice);
       FDisplayCommands := FCompute.CreateCommands;
       FDisplayKernel := FCompute.CreateKernel(ShaderCode(gsVI), 2, SizeOf(TVIPush), EntryPoint);
-      FDisplayKernel.Bind(0, FXFB);
       FDisplayKernel.Bind(1, FDisplayPixels);
     end;
+    // Wait for the previous VI dispatch before rewriting its source or descriptor.
+    FDisplayCommands.Wait;
+    var Source := FXFB;
+    if Length(Bytes) <> 0 then
+    begin
+      if FDisplayUpload = nil then
+        FDisplayUpload := FCompute.CreateBuffer(720 * 1152 * 2, vbkUpload);
+      FDisplayUpload.Write(0, Bytes[0], Length(Bytes));
+      Source := FDisplayUpload;
+    end;
+    if Source <> FDisplaySource then
+    begin
+      FDisplayKernel.Bind(0, Source);
+      FDisplaySource := Source;
+    end;
     var Push: TVIPush;
-    Push.Top := Top * FXFBRowBytes;
-    Push.Bottom := Bottom * FXFBRowBytes;
-    Push.Stride := Step * FXFBRowBytes;
+    Push.Top := Layout.Top;
+    Push.Bottom := Layout.Bottom;
+    Push.Stride := Layout.Stride;
     Push.XOffset := Layout.XOffset;
     Push.Width := Layout.Width;
     Push.Height := Layout.Height;
@@ -5135,7 +5455,9 @@ begin
       VK_ACCESS_TRANSFER_WRITE_BIT or VK_ACCESS_TRANSFER_READ_BIT or VK_ACCESS_SHADER_WRITE_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT or VK_ACCESS_SHADER_WRITE_BIT);
     FDisplayCommands.Dispatch(FDisplayKernel, (Push.Width + 15) div 16, (Push.Height + 7) div 8, 1, Push, SizeOf(Push));
-    if FCommandWorker <> nil then
+    // A published XFB has already passed its copy fence. Only an outstanding
+    // producer must reach the queue before VI, not draws for the next field.
+    if PendingCapture and (FCommandWorker <> nil) then
       FCommandWorker.Drain;
     FDisplayCommands.Submit;
     Result := FDisplayPixels;
@@ -5147,7 +5469,6 @@ begin
     end;
   end;
 end;
-{$ENDIF}
 
 function TGXVulkanTextures.CopyTexture(const Blit: TGXVulkanEFBBlit; const Transfer: TGXVulkanEFBTransfer; const RAM: TGameCubeRAM; Destination, Stride: Cardinal): Boolean;
 begin
@@ -5156,7 +5477,6 @@ begin
   if (FEFB = nil) or FBlitFailed or FDeviceEFBFailed or (UInt64(OutputBytes) > FOutput.Size) then
     Exit(False);
   var Readback: TVulkanBuffer;
-  {$IFDEF MSWINDOWS}
   var CacheCopy := FResidentEFBEnabled and (Stride = RowBytes) and (OutputBytes <= Cardinal(EFBTextureSlotBytes));
   if FPendingMemoryCopy <> nil then
   begin
@@ -5166,7 +5486,6 @@ begin
       Readback := AcquireMemoryReadback;
   end
   else
-  {$ENDIF}
   begin
     if FTextureReadback = nil then
     begin
@@ -5185,7 +5504,6 @@ begin
   UploadEFB(Transfer);
   var Output := FOutput;
   var OutputOffset := 0;
-  {$IFDEF MSWINDOWS}
   var TextureSlot := -1;
   // A strided result is not a contiguous texture view of MEM1. Keep the
   // row-by-row composition path for those copies and for overlap fallbacks.
@@ -5205,29 +5523,24 @@ begin
         Break;
       end;
   end;
-  {$ENDIF}
   DispatchEFBBlit(Kernel, Blit, Blit.Width);
   FCommands.Barrier(DeviceShaderStages or VK_PIPELINE_STAGE_TRANSFER_BIT,
     VK_ACCESS_SHADER_WRITE_BIT or VK_ACCESS_TRANSFER_READ_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT or DeviceShaderStages,
     VK_ACCESS_TRANSFER_READ_BIT or VK_ACCESS_TRANSFER_WRITE_BIT or VK_ACCESS_SHADER_READ_BIT);
-  {$IFDEF MSWINDOWS}
   if (TextureSlot >= 0) and (FPendingMemoryCopy <> nil) then
   begin
     QueueMemoryCopy(Readback, RAM, Destination, Stride, RowBytes, Blit.Height, True, TextureSlot);
     Exit(True);
   end;
-  {$ENDIF}
   FCommands.Copy(Output, Readback, OutputOffset, 0, OutputBytes);
   FCommands.Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
     VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-  {$IFDEF MSWINDOWS}
   if FPendingMemoryCopy <> nil then
   begin
     QueueMemoryCopy(Readback, RAM, Destination, Stride, RowBytes, Blit.Height, True, TextureSlot);
     Exit(True);
   end;
-  {$ENDIF}
   FlushDraws;
   ReadCopyRows(Readback, RAM, Destination, Stride, RowBytes, Blit.Height);
   Result := True;
@@ -5390,7 +5703,6 @@ end;
 
 function TGXVulkanTextures.CacheDeviceTexture(const Data: TGameCubeRAM; Address: Cardinal; Size: Integer; IsPalette: Boolean; Primitive: UInt64; var UploadedBytes: Integer): Integer;
 begin
-  {$IFDEF MSWINDOWS}
   if not IsPalette and FResidentEFBRange.Intersects(Address, Size) then
   begin
     Result := FindEFBTexture(Data, Address, Size);
@@ -5402,7 +5714,6 @@ begin
     OverlayEpoch := TextureCopySequence(Address, Size);
   var FromDevice := OverlayEpoch <> 0;
   var TrackWrites := (FRAMVersions <> nil) and not IsPalette;
-  {$ENDIF}
   var Version: UInt64 := 0;
   const SlotMask = High(FDeviceTextureSlots);
   var Hash := ((Address shr 5) xor (Address shr 14) xor (Cardinal(Size) shr 5) xor
@@ -5430,11 +5741,7 @@ begin
   end;
   var Entry: PGXDeviceTexture := @FDeviceTextures[Slot];
   Result := Entry.Offset;
-  {$IFDEF MSWINDOWS}
   var SameOverlay := Entry.OverlayEpoch = OverlayEpoch;
-  {$ELSE}
-  const SameOverlay = True;
-  {$ENDIF}
   if Entry.ShadowValid and SameOverlay and
     (((Primitive <> 0) and (Entry.Primitive = Primitive)) or
     (FTextureMemoryScoped and not IsPalette and (Entry.ValidationEpoch = FTextureValidationEpoch))) then
@@ -5442,34 +5749,26 @@ begin
     Entry.Primitive := Primitive;
     Exit;
   end;
-  {$IFDEF MSWINDOWS}
   if TrackWrites then
     Version := FRAMVersions^.TextureVersion(Address, Size);
   var SameRAM := Entry.ShadowValid and TrackWrites and (Entry.RAMVersion = Version);
-  {$ELSE}
-  const SameRAM = False;
-  {$ENDIF}
   var Source := Data.Data + Address;
   var Shadow := PByte(@FDeviceTextureShadow[Result]);
-  {$IFDEF MSWINDOWS}
   var Patched := False;
   var Restore := Default(TGameCubeRAMRange);
   // The host shadow contains the original MEM1 bytes. Restore the old
   // overlay's span before applying the new queue, even if MEM1 is unchanged.
   if not SameOverlay then
     Restore := Entry.Overlay;
-  {$ENDIF}
   if not Entry.ShadowValid then
   begin
     BeginTextureUpload(UploadedBytes);
     UpdateDeviceBuffer(FDeviceInput, Result, Source^, Size);
     Move(Source^, Shadow^, Size);
     Inc(UploadedBytes, Size);
-    {$IFDEF MSWINDOWS}
     Patched := True;
-    {$ENDIF}
   end
-  else if {$IFDEF MSWINDOWS} (Restore.Limit <> 0) or {$ENDIF} (not SameRAM and not CompareMem(Source, Shadow, Size)) then
+  else if (Restore.Limit <> 0) or (not SameRAM and not CompareMem(Source, Shadow, Size)) then
   begin
     const ChunkBytes = 128;
     var Cursor := 0;
@@ -5478,7 +5777,7 @@ begin
       var Start := Cursor;
       repeat
         var Bytes := Min(ChunkBytes, Size - Cursor);
-        var Dirty := {$IFDEF MSWINDOWS}Restore.Intersects(Address + Cardinal(Cursor), Bytes) or {$ENDIF}
+        var Dirty := Restore.Intersects(Address + Cardinal(Cursor), Bytes) or
           (not SameRAM and not CompareMem(Source + Cursor, Shadow + Cursor, Bytes));
         if not Dirty then
           Break;
@@ -5493,13 +5792,10 @@ begin
         UpdateDeviceBuffer(FDeviceInput, Result + Start, (Source + Start)^, Bytes);
         Move((Source + Start)^, (Shadow + Start)^, Bytes);
         Inc(UploadedBytes, Bytes);
-        {$IFDEF MSWINDOWS}
         Patched := True;
-        {$ENDIF}
       end;
     end;
   end;
-  {$IFDEF MSWINDOWS}
   if FromDevice and (Patched or not SameOverlay) then
   begin
     BeginTextureUpload(UploadedBytes);
@@ -5518,7 +5814,6 @@ begin
   else if not FromDevice then
     Entry.Overlay := Default(TGameCubeRAMRange);
   Entry.OverlayEpoch := OverlayEpoch;
-  {$ENDIF}
   Entry.RAMVersion := Version;
   Entry.ShadowValid := True;
   Entry.ValidationEpoch := FTextureValidationEpoch;
@@ -5538,12 +5833,10 @@ end;
 procedure TGXVulkanTextures.WaitDrawCommands(Commands: TVulkanCommands);
 begin
   Commands.Wait;
-  {$IFDEF MSWINDOWS}
   // The mapped buffers remain queued after the command buffer becomes reusable.
   for var Index := 0 to FMemoryCopyCount - 1 do
     if FMemoryCopies[Index].Submission = Commands then
       FMemoryCopies[Index].Submission := nil;
-  {$ENDIF}
 end;
 
 procedure TGXVulkanTextures.SubmitDraws(WaitForCompletion, RetireAll: Boolean);
@@ -5892,7 +6185,7 @@ begin
 
   try
     if FDecoder = nil then
-      FDecoder := TGXVulkanTextures.Create(FShaderStorage{$IFDEF MSWINDOWS}, FDisplay, FPendingMemoryCopy, FRAMVersions{$ENDIF}, FShaderTitle);
+      FDecoder := TGXVulkanTextures.Create(FShaderStorage, FDisplay, FPendingMemoryCopy, FRAMVersions, FShaderTitle);
     var Entry: ^TEntry := @FEntries[Slot];
     var ExtraBytes := Size + Tiles * TileWidth[TextureFormat] * TileHeight[TextureFormat] * SizeOf(Cardinal) -
       Length(Entry.Source) - Length(Entry.Pixels) * SizeOf(Cardinal);
@@ -5943,8 +6236,10 @@ begin
   FDynamicMipPrepared := True;
   try
     if FDecoder = nil then
-      FDecoder := TGXVulkanTextures.Create(FShaderStorage{$IFDEF MSWINDOWS}, FDisplay, FPendingMemoryCopy, FRAMVersions{$ENDIF}, FShaderTitle);
-    FDecoder.PrepareDynamicMip;
+      FDecoder := TGXVulkanTextures.Create(FShaderStorage, FDisplay, FPendingMemoryCopy, FRAMVersions, FShaderTitle);
+    // Do not compile a speculative mip variant during boot or state restore.
+    if FDecoder.FPipelineCompiler = nil then
+      FDecoder.PrepareDynamicMip;
   except
     on E: EVulkanError do
       Exit;
@@ -5971,7 +6266,7 @@ begin
     Exit;
   try
     if FDecoder = nil then
-      FDecoder := TGXVulkanTextures.Create(FShaderStorage{$IFDEF MSWINDOWS}, FDisplay, FPendingMemoryCopy, FRAMVersions{$ENDIF}, FShaderTitle);
+      FDecoder := TGXVulkanTextures.Create(FShaderStorage, FDisplay, FPendingMemoryCopy, FRAMVersions, FShaderTitle);
     FDecoder.FTextureMemoryScoped := FTextureMemoryScoped;
     var PreviousSpans := FDecoder.FSpanDrawCount;
     Result := FDecoder.DrawPoints(RAM, Draw, Bounds, FragmentCount, Coordinates, Pixels, EFBWrite, ExtraCoordinateCount, TLUT, Primitive, GeometryGroups, GeometryFog, GeometryVertices, GeometrySetup, XFVertexCount, XFInput);
@@ -6171,7 +6466,7 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFDEF GC_VULKAN_TEXTURES}
 type
   TGXVulkanFrame = class(TInterfacedObject, IGXVulkanFrame)
   private
@@ -6244,6 +6539,26 @@ begin
   end;
 end;
 
+function TGXVulkanTextureCache.UploadDisplayFrame(const Frame: TGameCubeXFBFrame): IGXDeviceFrame;
+begin
+  Result := nil;
+  if FFailed or (FDisplay = nil) or Frame.IsEmpty then
+    Exit;
+  try
+    if FDecoder = nil then
+      FDecoder := TGXVulkanTextures.Create(FShaderStorage, FDisplay, FPendingMemoryCopy, FRAMVersions, FShaderTitle);
+    var Buffer := FDecoder.ConvertDisplay(Frame.Layout, Frame.YUYV, False);
+    if Buffer <> nil then
+    begin
+      var Surface: IGXVulkanFrame := TGXVulkanFrame.Create(Buffer);
+      Result := Surface;
+    end;
+  except
+    on E: EVulkanError do
+      FFailed := True;
+  end;
+end;
+
 function TGXVulkanTextureCache.BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): IGXDeviceFrame;
 begin
   Result := nil;
@@ -6280,7 +6595,7 @@ end;
 function TGXVulkanTextureCache.ResidentEFBTextureHits: UInt64;
 begin
   Result := 0;
-  {$IF Defined(GC_VULKAN_TEXTURES) and Defined(MSWINDOWS)}
+  {$IFDEF GC_VULKAN_TEXTURES}
   if FDecoder <> nil then
     Result := FDecoder.FResidentEFBHits;
   {$ENDIF}

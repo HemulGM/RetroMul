@@ -2,7 +2,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  {$IFDEF PSP_VULKAN}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   Core.Emulation.Types, Core.Snapshots, System.SysUtils, System.Classes,
   System.IniFiles, System.SyncObjs, Core.Storage, Core.Emulation, PSP.Types,
   PSP.Media, PSP.Console, RM.Vulkan.TexScale, Core.Platforms.PSP.Playback,
@@ -61,6 +66,8 @@ type
     FPaused, FReset, FAvailable: Boolean;
     FRecompiler: Boolean;
     FFrame: TEmulatorFrame;
+    FSurface: IEmulationVideoSurface;
+    FAdapterLUID: UInt64;
     FError: string;
     FRenderer: TPSPRenderer;
     FResolution: Integer;
@@ -80,6 +87,7 @@ type
   public
     constructor Create(const ProgramData: TPSPProgram; const Storage: IStorage; Renderer: TPSPRenderer = prCPU; const FontDirectory: string = ''; const SnapshotDirectory: string = ''; Resolution: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ);
     destructor Destroy; override;
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     procedure Configure(const Input: TEmulatorInput; Paused: Boolean; AudioEnabled: Boolean = True; Volume: Single = 1; Recompiler: Boolean = True);
     procedure RequestReset;
     procedure Join;
@@ -92,8 +100,13 @@ type
     procedure CancelSnapshot;
   end;
 
-  TPSPCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationSnapshotLocation, IEmulationSnapshotOperation, IEmulationAchievements)
+  TPSPCoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationSnapshotLocation, IEmulationSnapshotOperation, IEmulationAchievements
+    {$IFDEF PSP_VULKAN}, IEmulationVulkanOutput{$ENDIF})
   private
+    FAdapterLUID: UInt64;
+    {$IFDEF PSP_VULKAN}
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FProgram: TPSPProgram;
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
@@ -111,6 +124,11 @@ type
     constructor Create(Stream: TStream; const Storage: IStorage; const RomName: string; const ImageName: string = '');
     destructor Destroy; override;
     function GetName: string;
+    {$IFDEF PSP_VULKAN}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function GetSystemId: string;
     function GetSupportsSnapshots: Boolean;
     function GetHasCoinAcceptor: Boolean;
@@ -331,7 +349,7 @@ begin
           end;
         end);
       try
-        var NewRenderer := TPSPRendererSession.Create(Candidate, FRenderer, FResolution, FTextureScale, FTextureFilter);
+        var NewRenderer := TPSPRendererSession.Create(Candidate, FRenderer, FResolution, FTextureScale, FTextureFilter, FAdapterLUID);
         try
           var Frame: TEmulatorFrame;
           Candidate.Display.Render(Frame);
@@ -359,6 +377,7 @@ begin
           FLock.Acquire;
           try
             FFrame := Frame;
+            FSurface := nil;
             FAvailable := True;
             FRendererStatus := Renderer.Status;
           finally
@@ -384,8 +403,11 @@ begin
           end;
         end, CaptureAchievementProgress);
       try
-        if Length(FFrame.Pixels) > 0 then
-          SaveSnapshotPreview(Path, FFrame.Width, FFrame.Height, FFrame.Width, @FFrame.Pixels[0], FStorage);
+        var Pixels := FFrame.Pixels;
+        if FSurface <> nil then
+          Pixels := FSurface.ReadPixels;
+        if Length(Pixels) > 0 then
+          SaveSnapshotPreview(Path, FFrame.Width, FFrame.Height, FFrame.Width, @Pixels[0], FStorage);
       except
         // The machine state is already saved; optional artwork cannot undo it.
       end;
@@ -562,7 +584,7 @@ begin
         ExecuteVideo;
         Exit;
       end;
-      var Renderer := TPSPRendererSession.Create(FConsole, FRenderer, FResolution, FTextureScale, FTextureFilter);
+      var Renderer := TPSPRendererSession.Create(FConsole, FRenderer, FResolution, FTextureScale, FTextureFilter, FAdapterLUID);
       try
         FLock.Acquire;
         try
@@ -661,6 +683,7 @@ begin
           FLock.Acquire;
           try
             FFrame := Frame;
+            FSurface := Renderer.TakeSurface;
             FAvailable := True;
             if RefreshStatus then
             begin
@@ -724,12 +747,21 @@ end;
 
 function TPSPWorker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TPSPWorker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FAvailable;
     if Result then
     begin
       Frame := FFrame;
+      Surface := FSurface;
       FAvailable := False;
     end;
   finally
@@ -806,6 +838,7 @@ begin
   FWorker := TPSPWorker.Create(FProgram, FStorage, FConfigObject.Renderer, FConfigObject.FontDirectory,
     FSnapshotDirectory, FConfigObject.Resolution, FConfigObject.TextureScale, FConfigObject.TextureFilter);
   try
+    FWorker.FAdapterLUID := FAdapterLUID;
     Configure;
     FWorker.Start;
   except
@@ -816,6 +849,9 @@ end;
 
 procedure TPSPCoreAdapter.Stop;
 begin
+  {$IFDEF PSP_VULKAN}
+  FDirect.Clear;
+  {$ENDIF}
   if FWorker = nil then
     Exit;
   FWorker.Join;
@@ -884,6 +920,29 @@ begin
   Result := FGamepad;
   Result.Buttons := Result.Buttons + FKeyboard.Buttons;
 end;
+
+{$IFDEF PSP_VULKAN}
+function TPSPCoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  Result := (FWorker = nil) and (AdapterLUID <> 0) and not FProgram.UMDVideo and (FConfigObject.Renderer in [prVulkanHLE, prVulkanLLE]);
+  if Result then
+    FAdapterLUID := AdapterLUID;
+end;
+
+function TPSPCoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TPSPCoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
 
 function TPSPCoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin

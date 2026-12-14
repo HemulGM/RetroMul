@@ -2,9 +2,11 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   GC.Gekko.MMU
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))},
+  {$IFDEF GC_FASTMEM_ARENA},
   GC.Gekko.Fastmem.Arena{$ENDIF};
 
 const
@@ -52,7 +54,7 @@ type
     FGeneration: UInt64;
     FMode, FRAMSize, FCachedAliasBytes: Cardinal;
     FLockedCache, FDataCacheEnabled, FDirty: Boolean;
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     FSection: NativeUInt;
     FArena: TGekkoFastmemArena;
     FArenaBase: PByte;
@@ -72,7 +74,7 @@ type
     function BATTableAddress: Pointer;
     function CachedAliasBytesAddress: Pointer;
     function PageTable: Pointer;
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     procedure SetSection(Section: NativeUInt);
     function ArenaBaseAddress: Pointer;
     property Arena: TGekkoFastmemArena read FArena;
@@ -100,7 +102,7 @@ destructor TGekkoFastmem.Destroy;
 begin
   for var Bank := Low(FCachedBAT) to High(FCachedBAT) do
     Dispose(FCachedBAT[Bank].Mappings);
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   FArena.Free;
   {$ENDIF}
   inherited;
@@ -181,7 +183,7 @@ begin
     FBAT^[LockedCacheBase shr FastmemBlockShift] := Default(TBATMapping);
 end;
 
-{$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+{$IFDEF GC_FASTMEM_ARENA}
 procedure TGekkoFastmem.SetSection(Section: NativeUInt);
 begin
   if FSection = Section then
@@ -328,7 +330,7 @@ end;
 
 procedure TGekkoFastmem.RefreshMappings(Rebuild: Boolean);
 begin
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   var Previous: TPageMappings;
   if Rebuild then
     FillChar(Previous, SizeOf(Previous), 0)
@@ -363,7 +365,7 @@ begin
       RebuildBAT;
       UpdateCachedAlias;
     end;
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     RebuildArena;
     {$ENDIF}
   end;
@@ -373,7 +375,7 @@ begin
   if not FDataCacheEnabled and (FMode and MSRDataRelocation <> 0) then
   begin
     FMMU.VisitNativeDataPages(FRAMSize, StorePage);
-    {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+    {$IFDEF GC_FASTMEM_ARENA}
     UpdateArenaPages(Previous);
     {$ENDIF}
   end;

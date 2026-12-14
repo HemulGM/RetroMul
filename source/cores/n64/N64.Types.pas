@@ -1,4 +1,5 @@
 ﻿unit N64.Types;
+
 // Hot emulation paths use explicit guest arithmetic and bounded indices.
 // Define N64_CHECKED to enable range and overflow checks for diagnostics.
 // Keep hot paths optimized in application Debug builds as well.
@@ -7,7 +8,7 @@
 interface
 
 uses
-  System.SysUtils, System.Math;
+  System.SysUtils, System.Math, System.SyncObjs;
 
 // All guest wraparound is explicit. These routines also work with {$Q+}{$R+}.
 function Add64(A, B: UInt64): UInt64; inline;
@@ -173,6 +174,7 @@ type
     // Copies Count bytes of RDRAM from Address (within RDRAM), with their
     // hidden bits, to the same place in Target (without RDP waits).
     procedure CopyRAMTo(Target: TN64Bus; Address, Count: Cardinal);
+    procedure CopyVIBytes(Address, Count: Cardinal; Data, Hidden: PByte);
     // The bytes of Count at Address that queued RDP lists may still write
     // (with FRDPDone as it is): from the first to the last 64-byte line
     // they mark, [First, Last) within the range. False: none (SyncRDPRead
@@ -193,6 +195,7 @@ type
     // and 32-bit forms Address is even.
     procedure RDPWrite8Hidden(Address: Cardinal; Value, Hidden: Byte); inline;
     procedure RDPWrite16Hidden(Address, Value: Cardinal; Hidden: Byte); inline;
+    procedure RDPWriteSpan(Address, Count, BPP: Cardinal; Data, Hidden: PByte);
     procedure RDPWrite32Hidden(Address, Value: Cardinal; HiddenHi, HiddenLo: Byte); inline;
     // Decoded CPU code: its page counts writes from now on; the count.
     procedure MarkCodePage(Address: Cardinal); inline;
@@ -604,6 +607,15 @@ begin
     FHiddenRAM[Half] := Byte(Ord((FRAM[(Half shl 1) or 1] and 1) <> 0) * 3);
 end;
 
+procedure TN64Bus.CopyVIBytes(Address, Count: Cardinal; Data, Hidden: PByte);
+begin
+  // The synchronous VI observes queued RDP writes just like ReadRAMBytes.
+  // Threaded VI receives a bus already frozen by the RDP copy command.
+  ReadRAMBytes(Address, Data, Count);
+  if Hidden <> nil then
+    Move(FHiddenRAM[Address shr 1], Hidden^, (Count + 1) shr 1);
+end;
+
 procedure TN64Bus.CopyRAMTo(Target: TN64Bus; Address, Count: Cardinal);
 begin
   if (Count = 0) or (UInt64(Address) + Count > Length(FRAM)) then
@@ -745,8 +757,9 @@ end;
 procedure TN64Bus.CodeWritten(Address: Cardinal);
 begin
   var Page := Address shr 12;
+  // Independent RDP rows can still share a 4 KiB code page.
   if FCodePage[Page] then
-    FCodeGen[Page] := FCodeGen[Page] + 1;
+    TInterlocked.Increment(FCodeGen[Page]);
 end;
 
 procedure TN64Bus.MarkCodePage(Address: Cardinal);
@@ -794,7 +807,8 @@ end;
 procedure TN64Bus.RDPWrite32(Address, Value: Cardinal);
 begin
   CodeWritten(Address);
-  if (Address and $FFF) > $FFC then CodeWritten(Address + 3);
+  if (Address and $FFF) > $FFC then
+    CodeWritten(Address + 3);
   {$IF DEFINED(CPU386) or DEFINED(CPUX64) or DEFINED(CPUARM64)}
   PCardinal(@FRAM[Address])^ := (Cardinal(Swap(Word(Value and $FFFF))) shl 16) or Swap(Word(Value shr 16));
   {$ELSE}
@@ -824,6 +838,22 @@ begin
   FHiddenRAM[Address shr 1] := Hidden and 3;
 end;
 
+procedure TN64Bus.RDPWriteSpan(Address, Count, BPP: Cardinal; Data, Hidden: PByte);
+begin
+  // Only for clipped, even-addressed spans on this RDP band's own rows.
+  // Count every pixel that touches a code page, including a split word.
+  var Last := Address + Count - 1;
+  for var Page := Address shr 12 to Last shr 12 do
+    if FCodePage[Page] then
+    begin
+      var FirstPixel := (Max(Address, Page shl 12) - Address) div BPP;
+      var LastPixel := (Min(Last, (Page shl 12) + $FFF) - Address) div BPP;
+      TInterlocked.Add(FCodeGen[Page], LastPixel - FirstPixel + 1);
+    end;
+  Move(Data^, FRAM[Address], Count);
+  Move(Hidden^, FHiddenRAM[Address shr 1], Count shr 1);
+end;
+
 procedure TN64Bus.RDPWrite16Hidden(Address, Value: Cardinal; Hidden: Byte);
 begin
   CodeWritten(Address);
@@ -839,7 +869,8 @@ end;
 procedure TN64Bus.RDPWrite32Hidden(Address, Value: Cardinal; HiddenHi, HiddenLo: Byte);
 begin
   CodeWritten(Address);
-  if (Address and $FFF) > $FFC then CodeWritten(Address + 3);
+  if (Address and $FFF) > $FFC then
+    CodeWritten(Address + 3);
   {$IF DEFINED(CPU386) or DEFINED(CPUX64) or DEFINED(CPUARM64)}
   PCardinal(@FRAM[Address])^ := (Cardinal(Swap(Word(Value and $FFFF))) shl 16) or Swap(Word(Value shr 16));
   {$ELSE}

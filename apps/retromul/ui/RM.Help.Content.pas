@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\..\source\Core.Definitions.Inc}
+
 uses
   RM.Settings.Platform;
 
@@ -127,6 +129,11 @@ begin
   begin
     Result[I].Title := Translate(GeneralSections[I].Title);
     Result[I].Text := Translate(GeneralSections[I].Text);
+    {$IFDEF VULKAN_POST}
+    if GeneralSections[I].Title = 'Custom shaders' then
+      Result[I].Text := Result[I].Text + sLineBreak + sLineBreak +
+        'Vulkan 1.1 · GLSL (.glsl, .frag) · SPIR-V (.spv) · PasToSPIRV (.pasm, .pas)';
+    {$ENDIF}
     if GeneralSections[I].Title = 'Archives and arcade sets' then
       Result[I].Text := Format(Result[I].Text, [string.Join(', ', MediaArchiveExtensions)]);
   end;

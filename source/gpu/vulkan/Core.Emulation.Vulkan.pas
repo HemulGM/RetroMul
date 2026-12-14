@@ -3,23 +3,85 @@
 interface
 
 uses
-  System.UITypes, Core.Emulation.Types, RM.Vulkan.Compute;
+  Core.Emulation.Types, RM.Vulkan.Compute;
 
 type
-  TVulkanFrameFallback = reference to function: TArray<TAlphaColor>;
+  // Optional gate on Display for later submissions from the presentation
+  // thread. Only private copies of a frame can be used after the callback.
+  IEmulationVulkanQueue = interface
+    ['{41362E2E-7160-42C6-B17A-54C4250C1409}']
+    function TryEnter: Boolean;
+    procedure Leave;
+  end;
 
   // Display keeps the buffer's Vulkan device alive for any cached presentation resources.
-  // The buffer itself is only valid during the callback.
+  // Buffer contains tightly packed premultiplied BGRA8, transfer-source capable.
+  // The producer serializes its queue and lends the buffer only during the call.
   TVulkanFrameConsumer = reference to function(const Display: IInterface; Buffer: TVulkanBuffer): Boolean;
 
+  IVulkanVideoSurface = interface(IEmulationVideoSurface)
+    ['{7BC18D34-9D67-4526-B663-D37FE340A6A7}']
+    function Present(const Consumer: TVulkanFrameConsumer): Boolean;
+  end;
+
+  // Used on the presentation thread. The decoder owns the acquired frame
+  // independently of the most recent direct presentation token.
+  TVulkanFrameSlot = record
+  private
+    FSerial: UInt64;
+    FSurface: IVulkanVideoSurface;
+  public
+    procedure Clear;
+    procedure Acquire(const Surface: IEmulationVideoSurface; var Video: TEmulationVideoFrame);
+    function Present(Id: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+  end;
+
   IEmulationVulkanOutput = interface
-    ['{14C73AFF-87CF-4F91-A6AC-5B0DAE17281D}']
+    ['{5A6CBBFB-3BA1-49C6-B53B-06A1B1815582}']
+    // Called before Start. On rejection the host uses IEmulationCore.TryGetFrame.
     function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
-    // A non-nil LoadPixels marks a direct frame and supplies its software fallback.
-    function TryGetVulkanFrame(out Frame: TEmulatorFrame; out LoadPixels: TVulkanFrameFallback): Boolean;
-    function TryPresentDirectFrame(const Frame: TEmulatorFrame; const Consumer: TVulkanFrameConsumer): Boolean;
+    // A producer can alternate CPU and direct frames without reconfiguration.
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    // Return False for a busy or replaced surface. Never substitute a newer one.
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
   end;
 
 implementation
 
+uses
+  System.SysUtils, System.UITypes;
+
+procedure TVulkanFrameSlot.Clear;
+begin
+  FSurface := nil;
+end;
+
+procedure TVulkanFrameSlot.Acquire(const Surface: IEmulationVideoSurface; var Video: TEmulationVideoFrame);
+begin
+  Clear;
+  if Surface = nil then
+    Exit;
+  if not Supports(Surface, IVulkanVideoSurface, FSurface) then
+  begin
+    Video.Frame.Pixels := Surface.ReadPixels;
+    Exit;
+  end;
+  Inc(FSerial);
+  if FSerial = 0 then
+    Inc(FSerial);
+  Video.DirectId := FSerial;
+  var Held := Surface;
+  Video.LoadPixels :=
+    function: TArray<TAlphaColor>
+    begin
+      Result := Held.ReadPixels;
+    end;
+end;
+
+function TVulkanFrameSlot.Present(Id: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := (Id <> 0) and (Id = FSerial) and (FSurface <> nil) and FSurface.Present(Consumer);
+end;
+
 end.
+

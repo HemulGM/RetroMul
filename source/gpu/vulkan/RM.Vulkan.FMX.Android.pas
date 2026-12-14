@@ -6,7 +6,8 @@ interface
 
 uses
   System.SysUtils, System.Messaging, FMX.Graphics, FMX.Types3D,
-  RM.Vulkan.Bindings, RM.Vulkan.Device, RM.Vulkan.Android.Native;
+  RM.Vulkan.Compute, RM.Vulkan.FMX.Transfer, RM.Vulkan.Bindings,
+  RM.Vulkan.Device, RM.Vulkan.Android.Native;
 
 type
   TVulkanFMXTexture = class
@@ -15,6 +16,7 @@ type
     FBitmapTexture: TTexture;
     FBitmapHandle: NativeUInt;
     FDevice: TVulkanDevice;
+    FTransfer: TVulkanBitmapTransfer;
     FNative: TAndroidVulkanNative;
     FBuffer, FEGLImage: Pointer;
     FDisplay, FSharedContext, FContext, FSurface: Pointer;
@@ -37,7 +39,10 @@ type
     procedure CreateGLResources;
     procedure CopyToBitmap;
   public
-    constructor Create(Bitmap: TBitmap; Width, Height: Integer);
+    constructor Create(Bitmap: TBitmap; Width, Height: Integer); overload;
+    constructor Create(Bitmap: TBitmap; Width, Height: Integer; Compute: TVulkanCompute); overload;
+    class function PresentationAdapter: UInt64; static;
+    procedure CopyFromComputeBuffer(Source: TVulkanBuffer);
     destructor Destroy; override;
     procedure CheckContext;
     procedure SubmitAndCopy(CommandBuffer: VkCommandBuffer; Fence: VkFence);
@@ -76,7 +81,21 @@ begin
     CheckAndroidEGL(eglMakeCurrent(FDisplay, nil, nil, nil) <> 0, 'Release EGL context');
 end;
 
+class function TVulkanFMXTexture.PresentationAdapter: UInt64;
+begin
+  if not TCanvasManager.DefaultCanvas.InheritsFrom(TCustomCanvasGpu) or
+    not TContextManager.DefaultContextClass.InheritsFrom(TCustomAndroidContext) then
+    raise EVulkanError.Create('Vulkan sharing requires the FMX Android GPU canvas');
+  // AHardwareBuffer negotiates the handheld's default device, without a LUID.
+  Result := 1;
+end;
+
 constructor TVulkanFMXTexture.Create(Bitmap: TBitmap; Width, Height: Integer);
+begin
+  Create(Bitmap, Width, Height, nil);
+end;
+
+constructor TVulkanFMXTexture.Create(Bitmap: TBitmap; Width, Height: Integer; Compute: TVulkanCompute);
 const
   ContextAttributes: array[0..2] of Integer = (EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE);
   SurfaceAttributes: array[0..4] of Integer = (EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE);
@@ -117,7 +136,13 @@ begin
   MakeCurrent;
   try
     FNative := TAndroidVulkanNative.Create(FDisplay);
-    FDevice := TVulkanDevice.Create;
+    if Compute = nil then
+      FDevice := TVulkanDevice.Create
+    else
+    begin
+      FTransfer := TVulkanBitmapTransfer.Create(Compute, Width, Height, nil);
+      FDevice := FTransfer.BorrowDevice;
+    end;
     CreateImage;
     CreateSemaphores;
     CreateGLResources;
@@ -156,6 +181,8 @@ begin
   FormatInfo.&type := VK_IMAGE_TYPE_2D;
   FormatInfo.tiling := VK_IMAGE_TILING_OPTIMAL;
   FormatInfo.usage := VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_SAMPLED_BIT;
+  if FTransfer <> nil then
+    FormatInfo.usage := FormatInfo.usage or VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   Usage := Default(VkAndroidHardwareBufferUsageANDROID);
   Usage.sType := VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID;
   ExternalProperties := Default(VkExternalImageFormatProperties);
@@ -316,7 +343,13 @@ begin
     raise EVulkanError.Create('The Android FMX bitmap framebuffer is incomplete.');
   VertexShader := Compile(GL_VERTEX_SHADER, VertexSource);
   try
-    FragmentShader := Compile(GL_FRAGMENT_SHADER, FragmentSource);
+    if FTransfer <> nil then
+      // The Vulkan buffer contains BGRA bytes in an RGBA hardware buffer.
+      FragmentShader := Compile(GL_FRAGMENT_SHADER,
+        'precision highp float; varying vec2 uv; uniform sampler2D sourceImage;' +
+        'void main(){gl_FragColor=texture2D(sourceImage,vec2(uv.x,1.0-uv.y)).bgra;}')
+    else
+      FragmentShader := Compile(GL_FRAGMENT_SHADER, FragmentSource);
     try
       FProgram := glCreateProgram;
       glAttachShader(FProgram, VertexShader);
@@ -424,6 +457,21 @@ begin
   end;
 end;
 
+procedure TVulkanFMXTexture.CopyFromComputeBuffer(Source: TVulkanBuffer);
+begin
+  CheckContext;
+  if FTransfer = nil then
+    raise EVulkanError.Create('No shared Vulkan compute device');
+  try
+    FTransfer.Copy(Source, FImage, InitialQueueFamily, ExternalQueueFamily, FReady, FDone, FSubmitted);
+    CopyToBitmap;
+    FSubmitted := True;
+  except
+    FValid := False;
+    raise;
+  end;
+end;
+
 procedure TVulkanFMXTexture.SubmitAndCopy(CommandBuffer: VkCommandBuffer; Fence: VkFence);
 var
   Submit: VkSubmitInfo;
@@ -500,7 +548,9 @@ begin
     eglDestroySurface(FDisplay, FSurface);
   if FDevice <> nil then
   begin
-    FDevice.API.vkDeviceWaitIdle(FDevice.Handle);
+    // Borrowed submissions are synchronous. Never idle the producer's queue.
+    if FTransfer = nil then
+      FDevice.API.vkDeviceWaitIdle(FDevice.Handle);
     if FReady <> 0 then
       FDevice.API.vkDestroySemaphore(FDevice.Handle, FReady, nil);
     if FDone <> 0 then
@@ -514,6 +564,7 @@ begin
   end;
   if FBuffer <> nil then
     FNative.Release(FBuffer);
+  FTransfer.Free;
   FDevice.Free;
   FNative.Free;
   inherited;

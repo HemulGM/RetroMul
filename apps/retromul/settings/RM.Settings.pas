@@ -1,5 +1,6 @@
 ﻿unit RM.Settings;
 
+{$I ..\..\..\source\Core.Definitions.Inc}
 {$I ..\RM.Mobile.inc}
 
 interface
@@ -8,12 +9,13 @@ uses
   Core.Platforms, System.IOUtils, System.SysUtils, System.Classes,
   System.IniFiles, System.Generics.Collections, System.Types, System.UITypes,
   FMX.Forms, FMX.Types, FMX.Controls, FMX.Layouts, FMX.StdCtrls, FMX.Text,
-  FMX.Edit, FMX.EditBox, FMX.SpinBox, FMX.ListBox, FMX.Controls.Presentation,
-  Core.Storage, Core.Emulation, FMXInput, FMX.Objects, RM.Settings.Platform,
-  RM.Settings.Catalog, RM.ShaderBitmap, RM.BitmapShaders, RM.Settings.Builder,
-  RM.Settings.Binding, RM.Settings.Session, RM.Settings.Rendering,
-  RM.Settings.Template.Device, RM.Settings.Callouts, RM.Settings.Devices,
-  RM.Settings.PalettePreview, RA.Account, RA.Protocol, RM.ScreenScraper;
+  FMX.Graphics, FMX.Edit, FMX.EditBox, FMX.SpinBox, FMX.ListBox,
+  FMX.Controls.Presentation, Core.Storage, Core.Emulation, FMXInput, FMX.Objects,
+  RM.Settings.Platform, RM.Settings.Catalog, RM.ShaderBitmap, RM.BitmapShaders,
+  RM.Settings.Builder, RM.Settings.Binding, RM.Settings.Session,
+  RM.Settings.Rendering, RM.Settings.Template.Device, RM.Settings.Callouts,
+  RM.Settings.Devices, RM.Settings.PalettePreview, RA.Account, RA.Protocol,
+  RM.ScreenScraper;
 
 const
   SETTINGS_CATEGORY_GENERAL = RM.Settings.platform.SETTINGS_CATEGORY_GENERAL;
@@ -125,6 +127,10 @@ type
     FLabelAchievementAccountStatus: TLabel;
     FOnAchievementAccountChanged: TNotifyEvent;
     FGameName: string;
+    FGameFramePage: string;
+    FGameFrame: TBitmap;
+    FGameFrameRegions: TArray<TRect>;
+    FGamePaletteIndex: Integer;
     FPicker: TSettingsLocationPicker;
     FTemplatePicker: TSettingsTemplatePicker;
     FPickingFilter, FPickingTitle: string;
@@ -147,6 +153,9 @@ type
     FPaletteSystemId: string;
     FVideoGroup: TPanel;
     FShaderStatus: TLabel;
+    FShaderFileField: TSettingsField;
+    FShaderResetRow: TSettingsRowView;
+    FShaderParameterFields: TArray<TSettingsField>;
     FFields: TObjectList<TSettingsField>;
     FDevices: TObjectList<TSettingsDevice>;
     FDeviceIds: array[0..11] of string;
@@ -213,9 +222,12 @@ type
     function PalettePreviewContext: TSettingsPalettePreviewContext;
     procedure DisconnectPreview;
     procedure BuildVideoPreview;
-    procedure UpdateShaderPreview;
+    procedure UpdateShaderPreview(ReloadFile: Boolean = False);
     procedure ShaderParameterChange(Sender: TObject);
     procedure ShaderFileChange(Sender: TObject);
+    procedure UpdateShaderParameterRows;
+    procedure CustomParameterChange(Sender: TObject);
+    procedure ResetShaderParameters(Sender: TObject);
     function ShaderTrack(const Name, Caption, Description, Key: string; Default, Minimum, Maximum: Integer): TTrackBar;
     procedure ClearPathClick(Sender: TObject);
     procedure SaveTemplateClick(Sender: TObject);
@@ -292,6 +304,7 @@ type
     {$IFDEF ISMOBILE}
     procedure SetSidebarInset(Value: Single);
     {$ENDIF}
+    procedure SetGamePreview(const PageId: string; Source: TShaderBitmap);
     procedure SelectCategory(Index: Integer);
     procedure SelectCore(const PageId: string; PreserveCategory: Boolean = False);
     function ControlFor(Block: TSettingsBlockDefinition): TControl;
@@ -323,7 +336,7 @@ uses
   RM.Settings.Template.Path, RM.Settings.Template.Interval,
   RM.Settings.Template.Volume, RM.Settings.Template.Track,
   RM.Settings.Template.Preview, RM.Settings.Template.Binding, System.Math,
-  System.StrUtils, RM.Input, FMX.OpenDialog, FMX.BehaviorManager, FMX.Graphics,
+  System.StrUtils, RM.Input, FMX.OpenDialog, FMX.BehaviorManager,
   FMX.SpinBox.Style, FMX.Presentation.Style, FMX.Presentation.Factory, RM.Icons,
   RM.SearchEdit, RM.Styles, RM.Dialogs, FMX.TextLayout, PCM.Audio.Backend,
   PCM.Audio.Factory, Core.Audio.Output, RA.Http, RA.Session
@@ -669,6 +682,33 @@ begin
   BuildPage;
 end;
 
+procedure TSettingsView.SetGamePreview(const PageId: string; Source: TShaderBitmap);
+begin
+  if (PageId = '') or (Source = nil) or Source.Bitmap.IsEmpty then
+    Exit;
+  // The game is paused. Capture the original pixels once, before any effects.
+  // Assign alone could share a texture written in place by the Vulkan bridge.
+  var Frame := TBitmap.Create;
+  try
+    try
+      Frame.SetSize(Source.Bitmap.Width, Source.Bitmap.Height);
+      Frame.CopyFromBitmap(Source.Bitmap);
+      FGameFrameRegions := Copy(Source.ScreenRegions);
+    except
+      // An unavailable GPU surface must not prevent opening settings.
+      on E: Exception do
+        Exit;
+    end;
+    FGameFrame.Free;
+    FGameFrame := Frame;
+    Frame := nil;
+    FGameFramePage := PageId;
+    FGamePaletteIndex := -1;
+  finally
+    Frame.Free;
+  end;
+end;
+
 procedure TSettingsView.BuildVideoPreview;
 begin
   var PreviousGroup := FGroup;
@@ -690,6 +730,13 @@ begin
         FPreview := TSettingsPreview.Create(Template);
       if FPreview = nil then
         raise EInvalidOperation.Create('Palette preview provider returned no control');
+      if (FGameFrame <> nil) and SameText(FPage, FGameFramePage) then
+      begin
+        TShaderBitmap(FPreview).Bitmap.Assign(FGameFrame);
+        TShaderBitmap(FPreview).ScreenRegions := FGameFrameRegions;
+      end
+      else if FPaletteProvider = nil then
+        TSettingsPreview(FPreview).SetColorPattern;
       FPreview.Parent := Template.LayoutPalettePreviewSlot;
       FPreview.Align := TAlignLayout.Client;
       FShaderStatus := Template.LabelShaderStatus;
@@ -705,6 +752,11 @@ begin
   Result := Default(TSettingsPalettePreviewContext);
   Result.SystemId := FPaletteSystemId;
   Result.Palette := FPaletteDefinition;
+  if SameText(FPage, FGameFramePage) then
+  begin
+    Result.SourceFrame := FGameFrame;
+    Result.SourcePaletteIndex := FGamePaletteIndex;
+  end;
   Result.SelectedIndex := -1;
   if FPalette <> nil then
     Result.SelectedIndex := FPalette.ItemIndex;
@@ -737,6 +789,8 @@ begin
   end;
   FPaletteDefinition := Palette;
   FPaletteSystemId := CurrentCoreId;
+  if SameText(FPage, FGameFramePage) and (FGamePaletteIndex < 0) then
+    FGamePaletteIndex := Palette.SelectionIndex;
   SetChangeHandler(FPalette, PreviewChange);
   if FScaling <> nil then
     SetChangeHandler(FScaling, PreviewChange);
@@ -787,12 +841,123 @@ begin
   UpdateShaderPreview;
 end;
 
-procedure TSettingsView.UpdateShaderPreview;
+procedure TSettingsView.ResetShaderParameters(Sender: TObject);
+begin
+  if FBuilding or not FPreviewShaderLoaded or (Length(FShaderParameterFields) = 0) then
+    Exit;
+  FBuilding := True;
+  try
+    for var Field in FShaderParameterFields do
+    begin
+      // An absent override also follows a changed default in a newer shader.
+      Field.Definition.Draft.DeleteKey(Field.Section, Field.Key);
+      Field.Load;
+    end;
+  finally
+    FBuilding := False;
+  end;
+  CustomParameterChange(Sender);
+  LabelStatus.Text := Translate('Click Apply to save changes.');
+end;
+
+procedure TSettingsView.CustomParameterChange(Sender: TObject);
+begin
+  if FBuilding or not FPreviewShaderLoaded then
+    Exit;
+  // ConfigurationChange has already written the new value to this draft.
+  TShaderBitmap(FPreview).RefreshShaderParameters(FSession.Drafts[FPage]);
+end;
+
+procedure ReleaseSettingRow(R: TSettingsRowView);
+begin
+  DisconnectSettingsControl(R.Panel);
+  R.Panel.Visible := False;
+  R.Panel.Parent := nil;
+  R.Template.Name := '';
+  R.Template.Release;
+end;
+
+procedure TSettingsView.UpdateShaderParameterRows;
+begin
+  if (FShaderFileField = nil) or (FVideoGroup = nil) then
+    Exit;
+  var Preview := TShaderBitmap(FPreview);
+  var PreviousGroup := FGroup;
+  var PreviousDefinition := FContext.CurrentGroup;
+  var PreviousRow := FLastRow;
+  var PreviousDraft := FContext.Draft;
+  var WasBuilding := FBuilding;
+  FBuilding := True;
+  FVideoGroup.BeginUpdate;
+  try
+    // Keep the file editor alive while its text is changing or the picker
+    // callback is running. Only the parameter rows belong to the old file.
+    for var Field in FShaderParameterFields do
+    begin
+      var R := Field.RowView;
+      if PreviousRow = R then
+        PreviousRow := nil;
+      ReleaseSettingRow(R);
+      FContext.Definition.RemoveField(Field.Definition);
+      FFields.Remove(Field);
+      FRows.Remove(R);
+    end;
+    FShaderParameterFields := nil;
+    if FPreviewShaderLoaded then
+    begin
+      FGroup := FVideoGroup;
+      FContext.CurrentGroup := FShaderFileField.Definition.Group;
+      FContext.Draft := FShaderFileField.Definition.Draft;
+      var Index := FShaderFileField.Row.Index;
+      for var Param in Preview.ShaderParameters do
+      begin
+        var Format: string := '0';
+        if Param.Digits > 0 then
+          Format := Format + '.' + StringOfChar('#', Param.Digits);
+        var Detail := Param.Name + '   ·   ' + FormatFloat(Format, Param.Minimum) + ' … ' +
+          FormatFloat(Format, Param.Maximum) + '   ·   Δ ' + FormatFloat(Format, Param.Step);
+        var Definition := FContext.AddSlider('RowShaderParam' + Param.Name, Param.Caption, Detail,
+          Preview.ParameterSection, Param.Name, Param.Initial, Param.Minimum, Param.Maximum, 1, False, Param.Step);
+        Definition.DecimalDigits := Param.Digits;
+        Definition.OnChange := CustomParameterChange;
+        var Field := FFields.Last;
+        FShaderParameterFields := FShaderParameterFields + [Field];
+        var Slider := TSettingsTrackBar(Field.Control);
+        Slider.Tracking := True;
+        Slider.SmallChange := Param.Step;
+        TSliderSettingsBinding(Field).UpdateValueLabel;
+        Inc(Index);
+        Field.Row.Index := Index;
+      end;
+      if FShaderResetRow <> nil then
+      begin
+        FShaderResetRow.Panel.Index := Index + 1;
+        var Title := Translate('Shader');
+        if not FPreviewShaderFile.StartsWith('content://', True) then
+          Title := Title + ' · ' + ExtractFileName(FPreviewShaderFile);
+        FShaderResetRow.Title.Text := Title;
+        FShaderResetRow.Panel.TagString := Title + ' #pragma parameter ' + Translate('Reset');
+      end;
+    end;
+  finally
+    FContext.Draft := PreviousDraft;
+    FContext.CurrentGroup := PreviousDefinition;
+    FGroup := PreviousGroup;
+    FLastRow := PreviousRow;
+    FVideoGroup.EndUpdate;
+    FBuilding := WasBuilding;
+  end;
+  if not FBuilding then
+    SearchChange(FSearch);
+end;
+
+procedure TSettingsView.UpdateShaderPreview(ReloadFile: Boolean);
 begin
   if not (FPreview is TShaderBitmap) then
     Exit;
   var Preview := TShaderBitmap(FPreview);
   var Draft := FSession.Drafts[FPage];
+  Preview.Backend := ReadVideoBackend(Draft);
   var Options := TBitmapShaderSettings.Default;
   Options.ScanlineStrength := Draft.ReadInteger('Shaders', 'Scanlines', 35) / 100;
   Options.Curvature := Draft.ReadInteger('Shaders', 'Curvature', 8) / 100;
@@ -820,33 +985,50 @@ begin
   if Effect = 'custom' then
   begin
     var FileName := Draft.ReadString('Shaders', 'File', '').Trim;
-    if (FileName <> FPreviewShaderFile) or (not FPreviewShaderLoaded and not Status.Visible) then
+    if ReloadFile or (FileName <> FPreviewShaderFile) or (not FPreviewShaderLoaded and not Status.Visible) then
     begin
       FPreviewShaderFile := FileName;
       FPreviewShaderLoaded := False;
       Status.Visible := False;
+      Status.Hint := '';
+      Status.ShowHint := False;
       if FileName <> '' then
       begin
-        if not System.IOUtils.TPath.IsPathRooted(FileName) then
-          FileName := System.IOUtils.TPath.Combine(System.IOUtils.TPath.GetDocumentsPath, FileName);
-        try
-          Preview.LoadShaderFromFile(FileName);
-          FPreviewShaderLoaded := True;
-        except
-          on E: Exception do
-          begin
-            Preview.Mode := TBitmapShaderMode.Original;
-            Status.Text := Translate('Cannot preview this shader. Check the shader file.');
-            Status.Hint := E.Message;
-            Status.ShowHint := True;
-            Status.Visible := True;
-          end;
+        var ShaderError: string;
+        FPreviewShaderLoaded := Preview.TryLoadConfiguredShader(FileName, ShaderError, Draft);
+        if not FPreviewShaderLoaded then
+        begin
+          Status.Text := Translate('Cannot preview this shader. Check the shader file.');
+          Status.Hint := ShaderError;
+          Status.ShowHint := True;
+          Status.Visible := True;
         end;
       end
       else
       begin
         Status.Text := Translate('Choose a shader file to see the preview.');
         Status.Visible := True;
+      end;
+      UpdateShaderParameterRows;
+      // On narrow screens the preview may be below the visible settings.
+      if FShaderFileField <> nil then
+      begin
+        var Detail := FShaderFileField.RowView.Detail;
+        if (FileName <> '') and not FPreviewShaderLoaded then
+        begin
+          Detail.Text := Translate('Cannot load this shader. Games will run without it.');
+          Detail.TextSettings.FontColor := $FFFFA89E;
+          Detail.Opacity := 1;
+        end
+        else
+        begin
+          Detail.Text := Translate(FShaderFileField.Definition.Description);
+          {$IFDEF VULKAN_POST}
+          Detail.Text := Detail.Text.Replace('.shader.json', '.glsl, .frag, .spv, .pasm, .pas, .shader.json');
+          {$ENDIF}
+          Detail.TextSettings.FontColor := TAlphaColors.White;
+          Detail.Opacity := 0.72;
+        end;
       end;
     end;
     if FPreviewShaderLoaded then
@@ -909,8 +1091,13 @@ begin
   FBuilding := True;
   if Assigned(FInvalidate) then
     FInvalidate();
-  CancelCapture;
-  ReleasePage;
+  // FMX may reject a second named frame during inherited Create, before
+  // the page collections and the builder have been constructed.
+  if FContext <> nil then
+  begin
+    CancelCapture;
+    ReleasePage;
+  end;
   FContext.Free;
   FFields.Free;
   FRows.Free;
@@ -919,6 +1106,7 @@ begin
   FBlockControls.Free;
   FSelections.Free;
   FDevices.Free;
+  FGameFrame.Free;
   FSession.Free;
   FInput.Free;
   inherited;
@@ -1119,6 +1307,13 @@ begin
         SettingsPlatform.Configuration(FContext);
         FGroup := FVideoGroup;
         FContext.CurrentGroup := VideoDefinition;
+        var Backend := Combo('RowGraphicsBackend', 'Graphics backend',
+          'Controls frame output and shaders. Automatic selection prefers Vulkan when available.',
+          'Video', VIDEO_BACKEND_KEY,
+          ['Automatic selection', {$IFDEF VULKAN_POST}'Vulkan', {$ENDIF}
+          Format(Translate('Standard (%s)'), [FMXBackendName])],
+          ['auto', {$IFDEF VULKAN_POST}'vulkan', {$ENDIF}'fmx'], 'auto');
+        SetChangeHandler(Backend, PortChange);
         Combo('RowFrameScale', 'Frame scale',
           'Stretch fills the game area without preserving proportions. Fixed scales are reduced if they do not fit.',
           'Video', 'FrameScale',
@@ -1149,7 +1344,25 @@ begin
           ShaderTrack('RowShaderLCDResponse', 'LCD response (ms)', 'Set to zero to disable image persistence.', 'LCDResponseMS', 65, 0, 500);
         end;
         if Effect = 'custom' then
-          SetChangeHandler(EditText('RowShaderFile', 'Custom shader file', 'Absolute path or path relative to Documents (.shader.json).', 'Shaders', 'File', ''), ShaderFileChange);
+        begin
+          var ShaderFile := FContext.AddPath('RowShaderFile', 'Custom shader file',
+            'Absolute path or path relative to Documents (.shader.json).', 'Shaders', 'File', '', False);
+          ShaderFile.PickerTitle := ShaderFile.Caption;
+          ShaderFile.FileFilter := Translate('Custom shaders') +
+            '|*.shader.json;*.hlsl;*.fx;*.glsl;*.frag;' +
+            {$IFDEF VULKAN_POST}
+            '*.spv;*.pasm;*.pas;' +
+            {$ENDIF}
+            '*.metal;*.sksl|' + Translate('All files|*.*');
+          ShaderFile.OnChange := ShaderFileChange;
+          FShaderFileField := FFields.Last;
+          {$IFDEF ISMOBILE}
+          TEdit(FShaderFileField.Control).ReadOnly := False;
+          {$ENDIF}
+          FContext.AddAction('RowResetShaderParameters', 'Shader', '#pragma parameter', 'Reset', ResetShaderParameters);
+          FShaderResetRow := FLastRow;
+          FShaderResetRow.Editor.Name := 'ButtonResetShaderParameters';
+        end;
         if (Effect = 'color') or (Effect = 'custom') then
         begin
           ShaderTrack('RowShaderGamma', 'Gamma (%)', '100 is neutral.', 'Gamma', 100, 25, 400);
@@ -1157,10 +1370,7 @@ begin
           ShaderTrack('RowShaderTemperature', 'Color temperature', '100 is neutral; lower is cooler, higher is warmer.', 'Temperature', 100, 0, 200);
         end;
         if FPreview = nil then
-        begin
           BuildVideoPreview;
-          TSettingsPreview(FPreview).SetColorPattern;
-        end;
         FGroup := AudioGroup;
         FContext.CurrentGroup := AudioDefinition;
         var BackendItems: TArray<TSettingsChoiceItem> := nil;
@@ -1525,6 +1735,9 @@ begin
   FPreviewGroup := nil;
   FPreviewRow := nil;
   FShaderStatus := nil;
+  FShaderFileField := nil;
+  FShaderResetRow := nil;
+  FShaderParameterFields := nil;
   FBindingDevices.Clear;
   FBlockControls.Clear;
   FSelections.Clear;
@@ -1534,13 +1747,7 @@ begin
   // Templates own their detached visual roots. Disconnect every root before
   // releasing its owner; queued FMX events must not see obsolete bindings.
   for var R in FRows do
-  begin
-    DisconnectSettingsControl(R.Panel);
-    R.Panel.Visible := False;
-    R.Panel.Parent := nil;
-    R.Template.Name := '';
-    R.Template.Release;
-  end;
+    ReleaseSettingRow(R);
   for var G in FGroups do
   begin
     DisconnectSettingsControl(G.Panel);
@@ -2888,7 +3095,7 @@ begin
     for var Row in FRows do
       if Row.Panel.Parent = Group.Panel then
       begin
-        var Allowed := True;
+        var Allowed := (Row <> FShaderResetRow) or (Length(FShaderParameterFields) <> 0);
         for var Binding in FFields do
           if (Binding.RowView = Row) and Assigned(Binding.Definition.VisibleWhen) then
             Allowed := Allowed and Binding.Definition.VisibleWhen();
@@ -3410,7 +3617,10 @@ begin
   var Page := FPage;
   var Alive: TFunc<Boolean> := FAlive;
   FPickingTranslation := (Section = 'General') and (Key = 'TranslationFile');
-  PickLocation(Row.Folder, Edit.Text,
+  var Current := Edit.Text;
+  if (Section = 'Shaders') and (Key = 'File') and (Current.Trim <> '') then
+    Current := ResolveShaderFileName(Current.Trim);
+  PickLocation(Row.Folder, Current,
     procedure(const Selection: TStorageSelection)
     begin
       if not Alive() then
@@ -3420,11 +3630,21 @@ begin
         LabelStatus.Text := Selection.Error
       else if not Selection.Cancelled then
       begin
-        FSession.Drafts[Page].WriteString(Section, Key, Selection.Location);
+        // The page may have been rebuilt or closed while the picker was open.
+        var ActiveField: TSettingsField := nil;
         if FPage = Page then
           for var F in FFields do
             if (F.Section = Section) and (F.Key = Key) then
-              TEdit(F.Control).Text := Selection.Location;
+            begin
+              ActiveField := F;
+              Break;
+            end;
+        if ActiveField = nil then
+          FSession.Drafts[Page].WriteString(Section, Key, Selection.Location)
+        else if (ActiveField = FShaderFileField) and (TEdit(ActiveField.Control).Text = Selection.Location) then
+          UpdateShaderPreview(True)
+        else
+          TEdit(ActiveField.Control).Text := Selection.Location;
         LabelStatus.Text := Translate('Click Apply to save changes.');
       end;
     end);

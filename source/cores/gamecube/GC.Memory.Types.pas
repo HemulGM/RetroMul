@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.SysUtils;
 
@@ -148,7 +150,7 @@ end;
 
 class function TGameCubeRAM.Allocate(Size: Integer; Shared: Boolean): TGameCubeRAM;
 begin
-  {$IF Defined(CPU64BITS) and (Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID))}
+  {$IFDEF GC_FASTMEM_ARENA}
   if Shared and (Size > 0) then
   begin
     var View := TGameCubeRAMView.Create(Size);

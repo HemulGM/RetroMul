@@ -10,7 +10,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Math, Core.Snapshots, DC.Types,
-  DC.Memory, DC.Scheduler, DC.Interrupts;
+  DC.Memory, DC.Scheduler, DC.Interrupts, Core.Emulation.Types;
 
 const
   PVRID = $000;
@@ -99,10 +99,13 @@ type
     FPixels16: TArray<Cardinal>;
     FPixels16Key: Cardinal;
     FFrameWidth, FFrameHeight: Integer;
-    FFrameReady: Boolean;
+    FFrameReady, FRotate: Boolean;
+    FScanout: IEmulationScanout;
+    FSurface: IEmulationVideoSurface;
     FPAL: Boolean;
     // Placement of the last scanned-out buffer in the frame (for light guns).
     FScanPadX, FScanPadY, FScanLineStep: Integer;
+    function GetFrame: TArray<Cardinal>;
     function PixelClock: Int64;
     function LineTime(Line: Integer): Int64;
     procedure StartField(At: Int64);
@@ -133,10 +136,15 @@ type
     procedure SerializeState(Archive: TStateArchive);
     property FrameWidth: Integer read FFrameWidth;
     property FrameHeight: Integer read FFrameHeight;
-    property Frame: TArray<Cardinal> read FFrame;
+    procedure SetScanout(const Output: IEmulationScanout; Rotate: Boolean);
+    property Surface: IEmulationVideoSurface read FSurface;
+    property Frame: TArray<Cardinal> read GetFrame;
   end;
 
 implementation
+
+uses
+  DC.PVR.Scanout;
 
 const
   PVRPTAlphaRefReset = $FF;
@@ -176,6 +184,7 @@ begin
   R[PVRVOControl shr 2] := $00000108;
   FFIFOCount := 0;
   FFrameReady := False;
+  FSurface := nil;
   FFrameWidth := 640;
   FFrameHeight := 480;
   SetLength(FFrame, 640 * 480);
@@ -276,8 +285,31 @@ begin
   R[PVRSPGTriggerPos shr 2] := (Cardinal(EnsureRange(V, 0, $3FF)) shl 16) or Cardinal(EnsureRange(H, 0, $3FF));
 end;
 
+procedure TDCPVR.SetScanout(const Output: IEmulationScanout; Rotate: Boolean);
+begin
+  FScanout := Output;
+  FSurface := nil;
+  FRotate := Rotate;
+end;
+
+function TDCPVR.GetFrame: TArray<Cardinal>;
+begin
+  if FSurface <> nil then
+  begin
+    var Pixels := FSurface.ReadPixels;
+    if FRotate then
+      for var Y := 0 to FFrameHeight - 1 do
+        for var X := 0 to FFrameWidth - 1 do
+          FFrame[Y * FFrameWidth + X] := Pixels[(FFrameWidth - 1 - X) * FFrameHeight + Y]
+    else
+      Move(Pixels[0], FFrame[0], Length(Pixels) * 4);
+  end;
+  Result := FFrame;
+end;
+
 procedure TDCPVR.Scanout;
 begin
+  FSurface := nil;
   var Ctrl := R[PVRFBRCtrl shr 2];
   var Size := R[PVRFBRSize shr 2];
   var Words := Integer(Size and $3FF) + 1;
@@ -332,7 +364,7 @@ begin
     SetLength(FFrame, OutWidth * OutHeight);
   end;
   var Border := $FF000000 or (R[PVRBorderColor shr 2] and $FFFFFF);
-  if ((Ctrl and 1) = 0) or (PadX > 0) or (PadY > 0) then
+  if (Ctrl and 1) = 0 then
     for var I := 0 to High(FFrame) do
       FFrame[I] := Border;
   if (Ctrl and 1) = 0 then
@@ -347,6 +379,60 @@ begin
   if Interlaced then
     FMemory.Observe(R[PVRFBRSOF2 shr 2] and FMemory.VRAMMask, Span);
   var VRAM := FMemory.VRAM;
+  if FScanout <> nil then
+  begin
+    // Take only the rows observed at this vblank. The SH-4 can overwrite
+    // either field as soon as we return, including through the 64-bit path.
+    var P: TPVRScanParams;
+    P.Depth := Depth;
+    P.Concat := Concat;
+    P.Border := Border;
+    P.DoubleX := Ord(PixelDouble);
+    P.DoubleY := Ord(LineDouble);
+    P.Rotate := Ord(FRotate);
+    P.PadX := PadX;
+    P.PadY := PadY;
+    P.Width := Width * (1 + Ord(PixelDouble));
+    P.Height := Height;
+    P.OutWidth := OutWidth;
+    P.OutHeight := OutHeight;
+    if FRotate then
+    begin
+      P.OutWidth := OutHeight;
+      P.OutHeight := OutWidth;
+    end;
+    var Bytes := 2 + Ord(Depth >= 2) + Ord(Depth = 3);
+    var RowBytes := Width * Bytes;
+    P.Pitch := (RowBytes + 3) and not 3;
+    var Rows := Height shr Ord(LineDouble);
+    var OutRow := FScanout.BeginUpload(P.Pitch * Rows);
+    if OutRow <> nil then
+    begin
+      for var Y := 0 to Rows - 1 do
+      begin
+        var Base := R[PVRFBRSOF1 shr 2];
+        if Interlaced and Odd(Y) then
+          Base := R[PVRFBRSOF2 shr 2];
+        Base := (Base + Cardinal((Y shr Ord(Interlaced)) * Stride)) and FMemory.VRAMMask;
+        if Bytes <> 3 then
+          Base := Base and not Cardinal(Bytes - 1);
+        var First := Min(RowBytes, Integer(FMemory.VRAMMask + 1 - Base));
+        Move((VRAM + Base)^, OutRow^, First);
+        if First < RowBytes then
+          Move(VRAM^, (OutRow + First)^, RowBytes - First);
+        Inc(OutRow, P.Pitch);
+      end;
+      FSurface := FScanout.Render(P.OutWidth, P.OutHeight, P, SizeOf(P));
+      if FSurface <> nil then
+      begin
+        FFrameReady := True;
+        Exit;
+      end;
+    end;
+  end;
+  if (OutWidth <> Width * (1 + Ord(PixelDouble))) or (OutHeight <> Height) then
+    for var I := 0 to High(FFrame) do
+      FFrame[I] := Border;
   if Length(FLine) < Width then
     SetLength(FLine, Width);
   if (Depth <= 1) and ((Length(FPixels16) = 0) or (FPixels16Key <> Depth * 8 + Concat)) then
@@ -435,7 +521,7 @@ function TDCPVR.TakeFrame(out Pixels: TArray<Cardinal>; out Width, Height: Integ
 begin
   Result := FFrameReady;
   FFrameReady := False;
-  Pixels := FFrame;
+  Pixels := GetFrame;
   Width := FFrameWidth;
   Height := FFrameHeight;
 end;
@@ -558,6 +644,8 @@ begin
       raise EReadError.Create('Dreamcast snapshot PVR state');
   end;
   TA.SerializeState(Archive);
+  if Archive.Loading and (FScanout <> nil) then
+    Scanout;
 end;
 
 end.

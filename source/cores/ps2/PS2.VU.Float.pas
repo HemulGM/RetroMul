@@ -17,6 +17,8 @@
 // Four-field flags: bit K overflow and bit K + 4 underflow of field K.
 {$IFDEF PS2_CHECKED}{$Q+}{$R+}{$ELSE}{$O+}{$Q-}{$R-}{$ENDIF}
 
+{$I ..\..\Core.Definitions.Inc}
+
 interface
 
 uses
@@ -145,12 +147,6 @@ begin
   end;
   Bits := Result;
 end;
-
-{$IFDEF CPUX64}
-  {$IFDEF MSWINDOWS}
-    {$DEFINE PS2_VU_SSE}
-  {$ENDIF}
-{$ENDIF}
 
 {$IFDEF PS2_VU_SSE}
 

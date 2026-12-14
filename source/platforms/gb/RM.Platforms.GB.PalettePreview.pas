@@ -22,6 +22,7 @@ type
   private
     FPaletteIndex: Integer;
     procedure SetPaletteIndex(Value: Integer);
+    procedure ApplyFramePalette(const Context: TSettingsPalettePreviewContext);
   public
     constructor Create(AOwner: TComponent); override;
     property PaletteIndex: Integer read FPaletteIndex write SetPaletteIndex;
@@ -33,7 +34,6 @@ begin
   WrapMode := TImageWrapMode.Fit;
   DisableInterpolation := True;
   FPaletteIndex := -1;
-  SetPaletteIndex(0);
 end;
 
 procedure TGameBoyPaletteBitmap.SetPaletteIndex(Value: Integer);
@@ -76,6 +76,42 @@ begin
   ResetHistory;
 end;
 
+procedure TGameBoyPaletteBitmap.ApplyFramePalette(const Context: TSettingsPalettePreviewContext);
+begin
+  var Index := EnsureRange(Context.SelectedIndex, 0, SCREEN_PALETTE_COUNT - 1);
+  if Index = FPaletteIndex then
+    Exit;
+  // Always start from the captured frame. Leave blended pixels and custom
+  // sprite/background colors outside the original four shades untouched.
+  Bitmap.Assign(Context.SourceFrame);
+  if (Context.SourcePaletteIndex >= 0) and (Context.SourcePaletteIndex < SCREEN_PALETTE_COUNT) and
+    (Index <> Context.SourcePaletteIndex) then
+  begin
+    var Original := ScreenPalettes[Context.SourcePaletteIndex];
+    var Selected := ScreenPalettes[Index];
+    var Data: TBitmapData;
+    if not Bitmap.Map(TMapAccess.ReadWrite, Data) then
+      Exit;
+    try
+      for var Y := 0 to Bitmap.Height - 1 do
+        for var X := 0 to Bitmap.Width - 1 do
+        begin
+          var Pixel := Data.GetPixel(X, Y);
+          for var Shade := 0 to 3 do
+            if Pixel = Original.Colors[Shade] then
+            begin
+              Data.SetPixel(X, Y, Selected.Colors[Shade]);
+              Break;
+            end;
+        end;
+    finally
+      Bitmap.Unmap(Data);
+    end;
+  end;
+  FPaletteIndex := Index;
+  ResetHistory;
+end;
+
 class function TGameBoyPalettePreview.CreatePreview(Owner: TComponent; const Context: TSettingsPalettePreviewContext): TShaderBitmap;
 begin
   Result := TGameBoyPaletteBitmap.Create(Owner);
@@ -84,7 +120,10 @@ end;
 
 class procedure TGameBoyPalettePreview.UpdatePreview(Preview: TShaderBitmap; const Context: TSettingsPalettePreviewContext);
 begin
-  TGameBoyPaletteBitmap(Preview).PaletteIndex := Context.SelectedIndex;
+  if Context.SourceFrame <> nil then
+    TGameBoyPaletteBitmap(Preview).ApplyFramePalette(Context)
+  else
+    TGameBoyPaletteBitmap(Preview).PaletteIndex := Context.SelectedIndex;
 end;
 
 end.

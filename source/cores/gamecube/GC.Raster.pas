@@ -2,14 +2,7 @@
 
 interface
 
-{$IF (Defined(MSWINDOWS) or Defined(LINUX)) and Defined(CPUX64) or
-  (Defined(ANDROID) and Defined(CPUARM64))}
-  {$DEFINE GC_NATIVE_GEOMETRY}
-{$ENDIF}
-
-{$IF Defined(MSWINDOWS) and Defined(CPUX64)}
-  {$DEFINE GC_PARALLEL_RASTER}
-{$ENDIF}
+{$I ..\..\Core.Definitions.Inc}
 
 uses
   Core.Storage.Types, System.Math, System.SysUtils, Core.Snapshots,
@@ -254,7 +247,7 @@ type
     FCMPRBlocks: array[0..511] of TGXCMPRBlock;
     FDevice: TGXDevice;
     FPrimitive: UInt64;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     FPendingMemoryCopy: PGameCubeRAMRange;
     FRAMVersions: PGameCubeRAMVersions;
     FDeferredTextureSource: Boolean;
@@ -287,7 +280,7 @@ type
     procedure DrawPoint(const Center: TGXRasterVertex; const Viewport: TGXViewport; const BP: array of Cardinal);
     procedure DrawTransformedPrimitive(Primitive: Integer; const Vertices: TArray<TGXRasterVertex>; const Viewport: TGXViewport; const BP: array of Cardinal; TriangleCount: Integer);
     procedure DrawRows(const A, B, C: TGXRasterVertex; const BP: array of Cardinal; ApplyCull: Boolean; FirstRow, LastRow, FirstColumn, LastColumn: Integer);
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     procedure ResolveTextureSource;
     {$ENDIF}
     function CMPRPalette(Address: Cardinal): PGXCMPRPalette;
@@ -592,7 +585,7 @@ procedure TGXRaster.ConfigureDisplay(const Display: IGXDisplayDevice; PendingMem
 begin
   if FDevice <> nil then
   begin
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     FPendingMemoryCopy := PendingMemoryCopy;
     FRAMVersions := RAMVersions;
     {$ENDIF}
@@ -600,7 +593,7 @@ begin
   end;
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFDEF VULKAN_PRESENT}
 procedure TGXRaster.ResolveTextureSource;
 begin
   if not FDeferredTextureSource then
@@ -630,7 +623,7 @@ end;
 
 procedure TGXRaster.ResolveMemoryCopy;
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if (FPendingMemoryCopy <> nil) and (FPendingMemoryCopy^.Limit <> 0) then
     FDevice.ResolveMemoryCopy;
   {$ENDIF}
@@ -641,7 +634,7 @@ begin
   var ScanoutDevice: TGXDevice := nil;
   if Direct then
     ScanoutDevice := FDevice;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   Result := BuildGXScanout(FRAM, Layout, ScanoutDevice, FPendingMemoryCopy, AccessRAM);
   {$ELSE}
   Result := BuildGXScanout(FRAM, Layout, ScanoutDevice);
@@ -655,7 +648,7 @@ end;
 
 procedure TGXRaster.AccessRAM(Address, Count: Cardinal);
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if (FPendingMemoryCopy <> nil) and FPendingMemoryCopy^.Intersects(Address, Count) then
     FDevice.ResolveMemoryCopy(Address, Count);
   {$ENDIF}
@@ -663,7 +656,7 @@ end;
 
 procedure TGXRaster.NoteRAMWrite(Address, Count: Cardinal);
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FRAMVersions <> nil then
     FRAMVersions^.MarkRange(Address, Count);
   {$ENDIF}
@@ -773,7 +766,7 @@ procedure TGXRaster.InvalidateDeviceEFB;
 begin
   if FDevice <> nil then
     FDevice.InvalidateTextureMemory;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FDevice <> nil then
     FDevice.ResetDeviceCopies;
   {$ENDIF}
@@ -2401,7 +2394,7 @@ const
   end;
 
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   FDeferredTextureSource := False;
   {$ENDIF}
   FUsedTexCoords := 0;
@@ -2487,7 +2480,7 @@ begin
     Texture.MinLOD := Limits and $FF;
     Texture.MaxLOD := Limits shr 8 and $FF;
     var Base := (BP[$94 + UnitOffset] and $1FFFFF) shl 5;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     var TextureBase := Base;
     {$ENDIF}
     var Width := Integer(Image and $3FF) + 1;
@@ -2513,7 +2506,7 @@ begin
       Width := Max(1, Width shr 1);
       Height := Max(1, Height shr 1);
     end;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     var Bytes := Base - TextureBase;
     // The device can sample a packed EFB copy without first materializing MEM1.
     // Indirect and fog/depth preparation can read texels on the CPU.
@@ -2534,7 +2527,7 @@ end;
 
 procedure TGXRaster.PrepareDecodedTextures;
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   ResolveTextureSource;
   {$ENDIF}
   FTexturesPrepared := True;
@@ -6170,7 +6163,7 @@ begin
     ResolveEFB(Tiles, ReadPlanes, True);
     MarkEFBTiles(Tiles, 0, WritePlanes);
   end;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   ResolveTextureSource;
   {$ENDIF}
   if not VulkanShaded and (FDevice <> nil) and not FTexturesPrepared and (FTevMode <> tmRaster) then

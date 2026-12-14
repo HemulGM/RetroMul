@@ -1,4 +1,5 @@
 ﻿unit N64.VI;
+
 // Runs without range and overflow checks (every index is masked and all
 // guest arithmetic wraps explicitly); N64_CHECKED builds them in, for the
 // tests.
@@ -9,7 +10,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Math, System.UITypes, N64.Types,
-  Core.Snapshots;
+  Core.Snapshots, Core.Emulation.Types;
 
 type
   TN64VIPixel = record
@@ -24,6 +25,8 @@ type
       Slots = 8;
   private
     FBus: TN64Bus;
+    FScanout: IEmulationScanout;
+    FFrontSurface: IEmulationVideoSurface;
     FRandom: Cardinal;
     // Triple-buffered weave: FBuffers[FFront] is the persistent raster (the
     // snapshot state) and the frame most recently returned by Render. The
@@ -46,6 +49,7 @@ type
     // Raw pixels of the rows around one being filtered (see FilteredSlot).
     FWindow: TArray<TN64VIPixel>;
     FColumnR, FColumnG, FColumnB: TArray<Integer>;
+    procedure ResolveFront;
     function Random: Cardinal;
     function Raw(Index: Integer): TN64VIPixel;
     procedure DecodeWindow(First, Count: Integer);
@@ -63,11 +67,16 @@ type
     // from Address, within RDRAM. False: it reads none.
     class function SourceSpan(const Registers: array of Cardinal; out Address, Count: Cardinal): Boolean; static;
     // The bus Render reads RDRAM from.
+    property Scanout: IEmulationScanout read FScanout write FScanout;
+    procedure RenderVideo(const Registers: array of Cardinal; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>; out Surface: IEmulationVideoSurface);
     property Source: TN64Bus read FBus write FBus;
     procedure SerializeState(State: TStateArchive);
   end;
 
 implementation
+
+uses
+  N64.VI.Scanout;
 
 function FloorShift(Value: Integer; Count: Integer): Integer; inline;
 begin
@@ -124,6 +133,7 @@ end;
 
 procedure TN64VI.Reset;
 begin
+  FFrontSurface := nil;
   FRandom := 3;
   FBuffers[0] := nil;
   FBuffers[1] := nil;
@@ -567,8 +577,58 @@ begin
   end;
 end;
 
+procedure TN64VI.ResolveFront;
+begin
+  if FFrontSurface = nil then
+    Exit;
+  FBuffers[FFront] := FFrontSurface.ReadPixels;
+  FFrontSurface := nil;
+end;
+
+function AdvanceNoise(Seed: Cardinal; Count: Integer): Cardinal;
+begin
+  // Compose the LCG in logarithmic time, modulo 2^32 as in Random.
+  var A: UInt64 := $343FD;
+  var B: UInt64 := $269EC3;
+  Result := Seed;
+  while Count > 0 do
+  begin
+    if Odd(Count) then
+      Result := Cardinal((A * Result + B) and $FFFFFFFF);
+    B := (B * (A + 1)) and $FFFFFFFF;
+    A := (A * A) and $FFFFFFFF;
+    Count := Count shr 1;
+  end;
+end;
+
 procedure TN64VI.Render(const Registers: array of Cardinal; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>);
 begin
+  var Surface: IEmulationVideoSurface;
+  RenderVideo(Registers, Width, Height, Pixels, Surface);
+  if Surface <> nil then
+    Pixels := Surface.ReadPixels;
+end;
+
+procedure TN64VI.RenderVideo(const Registers: array of Cardinal; out Width, Height: Integer; out Pixels: TArray<TAlphaColor>; out Surface: IEmulationVideoSurface);
+
+  function BlankField: IEmulationVideoSurface;
+  begin
+    Result := nil;
+    if FScanout = nil then
+      Exit;
+    var Data := FScanout.BeginUpload(SizeOf(Cardinal));
+    if Data = nil then
+      Exit;
+    PCardinal(Data)^ := 0;
+    // An empty active rectangle makes VI write opaque black to both fields.
+    var Params := Default(TVIScanParams);
+    Params.Width := Width;
+    Params.Height := Height;
+    Result := FScanout.Render(Width, Height, Params, SizeOf(Params), nil);
+  end;
+
+begin
+  Surface := nil;
   if Length(Registers) < 14 then
     raise EArgumentException.Create('VI requires fourteen registers');
   var Status := Integer(Registers[0] and $1FFFF);
@@ -595,6 +655,9 @@ begin
   if (ActiveWidth < 1) or (ActiveWidth > 1024) or (FieldRows < 1) or (FieldRows > 512) or
     (Stride < 1) or (XStep = 0) or (YStep = 0) then
   begin
+    Surface := BlankField;
+    if Surface <> nil then
+      Exit;
     SetLength(Pixels, Width * Height);
     for var I := 0 to High(Pixels) do
       Pixels[I] := $FF000000;
@@ -643,12 +706,88 @@ begin
   var Size := Width * Height;
   if (FWidth <> Width) or (FHeight <> Height) then
   begin
+    FFrontSurface := nil;
     FWidth := Width;
     FHeight := Height;
     SetLength(FBuffers[FFront], Size);
     for var I := 0 to Size - 1 do
       FBuffers[FFront][I] := $FF000000;
   end;
+  var Address, Bytes: Cardinal;
+  if not (PixelType in [2, 3]) then
+  begin
+    Surface := BlankField;
+    if Surface <> nil then
+    begin
+      FFrontSurface := Surface;
+      Exit;
+    end;
+  end
+  else if (FScanout <> nil) and FBus.DirectMemory then
+  begin
+    // A clipped or unmapped source has no bytes. VI still has to draw the
+    // borders and preserve the opposite field when interlacing is active.
+    SourceSpan(Registers, Address, Bytes);
+    var P: TVIScanParams;
+    P.Width := Width;
+    P.Height := Height;
+    P.Left := ActiveLeft;
+    P.Top := ActiveTop;
+    P.First := FirstSample;
+    P.Last := LastSample;
+    P.Rows := FieldRows;
+    P.Field := Field;
+    P.XStart := XStart;
+    P.YStart := YStart;
+    P.DX := XStep;
+    P.DY := YStep;
+    P.Stride := Stride;
+    P.Status := Status;
+    P.Seed := FRandom;
+    P.Origin := Integer(Registers[1] and $FFFFFF) - Integer(Address) + SizeOf(GammaTable);
+    P.Count := SizeOf(GammaTable) + Integer(Bytes);
+    P.Hidden := P.Count;
+    var Total := P.Count;
+    if PixelType = 2 then
+      Inc(Total, (Bytes + 1) shr 1);
+    var Previous: IEmulationVideoSurface;
+    P.Restore := 0;
+    if Interlaced then
+    begin
+      Previous := FFrontSurface;
+      if Previous = nil then
+      begin
+        // First field, or a switch from a software frame / saved weave.
+        P.Restore := (Total + 3) shr 2;
+        Total := (P.Restore + Size) * 4;
+      end;
+    end;
+    var Data := FScanout.BeginUpload(Total);
+    if Data <> nil then
+    begin
+      if (Status and 8) <> 0 then
+        Move(GammaTable[0], Data^, SizeOf(GammaTable));
+      var Hidden: PByte := nil;
+      if PixelType = 2 then
+        Hidden := Data + P.Hidden;
+      if Bytes <> 0 then
+        FBus.CopyVIBytes(Address, Bytes, Data + SizeOf(GammaTable), Hidden);
+      if P.Restore > 0 then
+        Move(FBuffers[FFront][0], (Data + P.Restore * 4)^, Size * 4);
+      Surface := FScanout.Render(Width, Height, P, SizeOf(P), Previous);
+      if Surface <> nil then
+      begin
+        if ((Status and 4) <> 0) and (FieldRows > 0) and (LastSample > FirstSample) then
+          FRandom := AdvanceNoise(FRandom, FieldRows * (LastSample - FirstSample));
+        FLastField := Field;
+        FFrontSurface := Surface;
+        Exit;
+      end;
+    end;
+  end;
+  if Interlaced and (PixelType in [2, 3]) then
+    ResolveFront;
+  FFrontSurface := nil;
   // Compose in the oldest buffer; SetLength also makes it private if a frame
   // returned three fields ago is still referenced by a consumer.
   var Back := (FFront + 1) mod Length(FBuffers);
@@ -834,6 +973,10 @@ end;
 
 procedure TN64VI.SerializeState(State: TStateArchive);
 begin
+  if State.Loading then
+    FFrontSurface := nil
+  else
+    ResolveFront;
   State.Field(FRandom, 4);
   State.Field(FWidth, 4);
   State.Field(FHeight, 4);

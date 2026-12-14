@@ -27,8 +27,19 @@ begin
     end;
   end;
 
-  if Result.Surface <> nil then
-    Result.PackedXFB := TGameCubeXFBFrame.Capture(RAM, Layout)
+  if Device <> nil then
+  begin
+    // A restored or CPU-written XFB has no valid device copy. Only capture
+    // after outstanding GX writes to the visible rows have reached RAM.
+    Result.PackedXFB := TGameCubeXFBFrame.Capture(RAM, Layout);
+    if Result.Surface = nil then
+      Result.Surface := Device.UploadDisplayFrame(Result.PackedXFB);
+    if Result.Surface = nil then
+    begin
+      Result.Pixels := Result.PackedXFB.DecodePixels;
+      Result.PackedXFB := Default(TGameCubeXFBFrame);
+    end;
+  end
   else
     TGameCubeVideo.DecodeScanout(RAM, Layout, Result.Pixels);
 end;

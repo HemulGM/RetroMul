@@ -33,6 +33,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.SysUtils, System.Math, System.Diagnostics, System.Generics.Collections,
   Core.Emulation.Types, PSP.Types, PSP.Memory, PSP.GE.Texture, PSP.GE.Raster,
@@ -149,6 +151,7 @@ type
     FVertexModule, FFragmentModule: VkShaderModule;
     // The kernel that brings targets back to the PSP's resolution (at a scale)
     // and copies the frames shown.
+    FPresentedSurface: IEmulationVideoSurface;
     FDownSetLayout: VkDescriptorSetLayout;
     FDownLayout: VkPipelineLayout;
     FDownModule: VkShaderModule;
@@ -263,6 +266,7 @@ type
     procedure Access(Address, Size: Cardinal; Write: Boolean);
     // The shown framebuffer at the scale, when a target holds it (TPSPConsole.OnPresent).
     function Present(Address, Format, Stride: Cardinal; var Frame: TEmulatorFrame): Boolean;
+    function TakeSurface: IEmulationVideoSurface;
     // What TPSPGEEngine.Backend is set to (owned by the renderer).
     property EngineBackend: TGEHLEEngineBackend read FEngineBackend;
     property ShaderBlend: Boolean read FShaderBlend;
@@ -273,9 +277,7 @@ type
 // An HLE backend on a Vulkan device with a graphics queue, or False with the
 // reason. Scale: the internal resolution in multiples of the PSP's (1 to 8).
 // ShaderBlend: blending in the shader where the device can.
-function CreateGEVulkanHLEBackend(Memory: TPSPMemory; out Backend: TGEVulkanHLEBackend; out Error: string;
-  const DeviceName: string = ''; Scale: Integer = 1; ShaderBlend: Boolean = True;
-  MaxAPIVersion: Cardinal = VK_API_VERSION_1_2): Boolean;
+function CreateGEVulkanHLEBackend(Memory: TPSPMemory; out Backend: TGEVulkanHLEBackend; out Error: string; const DeviceName: string = ''; Scale: Integer = 1; ShaderBlend: Boolean = True; MaxAPIVersion: Cardinal = VK_API_VERSION_1_2; AdapterLUID: UInt64 = 0): Boolean;
 
 implementation
 
@@ -495,8 +497,7 @@ end;
 
 { TGEVulkanHLEBackend }
 
-function CreateGEVulkanHLEBackend(Memory: TPSPMemory; out Backend: TGEVulkanHLEBackend; out Error: string;
-  const DeviceName: string; Scale: Integer; ShaderBlend: Boolean; MaxAPIVersion: Cardinal): Boolean;
+function CreateGEVulkanHLEBackend(Memory: TPSPMemory; out Backend: TGEVulkanHLEBackend; out Error: string; const DeviceName: string; Scale: Integer; ShaderBlend: Boolean; MaxAPIVersion: Cardinal; AdapterLUID: UInt64): Boolean;
 var
   Compute: TVulkanCompute;
 begin
@@ -506,7 +507,17 @@ begin
     Error := 'This memory already has a VRAM device.';
     Exit(False);
   end;
-  if not TryCreateVulkanCompute(Compute, Error, DeviceName, False, True, MaxAPIVersion) then
+  Compute := nil;
+  {$IFDEF VULKAN_PRESENT}
+  if AdapterLUID <> 0 then
+  try
+    Compute := TVulkanCompute.CreateForPresentation(AdapterLUID, False, True);
+  except
+    on EVulkanError do
+      Compute := nil;
+  end;
+  {$ENDIF}
+  if (Compute = nil) and not TryCreateVulkanCompute(Compute, Error, DeviceName, False, True, MaxAPIVersion) then
     Exit(False);
   try
     Backend := TGEVulkanHLEBackend.Create(Memory, Compute, Scale, ShaderBlend);
@@ -902,7 +913,7 @@ begin
   for var I := 0 to 2 do
   begin
     Bindings[I] := Default(VkDescriptorSetLayoutBinding);
-    Bindings[I].binding := I;
+    Bindings[I].Binding := I;
     Bindings[I].descriptorType := VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     Bindings[I].descriptorCount := 1;
     Bindings[I].stageFlags := VK_SHADER_STAGE_COMPUTE_BIT;
@@ -3153,8 +3164,15 @@ end;
 // The display's framebuffer as the target image holds it, at the scale. The
 // image must be what the PSP would show: newer than guest memory (held), or
 // equal to it. Guest memory is left alone (nothing is read back).
+function TGEVulkanHLEBackend.TakeSurface: IEmulationVideoSurface;
+begin
+  Result := FPresentedSurface;
+  FPresentedSurface := nil;
+end;
+
 function TGEVulkanHLEBackend.Present(Address, Format, Stride: Cardinal; var Frame: TEmulatorFrame): Boolean;
 begin
+  FPresentedSurface := nil;
   Result := False;
   var A := Address and $1FFFFFFF;
   // The linear views of VRAM.
@@ -3176,7 +3194,13 @@ begin
   // the drawn rows back) instead.
   if T.Dirty and T.Stale then
     Exit;
-  ReadFrame(T, PSPFrameWidth * FScale, PSPFrameHeight * FScale, Frame);
+  Frame.Width := PSPFrameWidth * FScale;
+  Frame.Height := PSPFrameHeight * FScale;
+  FPresentedSurface := DirectFrame(T, 0, 0, Frame.Width, Frame.Height, T.Format, 1);
+  if FPresentedSurface = nil then
+    ReadFrame(T, Frame.Width, Frame.Height, Frame)
+  else
+    Frame.Pixels := nil;
   Result := True;
 end;
 

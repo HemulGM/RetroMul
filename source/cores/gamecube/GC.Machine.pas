@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.Classes, System.SysUtils, System.UITypes, GC.Disc, GC.Gekko,
   GC.Gekko.Bus, GC.Video, GC.Interfaces, GC.Audio, GC.EXI, GC.Graphics,
@@ -27,7 +29,7 @@ type
     FMemory: TGameCubeRAM;
     FIPL: TBytes;
     FRAMBase: PByte;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     FPendingMemoryCopy: TGameCubeRAMRange;
     FRAMVersions: TGameCubeRAMVersions;
     {$ENDIF}
@@ -90,7 +92,7 @@ type
     procedure SerializeState(State: TStateArchive);
     constructor Create(Image: TStream; VulkanTextures: Boolean = False; NativeCPU: Boolean = False; const ShaderStorage: IStorage = nil; CachedCPU: Boolean = False);
     destructor Destroy; override;
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     procedure ConfigureDisplay(const Display: IGXDisplayDevice);
     {$ENDIF}
     function BuildDisplayFrame(const Layout: TGameCubeScanout; Direct: Boolean): TGXScanoutFrame;
@@ -207,7 +209,7 @@ begin
   FSerial := TGameCubeSerialInterface.Create;
   FMemory := TGameCubeRAM.Allocate(GC_MEM1_SIZE, NativeCPU and GameCubeNativeCPUSupported);
   FRAMBase := FMemory.Data;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if VulkanTextures then
     SetLength(FRAMVersions.Pages, GC_MEM1_SIZE shr GameCubeRAMPageShift);
   {$ENDIF}
@@ -226,7 +228,7 @@ begin
     FCPU.SetNativeLockedCache(@FLockedCache);
     FCPU.SetNativeRAMSection(FMemory.Section);
   end;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if VulkanTextures then
   begin
     FCPU.SetNativeRAMBarrier(@FPendingMemoryCopy, FGX.PendingCopyTouches);
@@ -236,7 +238,7 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFDEF VULKAN_PRESENT}
 procedure TGameCubeMachine.ConfigureDisplay(const Display: IGXDisplayDevice);
 begin
   if FRAMVersions.Pages <> nil then
@@ -354,7 +356,7 @@ begin
   var Second := CPURamOffset(Address + FirstCount, SecondCount, True);
   CheckRAMProtection(First, FirstCount, True);
   CheckRAMProtection(Second, SecondCount, True);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
   begin
     FRAMVersions.MarkRange(First, FirstCount);
@@ -395,7 +397,7 @@ end;
 
 procedure TGameCubeMachine.AccessRAM(Address, Count: Cardinal);
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FPendingMemoryCopy.Intersects(Address, Count) then
     FGX.AccessRAM(Address, Count);
   {$ENDIF}
@@ -405,7 +407,7 @@ procedure TGameCubeMachine.AccessExternalRAM(Address, Count: Cardinal);
 begin
   if FGX <> nil then
     FGX.SynchronizeFifo;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   AccessRAM(Address, Count);
   FRAMVersions.MarkRange(Address, Count);
   {$ENDIF}
@@ -541,7 +543,7 @@ begin
     Move(FMemory.Data[Ram], FLockedCache[Cache], Count)
   else
   begin
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     if FRAMVersions.Pages <> nil then
       FRAMVersions.MarkRange(Ram, Count);
     {$ENDIF}
@@ -554,7 +556,7 @@ begin
   FGX.SynchronizeFifo;
   Result := (Address and 3 = 0) and (Address and $7FFFFFFF <= GC_MEM1_SIZE - 4) and
     (FMIProtection = $FF);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   Result := Result and not FPendingMemoryCopy.Intersects(Address and $7FFFFFFF, 4);
   {$ENDIF}
 end;
@@ -602,7 +604,7 @@ begin
   end;
   FGX.SynchronizeFifoWrite;
   AccessRAM(Offset, SizeOf(Data));
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
     FRAMVersions.MarkPage(Offset);
   {$ENDIF}
@@ -778,7 +780,7 @@ begin
   begin
     FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 1);
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     if FRAMVersions.Pages <> nil then
       FRAMVersions.MarkPage(FastOffset);
     {$ENDIF}
@@ -798,7 +800,7 @@ begin
   end;
   var Offset := CPURamOffset(Address, 1, True);
   CheckRAMProtection(Offset, 1, True);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
     FRAMVersions.MarkPage(Offset);
   {$ENDIF}
@@ -812,7 +814,7 @@ begin
   begin
     FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 2);
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     if FRAMVersions.Pages <> nil then
       FRAMVersions.MarkPage(FastOffset);
     {$ENDIF}
@@ -883,7 +885,7 @@ begin
   end;
   var Offset := CPURamOffset(Address, 2, True);
   CheckRAMProtection(Offset, 2, True);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
     FRAMVersions.MarkPage(Offset);
   {$ENDIF}
@@ -898,7 +900,7 @@ begin
   begin
     FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 4);
-    {$IFDEF MSWINDOWS}
+    {$IFDEF VULKAN_PRESENT}
     if FRAMVersions.Pages <> nil then
       FRAMVersions.MarkPage(FastOffset);
     {$ENDIF}
@@ -999,7 +1001,7 @@ begin
       end;
       var Offset := CPURamOffset(Address, 4, True);
       CheckRAMProtection(Offset, 4, True);
-      {$IFDEF MSWINDOWS}
+      {$IFDEF VULKAN_PRESENT}
       if FRAMVersions.Pages <> nil then
         FRAMVersions.MarkPage(Offset);
       {$ENDIF}
@@ -1017,7 +1019,7 @@ procedure TGameCubeMachine.CopyFromDisc(Address, Count: Cardinal; DiscOffset: In
 begin
   var Offset := RamOffset(Address, Count);
   AccessRAM(Offset, Count);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
     FRAMVersions.MarkRange(Offset, Count);
   {$ENDIF}
@@ -1094,7 +1096,7 @@ begin
   FEXI.Reset(FCPU.Ticks);
   FSerial.Reset;
   FillChar(FLockedCache, SizeOf(FLockedCache), 0);
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   Inc(FRAMVersions.Global);
   {$ENDIF}
   FillChar(FMemory.Data[0], FMemory.Size, 0);
@@ -1457,7 +1459,7 @@ end;
 procedure TGameCubeMachine.SerializeState(State: TStateArchive);
 begin
   FGX.SynchronizeFifo;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   FGX.ResolveMemoryCopy;
   {$ENDIF}
   State.Field(FLockedCache, SizeOf(FLockedCache));
@@ -1472,7 +1474,7 @@ begin
   State.Field(FMIAddress, SizeOf(FMIAddress));
   if State.Loading then
     UpdateMIPageAccess;
-  {$IFDEF MSWINDOWS}
+  {$IFDEF VULKAN_PRESENT}
   if State.Loading then
     Inc(FRAMVersions.Global);
   {$ENDIF}

@@ -170,6 +170,8 @@ begin
   end;
   FState.Settings.View := TSettingsView.CreateSettings(FView, FState.Session.Storage, FState.Input.Manager,
     GameName, GameLocation, GameSettingsId, '', FState.AchievementAccount);
+  if (GameSettingsId <> '') and FState.Session.HasPresentedFrame then
+    FState.Settings.View.SetGamePreview(PlatformPresentation(FState.Input.SystemId).SettingsPageId, FView.ImageCanvas);
   FState.Settings.View.OnLaunchHiddenGame := LaunchHiddenGame;
   if FState.Browser.View <> nil then
   begin

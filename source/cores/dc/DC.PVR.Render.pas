@@ -19,7 +19,8 @@ interface
 
 uses
   System.SysUtils, System.Math, System.Classes, System.SyncObjs, DC.Types,
-  DC.Memory, DC.PVR, DC.PVR.TA, DC.PVR.Texture;
+  DC.Memory, DC.PVR, DC.PVR.TA, DC.PVR.Texture, DC.PVR.Scanout,
+  Core.Emulation.Types;
 
 const
   TileSize = 32;
@@ -175,9 +176,22 @@ type
     // Triangles still to set up for the current render (by the first thread
     // rendering tiles).
     FSetupPending: Boolean;
+    FISP: IEmulationRasterBatch;
+    FISPInput, FISPResult: TArray<Single>;
+    FISPTile: TArray<Integer>;
+    FISPReady: Boolean;
+    FISPJob: IEmulationRasterJob;
+    FISPData: PSingle;
+    FISPWaiting: Integer;
+    FItemOrder: TArray<Integer>;
     FSetupLock: TCriticalSection;
+    procedure OrderGroups;
+    function ResolveISP: Boolean;
+    procedure ReleaseISP;
     procedure SetThreads(Value: Integer);
     procedure Setup;
+    procedure RasterOpaqueTiles;
+    procedure PackShading(const P: TPVRISPParams; var Next: Integer);
     procedure EnsureSetup;
     procedure RenderGroups(Slot: Integer);
     procedure PrepareEntries;
@@ -190,7 +204,7 @@ type
     procedure ReadBackground;
     function ShadePixel(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal; out Alpha: Integer): Cardinal;
     function Fog(Color: Cardinal; TSP: Cardinal; Z: Single; const V: TPVRVertex): Cardinal;
-    procedure RasterOpaque(B: PTileBuffers; TileX, TileY, List, Pass: Integer);
+    procedure RasterOpaque(B: PTileBuffers; TileX, TileY, List, Pass: Integer; Sample: Integer = -1);
     procedure ApplyVolumes(B: PTileBuffers; TileX, TileY, List, Pass: Integer; Translucent: Boolean);
     procedure ShadeOpaque(B: PTileBuffers; TileX, TileY: Integer);
     procedure RasterTranslucent(B: PTileBuffers; F: PFragmentBuffer; TileX, TileY, Pass: Integer; Presort: Boolean);
@@ -215,6 +229,7 @@ type
     procedure Wait;
     function FramebufferFirst: Cardinal;
     function FramebufferLast: Cardinal;
+    property ISP: IEmulationRasterBatch read FISP write FISP;
     property Busy: Boolean read FBusy;
     property Context: TPVRContext read FContext;
     function TileCount: Integer;
@@ -223,7 +238,17 @@ type
 
 implementation
 
+uses
+  System.Generics.Collections;
+
 const
+  // Match PVRISPShader's triangle layout and reserved edge-replay tag.
+  ISPHeaderWords = 6;
+  ISPEntryWords = ISPHeaderWords + 1 + 4; // head, link, optional continuation
+  ISPTriWords = 20;
+  ISPFinished = -2;
+  ISPReplayColor = $0157CDEF;
+  ISPReplayTag = 131072;
   PVRISPBackgndD = $088;
   PVRISPBackgndT = $08C;
   PVRFPUShadScale = $074;
@@ -354,6 +379,76 @@ begin
   end;
 end;
 
+// While the ISP runs, claim groups without GPU dependencies first.
+// Passes of one tile must stay together and in their original order.
+procedure TDCRenderer.OrderGroups;
+begin
+  if Length(FItemOrder) < FItemCount then
+    SetLength(FItemOrder, FItemCount);
+  var Front := 0;
+  var Back := FItemCount;
+  for var G := 0 to FItemCount - 1 do
+  begin
+    var NeedsISP := False;
+    for var K := FItemStart[G] to FItemStart[G + 1] - 1 do
+      if FISPTile[FItemEntries[K]] >= 0 then
+      begin
+        NeedsISP := True;
+        Break;
+      end;
+    if NeedsISP then
+    begin
+      Dec(Back);
+      FItemOrder[Back] := G;
+    end
+    else
+    begin
+      FItemOrder[Front] := G;
+      Inc(Front);
+    end;
+  end;
+  // Restore traversal order within the GPU partition for spatial locality.
+  var Last := FItemCount - 1;
+  while Back < Last do
+  begin
+    var Item := FItemOrder[Back];
+    FItemOrder[Back] := FItemOrder[Last];
+    FItemOrder[Last] := Item;
+    Inc(Back);
+    Dec(Last);
+  end;
+end;
+
+function TDCRenderer.ResolveISP: Boolean;
+begin
+  // Only the first dependent worker waits on the fence and invalidates
+  // host memory. Publish either the mapped pointer or a CPU replay.
+  if TInterlocked.CompareExchange(FISPWaiting, 0, 0) <> 0 then
+  begin
+    FSetupLock.Enter;
+    try
+      if FISPWaiting <> 0 then
+      begin
+        var Data: Pointer;
+        if FISPJob.TryMap(True, Data) then
+          FISPData := Data;
+        TInterlocked.Exchange(FISPWaiting, 0);
+      end;
+    finally
+      FSetupLock.Leave;
+    end;
+  end;
+  Result := FISPData <> nil;
+end;
+
+procedure TDCRenderer.ReleaseISP;
+begin
+  FISPReady := False;
+  FISPData := nil;
+  FISPWaiting := 0;
+  FISPJob := nil;
+end;
+
 procedure TDCRenderer.RenderGroups(Slot: Integer);
 begin
   EnsureSetup;
@@ -362,6 +457,8 @@ begin
     var G := TInterlocked.Increment(FNextGroup) - 1;
     if G >= FItemCount then
       Break;
+    if FISPJob <> nil then
+      G := FItemOrder[G];
     for var K := FItemStart[G] to FItemStart[G + 1] - 1 do
       RenderEntry(FItemEntries[K], Slot);
   end;
@@ -402,6 +499,7 @@ begin
   if not FBusy then
     Exit;
   FDone.WaitFor(INFINITE);
+  ReleaseISP;
   if FFieldY >= 0 then
     WriteField;
   FBusy := False;
@@ -409,20 +507,27 @@ end;
 
 procedure TDCRenderer.RenderAll;
 begin
-  if (Length(FWorkers) = 0) or (FItemCount < 2) then
-  begin
-    EnsureSetup;
-    RenderTiles(0, Length(FEntries), 0);
-  end
-  else
-  begin
-    FNextGroup := 0;
-    FPending := Length(FWorkers);
-    FDone.ResetEvent;
-    for var W in FWorkers do
-      W.FStart.SetEvent;
-    RenderGroups(0);
-    FDone.WaitFor(INFINITE);
+  try
+    if (Length(FWorkers) = 0) or (FItemCount < 2) then
+    begin
+      EnsureSetup;
+      RenderTiles(0, Length(FEntries), 0);
+    end
+    else
+    begin
+      FNextGroup := 0;
+      FPending := Length(FWorkers);
+      FDone.ResetEvent;
+      for var W in FWorkers do
+        W.FStart.SetEvent;
+      try
+        RenderGroups(0);
+      finally
+        FDone.WaitFor(INFINITE);
+      end;
+    end;
+  finally
+    ReleaseISP;
   end;
   if FFieldY >= 0 then
     WriteField;
@@ -604,6 +709,340 @@ begin
     end;
   end;
   Bin;
+  RasterOpaqueTiles;
+end;
+
+// Only the initial opaque pass starts from a known background. Later
+// passes may depend on preserved Z, punch-through or modifier volumes.
+procedure TDCRenderer.RasterOpaqueTiles;
+const
+  TilePixels = TileSize * TileSize;
+var
+  ConstantFog: Boolean;
+
+  function AppendBin(Bin, Pass: Integer; var Next: Integer): Boolean;
+  begin
+    Result := True;
+    for var K := FBinStart[Bin] to FBinStart[Bin] + FBinCount[Bin] - 1 do
+    begin
+      var Index := FBinItems[K];
+      var Poly: PPVRPoly := @FContext.Polys[FTris[Index].Poly];
+      if Poly.Pass <> Pass then
+        Continue;
+      // Variable table fog needs the host's double precision interpolation.
+      var FogMode := (Poly.TSP shr 22) and 3;
+      if (FogMode in [0, 3]) and not ConstantFog then
+        Result := False;
+      FISPInput[Next] := Index;
+      Inc(Next);
+    end;
+  end;
+
+  function CanResolve(Entry, B: Integer): Boolean;
+  begin
+    var E := FEntries[Entry];
+    Result := (((E.Lists[1] and $80000000) <> 0) or (FBinCount[B + 1] = 0)) and
+      (((E.Lists[3] and $80000000) <> 0) or (FBinCount[B + 3] = 0));
+  end;
+
+  // Links are signed word offsets. A negative link clears depth. Only
+  // fuse passes with no intermediate framebuffer write visible to the guest.
+  function AppendPasses(First, B, Link, Limit: Integer; var Next: Integer): Integer;
+  begin
+    Result := First;
+    var Cursor := First + 1;
+    var Passes := 1;
+    var Budget := 1024;
+    while Cursor < Length(FEntries) do
+    begin
+      if FEntryTile[Cursor] < 0 then
+      begin
+        Inc(Cursor);
+        Continue;
+      end;
+      if FEntryReset[Cursor] then
+        Break;
+      if (Passes >= 16) or ((FEntries[Result].Control and $10000000) = 0) or
+        not CanResolve(Cursor, B) then
+        Exit(-1);
+      var E := FEntries[Cursor];
+      var Here := Length(FEntries) * (ISPHeaderWords + 1) + Cursor * 4;
+      if (E.Control and $40000000) <> 0 then
+        FISPInput[Link] := Here
+      else
+        FISPInput[Link] := -Here;
+      var Start := Next;
+      if (E.Lists[0] and $80000000) = 0 then
+        if (Next + FBinCount[B] > Limit) or not AppendBin(B, E.Pass, Next) then
+          Exit(-1);
+      if (E.Lists[4] and $80000000) = 0 then
+        if (Next + FBinCount[B + 4] > Limit) or not AppendBin(B + 4, E.Pass, Next) then
+          Exit(-1);
+      var Split := Next;
+      if (E.Lists[2] and $80000000) = 0 then
+        if (Next + FBinCount[B + 2] > Limit) or not AppendBin(B + 2, E.Pass, Next) then
+          Exit(-1);
+      Dec(Budget, Next - Start);
+      if (Budget < 0) or (Next - Split > 128) then
+        Exit(-1);
+      var Layers := Next - Split + 1;
+      if (E.Control and $20000000) <> 0 then
+        Layers := -Layers;
+      FISPInput[Here] := Start;
+      FISPInput[Here + 1] := Split - Start;
+      FISPInput[Here + 2] := Layers;
+      Link := Here + 3;
+      Result := Cursor;
+      Inc(Passes);
+      Inc(Cursor);
+    end;
+    FISPInput[Link] := 0;
+  end;
+
+begin
+  FISPReady := False;
+  if (FISP = nil) or (FTriCount = 0) or (FTriCount > ISPReplayTag) or
+    (Length(FEntries) > 4096) or (Length(FBinItems) > 1048576) then
+    Exit;
+  // Zero density always selects the first entry at fraction zero.
+  // A uniform table also removes the dependence on perspective depth.
+  var FogFactor := FFogTable[0] shr 8;
+  ConstantFog := True;
+  if FFogScale <> 0 then
+    for var Entry in FFogTable do
+      if Entry <> FogFactor * 257 then
+      begin
+        ConstantFog := False;
+        Break;
+      end;
+  var Headers := Integer(Length(FEntries)) * ISPEntryWords;
+  var Next := Headers;
+  var P: TPVRISPParams;
+  P.Continuations := Length(FEntries) * ISPHeaderWords;
+  P.Background := FBackgroundDepth;
+  P.BackgroundColor := FBackground;
+  P.VertexFog := FFogColorVert;
+  P.TableFog := (FFogColorRAM and $FFFFFF) or (Cardinal(FogFactor) shl 24);
+  P.PunchAlpha := FPTAlphaRef and $FF;
+  var ResultWords := 0;
+  P.Tiles := 0;
+  SetLength(FISPTile, Length(FEntries));
+  if Length(FISPTile) > 0 then
+    FillChar(FISPTile[0], Length(FISPTile) * SizeOf(Integer), $FF);
+  var Capacity := Headers + Length(FBinItems) + FTriCount * ISPTriWords;
+  if Length(FISPInput) < Capacity then
+    SetLength(FISPInput, Capacity);
+  for var N := 0 to High(FEntries) do
+  begin
+    var Tile := FEntryTile[N];
+    if (Tile < 0) or not FEntryReset[N] then
+      Continue;
+    var E := FEntries[N];
+    var B := Tile * 5;
+    var Opaque := FBinCount[B];
+    if (E.Lists[0] and $80000000) <> 0 then
+      Opaque := 0;
+    var Punch := FBinCount[B + TAListPunchThrough];
+    if (E.Lists[4] and $80000000) <> 0 then
+      Punch := 0;
+    var Trans := FBinCount[B + TAListTranslucent];
+    if (E.Lists[2] and $80000000) <> 0 then
+      Trans := 0;
+    if (Opaque > 1024) or (Next + Opaque > Headers + Length(FBinItems)) then
+      Continue;
+    var Compact := (Opaque + Punch <= 1024) and (Trans <= 128) and
+      (Next + Opaque + Punch + Trans <= Headers + Length(FBinItems)) and
+      CanResolve(N, B);
+    var Start := Next;
+    if Opaque > 0 then
+      if not AppendBin(B, E.Pass, Next) then
+        Compact := False;
+    // A partial result must stop before punch-through. The CPU then
+    // sees the original opaque tag and can replay all remaining lists.
+    var OpaqueEnd := Next;
+    if Compact and (Punch > 0) then
+      Compact := AppendBin(B + TAListPunchThrough, E.Pass, Next);
+    var Split := Next;
+    if Compact and (Trans > 0) then
+      Compact := AppendBin(B + TAListTranslucent, E.Pass, Next);
+    var Layers := Next - Split;
+    var Link := P.Continuations + P.Tiles;
+    var Last := N;
+    if Compact then
+      Last := AppendPasses(N, B, Link, Headers + Length(FBinItems), Next);
+    if not Compact or (Last < 0) then
+    begin
+      Last := N;
+      Compact := False;
+      Split := OpaqueEnd;
+      Next := Split;
+      Layers := 0;
+      FISPInput[Link] := 0;
+    end;
+    if (Layers = 0) and (Last = N) then
+    begin
+      var Eligible := (Split > OpaqueEnd) or (Split - Start >= 4);
+      if not Eligible then
+        for var K := Start to Split - 1 do
+          if FPolys[FTris[Trunc(FISPInput[K])].Poly].Texture <> nil then
+            Eligible := True;
+      if not Eligible then
+      begin
+        Next := Start;
+        Continue;
+      end;
+    end;
+    // A nonzero signed count selects single-word output. The extra one
+    // distinguishes opaque-only terminal tiles from the three-plane pass.
+    if Compact then
+      Inc(Layers);
+    if (E.Control and $20000000) <> 0 then
+      Layers := -Layers;
+    var H := P.Tiles * ISPHeaderWords;
+    for var K := N to Last do
+      FISPTile[K] := H;
+    FISPInput[H] := (Tile mod FTilesX) * TileSize;
+    FISPInput[H + 1] := (Tile div FTilesX) * TileSize;
+    FISPInput[H + 2] := Start;
+    FISPInput[H + 3] := Split - Start;
+    FISPInput[H + 4] := Layers;
+    FISPInput[H + 5] := ResultWords;
+    if Layers <> 0 then
+      Inc(ResultWords, TilePixels)
+    else
+      Inc(ResultWords, TilePixels * 3);
+    Inc(P.Tiles);
+  end;
+  if (P.Tiles < 8) or (P.Tiles > 1024) then
+    Exit;
+  P.Triangles := Next;
+  for var I := 0 to FTriCount - 1 do
+  begin
+    var T := @FTris[I];
+    var ISP := FContext.Polys[T.Poly].ISP;
+    Move(T.EA[0], FISPInput[Next], 14 * SizeOf(Single));
+    FISPInput[Next + 14] := T.MinX;
+    FISPInput[Next + 15] := T.MinY;
+    FISPInput[Next + 16] := T.MaxX + 1;
+    FISPInput[Next + 17] := T.MaxY + 1;
+    var Flags := (ISP shr 29) or ((ISP shr 23) and 8);
+    if FPolys[T.Poly].PunchThrough then
+      Flags := Flags or 16;
+    // Interpolated table fog needs the host's perspective Z, which can
+    // differ from the stored depth. Leave only these samples to ShadePixel.
+    var FogMode := (FContext.Polys[T.Poly].TSP shr 22) and 3;
+    if (FogMode in [0, 3]) and not ConstantFog then
+      Flags := Flags or 32;
+    FISPInput[Next + 18] := Flags;
+    FISPInput[Next + 19] := 0;
+    Inc(Next, ISPTriWords);
+  end;
+  PackShading(P, Next);
+  var Queue: IEmulationRasterQueue;
+  if Supports(FISP, IEmulationRasterQueue, Queue) then
+  begin
+    FISPJob := Queue.Submit(TileSize, P.Tiles * TileSize, P, SizeOf(P), FISPInput[0],
+      Next * 4, Next * 4, Next * 4, [], ResultWords * 4, 0);
+    if FISPJob <> nil then
+    begin
+      FISPWaiting := 1;
+      FISPReady := True;
+      OrderGroups;
+    end;
+    Exit;
+  end;
+  if Length(FISPResult) < ResultWords then
+    SetLength(FISPResult, ResultWords);
+  FISPReady := FISP.Run(TileSize, P.Tiles * TileSize, P, SizeOf(P), FISPInput[0], Next * 4,
+    FISPResult[0], ResultWords * 4);
+  if FISPReady then
+    FISPData := @FISPResult[0];
+end;
+
+// Per-frame atlas of the decoded textures used by eligible opaque bins.
+// Reuse the cache's mip levels, palette, VQ and VRAM invalidation rules.
+// A zero descriptor leaves that triangle on the software TSP.
+procedure TDCRenderer.PackShading(const P: TPVRISPParams; var Next: Integer);
+const
+  MaxWords = 16 * 1024 * 1024 div SizeOf(Single);
+  DescriptorWords = 21;
+
+  function Reserve(Count: Integer): Boolean;
+  begin
+    Result := Count <= MaxWords - Next;
+    if Result and (Length(FISPInput) < Next + Count) then
+      SetLength(FISPInput, Min(MaxWords, Max(Next + Count, Length(FISPInput) * 2)));
+  end;
+
+  procedure PutVertex(Index: Integer);
+  begin
+    var V: PPVRVertex := @FContext.Vertices[Index];
+    FISPInput[Next] := V.Z;
+    FISPInput[Next + 1] := V.U;
+    FISPInput[Next + 2] := V.V;
+    PCardinal(@FISPInput[Next + 3])^ := V.Base;
+    PCardinal(@FISPInput[Next + 4])^ := V.Offset;
+    Inc(Next, 5);
+  end;
+
+begin
+  var Atlas: TDictionary<TPVRTexture, Integer>;
+  Atlas := TDictionary<TPVRTexture, Integer>.Create;
+  try
+    for var K := Length(FEntries) * ISPEntryWords to P.Triangles - 1 do
+    begin
+      var Index := Integer(Trunc(FISPInput[K]));
+      var Slot := P.Triangles + Index * ISPTriWords + 19;
+      if FISPInput[Slot] <> 0 then
+        Continue;
+      var T := @FTris[Index];
+      var Poly: PPVRPoly := @FContext.Polys[T.Poly];
+      var Texture := FPolys[T.Poly].Texture;
+      var Base := 0;
+      var W := 0;
+      var H := 0;
+      if Texture <> nil then
+      begin
+        if Texture.Format = TexBump then
+          Continue;
+        if not Atlas.TryGetValue(Texture, Base) then
+        begin
+          var Count := Length(Texture.Texels);
+          if (Count = 0) or not Reserve(Count + DescriptorWords) then
+            Continue;
+          Base := Next;
+          Move(Texture.Texels[0], FISPInput[Next], Count * SizeOf(Cardinal));
+          Inc(Next, Count);
+          Atlas.Add(Texture, Base);
+        end;
+        var Level := Min(Integer(T.Level), Texture.Levels - 1);
+        Inc(Base, Texture.LevelOffset[Level]);
+        W := Max(1, Texture.Width shr Level);
+        H := Max(1, Texture.Height shr Level);
+      end;
+      if not Reserve(DescriptorWords) then
+        Break;
+      var Flags := Poly.TSP and $FFFFFF;
+      if (Poly.Kind = PolyStrip) and ((Poly.ISP and $00800000) <> 0) then
+        Flags := Flags or $80000000;
+      if (Poly.ISP and $01000000) <> 0 then
+        Flags := Flags or $40000000;
+      FISPInput[Slot] := Next;
+      FISPInput[Next] := T.InvArea;
+      PCardinal(@FISPInput[Next + 1])^ := Flags;
+      FISPInput[Next + 2] := Base;
+      FISPInput[Next + 3] := W;
+      FISPInput[Next + 4] := H;
+      Inc(Next, 5);
+      PutVertex(T.V0);
+      PutVertex(T.V1);
+      PutVertex(T.V2);
+      PCardinal(@FISPInput[Next])^ := Poly.TSP;
+      Inc(Next);
+    end;
+  finally
+    Atlas.Free;
+  end;
 end;
 
 function TilePassesUserClip(const Poly: TPVRPoly; TileX, TileY: Integer): Boolean; inline;
@@ -811,6 +1250,7 @@ begin
       FFieldTiles[Tile].Written := False;
   end;
   PrepareEntries;
+  FISPReady := False; // A background-only frame has no Setup pass.
   FSetupPending := False;
   if FContext <> nil then
   begin
@@ -1329,7 +1769,7 @@ begin
   Result := Color;
 end;
 
-procedure TDCRenderer.RasterOpaque(B: PTileBuffers; TileX, TileY, List, Pass: Integer);
+procedure TDCRenderer.RasterOpaque(B: PTileBuffers; TileX, TileY, List, Pass, Sample: Integer);
 begin
   var Bin := (TileY * FTilesX + TileX) * 5 + List;
   var PTRef := Integer(FPTAlphaRef and $FF);
@@ -1346,6 +1786,17 @@ begin
     var X1 := Min(T.MaxX - TileX * TileSize, TileSize - 1);
     var Y0 := Max(T.MinY - TileY * TileSize, 0);
     var Y1 := Min(T.MaxY - TileY * TileSize, TileSize - 1);
+    if Sample >= 0 then
+    begin
+      var SX := Sample mod TileSize;
+      var SY := Sample div TileSize;
+      if (SX < X0) or (SX > X1) or (SY < Y0) or (SY > Y1) then
+        Continue;
+      X0 := SX;
+      X1 := SX;
+      Y0 := SY;
+      Y1 := SY;
+    end;
     for var Y := Y0 to Y1 do
     begin
       var PY: Single := TileY * TileSize + Y + 0.5;
@@ -1361,6 +1812,8 @@ begin
         if not CoversRow(T^, Row, PX, Z) then
           Continue;
         var I := Y * TileSize + X;
+        if B.Tag[I] = ISPFinished then
+          Continue;
         // Depth equal to the background plane passes greater-than tests.
         if not DepthPass(Mode, Z, B.Depth[I]) and not ((B.Tag[I] < 0) and (Mode in [4, 6]) and (Z = B.Depth[I])) then
           Continue;
@@ -1550,6 +2003,8 @@ begin
           if not CoversRow(T^, Row, PX, Z) then
             Continue;
           var I := Y * TileSize + X;
+          if B.Tag[I] = ISPFinished then
+            Continue;
           if not DepthPass(Mode, Z, B.Depth[I]) then
             Continue;
           if ZWrite then
@@ -1594,6 +2049,8 @@ begin
         if not CoversRow(T^, Row, TileX * TileSize + X + 0.5, Z) then
           Continue;
         var I := Y * TileSize + X;
+        if B.Tag[I] = ISPFinished then
+          Continue;
         // In front of the opaque surface.
         if (Z < B.Depth[I]) or (Z < -1E30) or IsNaNSingle(Z) then
           Continue;
@@ -1889,17 +2346,71 @@ begin
       B.Fresh[I] := 1;
     end;
   FillChar(B.Modified, SizeOf(B.Modified), 0);
-  if FContext <> nil then
+  var Complete := False;
+  var Header := -1;
+  if FISPReady then
+    Header := FISPTile[N];
+  if (Header >= 0) and not ResolveISP then
+    Header := -1;
+  if (Header >= 0) and (FISPInput[Header + 4] <> 0) then
+  begin
+    var Start := Integer(Trunc(FISPInput[Header + 5]));
+    Complete := True;
+    for var I := 0 to TileSize * TileSize - 1 do
+    begin
+      var C := PCardinal(@FISPData[Start + I])^;
+      if C = ISPReplayColor then
+        Complete := False
+      else
+      begin
+        B.Tag[I] := ISPFinished;
+        B.Fresh[I] := 0;
+        B.Color[I] := C;
+      end;
+    end;
+    Header := -1;
+  end;
+  if (FContext <> nil) and not Complete then
   begin
     if (E.Lists[0] and $80000000) = 0 then
-      RasterOpaque(B, TX, TY, TAListOpaque, E.Pass);
+      if Header >= 0 then
+      begin
+        var Start := Integer(Trunc(FISPInput[Header + 5]));
+        Move(FISPData[Start + TileSize * TileSize], B.Depth[0], SizeOf(B.Depth));
+        for var I := 0 to TileSize * TileSize - 1 do
+        begin
+          var Tag := Integer(Trunc(FISPData[Start + I]));
+          if Tag = ISPReplayTag then
+          begin
+            B.Depth[I] := FBackgroundDepth;
+            RasterOpaque(B, TX, TY, TAListOpaque, E.Pass, I);
+            Continue;
+          end;
+          if Tag < -1 then
+          begin
+            Tag := -2 - Tag;
+            var T := @FTris[Tag];
+            // Punch-through writes set Fresh again. Modifier-sensitive
+            // polygons need the volume result before choosing their colour.
+            if not (FPolys[T.Poly].Shadow and ((E.Lists[1] and $80000000) = 0)) then
+            begin
+              B.Color[I] := PCardinal(@FISPData[Start + 2 * TileSize * TileSize + I])^;
+              B.Fresh[I] := 0;
+            end;
+          end;
+          B.Tag[I] := Tag;
+        end;
+      end
+      else
+        RasterOpaque(B, TX, TY, TAListOpaque, E.Pass);
     if (E.Lists[4] and $80000000) = 0 then
       RasterOpaque(B, TX, TY, TAListPunchThrough, E.Pass);
     if (E.Lists[1] and $80000000) = 0 then
       ApplyVolumes(B, TX, TY, TAListOpaqueMod, E.Pass, False);
   end;
-  ShadeOpaque(B, TX, TY);
-  if (FContext <> nil) and ((E.Lists[2] and $80000000) = 0) then
+  if not Complete then
+    ShadeOpaque(B, TX, TY);
+  if not Complete and (FContext <> nil) and ((E.Lists[2] and $80000000) = 0) then
   begin
     FillChar(B.Modified, SizeOf(B.Modified), 0);
     if (E.Lists[3] and $80000000) = 0 then

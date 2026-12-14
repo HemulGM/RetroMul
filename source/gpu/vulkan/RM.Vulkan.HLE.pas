@@ -56,10 +56,12 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.SysUtils, System.Math, System.Diagnostics, System.Generics.Collections,
-  System.Generics.Defaults, System.UITypes, Core.Emulation.Types,
-  RM.Vulkan.Bindings, RM.Vulkan.Loader, RM.Vulkan.Compute, RM.Vulkan.TexScale;
+  System.UITypes, Core.Emulation.Types, RM.Vulkan.Bindings, RM.Vulkan.Loader,
+  RM.Vulkan.Compute, RM.Vulkan.TexScale, RM.Vulkan.Scanout;
 
 const
   // Vertices a slot's buffer holds.
@@ -203,7 +205,7 @@ stdcall
     NativePending: TArray<TArray<Cardinal>>;
     NativeDirty: Boolean;
     Sets: TDictionary<Cardinal, VkDescriptorSet>;
-    LastUse: Int64;
+    Older, Newer: TVulkanHLETexture;
     constructor Create;
     destructor Destroy; override;
   end;
@@ -232,6 +234,7 @@ stdcall
     FPipelines: TDictionary<UInt64, VkPipeline>;
     FSamplers: TDictionary<Cardinal, VkSampler>;
     FTextures: TObjectDictionary<UInt64, TVulkanHLETexture>;
+    FOldestTexture, FNewestTexture: TVulkanHLETexture;
     // Textures replaced while the GPU may still read them: destroyed once it
     // has finished (DestroyRetired).
     FRetired: TList<TVulkanHLETexture>;
@@ -239,6 +242,7 @@ stdcall
     // targets of the size: making images is slow, and a new target's pixels
     // are loaded before any use.
     FTargetPool: TList<TVulkanHLEPooledTarget>;
+    FTargetPoolBytes: UInt64;
     FTextureScale: Integer;
     FTextureFilter: TTexScaleFilter;
     // The texels of a level being scaled, and the larger ones.
@@ -278,6 +282,11 @@ stdcall
       FFrameVersion: Int64;
       FFrameWidth, FFrameHeight: Integer;
       FFramePixels: TArray<TAlphaColor>;
+      FScanout: TVulkanScanout;
+      FLastSurface: IEmulationVideoSurface;
+      FLastView: VkImageView;
+      FLastVersion: Int64;
+      FLastParams: TScanoutParams;
       FFlushing: Boolean;
     procedure CreateRenderPass;
     procedure CreateLayout(PushSize: Integer);
@@ -285,6 +294,8 @@ stdcall
     procedure SetTextureScale(Value: Integer);
     function RentTexture(Width, Height, Levels: Integer; Store: Boolean = False): TVulkanHLEImage;
     procedure ReturnTexture(var Image: TVulkanHLEImage; Width, Height, Levels: Integer; Reusable: Boolean);
+    procedure UnlinkTexture(T: TVulkanHLETexture);
+    procedure TouchTexture(T: TVulkanHLETexture);
     function AddTexture(Key: UInt64; Width, Height, Levels, Scale: Integer; Request: Pointer): TVulkanHLETexture;
     procedure Decode(T: TVulkanHLETexture; Request: Pointer);
     function Changing(T: TVulkanHLETexture): Boolean;
@@ -475,6 +486,7 @@ stdcall
     // The target's colour image changes (Drawn and loading do this).
     procedure Changed(T: TVulkanHLETarget); inline;
     procedure ReadFrame(T: TVulkanHLETarget; W, H: Integer; var Frame: TEmulatorFrame);
+    function DirectFrame(T: TVulkanHLETarget; X, Y, W, H, Format, Lines: Integer): IEmulationVideoSurface;
   public
     // Scale: 1 to 8 times the console's resolution. VertexSize: the bytes of
     // a vertex; PushSize: of the push constants. FrameWidth x FrameHeight:
@@ -489,6 +501,7 @@ stdcall
     // The targets stay held.
     procedure Release;
     property Compute: TVulkanCompute read FCompute;
+    property Scanout: TVulkanScanout read FScanout;
     property Scale: Integer read FScale;
     // Textures made larger by ScaleTexture (2 to TexScaleMax; 0 or 1 none)
     // with the filter when the scale is above 1: an option that is not the
@@ -664,6 +677,10 @@ var
 begin
   inherited Create;
   FCompute := Compute;
+  {$IFDEF VULKAN_PRESENT}
+  if Compute.Presentation then
+    FScanout := TVulkanScanout.Create(Compute);
+  {$ENDIF}
   FAPI := Compute.API;
   FDevice := Compute.Device;
   FSlabs := TList<TSampleSlab>.Create;
@@ -790,7 +807,10 @@ begin
       end;
     FSlabs.Free;
     FreeDevice;
-    FCompute.Free;
+    if FScanout <> nil then
+      FScanout.Free
+    else
+      FCompute.Free;
   end;
   inherited;
 end;
@@ -1513,6 +1533,9 @@ var
   end;
 
 begin
+  if (FTarget <> nil) and (FTarget.Addr = Addr) and (FTarget.Format = Format)
+    and (FTarget.Stride = Stride) and (FTarget.Height >= NeedHeight) then
+    Exit(FTarget);
   Result := nil;
   var Old: TVulkanHLETarget := nil;
   for var T in FTargets do
@@ -1582,6 +1605,7 @@ begin
         Result.Color := FTargetPool[I].Color;
         Result.Depth := FTargetPool[I].Depth;
         Result.Framebuffer := FTargetPool[I].Framebuffer;
+        Dec(FTargetPoolBytes, Result.Color.AllocationBytes + Result.Depth.AllocationBytes);
         FTargetPool.Delete(I);
         Break;
       end;
@@ -1623,6 +1647,8 @@ begin
 end;
 
 procedure TVulkanHLERenderer.DestroyTarget(T: TVulkanHLETarget);
+const
+  PoolBudget = 96 * 1024 * 1024;
 begin
   if FFrameTarget = T then
     FFrameTarget := nil;
@@ -1632,8 +1658,20 @@ begin
     T.AsTexture.Free;
   end;
   // (Callers have the GPU done with it: kept for a new target of the size.)
-  if (FTargetPool <> nil) and (T.Framebuffer <> 0) and (FTargetPool.Count < 16) then
+  var Bytes := T.Color.AllocationBytes + T.Depth.AllocationBytes;
+  if (FTargetPool <> nil) and (T.Framebuffer <> 0) and (Bytes <= PoolBudget div 2) then
   begin
+    // Keep a working set of small targets without retaining arbitrarily
+    // large scaled images. Pooled entries have no pending GPU work.
+    while (FTargetPool.Count >= HLEMaxTargets) or (FTargetPoolBytes + Bytes > PoolBudget) do
+    begin
+      var Old := FTargetPool[0];
+      FTargetPool.Delete(0);
+      Dec(FTargetPoolBytes, Old.Color.AllocationBytes + Old.Depth.AllocationBytes);
+      FAPI.vkDestroyFramebuffer(FDevice, Old.Framebuffer, nil);
+      DestroyImage(Old.Color);
+      DestroyImage(Old.Depth);
+    end;
     var E: TVulkanHLEPooledTarget;
     E.Color := T.Color;
     E.Depth := T.Depth;
@@ -1641,6 +1679,7 @@ begin
     E.Width := T.Width * FScale;
     E.Height := T.Height * FScale;
     FTargetPool.Add(E);
+    Inc(FTargetPoolBytes, Bytes);
     T.Free;
     Exit;
   end;
@@ -1782,6 +1821,36 @@ end;
 
 { Textures }
 
+// Keep eviction order as textures are used. A flush can then retire just
+// the excess without copying and sorting the entire dictionary.
+procedure TVulkanHLERenderer.UnlinkTexture(T: TVulkanHLETexture);
+begin
+  if T.Older <> nil then
+    T.Older.Newer := T.Newer
+  else
+    FOldestTexture := T.Newer;
+  if T.Newer <> nil then
+    T.Newer.Older := T.Older
+  else
+    FNewestTexture := T.Older;
+  T.Older := nil;
+  T.Newer := nil;
+end;
+
+procedure TVulkanHLERenderer.TouchTexture(T: TVulkanHLETexture);
+begin
+  if FNewestTexture = T then
+    Exit;
+  if T.Newer <> nil then
+    UnlinkTexture(T);
+  T.Older := FNewestTexture;
+  if FNewestTexture <> nil then
+    FNewestTexture.Newer := T
+  else
+    FOldestTexture := T;
+  FNewestTexture := T;
+end;
+
 function TVulkanHLERenderer.CachedTexture(Key: UInt64; Request: Pointer): TVulkanHLETexture;
 begin
   Inc(FUseCounter);
@@ -1802,6 +1871,7 @@ begin
     begin
       // Bytes that keep changing (a video, textures streamed through one
       // place): made again unscaled, the old image kept until the GPU is done.
+      UnlinkTexture(Result);
       FTextures.Remove(Key);
       FRetired.Add(Result);
       Result := AddTexture(Key, Result.Width, Result.Height, Result.Levels, 1, Request);
@@ -1815,7 +1885,7 @@ begin
     DescribeTexture(Request, W, H, Levels, Scale);
     Result := AddTexture(Key, W, H, Levels, Scale, Request);
   end;
-  Result.LastUse := FUseCounter;
+  TouchTexture(Result);
 end;
 
 function TVulkanHLERenderer.TextureVerified(T: TVulkanHLETexture): Boolean;
@@ -1850,6 +1920,7 @@ begin
   );
   Result.CanRecycle := FRecycleActive;
   FTextures.Add(Key, Result);
+  TouchTexture(Result);
   Decode(Result, Request);
 end;
 
@@ -2233,19 +2304,12 @@ begin
       var Retained := MaxTextures;
       if not FRecycleActive then
         Retained := MaxTextures * 3 div 4;
-      var List := FTextures.Values.ToArray;
-      TArray.Sort<TVulkanHLETexture>(
-        List,
-        TComparer<TVulkanHLETexture>.Construct(
-        function(const A, B: TVulkanHLETexture): Integer
-        begin
-          Result := CompareValue(A.LastUse, B.LastUse);
-        end)
-      );
-      for var I := 0 to Length(List) - Retained - 1 do
+      while FTextures.Count > Retained do
       begin
-        FTextures.Remove(List[I].Key);
-        DestroyTexture(List[I]);
+        var Victim := FOldestTexture;
+        UnlinkTexture(Victim);
+        FTextures.Remove(Victim.Key);
+        DestroyTexture(Victim);
       end;
     end;
   finally
@@ -2318,6 +2382,44 @@ end;
 function TVulkanHLERenderer.RecordFrameRegion(T: TVulkanHLETarget; X, Y, W, H: Integer): Boolean;
 begin
   Result := False;
+end;
+
+function TVulkanHLERenderer.DirectFrame(T: TVulkanHLETarget; X, Y, W, H, Format, Lines: Integer): IEmulationVideoSurface;
+begin
+  Result := nil;
+  if (FScanout = nil) or (X < 0) or (Y < 0) or (X + W > T.Width * FScale) or
+    (Y + H > T.Height * FScale) then
+    Exit;
+  var P: TScanoutParams;
+  P.X := X;
+  P.Y := Y;
+  P.Width := W;
+  P.Height := H;
+  P.Format := Format;
+  P.Lines := Lines;
+  // Versions are renderer-wide. An unchanged target can be published again
+  // without dispatching a conversion or mutating a frame held by the UI.
+  if (FLastSurface <> nil) and (T.Version <> 0) and (T.Version = FLastVersion) and
+    (T.Color.View = FLastView) and CompareMem(@P, @FLastParams, SizeOf(P)) then
+  begin
+    Inc(FStats.Presents);
+    Exit(FLastSurface);
+  end;
+  Result := FScanout.Prepare(T.Color.View, Sampler(0), P);
+  if Result = nil then
+    Exit;
+  Record_;
+  EndPass;
+  ImageBarrier;
+  var Commands := Slot.Cmd;
+  FScanout.RecordCopy(Commands, P);
+  Submit;
+  Commands.Wait;
+  FLastSurface := Result;
+  FLastVersion := T.Version;
+  FLastView := T.Color.View;
+  FLastParams := P;
+  Inc(FStats.Presents);
 end;
 
 procedure TVulkanHLERenderer.ReadFrame(T: TVulkanHLETarget; W, H: Integer; var Frame: TEmulatorFrame);

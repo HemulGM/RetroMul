@@ -2,16 +2,26 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   System.Classes, System.IniFiles, System.Types, System.Math.Vectors, FMX.Types,
   FMX.Controls, FMX.Objects, FMX.Graphics, FMX.Types3D, FMX.DisplayLink,
   {$IFDEF MSWINDOWS}
   RM.BitmapShaders.D2D,
   {$ENDIF}
-  RM.BitmapShaders, RM.BitmapShaderSurface;
+  RM.BitmapShaders, RM.BitmapShaderSurface, RM.ShaderParameters;
 
 const
   FRAME_SCALE_STRETCH = -1;
+  VIDEO_BACKEND_KEY = 'GraphicsBackend';
+
+type
+  TVideoBackend = (vbAutomatic, vbVulkan, vbFMX);
+
+function FMXBackendName: string;
+
+function ReadVideoBackend(Ini: TCustomIniFile): TVideoBackend;
 
 // Align the final blit in physical canvas pixels, including fractional parent
 // offsets and DPI. PixelSize is also the exact shader render-target size.
@@ -22,9 +32,24 @@ function AlignBitmapOutput(const Bounds: TRectF; const Matrix: TMatrix; Scale: S
 function BitmapFrameDue(const Time, DeltaTime: Double; var NextFrameTime: Double): Boolean;
 
 type
+  // Optional session renderer. The original bitmap remains the authoritative
+  // frame for snapshots, custom shaders and fallback when a device is busy.
+  IBitmapPostProcessor = interface
+    ['{0426FB19-0FF2-47CC-ACF4-63A21A693D22}']
+    procedure InvalidateInput;
+    procedure ResetHistory;
+    function TryDraw(Index: Integer; const Region: TRect; const Canvas: TCanvas; const Dest: TRectF; const Size: TSize; Mode: TBitmapShaderMode; const Settings: TBitmapShaderSettings; Opacity, DeltaMS: Single; Dirty: Boolean): Boolean;
+  end;
+
   // Owns Bitmap; changing Bitmap or Settings invalidates the cached GPU output.
   TShaderBitmap = class(TImage)
   private
+    FBackend: TVideoBackend;
+    FPostProcessor: IBitmapPostProcessor;
+    FPostProcessed: Boolean;
+    FCustomVulkan: Boolean;
+    FShaderParameters: TArray<TShaderParameter>;
+    FParameterSection: string;
     FFilter: TBitmapShaderRenderer;
     FCanvasRenderer: TBitmapShaderCanvasRenderer;
     {$IFDEF MSWINDOWS}
@@ -49,6 +74,8 @@ type
     function OutputScale: Single;
     function FrameBounds(Scale: Single): TRectF;
     function ScreenBounds(Index: Integer; const Frame: TRectF; Scale: Single; out PixelSize: TSize): TRectF;
+    function ParameterValues(Ini: TCustomIniFile): TArray<Single>;
+    function UseOriginalOnFailure: Boolean;
     function PaintScreens: Boolean;
     procedure SetResponseClock(Enabled: Boolean);
     procedure ResponseFrame(const Time, DeltaTime: Double);
@@ -56,6 +83,10 @@ type
     procedure WakeResponse;
     procedure EnsureShaderResources;
     procedure ReleaseShaderResources;
+    procedure SetBackend(Value: TVideoBackend);
+    {$IFDEF VULKAN_POST}
+    function TryLoadVulkanShader(const FileName: string): Boolean;
+    {$ENDIF}
     procedure SetMode(Value: TBitmapShaderMode);
     procedure SetSettings(const Value: TBitmapShaderSettings);
   protected
@@ -67,18 +98,100 @@ type
     procedure InvalidateFrame;
     procedure ResetHistory;
     procedure LoadShaderFromFile(const FileName: string);
+    function TryLoadConfiguredShader(const FileName: string; out Error: string; Ini: TCustomIniFile = nil): Boolean;
+    procedure RefreshShaderParameters(Ini: TCustomIniFile);
+    property ShaderParameters: TArray<TShaderParameter> read FShaderParameters;
+    property ParameterSection: string read FParameterSection;
     procedure LoadSettings(Ini: TCustomIniFile);
     function TryGetFramePixel(X, Y: Single; out PixelX, PixelY: Integer): Boolean;
     property ScreenRegions: TArray<TRect> read FScreenRegions write SetScreenRegions;
+    procedure EnsurePostProcessor;
+    property Backend: TVideoBackend read FBackend write SetBackend;
+    property PostProcessor: IBitmapPostProcessor read FPostProcessor write FPostProcessor;
+    property CustomVulkan: Boolean read FCustomVulkan;
+    property PostProcessed: Boolean read FPostProcessed;
     property Mode: TBitmapShaderMode read FMode write SetMode;
     property Settings: TBitmapShaderSettings read FSettings write SetSettings;
   end;
+
+function ResolveShaderFileName(const FileName: string): string;
 
 implementation
 
 uses
   System.SysUtils, System.IOUtils, System.UITypes, System.Math,
-  System.Diagnostics, FMX.Platform;
+  System.Diagnostics, FMX.Platform
+  {$IFDEF VULKAN_POST}, RM.BitmapShaders.Vulkan, RM.ShaderCompute,
+  RM.ShaderCompiler{$ENDIF}
+  {$IFDEF IOS}, Core.Storage{$ENDIF};
+
+function FMXBackendName: string;
+begin
+  var CanvasClass: TClass := TCanvasManager.DefaultCanvas;
+  if CanvasClass = nil then
+    Exit('FMX');
+  // Use the active canvas, not the OS. GPU canvases delegate to an FMX context.
+  var C := CanvasClass;
+  while C <> nil do
+  begin
+    if C.ClassNameIs('TCustomCanvasD2D') then
+      Exit('Direct2D');
+    if C.ClassNameIs('TCanvasGdiPlus') then
+      Exit('GDI+');
+    if C.ClassNameIs('TCanvasQuartz') then
+      Exit('Quartz');
+    if C.ClassNameIs('TLinuxCanvas') then
+      Exit('Cairo');
+    if C.ClassNameIs('TSkCanvasCustom') then
+      Exit('Skia');
+    if C.ClassNameIs('TCustomCanvasGpu') then
+    begin
+      var Context := TContextManager.DefaultContextClass;
+      if Context = nil then
+        Break;
+      var Name := Context.ClassName;
+      if Name.Contains('Metal') then
+        Exit('Metal');
+      if Name.Contains('Android') or Name.Contains('IOS') then
+        Exit('OpenGL ES');
+      if Name.Contains('OpenGL') then
+        Exit('OpenGL');
+      if Name.Contains('DX11') then
+        Exit('Direct3D 11');
+      if Name.Contains('DX9') then
+        Exit('Direct3D 9');
+      Exit(Name);
+    end;
+    C := C.ClassParent;
+  end;
+  Result := CanvasClass.ClassName;
+end;
+
+function ReadVideoBackend(Ini: TCustomIniFile): TVideoBackend;
+begin
+  var Value := Ini.ReadString('Video', VIDEO_BACKEND_KEY, 'auto').Trim;
+  if SameText(Value, 'fmx') then
+    Exit(vbFMX);
+  {$IFDEF VULKAN_POST}
+  if SameText(Value, 'vulkan') then
+    Exit(vbVulkan);
+  {$ENDIF}
+  Result := vbAutomatic;
+end;
+
+function ResolveShaderFileName(const FileName: string): string;
+begin
+  {$IFDEF ANDROID}
+  if FileName.StartsWith('content://', True) then
+    Exit(FileName);
+  {$ENDIF}
+  Result := FileName;
+  if not System.IOUtils.TPath.IsPathRooted(Result) then
+    Result := System.IOUtils.TPath.Combine(System.IOUtils.TPath.GetDocumentsPath, Result);
+  {$IFDEF IOS}
+  Result := NativeStoragePath(Result);
+  {$ENDIF}
+end;
 
 function ClockMilliseconds: Double;
 begin
@@ -161,6 +274,11 @@ end;
 
 procedure TShaderBitmap.ReleaseShaderResources;
 begin
+  FPostProcessor := nil;
+  FCustomVulkan := False;
+  FShaderParameters := nil;
+  FParameterSection := '';
+  FPostProcessed := False;
   ReleaseSurfaces;
   SetResponseClock(False);
   FResponseLink := nil;
@@ -175,12 +293,53 @@ begin
   FOutputHeight := 0;
 end;
 
+function TShaderBitmap.ParameterValues(Ini: TCustomIniFile): TArray<Single>;
+begin
+  SetLength(Result, Length(FShaderParameters));
+  for var I := 0 to High(FShaderParameters) do
+    Result[I] := FShaderParameters[I].ReadValue(Ini, FParameterSection);
+end;
+
+procedure TShaderBitmap.RefreshShaderParameters(Ini: TCustomIniFile);
+begin
+  {$IFDEF VULKAN_POST}
+  if not FCustomVulkan or (Length(FShaderParameters) = 0) then
+    Exit;
+  (FPostProcessor as IVulkanBitmapPostProcessor).SetParameterValues(ParameterValues(Ini));
+  InvalidateFrame;
+  {$ENDIF}
+end;
+
+function TShaderBitmap.TryLoadConfiguredShader(const FileName: string; out Error: string; Ini: TCustomIniFile): Boolean;
+begin
+  Error := '';
+  try
+    LoadShaderFromFile(ResolveShaderFileName(FileName));
+    if Ini <> nil then
+      RefreshShaderParameters(Ini);
+    Result := True;
+  except
+    on E: Exception do
+    begin
+      // The graphics backend can reject a shader after allocating resources,
+      // even when the previous mode was already Original.
+      Error := E.Message;
+      if Mode = TBitmapShaderMode.Original then
+        ReleaseShaderResources
+      else
+        Mode := TBitmapShaderMode.Original;
+      Result := False;
+    end;
+  end;
+end;
+
 procedure TShaderBitmap.LoadSettings(Ini: TCustomIniFile);
 var
   Value, FileName: string;
   NextMode: TBitmapShaderMode;
   Options: TBitmapShaderSettings;
 begin
+  Backend := ReadVideoBackend(Ini);
   FFrameScale := Ini.ReadInteger('Video', 'FrameScale', 0);
   if (FFrameScale < FRAME_SCALE_STRETCH) or (FFrameScale > 10) then
     FFrameScale := 0;
@@ -210,17 +369,11 @@ begin
     FileName := Ini.ReadString('Shaders', 'File', '').Trim;
     if FileName <> '' then
     begin
-      if not System.IOUtils.TPath.IsPathRooted(FileName) then
-        FileName := System.IOUtils.TPath.Combine(System.IOUtils.TPath.GetDocumentsPath, FileName);
-      try
-        LoadShaderFromFile(FileName);
-      except
-        Mode := TBitmapShaderMode.Original;
-        ReleaseShaderResources;
-        raise;
-      end;
-      ResetHistory;
-      Exit;
+      // Only the settings preview reports shader errors. A game can always
+      // use the original frame without changing the saved preference.
+      var ShaderError: string;
+      if TryLoadConfiguredShader(FileName, ShaderError, Ini) then
+        NextMode := TBitmapShaderMode.Custom;
     end;
   end;
   Mode := NextMode;
@@ -284,6 +437,8 @@ begin
   if ClockMilliseconds >= FResponseDeadlineMS then
   begin
     SetResponseClock(False);
+    if FPostProcessor <> nil then
+      FPostProcessor.ResetHistory;
     if FFilter <> nil then
       FFilter.ResetHistory;
     if FCanvasRenderer <> nil then
@@ -301,6 +456,8 @@ end;
 
 procedure TShaderBitmap.ResetHistory;
 begin
+  if FPostProcessor <> nil then
+    FPostProcessor.ResetHistory;
   for var Surface in FSurfaces do
     Surface.ResetHistory;
   if FFilter <> nil then
@@ -315,8 +472,69 @@ begin
   InvalidateFrame;
 end;
 
+procedure TShaderBitmap.SetBackend(Value: TVideoBackend);
+begin
+  if FBackend = Value then
+    Exit;
+  ReleaseShaderResources;
+  FBackend := Value;
+  FMode := TBitmapShaderMode.Original;
+  InvalidateFrame;
+end;
+
+procedure TShaderBitmap.EnsurePostProcessor;
+begin
+  {$IFDEF VULKAN_POST}
+  if (FPostProcessor = nil) and (FBackend <> vbFMX) and
+    ((FMode in [TBitmapShaderMode.Scanlines..TBitmapShaderMode.ColorCorrection]) or
+    ((FMode = TBitmapShaderMode.Original) and (FBackend = vbVulkan))) then
+    FPostProcessor := CreateVulkanPostProcessor;
+  {$ENDIF}
+end;
+
+{$IFDEF VULKAN_POST}
+function TShaderBitmap.TryLoadVulkanShader(const FileName: string): Boolean;
+begin
+  var Code: TArray<Cardinal>;
+  var Params: TArray<TShaderParameter>;
+  Result := TryLoadPixelCode(FileName, Code, Params);
+  if Result then
+  begin
+    var Values: TArray<Single>;
+    SetLength(Values, Length(Params));
+    for var I := 0 to High(Params) do
+      Values[I] := Params[I].Initial;
+    var Post := CreateCustomPostProcessor(Code, Values);
+    ReleaseShaderResources;
+    Mode := TBitmapShaderMode.Custom;
+    FPostProcessor := Post;
+    FCustomVulkan := True;
+    FShaderParameters := Params;
+    if Length(Params) > 0 then
+      FParameterSection := ShaderParameterSection(FileName);
+    InvalidateFrame;
+  end;
+end;
+{$ENDIF}
+
 procedure TShaderBitmap.LoadShaderFromFile(const FileName: string);
 begin
+  {$IFDEF VULKAN_POST}
+  if FBackend <> vbFMX then
+  try
+    if TryLoadVulkanShader(FileName) then
+      Exit;
+    if FBackend = vbVulkan then
+      raise EBitmapShaderCompileError.Create('This shader has no Vulkan variant.');
+  except
+    // A bundle may include a native FMX variant alongside its Vulkan shader.
+    on E: Exception do
+      if (FBackend <> vbAutomatic) or (ShaderExtension(FileName) <> '.json') then
+        raise;
+  end;
+  {$ENDIF}
+  if FCustomVulkan then
+    ReleaseShaderResources;
   EnsureShaderResources;
   if FFilter = nil then
     FFilter := TBitmapShaderRenderer.Create;
@@ -329,6 +547,8 @@ end;
 
 procedure TShaderBitmap.DoChanged;
 begin
+  if FPostProcessor <> nil then
+    FPostProcessor.InvalidateInput;
   inherited;
   if (FMode <> TBitmapShaderMode.Original) or (Length(FScreenRegions) <> 0) then
     InvalidateFrame;
@@ -338,6 +558,15 @@ procedure TShaderBitmap.SetMode(Value: TBitmapShaderMode);
 begin
   if FMode <> Value then
   begin
+    if FPostProcessor <> nil then
+      FPostProcessor.ResetHistory;
+    if FCustomVulkan or (Value = TBitmapShaderMode.Custom) then
+    begin
+      FPostProcessor := nil;
+      FCustomVulkan := False;
+      FShaderParameters := nil;
+      FParameterSection := '';
+    end;
     if Value = TBitmapShaderMode.Original then
       ReleaseShaderResources;
     FMode := Value;
@@ -481,6 +710,11 @@ begin
   Result := True;
 end;
 
+function TShaderBitmap.UseOriginalOnFailure: Boolean;
+begin
+  Result := FCustomVulkan or (FBackend = vbVulkan);
+end;
+
 function TShaderBitmap.PaintScreens: Boolean;
 begin
   Result := ValidScreenRegions;
@@ -504,12 +738,25 @@ begin
     Custom := FFilter.CustomShader;
   var Scale := Canvas.Scale;
   var Frame := FrameBounds(Scale);
+  var PreviousPost := FPostProcessed;
+  FPostProcessed := False;
   for var I := 0 to High(FSurfaces) do
   begin
-    if FDirty then
-      FSurfaces[I].UpdateSource(Bitmap, FScreenRegions[I]);
     var Size: TSize;
     var Bounds := ScreenBounds(I, Frame, Scale, Size);
+    if (FPostProcessor <> nil) and FPostProcessor.TryDraw(I, FScreenRegions[I],
+      Canvas, Bounds, Size, FMode, FSettings, AbsoluteOpacity, Max(0.0, NowMS - FLastPaintMS), FDirty) then
+    begin
+      FPostProcessed := True;
+      Continue;
+    end;
+    if UseOriginalOnFailure then
+    begin
+      Canvas.DrawBitmap(Bitmap, TRectF.Create(FScreenRegions[I]), Bounds, AbsoluteOpacity, DisableInterpolation);
+      Continue;
+    end;
+    if FDirty or PreviousPost then
+      FSurfaces[I].UpdateSource(Bitmap, FScreenRegions[I]);
     FSurfaces[I].Draw(Canvas, Bounds, Size, FMode, FSettings, AbsoluteOpacity,
         Max(0.0, NowMS - FLastPaintMS), Custom, DisableInterpolation);
   end;
@@ -524,9 +771,18 @@ var
   PixelSize: TSize;
   NowMS: Double;
 begin
+  {$IFDEF VULKAN_POST}
+  // A settings preview and a paused game may have no fresh frame to upload.
+  EnsurePostProcessor;
+  var Post: IVulkanBitmapPostProcessor;
+  if Supports(FPostProcessor, IVulkanBitmapPostProcessor, Post) then
+    Post.PrepareBitmap(Bitmap, not DisableInterpolation);
+  {$ENDIF}
   if PaintScreens then
     Exit;
-  if (FMode = TBitmapShaderMode.Original) and (FFrameScale = 0) then
+  var PreviousPost := FPostProcessed;
+  FPostProcessed := False;
+  if (FMode = TBitmapShaderMode.Original) and (FFrameScale = 0) and (FPostProcessor = nil) then
   begin
     inherited;
     Exit;
@@ -536,7 +792,7 @@ begin
   if Bitmap.IsEmpty or (Width <= 0) or (Height <= 0) then
     Exit;
   Dest := AlignBitmapOutput(FrameBounds(Canvas.Scale), Canvas.Matrix, Canvas.Scale, PixelSize);
-  if FMode = TBitmapShaderMode.Original then
+  if (FMode = TBitmapShaderMode.Original) and (FPostProcessor = nil) then
   begin
     Canvas.DrawBitmap(Bitmap, RectF(0, 0, Bitmap.Width, Bitmap.Height), Dest,
       AbsoluteOpacity, DisableInterpolation);
@@ -546,6 +802,22 @@ begin
   W := PixelSize.Width;
   H := PixelSize.Height;
   NowMS := ClockMilliseconds;
+
+  if (FPostProcessor <> nil) and FPostProcessor.TryDraw(0, Bitmap.Bounds, Canvas,
+    Dest, PixelSize, FMode, FSettings, AbsoluteOpacity, Max(0.0, NowMS - FLastPaintMS), FDirty) then
+  begin
+    FLastPaintMS := NowMS;
+    FDirty := False;
+    FPostProcessed := True;
+    Exit;
+  end;
+  if UseOriginalOnFailure then
+  begin
+    Canvas.DrawBitmap(Bitmap, Bitmap.BoundsF, Dest, AbsoluteOpacity, DisableInterpolation);
+    Exit;
+  end;
+  if PreviousPost then
+    FDirty := True;
 
   if (FCanvasRenderer <> nil) and not FCanvasRenderer.SupportsCanvas(Canvas) then
     FreeAndNil(FCanvasRenderer);

@@ -1,11 +1,6 @@
 ﻿unit AVM2.Runtime;
 
-{$IF Defined(MSWINDOWS) and Defined(CPUX64)}
-  {$DEFINE AVM2_WIN64_JIT}
-  {$IFNDEF AVM2_NO_NUMERIC_IR}
-    {$DEFINE AVM2_BOX2D_AOT}
-  {$ENDIF}
-{$IFEND}
+{$I ..\..\Core.Definitions.Inc}
 
 interface
 

@@ -4741,7 +4741,7 @@
         <VerInfo_MajorVer>2</VerInfo_MajorVer>
         <VerInfo_MinorVer>9</VerInfo_MinorVer>
         <VerInfo_Release>0</VerInfo_Release>
-        <VerInfo_Build>661</VerInfo_Build>
+        <VerInfo_Build>662</VerInfo_Build>
         <RetroMulVersion>$(VerInfo_MajorVer).$(VerInfo_MinorVer).$(VerInfo_Release)</RetroMulVersion>
         <RetroMulFullVersion>$(RetroMulVersion).$(VerInfo_Build)</RetroMulFullVersion>
         <RetroMulAppId>ru.hemulgm.retromul</RetroMulAppId>

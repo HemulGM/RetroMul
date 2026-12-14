@@ -101,7 +101,7 @@ procedure UnhideLibraryGame(const Storage: IStorage; const Game: THiddenLibraryG
 implementation
 
 uses
-  System.SysUtils, System.IOUtils, System.StrUtils, System.Math, System.Hash,
+  RM.Version, System.SysUtils, System.IOUtils, System.StrUtils, System.Math, System.Hash,
   System.Generics.Defaults, System.NetEncoding, System.Net.URLClient,
   System.RegularExpressions, Xml.XMLIntf, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom,
   Core.MediaArchive, Core.Archive.Container, Core.GameList
@@ -1170,6 +1170,7 @@ begin
       FAuth := FAuth + '&ssid=' + Encode(FOptions.UserName) + '&sspassword=' + Encode(FOptions.Password);
     FHTTP := THTTPClient.Create;
     try
+      FHTTP.UserAgent := RetroMulUserAgent;
       FHTTP.HandleRedirects := False;
       FHTTP.ConnectionTimeout := 8000;
       FHTTP.ResponseTimeout := 45000;

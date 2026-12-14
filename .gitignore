@@ -20,6 +20,8 @@ __recovery/
 /apps/retromul/Android64/*
 /apps/retromul/Win32/*
 /apps/retromul/iOSSimARM64/*
+/apps/retromul/iOSDevice64/*
+/apps/retromul/WinARM64EC/*
 /apps/retromul/OSX64/*
 /apps/retromul/OSXARM64/*
 /apps/terminal/Win32/*

@@ -60,7 +60,7 @@ type
 implementation
 
 uses
-  System.Types, System.UITypes, System.Math, System.IOUtils,
+  RM.Version, System.Types, System.UITypes, System.Math, System.IOUtils,
   System.Net.HttpClient, System.Net.URLClient, System.Net.Mime, FMX.Graphics,
   FMX.OpenDialog, FMX.BehaviorManager, Core.SavePaths, RM.Styles, RM.Dialogs,
   System.Hash;
@@ -272,7 +272,7 @@ begin
   var Id := TGUID.NewGuid.ToString.Replace('{', '').Replace('}', '').Replace('-', '').ToLower;
   FMetadata.AddPair('report_id', Id);
   FMetadata.AddPair('app', 'RetroMul');
-  FMetadata.AddPair('version', '1.0.0');
+  FMetadata.AddPair('version', RetroMulVersion);
   FMetadata.AddPair('error', Host.State.Session.LastReportError);
   var Session := TJSONObject.Create;
   Session.AddPair('platform', Host.State.Session.LastReportPlatform);
@@ -544,6 +544,7 @@ begin
       var Form := TMultipartFormData.Create;
       try
         try
+          Client.UserAgent := RetroMulUserAgent;
           Client.ConnectionTimeout := 15000;
           Client.ResponseTimeout := 180000;
           Client.HandleRedirects := False;

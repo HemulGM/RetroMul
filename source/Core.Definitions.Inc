@@ -7,7 +7,7 @@
     {$DEFINE PSP_VULKAN}
   {$ENDIF}
 
-  {$IFDEF CPU64BITS}
+  {$IF Defined(CPU64BITS) and (not Defined(MSWINDOWS) or Defined(CPUX64))}
     {$DEFINE GC_FASTMEM_ARENA}
   {$ENDIF}
 {$ENDIF}

@@ -302,14 +302,14 @@ var
 implementation
 
 uses
-  System.IOUtils, System.Math, System.Messaging, FMX.Forms, FMX.Graphics,
-  FMX.TextLayout, FMX.OpenDialog, FMX.BehaviorManager, Core.EmulatorFactory,
-  RM.Storage.Dialogs, RM.Feedback, RM.Controllers.Browser, RM.Controllers.Window,
-  RM.Controllers.Settings, RM.Controllers.Snapshots, RM.Controllers.Input,
-  RM.Controllers.Mobile, RM.Controllers.Session, RM.Dialogs, RM.Styles,
-  RM.Rumble, FMX.Image, RM.Input.Gamepads, RM.Help.Content, RM.Settings.Catalog,
-  RM.Settings.Platform, RM.SearchEdit, RM.Icons, RM.Controls.Lifetime,
-  RA.Connection, RA.Http
+  RM.Version, System.IOUtils, System.Math, System.Messaging, FMX.Forms,
+  FMX.Graphics, FMX.TextLayout, FMX.OpenDialog, FMX.BehaviorManager,
+  Core.EmulatorFactory, RM.Storage.Dialogs, RM.Feedback, RM.Controllers.Browser,
+  RM.Controllers.Window, RM.Controllers.Settings, RM.Controllers.Snapshots,
+  RM.Controllers.Input, RM.Controllers.Mobile, RM.Controllers.Session,
+  RM.Dialogs, RM.Styles, RM.Rumble, FMX.Image, RM.Input.Gamepads,
+  RM.Help.Content, RM.Settings.Catalog, RM.Settings.Platform, RM.SearchEdit,
+  RM.Icons, RM.Controls.Lifetime, RA.Connection, RA.Http
   {$IF not Defined(LINUX)}
     , System.Sensors.Components
   {$ENDIF}
@@ -375,6 +375,7 @@ end;
 
 constructor TFormMain.Create(AOwner: TComponent);
 begin
+  FMX.Graphics.TBitmap.Client.UserAgent := RetroMulUserAgent;
   FState := TMainState.Create;
   FState.AchievementAccount := CreateRAAccount;
   FControllers := TMainControllers.Create(Self);
@@ -1052,7 +1053,7 @@ begin
     begin
       var Data: TBytes;
       try
-        var Client := TRAHttpClient.Create(RARetroMulUserAgent);
+        var Client := TRAHttpClient.Create(RetroMulUserAgent);
         try
           Data := LoadRABadgePNG(Storage, Client, BadgeURL);
         finally

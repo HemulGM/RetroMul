@@ -51,6 +51,7 @@ type
     function LoadImage(const Name: string): TMGWImage;
     procedure Bind(const Name: string; Target: TScriptTable);
     procedure Render;
+    procedure RemoveUnmarkedObjects;
   public
     constructor Create(Package: TMGWPackage; const SavedData: TBytes = nil);
     destructor Destroy; override;
@@ -639,9 +640,14 @@ begin
   for var Voice in FVoices do
     if Voice.Sound <> nil then
       Roots := Roots + [O(Voice.Sound.Table)];
-  FEngine.Collect(Roots);
+  FEngine.Collect(Roots, RemoveUnmarkedObjects);
+end;
+
+procedure TMGWConsole.RemoveUnmarkedObjects;
+begin
+  // FLookup.Remove calls GetHashCode on the table, so unlink it before the script engine frees it.
   for var i := FObjects.Count - 1 downto 0 do
-    if not FEngine.IsAlive(FObjects[i].Table) then
+    if not FObjects[i].Table.Marked then
     begin
       FLookup.Remove(FObjects[i].Table);
       FObjects.Delete(i);

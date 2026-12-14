@@ -119,7 +119,7 @@ if ($machine -ne $expectedMachine) { throw "Executable architecture does not mat
 $architecture = if ($Platform -eq 'Win64') { 'x64' } else { 'x86' }
 if (-not $Version) {
     $info = (Get-Item -LiteralPath $executable).VersionInfo
-    $Version = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+    $Version = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).0"
 }
 foreach ($value in @($Version, $MinVersion, $MaxVersionTested)) {
     if ($value -notmatch '^\d+\.\d+\.\d+\.\d+$' -or @($value.Split('.') | Where-Object { [long]$_ -gt 65535 }).Count) {

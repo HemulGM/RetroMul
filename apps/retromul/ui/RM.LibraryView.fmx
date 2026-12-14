@@ -587,21 +587,39 @@ object LibraryView: TLibraryView
         Stroke.Thickness = 1.600000023841858000
         WrapMode = Fit
       end
-      object LabelBrand: TLabel
+      object LayoutBrandText: TLayout
         Align = Client
-        StyledSettings = []
-        Margins.Top = 12.000000000000000000
-        Margins.Right = 20.000000000000000000
-        Margins.Bottom = 12.000000000000000000
-        Size.Width = 180.000000000000000000
-        Size.Height = 52.000000000000000000
+        Margins.Top = 15.000000000000000000
+        Margins.Right = 12.000000000000000000
+        Margins.Bottom = 11.000000000000000000
+        Size.Width = 188.000000000000000000
+        Size.Height = 50.000000000000000000
         Size.PlatformDefault = False
-        TextSettings.Font.Size = 23.000000000000000000
-        TextSettings.Font.StyleExt = {00070000000000000004000000}
-        TextSettings.FontColor = xFFE9E8F1
-        TextSettings.WordWrap = False
-        Text = 'RetroMul'
-        TabOrder = 0
+        object LabelBrand: TLabel
+          Align = Client
+          StyledSettings = []
+          Size.Width = 188.000000000000000000
+          Size.Height = 31.000000000000000000
+          Size.PlatformDefault = False
+          TextSettings.Font.Size = 23.000000000000000000
+          TextSettings.Font.StyleExt = {00070000000000000004000000}
+          TextSettings.FontColor = xFFE9E8F1
+          TextSettings.WordWrap = False
+          Text = 'RetroMul'
+          TabOrder = 0
+        end
+        object LabelBrandVersion: TLabel
+          Align = Bottom
+          StyledSettings = []
+          Position.Y = 31.000000000000000000
+          Size.Width = 188.000000000000000000
+          Size.Height = 19.000000000000000000
+          Size.PlatformDefault = False
+          TextSettings.Font.Size = 13.000000000000000000
+          TextSettings.FontColor = xFFB8A6FA
+          TextSettings.WordWrap = False
+          TabOrder = 1
+        end
       end
     end
   end

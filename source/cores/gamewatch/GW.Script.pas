@@ -41,6 +41,8 @@ type
 
   TScriptNative = reference to function(const Args: TScriptValues): TScriptValues;
 
+  TScriptBeforeSweep = procedure of object;
+
   TScriptObject = class
     Marked: Boolean;
     procedure Mark; virtual;
@@ -112,8 +114,7 @@ type
     function Call(const Func: TScriptValue; const Args: TScriptValues): TScriptValues;
     function Get(const Target, Key: TScriptValue): TScriptValue;
     procedure Put(const Target, Key, Value: TScriptValue);
-    procedure Collect(const Roots: TScriptValues);
-    function IsAlive(Obj: TScriptObject): Boolean;
+    procedure Collect(const Roots: TScriptValues; BeforeSweep: TScriptBeforeSweep = nil);
     procedure BeginFrame;
     procedure SerializeState(Archive: TStateArchive);
     procedure TransferValue(Archive: TStateArchive; var Value: TScriptValue);
@@ -989,11 +990,6 @@ begin
   Result := TScriptValue.ObjectValue(F);
 end;
 
-function TScriptEngine.IsAlive(Obj: TScriptObject): Boolean;
-begin
-  Result := FObjects.Contains(Obj);
-end;
-
 procedure TScriptEngine.BeginFrame;
 begin
   FSteps := 0;
@@ -1463,7 +1459,7 @@ begin
     raise EReadError.Create('MGW unknown statement ' + Op);
 end;
 
-procedure TScriptEngine.Collect(const Roots: TScriptValues);
+procedure TScriptEngine.Collect(const Roots: TScriptValues; BeforeSweep: TScriptBeforeSweep);
 begin
   for var O in FObjects do
     O.Marked := False;
@@ -1471,6 +1467,8 @@ begin
   for var V in Roots do
     if V.Obj <> nil then
       V.Obj.Mark;
+  if Assigned(BeforeSweep) then
+    BeforeSweep;
   for var i := FObjects.Count - 1 downto 0 do
     if not FObjects[i].Marked then
       FObjects.Delete(i);

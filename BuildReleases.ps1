@@ -3,7 +3,8 @@
 .SYNOPSIS
 Builds Release binaries and packages them into releases/RetroMul-<platform>.zip.
 Each ZIP includes the repository's LICENSE and README.md at its root.
-Build logs are written to releases/build-logs.
+Updates the saved project version once and writes releases/version.txt after all ZIPs succeed.
+Use -BuildNumber with the full commit count when building from a shallow clone or an archive.
 .EXAMPLE
 .\BuildReleases.ps1
 .EXAMPLE
@@ -18,8 +19,11 @@ notarization. ARM64 linking may also require a configured Mac/PAServer profile.
 [CmdletBinding()]
 param(
     [ValidateSet('win32', 'win64', 'linux64', 'android32', 'android64', 'macos64', 'macosarm64')]
+    [ValidateNotNullOrEmpty()]
     [string[]] $Platforms = @('win32', 'win64', 'linux64', 'android32', 'android64', 'macos64', 'macosarm64'),
-    [string] $BdsPath = $env:BDS
+    [string] $BdsPath = $env:BDS,
+    [ValidateRange(1, 65535)]
+    [int] $BuildNumber
 )
 
 Set-StrictMode -Version Latest
@@ -99,6 +103,69 @@ function Set-ZipUnixHost([string] $Path) {
     } finally { $reader.Dispose(); $stream.Dispose() }
 }
 
+# Resolve the build once, before the first platform. IDE builds consume the saved files.
+if (-not $PSBoundParameters.ContainsKey('BuildNumber')) {
+    $shallow = git -C $PSScriptRoot rev-parse --is-shallow-repository
+    if ($LASTEXITCODE -ne 0 -or $shallow -ne 'false') {
+        throw 'Use a full Git checkout or pass -BuildNumber with the commit count.'
+    }
+    $BuildNumber = git -C $PSScriptRoot rev-list --count HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot determine RetroMul build number.' }
+}
+
+$projectText = [IO.File]::ReadAllText($projectFile)
+[xml] $projectXml = $projectText
+$parts = foreach ($key in 'VerInfo_MajorVer', 'VerInfo_MinorVer', 'VerInfo_Release', 'VerInfo_Build') {
+    $nodes = $projectXml.SelectNodes("/*[local-name()='Project']/*[local-name()='PropertyGroup']/*[local-name()='$key']")
+    if ($nodes.Count -ne 1 -or $nodes[0].InnerText -notmatch '^[0-9]{1,5}$' -or [int]$nodes[0].InnerText -gt 65535) {
+        throw "Expected one numeric $key in $projectFile."
+    }
+    [int]$nodes[0].InnerText
+}
+$fullVersion = ($parts[0..2] + $BuildNumber) -join '.'
+Write-Host "Preparing RetroMul $fullVersion"
+
+# The Linux object contains only the UAPI.8 package note. Keep it alongside
+# the Pascal include so a clean Linux build needs no generation step.
+$noteFile = Join-Path $buildLogDirectory 'package.note'
+$objectFile = Join-Path $buildLogDirectory 'RM.Package.o'
+$json = [ordered]@{ name = 'RetroMul'; version = $fullVersion; architecture = 'x86_64'; vendor = 'HemulGM' } | ConvertTo-Json -Compress
+$data = [Text.Encoding]::UTF8.GetBytes($json + [char]0)
+$note = [IO.BinaryWriter]::new([IO.File]::Create($noteFile))
+try {
+    $note.Write(4)
+    $note.Write($data.Length)
+    $note.Write(0xcafe1a7e)
+    $note.Write([Text.Encoding]::ASCII.GetBytes("FDO`0"))
+    $note.Write($data)
+    while ($note.BaseStream.Position % 4) { $note.Write([byte]0) }
+} finally { $note.Dispose() }
+& "$env:BDS\bin64\llvm-objcopy.exe" -I binary -O elf64-x86-64 --strip-all `
+    --set-section-type=.data=7 --set-section-alignment=.data=4 `
+    --rename-section=.data=.note.package,alloc,readonly,contents $noteFile $objectFile
+if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the Linux package note.' }
+
+$versionFile = Join-Path $releaseDirectory 'version.txt'
+# A failed or partial rebuild must not advertise the previous tag.
+if (Test-Path -LiteralPath $versionFile -PathType Leaf) { Remove-Item -LiteralPath $versionFile }
+$encoding = [Text.UTF8Encoding]::new($true)
+$include = Join-Path $projectDirectory 'RM.Build.inc'
+$text = "RetroMulVersion = '$fullVersion';`r`n"
+if (-not (Test-Path -LiteralPath $include) -or [IO.File]::ReadAllText($include) -cne $text) {
+    [IO.File]::WriteAllText($include, $text, $encoding)
+}
+$linuxObject = Join-Path $projectDirectory 'RM.Package.o'
+if (-not (Test-Path -LiteralPath $linuxObject) -or
+    (Get-FileHash -LiteralPath $linuxObject).Hash -ne (Get-FileHash -LiteralPath $objectFile).Hash) {
+    Copy-Item -LiteralPath $objectFile -Destination $linuxObject -Force
+}
+if ($parts[3] -ne $BuildNumber) {
+    # Preserve the IDE's XML formatting, encoding and unrelated project options.
+    $updated = $projectText.Replace("<VerInfo_Build>$($parts[3])</VerInfo_Build>", "<VerInfo_Build>$BuildNumber</VerInfo_Build>")
+    if ($updated -ceq $projectText) { throw "Cannot update VerInfo_Build in $projectFile." }
+    [IO.File]::WriteAllText($projectFile, $updated, $encoding)
+}
+
 $platformNames = @{ win32 = 'Win32'; win64 = 'Win64'; linux64 = 'Linux64'; android32 = 'Android'; android64 = 'Android64'; macos64 = 'OSX64'; macosarm64 = 'OSXARM64' }
 foreach ($prefix in ($Platforms | Select-Object -Unique)) {
     $prefix = $prefix.ToLowerInvariant()
@@ -119,7 +186,6 @@ foreach ($prefix in ($Platforms | Select-Object -Unique)) {
     if ($isMacTarget) {
         # Match the project's Release deployment resource, including per-platform
         # overrides, rather than assuming both architectures use the same icon.
-        [xml] $projectXml = Get-Content -LiteralPath $projectFile -Raw -Encoding UTF8
         $iconDeployment = @($projectXml.Project.ProjectExtensions.BorlandProject.Deployment.DeployFile |
             Where-Object { $_.Class -eq 'ProjectOSXResource' -and $_.Configuration -eq 'Release' -and
                 $_.Platform.Name -eq $platform -and $_.Platform.RemoteName -eq "$projectName.icns" })
@@ -193,3 +259,6 @@ foreach ($prefix in ($Platforms | Select-Object -Unique)) {
     Write-Host "Created $archivePath"
     if ($isMacTarget) { Write-Host 'The .app bundle has not been signed or notarized by this script.' }
 }
+
+[IO.File]::WriteAllText($versionFile, $fullVersion + [Environment]::NewLine)
+Write-Host "Saved $fullVersion to $versionFile"

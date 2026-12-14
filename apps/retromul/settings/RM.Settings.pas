@@ -104,7 +104,8 @@ type
     PathCategoryScraping: TPath;
     ListBoxItemAchievements: TListBoxItem;
     TimerScraperStatus: TTimer;
-    LabelBrand: TLabel;
+    LayoutSettingsBrand, LayoutBrandText: TLayout;
+    LabelBrand, LabelBrandVersion: TLabel;
     PathBrandIcon: TPath;
   private
     {$IFDEF ISMOBILE}
@@ -332,7 +333,7 @@ type
 implementation
 
 uses
-  RM.Settings.Template.Group, RM.Settings.Template.Row,
+  RM.Version, RM.Settings.Template.Group, RM.Settings.Template.Row,
   RM.Settings.Template.Path, RM.Settings.Template.Interval,
   RM.Settings.Template.Volume, RM.Settings.Template.Track,
   RM.Settings.Template.Preview, RM.Settings.Template.Binding, System.Math,
@@ -560,6 +561,7 @@ constructor TSettingsView.CreateSettings(AOwner: TComponent; const Storage: ISto
 begin
   FBuilding := True;
   inherited Create(AOwner);
+  LabelBrandVersion.Text := RetroMulVersionLabel;
   FCategory := SETTINGS_CATEGORY_GENERAL;
   FPage := 'main';
   FCorePage := '';
@@ -2847,7 +2849,7 @@ begin
       Status: string;
     begin
       try
-        Client := TRAHttpClient.Create(RARetroMulUserAgent);
+        Client := TRAHttpClient.Create(RetroMulUserAgent);
         try
           Credentials := TRASession.Login(Client.Post, Settings.UserName, Password);
         finally

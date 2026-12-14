@@ -3,14 +3,15 @@
 .SYNOPSIS
 Creates a GitHub Release and uploads platform ZIPs and Windows MSIX packages.
 .EXAMPLE
-.\CreateRelease.ps1 -Tag v1.0.0
+.\CreateRelease.ps1
 .EXAMPLE
 .\CreateRelease.ps1 -Tag v1.1.0-beta.1 -Prerelease -NotesFile .\release-notes.md
 .EXAMPLE
-.\CreateRelease.ps1 -Tag v1.0.0 -WhatIf
+.\CreateRelease.ps1 -WhatIf
 .NOTES
 Requires GitHub CLI (gh) authenticated with access to the repository.
-Uses existing files; run BuildReleases.ps1 and BuildStorePackage.ps1 first.
+Run BuildReleases.ps1 and BuildStorePackage.ps1 first. The default tag is
+v<major>.<minor>.<patch>.<build> from releases/version.txt. Pass -Tag to override it.
 Includes RetroMul-x64.msix by default. Use -StoreArchitectures x86,x64 for both
 Windows packages or -StoreArchitectures @() to upload only platform ZIPs.
 If the tag does not exist,
@@ -19,7 +20,6 @@ Creates a published Latest release by default. Use -Prerelease for a preview.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [Parameter(Mandatory = $true)]
     [ValidatePattern('^[^\s-][^\s]*$')]
     [string] $Tag,
     [ValidatePattern('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')]
@@ -38,8 +38,19 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (-not $Title) { $Title = "RetroMul $Tag" }
 $releaseDirectory = Join-Path $PSScriptRoot 'releases'
+if (-not $Tag) {
+    $versionFile = Join-Path $releaseDirectory 'version.txt'
+    if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
+        throw 'Missing releases/version.txt. Run BuildReleases.ps1 first or specify -Tag.'
+    }
+    $version = [IO.File]::ReadAllText($versionFile).Trim()
+    if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw "Expected a four-part version in $versionFile."
+    }
+    $Tag = "v$version"
+}
+if (-not $Title) { $Title = "RetroMul $Tag" }
 $assets = @(
     foreach ($platform in ($Platforms | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)) {
         $assetPath = Join-Path $releaseDirectory "RetroMul-$platform.zip"

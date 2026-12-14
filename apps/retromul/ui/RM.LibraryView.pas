@@ -83,6 +83,8 @@ type
 
   TLibraryView = class(TFrame)
     PanelSidebar, PanelInspector: TPanel;
+    LayoutLibraryBrand, LayoutBrandText: TLayout;
+    LabelBrand, LabelBrandVersion: TLabel;
     LayoutOpenOpticalDisc, LayoutCompactOpenOpticalDisc: TLayout;
     ButtonOpenRom, ButtonCompactOpen, ButtonOpenOpticalDisc, ButtonCompactOpenOpticalDisc: TButton;
     LayoutCompactActions, LayoutPlatformCombo: TLayout;
@@ -609,6 +611,7 @@ implementation
 {$R *.fmx}
 
 uses
+  RM.Version,
   {$IFDEF ANDROID}
   Core.Storage.Android,
   {$ENDIF}
@@ -807,6 +810,8 @@ constructor TLibraryView.CreateLibrary(AOwner: TComponent; const Storage: IStora
 begin
   FBuilding := True;
   inherited Create(AOwner);
+  LabelBrandVersion.Text := RetroMulVersionLabel;
+  LabelPadBrand.Text := LabelBrand.Text + ' ' + RetroMulVersionLabel;
   FStorage := Storage;
   FAchievementAccount := AchievementAccount;
   FAchievementBadges := TDictionary<string, TBytes>.Create;
@@ -2154,7 +2159,7 @@ function ReadLibraryAchievementCatalog(ConsoleId: Cardinal; Hashes: THashSet<str
 begin
   Result := False;
   try
-    var Client := TRAHttpClient.Create(RARetroMulUserAgent);
+    var Client := TRAHttpClient.Create(RetroMulUserAgent);
     try
       var Response := Client.Post(TRARequest.FetchGamesList(ConsoleId));
       try
@@ -2512,7 +2517,7 @@ begin
         var Client: TRAHttpClient := nil;
         try
           try
-            Client := TRAHttpClient.Create(RARetroMulUserAgent);
+            Client := TRAHttpClient.Create(RetroMulUserAgent);
             Definitions := FetchRAGameAchievements(Storage, Client, Credentials, Digest, ConsoleId, GameIds);
             if Length(Definitions) = 0 then
               Status := 'No achievement sets found.';
@@ -2786,7 +2791,7 @@ begin
   TThread.CreateAnonymousThread(
     procedure
     begin
-      var Client := TRAHttpClient.Create(RARetroMulUserAgent);
+      var Client := TRAHttpClient.Create(RetroMulUserAgent);
       try
         for var URL in Pending do
         begin
@@ -4873,7 +4878,7 @@ begin
       LayoutPadHeaderSection.Height := IfThen(Short, 34, 42);
       LayoutPadPlatforms.Height := IfThen(Short, 34, 42);
       LabelPadBrand.Visible := Width >= 760;
-      LabelPadBrand.Width := IfThen(Width < 1100, 72, 108);
+      LabelPadBrand.Width := IfThen(Width < 1100, 144, 164);
       TextPadClock.Visible := Width >= 650;
       TextPadClock.Width := 58;
       PathPadBrandIcon.Visible := Width >= 600;
@@ -5573,7 +5578,6 @@ begin
     if FPadGames.Count > 0 then
       FSelected := FPadGames[0];
   end;
-  LabelPadBrand.Text := 'RetroMul';
   ButtonGamepadView.Hint := Translate('Gamepad');
   ButtonPadDesktop.Text := 'B  ' + Translate('Back');
   ButtonPadSettings.Text := Translate('Settings');

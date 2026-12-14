@@ -100,11 +100,12 @@ type
 implementation
 
 uses
-  System.SyncObjs, System.UITypes, RM.Input, System.IOUtils, System.Diagnostics,
-  System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.OpenDialog, Core.Storage,
-  Core.EmulatorFactory, Core.InputConfig, Core.Platforms, Core.CD.Physical,
-  RM.Gamepad, RM.Dialogs, RM.Styles, Core.SavePaths, Core.PlatformServices,
-  NES.Types, RA.Account, RA.Console, RA.Hash, RA.Runtime, RA.Session,
+  RM.Version, System.SyncObjs, System.UITypes, RM.Input, System.IOUtils,
+  System.Diagnostics, System.Net.URLClient, FMX.Forms, FMX.Objects,
+  FMX.OpenDialog, Core.Storage, Core.EmulatorFactory, Core.InputConfig,
+  Core.Platforms, Core.CD.Physical, RM.Gamepad, RM.Dialogs, RM.Styles,
+  Core.SavePaths, Core.PlatformServices, NES.Types, RA.Account, RA.Console,
+  RA.Hash, RA.Runtime, RA.Session,
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ELSE}
@@ -364,17 +365,17 @@ begin
     begin
       try
         if ArcadeDigest <> '' then
-          Connection := OpenRAHashedConnection(ConsoleId, ArcadeDigest, Credentials, RARetroMulUserAgent, SharePresence, Storage)
+          Connection := OpenRAHashedConnection(ConsoleId, ArcadeDigest, Credentials, RetroMulUserAgent, SharePresence, Storage)
         else if HashFromFile then
         begin
           var Digest: string;
           if TryHashRAFile(Storage, SystemId, Location, Media, Digest) then
-            Connection := OpenRAHashedConnection(ConsoleId, Digest, Credentials, RARetroMulUserAgent, SharePresence, Storage)
+            Connection := OpenRAHashedConnection(ConsoleId, Digest, Credentials, RetroMulUserAgent, SharePresence, Storage)
           else
             ReasonKey := 'ROM not recognized.';
         end
         else
-          Connection := OpenRAConnection(TRARomConsole(ConsoleId), ROM, Credentials, RARetroMulUserAgent, SharePresence, Storage);
+          Connection := OpenRAConnection(TRARomConsole(ConsoleId), ROM, Credentials, RetroMulUserAgent, SharePresence, Storage);
         if (Connection <> nil) and (Length(DiscProgress) > 0) and (Connection.GameData.ID = DiscProgressGame) then
           Connection.RestoreProgress(DiscProgress);
       except

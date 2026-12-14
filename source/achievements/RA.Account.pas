@@ -12,7 +12,6 @@ const
   RALastProgressUserKey = 'LastProgressUser';
   RAScanLibraryROMsKey = 'ScanLibraryROMs';
   RAScanLibraryROMsDefault = True;
-  RARetroMulUserAgent = 'RetroMul/1.0.0.0 ' + RAUserAgentClause;
   RANotificationDefaultDuration = 4500;
   RANotificationMinDuration = 1000;
   RANotificationMaxDuration = 30000;

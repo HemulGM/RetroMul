@@ -3,7 +3,9 @@
 .SYNOPSIS
 Builds Release binaries and packages them into releases/RetroMul-<platform>.zip.
 Each ZIP includes the repository's LICENSE and README.md at its root.
-Updates the saved project version once and writes releases/version.txt after all ZIPs succeed.
+Reads RetroMulMajor, RetroMulMinor and RetroMulPatch from apps/retromul/RM.Build.inc.
+Updates only RetroMulBuild in that file and synchronizes all project configurations.
+Writes releases/version.txt after all ZIPs succeed.
 Use -BuildNumber with the full commit count when building from a shallow clone or an archive.
 .EXAMPLE
 .\BuildReleases.ps1
@@ -113,16 +115,29 @@ if (-not $PSBoundParameters.ContainsKey('BuildNumber')) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot determine RetroMul build number.' }
 }
 
+# Keep the original text so changing the build preserves the Pascal expression and comments.
+$include = Join-Path $projectDirectory 'RM.Build.inc'
+$includeText = [IO.File]::ReadAllText($include)
+$parts = @{}
+foreach ($name in 'Major', 'Minor', 'Patch', 'Build') {
+    $declarations = [regex]::Matches($includeText, "(?im)^[ \t]*RetroMul$name[ \t]*=[ \t]*'([^'\r\n]*)'[ \t]*;")
+    if ($declarations.Count -ne 1) { throw "Expected one RetroMul$name constant in $include." }
+    $value = $declarations[0].Groups[1]
+    if ($value.Value -notmatch '^[0-9]{1,5}$' -or [int]$value.Value -gt 65535) {
+        throw "RetroMul$name in $include must contain a number from 0 to 65535."
+    }
+    $parts[$name] = $value.Value
+    if ($name -eq 'Build') { $buildValue = $value }
+}
+$shortVersion = ($parts.Major, $parts.Minor, $parts.Patch) -join '.'
+$fullVersion = "$shortVersion.$BuildNumber"
+$androidVersionCode = [decimal]$fullVersion.Replace('.', '')
+if ($androidVersionCode -gt 2100000000) {
+    throw "Android versionCode $androidVersionCode exceeds 2100000000."
+}
+
 $projectText = [IO.File]::ReadAllText($projectFile)
 [xml] $projectXml = $projectText
-$parts = foreach ($key in 'VerInfo_MajorVer', 'VerInfo_MinorVer', 'VerInfo_Release', 'VerInfo_Build') {
-    $nodes = $projectXml.SelectNodes("/*[local-name()='Project']/*[local-name()='PropertyGroup']/*[local-name()='$key']")
-    if ($nodes.Count -ne 1 -or $nodes[0].InnerText -notmatch '^[0-9]{1,5}$' -or [int]$nodes[0].InnerText -gt 65535) {
-        throw "Expected one numeric $key in $projectFile."
-    }
-    [int]$nodes[0].InnerText
-}
-$fullVersion = ($parts[0..2] + $BuildNumber) -join '.'
 Write-Host "Preparing RetroMul $fullVersion"
 
 # The Linux object contains only the UAPI.8 package note. Keep it alongside
@@ -149,20 +164,46 @@ $versionFile = Join-Path $releaseDirectory 'version.txt'
 # A failed or partial rebuild must not advertise the previous tag.
 if (Test-Path -LiteralPath $versionFile -PathType Leaf) { Remove-Item -LiteralPath $versionFile }
 $encoding = [Text.UTF8Encoding]::new($true)
-$include = Join-Path $projectDirectory 'RM.Build.inc'
-$text = "RetroMulVersion = '$fullVersion';`r`n"
-if (-not (Test-Path -LiteralPath $include) -or [IO.File]::ReadAllText($include) -cne $text) {
-    [IO.File]::WriteAllText($include, $text, $encoding)
+if ($parts.Build -cne [string]$BuildNumber) {
+    $updatedInclude = $includeText.Remove($buildValue.Index, $buildValue.Length).Insert($buildValue.Index, [string]$BuildNumber)
+    [IO.File]::WriteAllText($include, $updatedInclude, $encoding)
 }
 $linuxObject = Join-Path $projectDirectory 'RM.Package.o'
 if (-not (Test-Path -LiteralPath $linuxObject) -or
     (Get-FileHash -LiteralPath $linuxObject).Hash -ne (Get-FileHash -LiteralPath $objectFile).Hash) {
     Copy-Item -LiteralPath $objectFile -Destination $linuxObject -Force
 }
-if ($parts[3] -ne $BuildNumber) {
-    # Preserve the IDE's XML formatting, encoding and unrelated project options.
-    $updated = $projectText.Replace("<VerInfo_Build>$($parts[3])</VerInfo_Build>", "<VerInfo_Build>$BuildNumber</VerInfo_Build>")
-    if ($updated -ceq $projectText) { throw "Cannot update VerInfo_Build in $projectFile." }
+
+# The IDE may also store individual version overrides in platform/configuration groups.
+$projectVersions = @{
+    VerInfo_MajorVer = $parts.Major
+    VerInfo_MinorVer = $parts.Minor
+    VerInfo_Release = $parts.Patch
+    VerInfo_Build = $BuildNumber
+}
+$updated = $projectText
+foreach ($key in $projectVersions.Keys) {
+    $updated = [regex]::Replace($updated, "(?<=<$key>)[^<]*(?=</$key>)", [string]$projectVersions[$key])
+}
+# Keep literal values in VerInfo_Keys for the RAD Studio version editor.
+$versions = @{
+    FileVersion = $fullVersion
+    ProductVersion = $fullVersion
+    versionCode = $androidVersionCode
+    versionName = $fullVersion
+    CFBundleVersion = $BuildNumber
+    CFBundleShortVersionString = $shortVersion
+}
+$updated = [regex]::Replace($updated, '<VerInfo_Keys>[^<]*</VerInfo_Keys>', {
+    param($keys)
+    [regex]::Replace($keys.Value, '(?<=[>;])(\w+)=[^;<]*', {
+        param($field)
+        $key = $field.Groups[1].Value
+        if ($versions.ContainsKey($key)) { return "$key=$($versions[$key])" }
+        return $field.Value
+    })
+})
+if ($updated -cne $projectText) {
     [IO.File]::WriteAllText($projectFile, $updated, $encoding)
 }
 

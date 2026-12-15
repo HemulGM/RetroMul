@@ -7,7 +7,7 @@ uses
 
 type
   // Optional gate on Display for later submissions from the presentation
-  // thread. Only private copies of a frame can be used after the callback.
+  // thread. Retain the immutable surface or copy transient buffers in the callback.
   IEmulationVulkanQueue = interface
     ['{41362E2E-7160-42C6-B17A-54C4250C1409}']
     function TryEnter: Boolean;
@@ -16,7 +16,8 @@ type
 
   // Display keeps the buffer's Vulkan device alive for any cached presentation resources.
   // Buffer contains tightly packed premultiplied BGRA8, transfer-source capable.
-  // The producer serializes its queue and lends the buffer only during the call.
+  // The producer lends the buffer only during the call unless the exact
+  // immutable DirectSurface from TVulkanFrameSlot.Acquire is retained.
   TVulkanFrameConsumer = reference to function(const Display: IInterface; Buffer: TVulkanBuffer): Boolean;
 
   IVulkanVideoSurface = interface(IEmulationVideoSurface)
@@ -59,6 +60,7 @@ end;
 procedure TVulkanFrameSlot.Acquire(const Surface: IEmulationVideoSurface; var Video: TEmulationVideoFrame);
 begin
   Clear;
+  Video.DirectSurface := nil;
   if Surface = nil then
     Exit;
   if not Supports(Surface, IVulkanVideoSurface, FSurface) then
@@ -70,6 +72,7 @@ begin
   if FSerial = 0 then
     Inc(FSerial);
   Video.DirectId := FSerial;
+  Video.DirectSurface := Surface;
   var Held := Surface;
   Video.LoadPixels :=
     function: TArray<TAlphaColor>

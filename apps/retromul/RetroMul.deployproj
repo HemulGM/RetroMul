@@ -838,15 +838,6 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
-            <RemoteDir>RetroMul\assets\internal\</RemoteDir>
-            <RemoteName>SMS.Region.inc</RemoteName>
-            <DeployClass>ProjectFile</DeployClass>
-            <Operation>0</Operation>
-            <LocalCommand/>
-            <RemoteCommand/>
-            <Overwrite>True</Overwrite>
-        </DeployFile>
         <DeployFile Include="Android64\Debug\strings.xml" Condition="'$(Config)'=='Debug'">
             <RemoteDir>RetroMul\res\values\</RemoteDir>
             <RemoteName>strings.xml</RemoteName>
@@ -976,6 +967,15 @@
         <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEBlend.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\assets\internal\</RemoteDir>
             <RemoteName>PSPGEHLEBlend.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\assets\internal\</RemoteDir>
+            <RemoteName>HW.Sega8.SMSRegion.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -1357,6 +1357,15 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\assets\internal\</RemoteDir>
+            <RemoteName>HW.Sega8.SMSRegion.inc</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
         <DeployFile Include="$(ProjectName).Artwork\Android\FM_NotificationIcon_36x36.png" Condition="'$(Config)'=='Debug'">
             <RemoteDir>RetroMul\res\drawable-hdpi\</RemoteDir>
             <RemoteName>ic_notification.png</RemoteName>
@@ -1650,15 +1659,6 @@
             <RemoteName>libRetroMul.so</RemoteName>
             <DeployClass>AndroidLibnativeMipsFile</DeployClass>
             <Operation>1</Operation>
-            <LocalCommand/>
-            <RemoteCommand/>
-            <Overwrite>True</Overwrite>
-        </DeployFile>
-        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
-            <RemoteDir>RetroMul\assets\internal\</RemoteDir>
-            <RemoteName>SMS.Region.inc</RemoteName>
-            <DeployClass>ProjectFile</DeployClass>
-            <Operation>0</Operation>
             <LocalCommand/>
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
@@ -1996,7 +1996,7 @@
         </DeployFile>
         <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
-            <RemoteName>SMS.Region.inc</RemoteName>
+            <RemoteName>HW.Sega8.SMSRegion.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3239,18 +3239,18 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\gpu\shaders\PSPGERaster.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
-            <RemoteName>SMS.Region.inc</RemoteName>
+            <RemoteName>PSPGERaster.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\gpu\shaders\PSPGERaster.pasm" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\cores\ps1\PS1.Arcade.ROMData.inc" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
-            <RemoteName>PSPGERaster.pasm</RemoteName>
+            <RemoteName>PS1.Arcade.ROMData.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3333,6 +3333,15 @@
         <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEVert.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>PSPGEHLEVert.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\GCCMPRDecode.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>GCCMPRDecode.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
@@ -3424,6 +3433,15 @@
         <DeployFile Include="..\..\source\gpu\shaders\PS2GSHLEFragment.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>PS2GSHLEFragment.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>HW.Sega8.SMSRegion.inc</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>

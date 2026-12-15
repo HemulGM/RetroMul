@@ -3,9 +3,39 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.SyncObjs, Core.Snapshots, PS1.Types;
+  System.SysUtils, System.Classes, System.SyncObjs, System.UITypes,
+  Core.Snapshots, Core.Emulation.Types, PS1.Types;
 
 type
+  TPS1RasterParams = record
+    X, Y, Width, Height, PageX, PageY, Palette: Integer;
+    Flags, Blend, Depth: Cardinal;
+    AndU, OrU, AndV, OrV, Mask: Cardinal;
+    Step: array[0..4] of Cardinal;
+  end;
+
+  TPS1Span = record
+    Left, Right: Integer;
+    A: array[0..4] of Cardinal;
+  end;
+
+  PPS1Span = ^TPS1Span;
+
+  TPS1RenderStats = record
+    Draws, Passes, Submissions, Readbacks, UploadedBytes, DownloadedBytes: UInt64;
+  end;
+
+  // CPU access is explicit. Between these calls the device owns the
+  // affected VRAM blocks and may still have queued draws for them.
+  IPS1RasterDevice = interface
+    procedure Reset;
+    procedure HostAccess(X, Y, Width, Height: Integer; Writing: Boolean);
+    procedure Draw(const Params: TPS1RasterParams; Spans: PPS1Span; const Clut: array of Word);
+    function Render(X, Y, PixelBytes, SourceWidth, Width, Height, Lines: Integer): IEmulationVideoSurface;
+    procedure ReadCapture(var Pixels: TArray<TAlphaColor>);
+    function Stats: TPS1RenderStats;
+  end;
+
   // Drawing environment set by GP0(E1h..E6h) and GP1(09h).
   TPS1DrawEnvironment = record
     DrawMode, TextureWindow, AreaTopLeft, AreaBottomRight, Offset: Cardinal;
@@ -16,7 +46,7 @@ type
 
   // Draws GP0 polygons, lines and rectangles into VRAM.
   TPS1Rasterizer = class
-  private
+  public
     const
     // 4x4 dither offsets added to 8-bit colors before truncation to 5 bits
     // (here so that the inline Shade can use them).
@@ -35,6 +65,8 @@ type
         PixelWork: Integer;
       end;
   private
+    FParams: TPS1RasterParams;
+    FSpans: array[0..1023] of TPS1Span;
     FVRAM: TPS1VRAM;
     FYMask, FYShift, FOffsetShift: Integer;
     FType1: Boolean;
@@ -45,6 +77,9 @@ type
     FClutAttribute: Cardinal;
     FLeft, FTop, FRight, FBottom: Integer;
     FOffsetX, FOffsetY: Integer;
+    function BeginDraw(const Mode: TMode; Left, Top, Right, Bottom: Integer): Boolean;
+    function DrawSpan(Y: Integer): PPS1Span; inline;
+    procedure FinishDraw;
     procedure PrepareArea;
     procedure PrepareMode(var Mode: TMode; DrawMode: Cardinal);
     procedure PrepareWork(var Mode: TMode);
@@ -57,6 +92,7 @@ type
     // Rows of this parity are left alone (interlaced output with drawing to
     // the displayed field prohibited); -1 draws every row.
     SkipParity: Integer;
+    Device: IPS1RasterDevice;
     // Drawing time of the primitives so far, in 1/256 CPU cycles; the GPU
     // collects and clears it.
     Work: Int64;
@@ -272,6 +308,8 @@ begin
 
   var X := Integer(Attribute and $3F) * 16;
   var Row := Integer((Attribute shr 6) and Cardinal(FYMask)) * PS1VRAMWidth;
+  if Device <> nil then
+    Device.HostAccess(X, Row div PS1VRAMWidth, Needed, 1, False);
   for var I := 0 to Needed - 1 do
     FClut[I] := FVRAM[Row + ((X + I) and $3FF)];
   FClutCount := Needed;
@@ -419,6 +457,56 @@ begin
   FVRAM[Index] := Word(R5 or (G5 shl 5) or (B5 shl 10)) or Mask;
 end;
 
+// A primitive sampling its own destination has sequential feedback.
+// Keep that case on the CPU, including the wrap at the end of a row.
+function TPS1Rasterizer.BeginDraw(const Mode: TMode; Left, Top, Right, Bottom: Integer): Boolean;
+begin
+  Result := False;
+  if (Right <= Left) or (Bottom <= Top) then
+    Exit;
+  if Mode.Textured then
+  begin
+    var Pitch := 64 shl Mode.Depth;
+    var PageY := Mode.PageY and FYMask;
+    if (Top < PageY + 256) and (Bottom > PageY) and
+      ((Right > Mode.PageX) and (Left < Mode.PageX + Pitch) or
+      (Left < Mode.PageX + Pitch - PS1VRAMWidth)) then
+    begin
+      Device.HostAccess(Mode.PageX, PageY, Pitch, 256, False);
+      Device.HostAccess(Left, Top, Right - Left, Bottom - Top, True);
+      Exit;
+    end;
+  end;
+  FParams := Default(TPS1RasterParams);
+  FParams.X := Left;
+  FParams.Y := Top;
+  FParams.Width := Right - Left;
+  FParams.Height := Bottom - Top;
+  FParams.Flags := Ord(Mode.Textured) or (Ord(Mode.Raw) shl 1) or (Ord(Mode.Dither) shl 2) or
+    (Ord(Mode.SemiTransparent) shl 3) or (Ord(FEnv.MaskCheck) shl 4) or (Ord(Mode.Interleaved) shl 5);
+  FParams.Blend := Mode.Blend;
+  FParams.Depth := Mode.Depth;
+  FParams.Mask := Mode.MaskOut;
+  FParams.AndU := Mode.WindowAndU;
+  FParams.OrU := Mode.WindowOrU;
+  FParams.AndV := Mode.WindowAndV;
+  FParams.OrV := Mode.WindowOrV;
+  FParams.PageX := Mode.PageX;
+  FParams.PageY := Mode.PageY and FYMask;
+  FillChar(FSpans[0], FParams.Height * SizeOf(TPS1Span), 0);
+  Result := True;
+end;
+
+function TPS1Rasterizer.DrawSpan(Y: Integer): PPS1Span;
+begin
+  Result := @FSpans[Y - FParams.Y];
+end;
+
+procedure TPS1Rasterizer.FinishDraw;
+begin
+  Device.Draw(FParams, @FSpans[0], FClut);
+end;
+
 // Polygons cover pixels whose top-left corner lies inside the triangle; the
 // right and bottom edges are excluded. Attributes are linear in X and Y.
 procedure TPS1Rasterizer.Triangle(const V0, V1, V2: TVertex; const Mode: TMode);
@@ -542,6 +630,18 @@ begin
   var B := V0.B;
   var OpaqueTexture := Mode.Textured and not Mode.SemiTransparent and not FEnv.MaskCheck;
   var RawTexture := Mode.Raw or (not NeedColor and not Mode.Dither and (R = 128) and (G = 128) and (B = 128));
+  var Accelerate := (Device <> nil) and not FMeasureOnly and
+    BeginDraw(Mode, Max(MinX, FLeft), RowFirst, Min(MaxX, FRight + 1), RowLast + 1);
+  if Accelerate then
+  begin
+    Acc[0] := R shl AttributeFraction;
+    Acc[1] := G shl AttributeFraction;
+    Acc[2] := B shl AttributeFraction;
+    Acc[3] := 0;
+    Acc[4] := 0;
+    for var J := 0 to PlaneCount - 1 do
+      FParams.Step[Planes[J]] := Cardinal(GradX[Planes[J]]);
+  end;
   for var Y := RowFirst to RowLast do
   begin
     Inc(Work, RowWork);
@@ -576,6 +676,15 @@ begin
     begin
       var I := Planes[J];
       Acc[I] := Base[I] + (X0 - O.X) * GradX[I] + (Y - O.Y) * GradY[I];
+    end;
+    if Accelerate then
+    begin
+      var Span := DrawSpan(Y);
+      Span.Left := X0;
+      Span.Right := Integer(Right);
+      for var I := 0 to 4 do
+        Span.A[I] := Cardinal(Acc[I]);
+      Continue;
     end;
     if OpaqueTexture then
     begin
@@ -655,6 +764,8 @@ begin
       end;
     end;
   end;
+  if Accelerate then
+    FinishDraw;
 end;
 
 procedure TPS1Rasterizer.Polygon(const Words: array of Cardinal);
@@ -788,6 +899,13 @@ begin
     StepG := (Integer((Color1 shr 8) and $FF) - G0) * AttributeOne div Steps;
     StepB := (Integer((Color1 shr 16) and $FF) - B0) * AttributeOne div Steps;
   end;
+  if Device <> nil then
+  begin
+    var Left := Max(FLeft, Min(X0, X1));
+    var Top := Max(FTop, Min(Y0, Y1));
+    Device.HostAccess(Left, Top, Min(FRight, Max(X0, X1)) - Left + 1,
+      Min(FBottom, Max(Y0, Y1)) - Top + 1, True);
+  end;
   for var K := 0 to Steps do
   begin
     var X := X0;
@@ -875,6 +993,10 @@ begin
   var ColumnLast := FRight - X0;
   if ColumnLast > Width - 1 then
     ColumnLast := Width - 1;
+  var Accelerate := (Device <> nil) and not FMeasureOnly and
+    BeginDraw(Mode, X0 + ColumnFirst, Max(Y0, FTop), X0 + ColumnLast + 1, Min(Y0 + Height, FBottom + 1));
+  if Accelerate then
+    FParams.Step[3] := Cardinal(StepU shl AttributeFraction);
   for var Row := 0 to Height - 1 do
   begin
     var Y := Y0 + Row;
@@ -887,6 +1009,18 @@ begin
     if FMeasureOnly then
       Continue;
     var V := (Integer((UV shr 8) and $FF) + Row * StepV) and $FF;
+    if Accelerate then
+    begin
+      var Span := DrawSpan(Y);
+      Span.Left := X0 + ColumnFirst;
+      Span.Right := X0 + ColumnLast + 1;
+      Span.A[0] := R shl AttributeFraction;
+      Span.A[1] := G shl AttributeFraction;
+      Span.A[2] := B shl AttributeFraction;
+      Span.A[3] := ((StartU + ColumnFirst * StepU) and $FF) shl AttributeFraction;
+      Span.A[4] := V shl AttributeFraction;
+      Continue;
+    end;
     for var Column := ColumnFirst to ColumnLast do
     begin
       var X := X0 + Column;
@@ -900,6 +1034,8 @@ begin
       Shade(Mode, X, Y, R, G, B, Texture);
     end;
   end;
+  if Accelerate then
+    FinishDraw;
 end;
 
 procedure TPS1Rasterizer.Fill(const Words: array of Cardinal);
@@ -916,6 +1052,44 @@ begin
 
   var C := Words[0];
   var Color := Word(((C shr 3) and $1F) or (((C shr 11) and $1F) shl 5) or (((C shr 19) and $1F) shl 10));
+  if Device <> nil then
+  begin
+    // Fill ignores the drawing mask, area and field parity.
+    for var Row := 0 to Height - 1 do
+    begin
+      var Span: PPS1Span := @FSpans[Row];
+      Span^.A[0] := (C and 255) shl AttributeFraction;
+      Span^.A[1] := ((C shr 8) and 255) shl AttributeFraction;
+      Span^.A[2] := ((C shr 16) and 255) shl AttributeFraction;
+    end;
+    var Top := Y;
+    while Height > 0 do
+    begin
+      var Left := X;
+      var Remaining := Width;
+      var Rows := Min(Height, FYMask + 1 - Top);
+      while Remaining > 0 do
+      begin
+        var Count := Min(Remaining, PS1VRAMWidth - Left);
+        FParams := Default(TPS1RasterParams);
+        FParams.X := Left;
+        FParams.Y := Top;
+        FParams.Width := Count;
+        FParams.Height := Rows;
+        for var Row := 0 to Rows - 1 do
+        begin
+          FSpans[Row].Left := Left;
+          FSpans[Row].Right := Left + Count;
+        end;
+        FinishDraw;
+        Dec(Remaining, Count);
+        Left := 0;
+      end;
+      Dec(Height, Rows);
+      Top := 0;
+    end;
+    Exit;
+  end;
   var First := Width;
   if First > PS1VRAMWidth - X then
     First := PS1VRAMWidth - X;
@@ -946,6 +1120,11 @@ begin
   if FMeasureOnly then
     Exit;
 
+  if Device <> nil then
+  begin
+    Device.HostAccess(SourceX, SourceY, Width, Height, False);
+    Device.HostAccess(DestX, DestY, Width, Height, True);
+  end;
   var SourceFirst := Width;
   if SourceFirst > PS1VRAMWidth - SourceX then
     SourceFirst := PS1VRAMWidth - SourceX;

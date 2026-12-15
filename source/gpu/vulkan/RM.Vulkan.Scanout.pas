@@ -22,8 +22,8 @@ type
     FLinear: Boolean;
     FDisabled: Boolean;
     FPool: array[0..7] of IVulkanVideoSurface;
-    function Reserve(Bytes: UInt64): IVulkanVideoSurface;
   public
+    function Reserve(Bytes: UInt64): IVulkanVideoSurface;
     constructor Create(Device: TVulkanCompute);
     constructor CreateSibling(Shared: TVulkanScanout);
     destructor Destroy; override;
@@ -32,6 +32,8 @@ type
   end;
 
 {$IFDEF VULKAN_PRESENT}
+function ScanoutCode(const Text: string): TArray<Cardinal>;
+
 function CreatePackedScanout(AdapterLUID: UInt64; const Source: string; PushSize: Integer; Shared: TVulkanScanout = nil): IEmulationScanout;
 
 // PackedViews also binds the same storage as integer words at 2 (input)

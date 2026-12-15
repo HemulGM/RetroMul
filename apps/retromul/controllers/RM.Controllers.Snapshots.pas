@@ -567,7 +567,7 @@ begin
   Result := FState.Session.Storage.ScreenshotFile(FState.Session.RomDisplayName);
   var Stream := TMemoryStream.Create;
   try
-    FView.ImageCanvas.Bitmap.SaveToStream(Stream);
+    FView.ImageCanvas.FrameBitmap.SaveToStream(Stream);
     FState.Session.Storage.WriteAtomic(Result, Stream);
   finally
     Stream.Free;

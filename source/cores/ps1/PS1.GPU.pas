@@ -3,11 +3,15 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.UITypes, Core.Snapshots, PS1.Types,
-  PS1.Scheduler, PS1.DMA, PS1.GPU.Raster;
+  System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
+  Core.Emulation.Types, PS1.Types, PS1.Scheduler, PS1.DMA, PS1.GPU.Raster;
 
 type
   TPS1BlankNotify = procedure(Active: Boolean; Time: Int64) of object;
+
+  TPS1ScanoutParams = record
+    Width, Height, SourceWidth, Lines, PixelBytes: Cardinal;
+  end;
 
   TPS1GPU = class(TPS1DMADevice)
   private
@@ -29,6 +33,12 @@ type
     FRaster: TPS1Rasterizer;
     FRasterWorker: TPS1RasterWorker;
     // Display control.
+    FVRAM: TPS1VRAM;
+    FDevice: IPS1RasterDevice;
+    FTransferReady: Boolean;
+    FScanout: IEmulationScanout;
+    FCaptured: TBytes;
+    FCaptureParams: TPS1ScanoutParams;
     FDisplayStart, FHorizontalRange, FVerticalRange, FDisplayMode: Cardinal;
     FDisplayDisabled, FInterrupt: Boolean;
     FDMADirection: Cardinal;
@@ -50,6 +60,8 @@ type
     function Busy: Boolean; inline;
     procedure AddWork(Units: Int64);
     procedure ResetCommands;
+    function GetVRAM: TPS1VRAM;
+    procedure PrepareTransfer;
     procedure FlushRaster;
     procedure InvalidateClut;
     function LineLength: Integer; inline;
@@ -74,15 +86,15 @@ type
     function OddField: Boolean;
     function FIFOEmpty: Boolean;
   public
-    // Direct inspection in serial mode, or after Output/SerializeState
-    // has drained the raster worker on the emulation thread.
-    VRAM: TPS1VRAM;
     // Called with the CPU cycle of each blanking edge.
     OnHBlank, OnVBlank: TPS1BlankNotify;
     // The dot clock rate is about to change.
     OnDotClockChange: TPS1Notify;
     // The GPU finished its drawing work and can take DMA again.
     OnReady: TPS1Notify;
+    // Reacquire on the emulation thread before external inspection or edits.
+    // Access synchronizes the CPU mirror and treats it as writable.
+    property VRAM: TPS1VRAM read GetVRAM;
     constructor Create(Scheduler: TPS1Scheduler; const IRQ: TPS1IRQRequest; PAL: Boolean; ParallelRaster: Boolean = False; const InitializeRasterThread: TProc = nil; CPUClock: Integer = PS1CPUClock; VRAMHeight: Integer = PS1VRAMHeight; Type1: Boolean = False);
     destructor Destroy; override;
     procedure Reset;
@@ -94,6 +106,10 @@ type
     procedure DrawEvent(Time: Int64);
     function DotCount(Time: Int64): Int64;
     function DotTime(Count: Int64): Int64;
+    procedure SetRenderer(const Scanout: IEmulationScanout; const Device: IPS1RasterDevice);
+    procedure DisplaySize(out Width, Height: Integer);
+    function RenderDisplay(SourceWidth, Width, Height, Lines: Integer): IEmulationVideoSurface;
+    procedure DecodeCapture(var Pixels: TArray<TAlphaColor>);
     // Converts the displayed VRAM area into premultiplied ARGB pixels.
     procedure Output(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
     function FramesPerSecond: Double;
@@ -145,15 +161,15 @@ begin
   FType1 := Type1;
   if FType1 then
     FYShift := 12;
-  SetLength(VRAM, PS1VRAMWidth * VRAMHeight);
+  SetLength(FVRAM, PS1VRAMWidth * VRAMHeight);
   FIRQ := IRQ;
   if PAL then
     FVideoClock := PS1VideoClockPAL
   else
     FVideoClock := PS1VideoClockNTSC;
-  FRaster := TPS1Rasterizer.Create(VRAM, @FEnv, ParallelRaster, Type1);
+  FRaster := TPS1Rasterizer.Create(FVRAM, @FEnv, ParallelRaster, Type1);
   if ParallelRaster then
-    FRasterWorker := TPS1RasterWorker.Create(VRAM, InitializeRasterThread, Type1);
+    FRasterWorker := TPS1RasterWorker.Create(FVRAM, InitializeRasterThread, Type1);
   Reset;
 end;
 
@@ -184,7 +200,9 @@ begin
   FlushRaster;
   if FRasterWorker <> nil then
     FRasterWorker.Raster.Reset;
-  FillChar(VRAM[0], Length(VRAM) * SizeOf(Word), 0);
+  if FDevice <> nil then
+    FDevice.Reset;
+  FillChar(FVRAM[0], Length(FVRAM) * SizeOf(Word), 0);
   ResetCommands;
   FRead := 0;
   FEnv := Default(TPS1DrawEnvironment);
@@ -595,6 +613,8 @@ begin
   FRaster.SkipParity := -1;
   if ((FDisplayMode and $24) = $24) and ((FEnv.DrawMode and $400) = 0) and not FInVBlank then
     FRaster.SkipParity := FField;
+  if FTransfer = 2 then
+    FTransferReady := False;
   var Kind := Op shr 5;
   if (FRasterWorker <> nil) and (((Kind >= 1) and (Kind <= 4)) or (Op = $02)) then
     FRasterWorker.Queue(FEnv, FRaster.SkipParity, Slice(FCommand, FCommandLength));
@@ -630,6 +650,7 @@ begin
     5, 6:
       begin
         FlushRaster;
+        FTransferReady := False;
         FTransferX := FCommand[1] and $3FF;
         FTransferY := (FCommand[1] shr 16) and FYMask;
         FTransferWidth := ((Sub32(FCommand[2] and $FFFF, 1)) and $3FF) + 1;
@@ -703,18 +724,30 @@ begin
   end;
 end;
 
+// Transfers can cross a vertical blank or a save/load boundary. Reclaim
+// the whole rectangle on the first word after each such boundary.
+procedure TPS1GPU.PrepareTransfer;
+begin
+  FlushRaster;
+  if FDevice <> nil then
+    FDevice.HostAccess(FTransferX, FTransferY, FTransferWidth, FTransferHeight, FTransfer = 1);
+  FTransferReady := True;
+end;
+
 procedure TPS1GPU.WritePixel(X, Y: Cardinal; Value: Word);
 begin
   var Index := (Y and FYMask) * PS1VRAMWidth + (X and $3FF);
-  if FEnv.MaskCheck and ((VRAM[Index] and $8000) <> 0) then
+  if FEnv.MaskCheck and ((FVRAM[Index] and $8000) <> 0) then
     Exit;
   if FEnv.MaskSet then
     Value := Value or $8000;
-  VRAM[Index] := Value;
+  FVRAM[Index] := Value;
 end;
 
 procedure TPS1GPU.WriteTransfer(Value: Cardinal);
 begin
+  if not FTransferReady then
+    PrepareTransfer;
   for var Half := 0 to 1 do
   begin
     if FTransfer <> 1 then
@@ -734,11 +767,13 @@ end;
 function TPS1GPU.ReadTransfer: Cardinal;
 begin
   Result := 0;
+  if not FTransferReady then
+    PrepareTransfer;
   for var Half := 0 to 1 do
   begin
     if FTransfer <> 2 then
       Break;
-    var Pixel := VRAM[((FTransferY + FTransferRow) and FYMask) * PS1VRAMWidth + ((FTransferX + FTransferColumn) and $3FF)];
+    var Pixel := FVRAM[((FTransferY + FTransferRow) and FYMask) * PS1VRAMWidth + ((FTransferX + FTransferColumn) and $3FF)];
     Result := Result or (Cardinal(Pixel) shl (Half * 16));
     Inc(FTransferColumn);
     if FTransferColumn >= FTransferWidth then
@@ -875,9 +910,32 @@ begin
   end;
 end;
 
-procedure TPS1GPU.Output(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
+function TPS1GPU.GetVRAM: TPS1VRAM;
 begin
   FlushRaster;
+  if FDevice <> nil then
+    FDevice.HostAccess(0, 0, PS1VRAMWidth, FYMask + 1, True);
+  Result := FVRAM;
+end;
+
+procedure TPS1GPU.SetRenderer(const Scanout: IEmulationScanout; const Device: IPS1RasterDevice);
+begin
+  FlushRaster;
+  if FDevice <> nil then
+    FDevice.HostAccess(0, 0, PS1VRAMWidth, FYMask + 1, False);
+  FTransferReady := False;
+  FScanout := Scanout;
+  FDevice := Device;
+  if FDevice <> nil then
+    FDevice.Reset;
+  if FRasterWorker <> nil then
+    FRasterWorker.Raster.Device := Device
+  else
+    FRaster.Device := Device;
+end;
+
+procedure TPS1GPU.DisplaySize(out Width, Height: Integer);
+begin
   var X1 := Integer(FHorizontalRange and $FFF);
   var X2 := Integer((FHorizontalRange shr 12) and $FFF);
   var Y1 := Integer(FVerticalRange and $3FF);
@@ -895,6 +953,95 @@ begin
     Width := 4;
   if Height < 2 then
     Height := 2;
+end;
+
+function TPS1GPU.RenderDisplay(SourceWidth, Width, Height, Lines: Integer): IEmulationVideoSurface;
+begin
+  Result := nil;
+  if (FScanout = nil) and (FDevice = nil) then
+    Exit;
+  var Bytes := 2 + Ord((FDisplayMode and $10) <> 0);
+  if FDisplayDisabled then
+    Bytes := 0;
+  if FDevice <> nil then
+  begin
+    FlushRaster;
+    FTransferReady := False;
+    Exit(FDevice.Render(FDisplayStart and $3FF, (FDisplayStart shr FYShift) and FYMask,
+        Bytes, SourceWidth, Width, Height, Lines));
+  end;
+  var Stride := SourceWidth * Bytes;
+  var Size := Stride * (Height div Lines);
+  if Size = 0 then
+    Size := 4;
+  var Target := FScanout.BeginUpload(Size);
+  if Target = nil then
+    Exit;
+  FlushRaster;
+  // Retain packed bytes, not a live VRAM pointer. Native-size previews may
+  // be requested after the guest has already started drawing the next frame.
+  if Length(FCaptured) < Size then
+    SetLength(FCaptured, Size);
+  var Dest := PByte(FCaptured);
+  if Bytes = 0 then
+    PCardinal(Dest)^ := 0
+  else
+  begin
+    var SourceY := FDisplayStart shr FYShift;
+    for var Row := 0 to Height div Lines - 1 do
+    begin
+      var Line := PByte(@FVRAM[((SourceY + Cardinal(Row)) and FYMask) * PS1VRAMWidth]);
+      var Offset := Integer(FDisplayStart and $3FF) * 2;
+      var Remaining := Stride;
+      while Remaining > 0 do
+      begin
+        var Count := PS1VRAMWidth * 2 - Offset;
+        if Count > Remaining then
+          Count := Remaining;
+        Move(Line[Offset], Dest^, Count);
+        Inc(Dest, Count);
+        Dec(Remaining, Count);
+        Offset := 0;
+      end;
+    end;
+  end;
+  Move(FCaptured[0], Target^, Size);
+  FCaptureParams.Width := Width;
+  FCaptureParams.Height := Height;
+  FCaptureParams.SourceWidth := SourceWidth;
+  FCaptureParams.Lines := Lines;
+  FCaptureParams.PixelBytes := Bytes;
+  Result := FScanout.Render(Width, Height, FCaptureParams, SizeOf(FCaptureParams));
+end;
+
+procedure TPS1GPU.DecodeCapture(var Pixels: TArray<TAlphaColor>);
+begin
+  if FDevice <> nil then
+  begin
+    FlushRaster;
+    FDevice.ReadCapture(Pixels);
+    Exit;
+  end;
+  SetLength(Pixels, FCaptureParams.SourceWidth * (FCaptureParams.Height div FCaptureParams.Lines));
+  var Src := PByte(FCaptured);
+  for var I := 0 to High(Pixels) do
+  begin
+    case FCaptureParams.PixelBytes of
+      2:
+        Pixels[I] := Color15[PWord(Src)^ and $7FFF];
+      3:
+        Pixels[I] := $FF000000 or (Cardinal(Src[0]) shl 16) or (Cardinal(Src[1]) shl 8) or Src[2];
+    else
+      Pixels[I] := $FF000000;
+    end;
+    Inc(Src, FCaptureParams.PixelBytes);
+  end;
+end;
+
+procedure TPS1GPU.Output(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
+begin
+  FlushRaster;
+  DisplaySize(Width, Height);
   if Length(Pixels) <> Width * Height then
     SetLength(Pixels, Width * Height);
   if FDisplayDisabled then
@@ -904,6 +1051,8 @@ begin
     Exit;
   end;
 
+  if FDevice <> nil then
+    FDevice.HostAccess(0, 0, PS1VRAMWidth, FYMask + 1, False);
   var SourceX := FDisplayStart and $3FF;
   var SourceY := (FDisplayStart shr FYShift) and FYMask;
   var Color24 := (FDisplayMode and $10) <> 0;
@@ -917,7 +1066,7 @@ begin
       if ByteX + Cardinal(Width) * 3 <= PS1VRAMWidth * 2 then
       begin
         // The row does not wrap: read its bytes in place.
-        var Source := PByte(@VRAM[Line]) + ByteX;
+        var Source := PByte(@FVRAM[Line]) + ByteX;
         for var Column := 0 to Width - 1 do
         begin
           Pixels[Target + Column] := $FF000000 or (Cardinal(Source[0]) shl 16) or (Cardinal(Source[1]) shl 8) or
@@ -932,7 +1081,7 @@ begin
           for var I := 0 to 2 do
           begin
             var Offset := ByteX + Cardinal(Column * 3 + I);
-            C[I] := (VRAM[Line + ((Offset shr 1) and $3FF)] shr ((Offset and 1) * 8)) and $FF;
+            C[I] := (FVRAM[Line + ((Offset shr 1) and $3FF)] shr ((Offset and 1) * 8)) and $FF;
           end;
           Pixels[Target + Column] := $FF000000 or (C[0] shl 16) or (C[1] shl 8) or C[2];
         end;
@@ -944,13 +1093,13 @@ begin
       var UntilWrap := PS1VRAMWidth - Integer(SourceX);
       if Count > UntilWrap then
         Count := UntilWrap;
-      var Source := PWord(@VRAM[Line + SourceX]);
+      var Source := PWord(@FVRAM[Line + SourceX]);
       for var Column := 0 to Count - 1 do
       begin
         Pixels[Target + Column] := Color15[Source^ and $7FFF];
         Inc(Source);
       end;
-      Source := @VRAM[Line];
+      Source := @FVRAM[Line];
       for var Column := Count to Width - 1 do
       begin
         Pixels[Target + Column] := Color15[Source^ and $7FFF];
@@ -963,7 +1112,13 @@ end;
 procedure TPS1GPU.SerializeState(State: TStateArchive);
 begin
   FlushRaster;
-  State.Field(VRAM[0], Length(VRAM) * SizeOf(Word));
+  FTransferReady := False;
+  if FDevice <> nil then
+    if State.Loading then
+      FDevice.Reset
+    else
+      FDevice.HostAccess(0, 0, PS1VRAMWidth, FYMask + 1, False);
+  State.Field(FVRAM[0], Length(FVRAM) * SizeOf(Word));
   State.Field(FCommand, SizeOf(FCommand));
   State.Field(FCommandCount, SizeOf(FCommandCount));
   State.Field(FCommandLength, SizeOf(FCommandLength));

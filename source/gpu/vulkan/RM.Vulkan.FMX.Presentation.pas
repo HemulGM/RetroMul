@@ -24,7 +24,7 @@ implementation
 
 {$IFDEF LINUX}
 uses
-  RM.ShaderPixel;
+  FMX.Canvas.Linux, RM.ShaderPixel;
 
 // OpenGL framebuffer blits cannot swizzle the two channels. Convert on the
 // producer GPU before copying to the exportable RGBA8 image.
@@ -55,6 +55,10 @@ begin
   {$IFDEF MSWINDOWS}
   Result := TVideoTexture.Direct2DAdapterLUID;
   {$ELSE}
+  {$IFDEF LINUX}
+  if TCanvasManager.DefaultCanvas.InheritsFrom(TLinuxCanvas) then
+    Exit(VulkanMappedPresentation);
+  {$ENDIF}
   Result := TVideoTexture.PresentationAdapter;
   {$ENDIF}
 end;

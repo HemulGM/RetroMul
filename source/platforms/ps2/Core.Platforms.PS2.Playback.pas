@@ -60,7 +60,7 @@ type
     procedure Enqueue(const Samples: array of SmallInt; Volume: Single);
     procedure EnqueueTimed(const Samples: array of SmallInt; Volume: Single; WorkTicks, Frequency: Int64);
     procedure Pump;
-    function CanAdvance: Boolean;
+    function CanAdvance(DisplayLead: Boolean = False): Boolean;
     procedure BeginWork(AlreadyCovered: Integer = 0);
     function BeginDisplayInterval: Boolean;
     function EndDisplayInterval(KeepSeed: Boolean = True): Integer;
@@ -594,7 +594,7 @@ begin
   end;
 end;
 
-function TPS2AudioPlayback.CanAdvance: Boolean;
+function TPS2AudioPlayback.CanAdvance(DisplayLead: Boolean): Boolean;
 begin
   Pump;
   if FCount div 2 >= HoldFrames + BlockFrames then
@@ -603,6 +603,11 @@ begin
     Exit(True);
   var S := State;
   var CurrentTarget := (FTempo.TargetFrames + BlockFrames - 1) div BlockFrames;
+  // A native direct display can have a field waiting for presentation.
+  // Allow the producer one extra audio block once playback has started.
+  // Pump still starts the device at the normal priming threshold.
+  if DisplayLead then
+    Inc(CurrentTarget);
   var Frames: UInt64;
   var Known := QueuedFrames(S, Frames);
   if Known and FUseReserve then

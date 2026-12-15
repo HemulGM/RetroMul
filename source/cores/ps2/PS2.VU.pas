@@ -28,7 +28,7 @@ uses
 const
   // VU1's straight-line block cap (VU0 keeps 32 in FindBlock). Retained
   // vector values and entry guards are amortized over a longer run.
-  PS2VUBlockPairs = 48;
+  PS2VUBlockPairs = 128;
   // An entry is compiled (or its compiled version reused) the second time
   // a run starts a block there: re-uploaded microcode starts cold again.
   PS2VUCompileHeat = 2;
@@ -296,6 +296,8 @@ type
     FVectorMemorySafe, FEmitVectorResult, FAllowVectorResult: Boolean;
     // The pair's lower half wrote its VF result itself (EmitLowerStore).
     FLowerDirect: Boolean;
+    // Scheduled pairs only. The previous full VF result is still in jv0.
+    FForwardVF, FReplaceVF: Integer;
     // In a scheduled run being written: the VF registers (32: ACC) kept
     // vector registers hold copies of (FKeptReg[slot], FKeptSlot[reg]; -1:
     // none), FKeepCount slots (0: none kept); see KeepStart.
@@ -394,6 +396,19 @@ type
     // Optional combined-call MADD/MSUB routines for the current rounding.
     // Host-only fields go last, preserving S.ACC's cache-line placement.
     FAccMath: array[Boolean] of Pointer;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+    FTouched: array[0..127] of Byte;
+{$ENDIF}
+    FReuse: TObject;
+    FPacketSink, FPostOnly, FModel: Boolean;
+    FReusedPairs: Int64;
+    FEmitRZ: Boolean;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+    FSavedControl: Cardinal;
+{$ENDIF}
+    procedure SetOnKick(Handler: TPS2VUKick);
+    procedure SetPacketSink(Handler: TPS2VUKick);
+    procedure EmitTouch;
     procedure RefreshFastGate; inline;
     function DiamondShape(const Head: TPS2VUCompiledBlock; out Shape: TDiamondPlan): Boolean;
     function EmitDiamond(const Head: TPS2VUCompiledBlock; const HP: TPS2VUFastPlan; const Shape: TDiamondPlan; Regular, Chain: TJitLabel): Boolean;
@@ -429,6 +444,8 @@ type
     // Starts a micro program at Address (in 8-byte units times 8) and runs
     // it to its end (at most MaxPairs pairs; False when it is still running).
     procedure Start(Address: Cardinal);
+    // VIF1 only, immediately after Start with deferred threaded GIF delivery.
+    procedure RunVIFProgram(Now: Int64);
     function Run(MaxPairs: Integer): Boolean;
     function StraightPairs(StopTPC: Cardinal; Max: Integer): Integer;
     // Many runs under one host rounding (VU0's spin probes): the routines for
@@ -454,7 +471,10 @@ type
     property VI: PPS2VIArray read FVI;
     property Data: PByte read FData;
     property Code: PByte read FCode;
-    property OnKick: TPS2VUKick read FOnKick write FOnKick;
+    property OnKick: TPS2VUKick read FOnKick write SetOnKick;
+    // Console-only sink. A threaded PATH1 post cannot inspect or mutate VU state.
+    property PacketSink: TPS2VUKick write SetPacketSink;
+    property ReusedPairs: Int64 read FReusedPairs;
   end;
 
   // VU0 as coprocessor 2 of the EE.
@@ -653,6 +673,14 @@ begin
     [$30, $31, $34..$37, $3C..$3F, $64, $68, $69];
 end;
 
+function StoresVUData(Lower, Upper: Cardinal): Boolean; inline;
+begin
+  Result := ((Upper and $80000000) = 0)
+    and (((Lower shr 25) in [$01, $05])
+    or (((Lower and $8000003C) = $8000003C)
+    and ((((Lower shr 4) and $7C) or (Lower and 3)) in [$35, $37, $3F])));
+end;
+
 function SeparateBuffers(A: Pointer; ASize: NativeUInt; B: Pointer; BSize: NativeUInt): Boolean;
 begin
   Result := (NativeUInt(A) + ASize <= NativeUInt(B)) or (NativeUInt(B) + BSize <= NativeUInt(A));
@@ -685,6 +713,378 @@ begin
   if Result = 0 then
     Result := -1;
 end;
+
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+type
+  TVUImage = array[0..$3FFF] of Byte;
+
+  TVUInput = record
+    VF: TPS2VFArray;
+    VI: TPS2VIArray;
+    // TPS2VUState through BranchTarget. Start resets scoreboards and queues,
+    // deriving their bases from this prefix. Absolute cycles are rebased on replay.
+    Head: array[0..71] of Byte;
+    Flags: Cardinal;
+  end;
+
+  PVURecord = ^TVURecord;
+
+  TVURecord = record
+    Input: TVUInput;
+    OutputVF: TPS2VFArray;
+    OutputVI: TPS2VIArray;
+    State: TPS2VUState;
+    Key, CodeId: UInt64;
+    Cycles: Int64;
+    Pairs, Size, Kicks: Integer;
+    Inputs, Writes: Integer;
+    Recent: Boolean;
+    Offset: array[0..255] of Byte;
+    Bytes: array[0..24575] of Byte;
+  end;
+
+  PVUChunk = ^TVUChunk;
+
+  TVUChunk = array[0..63] of TVURecord;
+  // Only for uninterrupted VIF1 launches. Record complete programs, including
+  // ordered PATH1 packets and changes to local RAM. Both reads and stores
+  // participate in validation so partial vector writes retain untouched lanes.
+  // Clock replacement limits storage to 4096 entries allocated in chunks.
+
+  TVUReuse = class
+  private
+    FChunks: array[0..63] of PVUChunk;
+    FSlots: array[0..4095] of PVURecord;
+    FIndex: array[0..131071, 0..1] of PVURecord;
+    FSeen: array[0..65535] of UInt64;
+    FNext, FCold, FWindow, FRepeats: Integer;
+    FStreaming: Boolean;
+    FMisses: Integer;
+    FCode: array[0..15] of TVUImage;
+    FVersion: array[0..15] of UInt64;
+    FId, FCounter: UInt64;
+    FGen: Cardinal;
+    FData: TVUImage;
+    FRecording: PVURecord;
+    function CodeId(V: TPS2VUCore): UInt64;
+    procedure Replay(V: TPS2VUCore; R: PVURecord);
+    procedure Finish(V: TPS2VUCore; R: PVURecord; N: Int64);
+  public
+    destructor Destroy; override;
+    procedure Packet(Address: Cardinal; Data: PByte; Count: Integer);
+    procedure Execute(V: TPS2VUCore; MaxPairs: Integer);
+  end;
+
+// Hash selects a candidate only. All bytes including both local memories
+// must match before a program result can be used. Size is a multiple of 128.
+function VUHash(P: Pointer; Size: NativeInt): UInt64;
+asm
+        .       NOFRAME
+        vpxor   ymm0, ymm0, ymm0
+        vpxor   ymm1, ymm1, ymm1
+        vpxor   ymm2, ymm2, ymm2
+        vpxor   ymm3, ymm3, ymm3
+
+@@Loop:
+        vpaddd  ymm0, ymm0, [rcx]
+        vpaddd  ymm1, ymm1, [rcx + 32]
+        vpaddd  ymm2, ymm2, [rcx + 64]
+        vpaddd  ymm3, ymm3, [rcx + 96]
+        vpshufd ymm0, ymm0, $39
+        vpshufd ymm1, ymm1, $93
+        vpxor   ymm2, ymm2, ymm0
+        vpxor   ymm3, ymm3, ymm1
+        add     rcx, 128
+        sub     rdx, 128
+        jnz     @@Loop
+        vpxor   ymm2, ymm2, ymm1
+        vpxor   ymm3, ymm3, ymm0
+        vpaddd  ymm0, ymm2, ymm3
+        vextracti128 xmm1, ymm0, 1
+        vpxor   xmm0, xmm0, xmm1
+        vpshufd xmm1, xmm0, $4E
+        vpaddd  xmm0, xmm0, xmm1
+        vmovq   rax, xmm0
+        vzeroupper
+end;
+
+function VUEqual(P1, P2: Pointer; Size: NativeInt): Boolean;
+asm
+        .       NOFRAME
+
+@@Loop:
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + 32]
+        vmovdqu ymm2, [rcx + 64]
+        vmovdqu ymm3, [rcx + 96]
+        vpxor   ymm0, ymm0, [rdx]
+        vpxor   ymm1, ymm1, [rdx + 32]
+        vpxor   ymm2, ymm2, [rdx + 64]
+        vpxor   ymm3, ymm3, [rdx + 96]
+        vpor    ymm0, ymm0, ymm1
+        vpor    ymm2, ymm2, ymm3
+        vpor    ymm0, ymm0, ymm2
+        vptest  ymm0, ymm0
+        jnz     @@No
+        add     rcx, 128
+        add     rdx, 128
+        sub     r8, 128
+        jnz     @@Loop
+        mov     eax, 1
+        vzeroupper
+        ret
+
+@@No:
+        XOR     eax, eax
+        vzeroupper
+end;
+
+destructor TVUReuse.Destroy;
+begin
+  for var P in FChunks do
+    if P <> nil then
+      FreeMem(P);
+  inherited;
+end;
+
+function TVUReuse.CodeId(V: TPS2VUCore): UInt64;
+begin
+  // An upload increments the generation even if it restores identical
+  // microcode. Retain the identity only after comparing the full image.
+  if (FId = 0) or (FGen <> V.FCodeGen) then
+  begin
+    FGen := V.FCodeGen;
+    var I := Integer(VUHash(V.FCode, $4000) and High(FCode));
+    if (FVersion[I] = 0) or not VUEqual(V.FCode, @FCode[I], $4000) then
+    begin
+      Inc(FCounter);
+      FVersion[I] := FCounter;
+      Move(V.FCode^, FCode[I], $4000);
+    end;
+    FId := FVersion[I];
+  end;
+  Result := FId;
+end;
+
+procedure TVUReuse.Packet(Address: Cardinal; Data: PByte; Count: Integer);
+begin
+  var R := FRecording;
+  if R = nil then
+    Exit;
+  var N := Count * 16;
+  if N + 8 > SizeOf(R.Bytes) - R.Size then
+  begin
+    FRecording := nil;
+    Exit;
+  end;
+  var P: PByte := @R.Bytes[R.Size];
+  PCardinal(P)^ := Address;
+  PInteger(P + 4)^ := N;
+  Move(Data^, (P + 8)^, N);
+  Inc(R.Size, N + 8);
+  Inc(R.Kicks);
+end;
+
+procedure TVUReuse.Replay(V: TPS2VUCore; R: PVURecord);
+begin
+  // Only the prefix copied by each kick changes. Preserve the tail of the
+  // previous packet: a PATH1 transfer can continue an earlier partial tag.
+  var P: PByte := @R.Bytes[0];
+  if (R.Kicks > 0) and (V.FKickBuf = nil) then
+    SetLength(V.FKickBuf, 1024);
+  for var I := 1 to R.Kicks do
+  begin
+    var N := PInteger(P + 4)^;
+    Move((P + 8)^, V.FKickBuf[0], N);
+    V.FOnKick(PCardinal(P)^, @V.FKickBuf[0]);
+    Inc(P, N + 8);
+  end;
+  Inc(P, R.Inputs * 128);
+  for var I := R.Inputs to R.Inputs + R.Writes - 1 do
+  begin
+    Move(P^, V.FData[Integer(R.Offset[I]) * 128], 128);
+    Inc(P, 128);
+  end;
+  V.FVF^ := R.OutputVF;
+  V.FVI^ := R.OutputVI;
+  var Delta := V.S.Cycles - R.Cycles;
+  V.S := R.State;
+  Inc(V.S.Cycles, Delta);
+  for var I := 0 to V.S.FlagQCount - 1 do
+    Inc(V.S.FlagQReady[I], Delta);
+  for var I := 0 to V.S.ClipQCount - 1 do
+    Inc(V.S.ClipQReady[I], Delta);
+  Inc(V.Executed, R.Pairs);
+  Inc(V.Touched);
+  Inc(V.FReusedPairs, R.Pairs);
+end;
+
+procedure TVUReuse.Finish(V: TPS2VUCore; R: PVURecord; N: Int64);
+begin
+  if (V.Executed - N < 256) or V.S.Running or V.FKickPending then
+    Exit;
+  R.Pairs := V.Executed - N;
+  R.OutputVF := V.FVF^;
+  R.OutputVI := V.FVI^;
+  R.State := V.S;
+  R.Inputs := 0;
+  R.Writes := 0;
+  for var I := 0 to 127 do
+    if V.FTouched[I] <> 0 then
+    begin
+      if R.Size + 128 > SizeOf(R.Bytes) then
+        Exit;
+      R.Offset[R.Inputs] := Byte(I);
+      Move(FData[I * 128], R.Bytes[R.Size], 128);
+      Inc(R.Size, 128);
+      Inc(R.Inputs);
+    end;
+  for var I := 0 to R.Inputs - 1 do
+  begin
+    var A := Integer(R.Offset[I]) * 128;
+    if not VUEqual(@FData[A], V.FData + A, 128) then
+    begin
+      if R.Size + 128 > SizeOf(R.Bytes) then
+        Exit;
+      R.Offset[R.Inputs + R.Writes] := R.Offset[I];
+      Move(V.FData[A], R.Bytes[R.Size], 128);
+      Inc(R.Size, 128);
+      Inc(R.Writes);
+    end;
+  end;
+  var B := R.Key and High(FIndex);
+  FIndex[B, 1] := FIndex[B, 0];
+  FIndex[B, 0] := R;
+end;
+
+{$IFDEF PS2_CHECKED}{$Q-}{$ENDIF} // hash multiplication wraps modulo 2^64
+procedure TVUReuse.Execute(V: TPS2VUCore; MaxPairs: Integer);
+begin
+  var N := V.Executed;
+  // Admission filter: avoid copying local RAM for constantly changing inputs.
+  var H := VUHash(V.FVF, 512) xor (UInt64(V.S.TPC) shl 24) xor V.FVI[26];
+  H := (H xor (H shr 32)) * UInt64($9E3779B97F4A7C15);
+  var Bucket := Word(H shr 48);
+  // Repeated register inputs are a cheap signal that recording might
+  // pay off. Skip 16 KiB snapshots in streaming windows. After sustained
+  // misses, skip the full lookup too until register reuse recovers.
+  if FWindow = 256 then
+  begin
+    FStreaming := FRepeats < 128;
+    FWindow := 0;
+    FRepeats := 0;
+  end;
+  Inc(FWindow);
+  if FSeen[Bucket] <> H then
+  begin
+    FSeen[Bucket] := H;
+    V.Run(MaxPairs);
+    Exit;
+  end;
+  Inc(FRepeats);
+  if FStreaming and (FMisses >= 256) then
+  begin
+    V.Run(MaxPairs);
+    Exit;
+  end;
+  H := H xor VUHash(V.FVI, 128);
+  H := (H xor (H shr 32)) * UInt64($9E3779B97F4A7C15);
+  H := H xor (H shr 48);
+  var Id := CodeId(V);
+  var R: PVURecord;
+  var B := H and High(FIndex);
+  var Flags := (ReadHostMXCSR and $FFC0) or Cardinal(Ord(PS2MulLostBit));
+  for var Way := 0 to 1 do
+  begin
+    R := FIndex[B, Way];
+    if (R <> nil) and (R.Key = H) and (R.CodeId = Id)
+      and (R.Input.Flags = Flags) and CompareMem(@R.Input.Head, @V.S, SizeOf(R.Input.Head))
+      and VUEqual(@R.Input.VF, V.FVF, 512) and VUEqual(@R.Input.VI, V.FVI, 128) then
+    begin
+      var P := PByte(@R.Bytes[0]) + R.Size - (R.Writes + R.Inputs) * 128;
+      var I := 0;
+      while (I < R.Inputs) and VUEqual(P, V.FData + Integer(R.Offset[I]) * 128, 128) do
+      begin
+        Inc(P, 128);
+        Inc(I);
+      end;
+      if I = R.Inputs then
+      begin
+        FMisses := 0;
+        FCold := 0;
+        R.Recent := True;
+        Replay(V, R);
+        Exit;
+      end;
+    end;
+  end;
+  if FMisses < 256 then
+    Inc(FMisses);
+  if FStreaming then
+  begin
+    V.Run(MaxPairs);
+    Exit;
+  end;
+  // Repeated register inputs can still miss on VU memory. Back off
+  // after a full cache of misses, then periodically retry.
+  if FCold >= Length(FSlots) then
+  begin
+    Inc(FCold);
+    if FCold >= 4 * Length(FSlots) then
+      FCold := 0;
+    V.Run(MaxPairs);
+    Exit;
+  end;
+  while (FSlots[FNext] <> nil) and FSlots[FNext].Recent do
+  begin
+    FSlots[FNext].Recent := False;
+    FNext := (FNext + 1) and High(FSlots);
+  end;
+  R := FSlots[FNext];
+  if R = nil then
+  begin
+    var Page := FNext div (High(TVUChunk) + 1);
+    var Chunk: PVUChunk;
+    GetMem(Chunk, SizeOf(TVUChunk));
+    FChunks[Page] := Chunk;
+    for var I := 0 to High(TVUChunk) do
+    begin
+      Chunk[I].Key := 0;
+      Chunk[I].Recent := False;
+      FSlots[Page * (High(TVUChunk) + 1) + I] := @Chunk[I];
+    end;
+    R := FSlots[FNext];
+  end;
+  for var Way := 0 to 1 do
+    if FIndex[R.Key and High(FIndex), Way] = R then
+      FIndex[R.Key and High(FIndex), Way] := nil;
+  R.Recent := False;
+  R.Input.VF := V.FVF^;
+  R.Input.VI := V.FVI^;
+  Move(V.S, R.Input.Head, SizeOf(R.Input.Head));
+  R.Input.Flags := Flags;
+  Move(V.FData^, FData, $4000);
+  FillChar(V.FTouched, SizeOf(V.FTouched), 0);
+  R.Size := 0;
+  R.Kicks := 0;
+  R.Cycles := V.S.Cycles;
+  R.CodeId := Id;
+  R.Key := H;
+  FRecording := R;
+  try
+    V.Run(MaxPairs);
+    if (FRecording <> nil) and (V.Executed - N >= 256) then
+    begin
+      Inc(FCold);
+      Finish(V, R, N);
+      FNext := (FNext + 1) and High(FSlots);
+    end;
+  finally
+    FRecording := nil;
+  end;
+end;
+{$IFDEF PS2_CHECKED}{$Q+}{$ENDIF}
+{$ENDIF}
 
 { TPS2VUCore }
 
@@ -732,6 +1132,7 @@ end;
 
 destructor TPS2VUCore.Destroy;
 begin
+  FReuse.Free;
   FJit.Free;
   if FBlockMap <> nil then
     FBlockMap.Hints.Free;
@@ -741,8 +1142,21 @@ begin
   inherited;
 end;
 
+procedure TPS2VUCore.SetOnKick(Handler: TPS2VUKick);
+begin
+  FPacketSink := False;
+  FOnKick := Handler;
+end;
+
+procedure TPS2VUCore.SetPacketSink(Handler: TPS2VUKick);
+begin
+  FPacketSink := True;
+  FOnKick := Handler;
+end;
+
 procedure TPS2VUCore.UseJitModel;
 begin
+  FModel := True;
   FreeAndNil(FJit);
   FBlockMap.Clear;
   FBlockMap.Hints.Clear;
@@ -769,7 +1183,13 @@ end;
 // retaining old code.
 procedure TPS2VUCore.NoteCodeWritten;
 begin
-  Inc(FCodeGen);
+  if FCodeGen = High(Cardinal) then
+  begin
+    FCodeGen := 0;
+    FreeAndNil(FReuse);
+  end
+  else
+    Inc(FCodeGen);
 end;
 
 function TPS2VUCore.TryUploadMicroWords(Offset: Cardinal; Source: PCardinal; Count: Integer): Boolean;
@@ -937,13 +1357,14 @@ begin
   J.Alu(jaAnd, jw32, JT0, JImm(FCodeMask));
   J.Branch(jcNe, jw32, JT0, JImm(PC), Done);
   J.Move(jw64, JT0, JMem(jrSelf, Integer(NativeInt(@FCode) - NativeInt(Self))));
-  J.Branch(jcNe, jw32, JMem(jrT0, Integer(PC)), JImm(LowerOp), Stale);
-  J.Branch(jcNe, jw32, JMem(jrT0, Integer(PC + 4)), JImm(UpperOp), Stale);
+  // Both little-endian pairs (program RAM and the decoded record)
+  // have lower and upper adjacent. Reuse a single constant for both.
+  J.Move(jw64, JT2, JImm(Int64(UInt64(LowerOp) or (UInt64(UpperOp) shl 32))));
+  J.Branch(jcNe, jw64, JMem(jrT0, Integer(PC)), JT2, Stale);
   J.Move(jw64, JT1, JImm(NativeInt(P)));
   // Another block may have decoded this address since this one was
   // compiled. Its cached hazard/flag metadata must agree as well.
-  J.Branch(jcNe, jw32, JMem(jrT1, Integer(NativeUInt(@PPS2VUPair(nil).Lower))), JImm(LowerOp), Stale);
-  J.Branch(jcNe, jw32, JMem(jrT1, Integer(NativeUInt(@PPS2VUPair(nil).Upper))), JImm(UpperOp), Stale);
+  J.Branch(jcNe, jw64, JMem(jrT1, Integer(NativeUInt(@PPS2VUPair(nil).Lower))), JT2, Stale);
   J.Move(jw32, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).PC))), JImm(PC));
   J.Move(jw64, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Pair))), JT1);
   ProfileMark('prepare');
@@ -1356,24 +1777,33 @@ begin
     // (it waits for it, or a later pair does), then on to the successor
     // (scheduled again once ready).
     J.Bind(Stall);
+    // VU1 can use the same single-pair fallback for a short budget or
+    // pending branch. Recheck at the successor instead of generating a
+    // second unrolled copy for every version of a long microprogram.
+    if FIndex = 1 then
+      J.Bind(Slow);
     EmitGeneral(PC, Done, Stale);
-    J.Jump(Chain);
+    if FIndex <> 1 then
+      J.Jump(Chain);
   end;
-  J.Bind(Slow);
-  var Last := False;
-  for var K := 0 to Block.PairCount - 1 do
+  if not HasPlan or (FIndex <> 1) then
   begin
-    var LowerOp := PCardinal(FCode + PC)^;
-    var UpperOp := PCardinal(FCode + PC + 4)^;
-    EmitGeneral(PC, Done, Stale);
-    if Last then
-      Break;
-    // End after the delay pair of a branch or E-bit pair. Conditional
-    // branches return to the dispatcher on either outcome.
-    Last := (UpperOp and $40000000) <> 0;
-    if (UpperOp and $80000000) = 0 then
-      Last := Last or ((LowerOp shr 25) in [$20, $21, $24, $25, $28, $29, $2C..$2F]);
-    PC := (PC + 8) and FCodeMask;
+    J.Bind(Slow);
+    var Last := False;
+    for var K := 0 to Block.PairCount - 1 do
+    begin
+      var LowerOp := PCardinal(FCode + PC)^;
+      var UpperOp := PCardinal(FCode + PC + 4)^;
+      EmitGeneral(PC, Done, Stale);
+      if Last then
+        Break;
+      // End after the delay pair of a branch or E-bit pair. Conditional
+      // branches return to the dispatcher on either outcome.
+      Last := (UpperOp and $40000000) <> 0;
+      if (UpperOp and $80000000) = 0 then
+        Last := Last or ((LowerOp shr 25) in [$20, $21, $24, $25, $28, $29, $2C..$2F]);
+      PC := (PC + 8) and FCodeMask;
+    end;
   end;
   J.Bind(Chain);
   // Chain to a compiled successor without leaving the common native frame.
@@ -1588,12 +2018,34 @@ type
 const
   // Queue symbols (TPS2VUQueueSim) of a run's event E, and of FCSET's value.
   EventSym = 64;
-  ClipSetSym = 128;
+  ClipSetSym = EventSym + PS2VUBlockPairs;
+
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+// Leaf calls preserve the forwarded value in XMM0. Use the Win64 home
+// space for the temporary MXCSR and restore the caller's full control
+// word (including sticky flags) before any callbacks or block exits.
+procedure StartRZ(P: PCardinal);
+asm
+        .       NOFRAME
+        stmxcsr [rcx]
+        mov     eax, [rcx]
+        OR      eax, $7F80
+        mov     [rsp + 8], eax
+        ldmxcsr [rsp + 8]
+end;
+
+procedure EndRZ(P: PCardinal);
+asm
+        .       NOFRAME
+        ldmxcsr [rcx]
+end;
+{$ENDIF}
 
 // A scheduled run with no observation inside it. Validate all code and all
 // external dependency deadlines before any guest change. Short budgets,
 // trace capture, pending branches/ends/kicks and unexpected input latencies
 // use the general path. Internal stalls and final ready times are constants.
+
 procedure TPS2VUCore.EmitFast(const Block: TPS2VUCompiledBlock; const Plan: TPS2VUFastPlan; Slow, Stall, Stale, Chain: TJitLabel; Region: PPS2VURegionPlan);
 var
   J: TJitAsm;
@@ -1967,17 +2419,36 @@ var
     for var R := 1 to 31 do
       if Schedule.WriteAny[R] > Pending then
       begin
+        J.Move(jw64, JT0, JS1);
+        J.Alu(jaAdd, jw64, JT0, JImm(Schedule.WriteAny[R] + Offset + 4));
+        J.Move(jw64, M(@FReadyAny[R]), JT0);
         for var K := 0 to 3 do
-          if Schedule.WriteAt[R, K] > Pending then
+          if Schedule.WriteAt[R, K] = Schedule.WriteAny[R] then
+            J.Move(jw64, M(@FReady[R, K]), JT0);
+        for var K := 0 to 3 do
+          if (Schedule.WriteAt[R, K] > Pending) and (Schedule.WriteAt[R, K] <> Schedule.WriteAny[R]) then
           begin
             J.Move(jw64, JT0, JS1);
             J.Alu(jaAdd, jw64, JT0, JImm(Schedule.WriteAt[R, K] + Offset + 4));
             J.Move(jw64, M(@FReady[R, K]), JT0);
           end;
-        J.Move(jw64, JT0, JS1);
-        J.Alu(jaAdd, jw64, JT0, JImm(Schedule.WriteAny[R] + Offset + 4));
-        J.Move(jw64, M(@FReadyAny[R]), JT0);
       end;
+  end;
+
+  // The next upper reads Fs before changing jv0. No intervening kick,
+  // helper or lower VF read can observe the intermediate memory value.
+  function ForwardTarget(P: PPS2VUPair): Integer;
+  begin
+    Result := 0;
+    var Op := P.Upper;
+    if ((Op and $3F) >= $2E) or (((Op shr 21) and 15) <> 15) then
+      Exit;
+    if ((Op and $80000000) = 0) and (P.Lower <> $8000033C) and
+      not ((P.Lower shr 25) in [$08, $09, $20, $21, $24, $25, $28, $29, $2C..$2F]) then
+      Exit;
+    var Dest := Integer((Op shr 6) and 31);
+    if Integer((Op shr 11) and 31) = Dest then
+      Result := Dest;
   end;
 
   procedure EmitBody(const FlagQ, ClipQ: TPS2VUQueueSim; Fixed: Boolean);
@@ -2105,9 +2576,45 @@ var
     var QBase := -1;
     var PBase := -1;
     var ClipEvents := 0;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+    var TruncEnd := -1;
+{$ENDIF}
     PC := Block.PC;
     for var I := 0 to Block.PairCount - 1 do
     begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+      // Amortize MXCSR changes over contiguous arithmetic. Stores can
+      // advance XGKICK and call out. Conversions need the host rounding mode.
+      if (I > TruncEnd) and (FIndex = 1) and not FModel and PS2VectorAVX2 and FVectorMemorySafe and J.HasVectors then
+      begin
+        var Scan := PC;
+        var N := 0;
+        for var K := I to Block.PairCount - 1 do
+        begin
+          var Candidate := PairAt(Scan, K);
+          var H := Candidate.Upper;
+          var L := Candidate.Lower;
+          if not VectorLowerNoCall(L, H) or StoresVUData(L, H) then
+            Break;
+          var Op := H and $3F;
+          if Op >= $3C then
+          begin
+            Op := ((H shr 4) and $7C) or (H and 3);
+            if (Op in [$10..$17]) or (Op > $2F) then
+              Break;
+          end;
+          if Candidate.SetsFlags then
+            Inc(N);
+          TruncEnd := K;
+          Scan := NextPC(Scan, K + 1);
+        end;
+        if N >= 4 then
+        begin
+          J.Call(@StartRZ, [JAddr(jrSelf, M(@FSavedControl).Disp)]);
+          FEmitRZ := True;
+        end;
+      end;
+{$ENDIF}
       ProfileMark('fast-pair');
       var P := PairAt(PC, I);
       var F := P.Upper and $3F;
@@ -2146,10 +2653,7 @@ var
         J.Move(jw32, JMem(jrCtx, Integer(NativeUInt(@PPS2VURun(nil).Target))), JT0);
         J.Move(jw8, M(@S.BranchPending), JImm(0));
       end;
-      if ((P.Upper and $80000000) = 0)
-        and (((P.Lower shr 25) in [$01, $05])
-        or (((P.Lower and $8000003C) = $8000003C)
-        and ((((P.Lower shr 4) and $7C) or (P.Lower and 3)) in [$35, $37, $3F]))) then
+      if StoresVUData(P.Lower, P.Upper) then
         KickProgress(Plan.Issue[I]);
       // (The integer history is read by a branch, at most in the last pair but
       // one, and left as the last two pairs make it: the earlier updates are
@@ -2182,7 +2686,19 @@ var
       FEmitStatusSrc := -1;
       FEmitClipSrc := -1;
       FEmitClipSlot := -1;
+      FForwardVF := 0;
+      if (FIndex = 1) and FEmitVectorResult and (FKeepCount >= 3) and (I + 1 < Block.PairCount) and
+        ((Region = nil) or (I + 1 <> Region.Split)) then
+        FReplaceVF := ForwardTarget(PairAt(NextPC(PC, I + 1), I + 1));
       EmitCommit(P^);
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+      if FEmitRZ and (I = TruncEnd) then
+      begin
+        J.Call(@EndRZ, [JAddr(jrSelf, M(@FSavedControl).Disp)]);
+        FEmitRZ := False;
+      end;
+{$ENDIF}
+      FReplaceVF := 0;
       if P.SetsFlags and not Needed[Events] then
         Inc(Events)
       else if P.SetsFlags then
@@ -2430,6 +2946,9 @@ begin
   var KickQuads := Integer((FDataMask + 1) div 16);
   J.Move(jw8, JT0, M(@FKickPending));
   J.Branch(jcEq, jw32, JT0, JImm(0), KickOK);
+  // A console VIF run posts to PATH1 without changing VU code or state.
+  // KickProgress still samples the packet before each local store.
+  J.Branch(jcNe, jw8, M(@FPostOnly), JImm(0), KickOK);
   J.Move(jw32, JT0, M(@FKickEnd));
   J.Branch(jcGe, jw32, JT0, JImm(0), KickEnd);
   J.Move(jw32, JT0, M(@FKickNextTag));
@@ -2758,25 +3277,32 @@ begin
     J.VectorBroadcast(jv2, JT0);
     J.VectorAlu(jvaXor, jv1, jv2);
   end;
-  if (FIndex = 1) and (Kind in [rkMadd, rkMsub, rkOpMsub]) and PS2VectorAVX512 then
+  if (FIndex = 1) and (Kind in [rkMadd, rkMsub, rkOpMsub]) and PS2VectorAVX2 then
   begin
     var Subtract := Kind in [rkMsub, rkOpMsub];
-    J.VectorCallAt(
-      JMem(jrSelf, Integer(NativeInt(@FAccMath[Subtract]) - NativeInt(Self))),
-      PS2RegisterAccModel(Subtract),
-      JAddr(jrSelf, Integer(NativeInt(@S.ACC) - NativeInt(Self)))
-    );
+    if FEmitRZ then
+      J.VectorCall(PS2RegisterAccNative(Subtract, rmTruncate), PS2RegisterAccModel(Subtract),
+        JAddr(jrSelf, Integer(NativeInt(@S.ACC) - NativeInt(Self))))
+    else
+      J.VectorCallAt(
+        JMem(jrSelf, Integer(NativeInt(@FAccMath[Subtract]) - NativeInt(Self))),
+        PS2RegisterAccModel(Subtract),
+        JAddr(jrSelf, Integer(NativeInt(@S.ACC) - NativeInt(Self)))
+      );
   end
   else
   begin
     var Math := vrmAdd;
     if Kind in [rkMul, rkMadd, rkMsub, rkOpMula, rkOpMsub] then
       Math := vrmMul;
-    J.VectorCallAt(
-      JMem(jrSelf, Integer(NativeInt(@FMath[Math]) - NativeInt(Self))),
-      PS2RegisterMathModel(Math),
-      JImm(0)
-    );
+    if FEmitRZ then
+      J.VectorCall(PS2RegisterMathNativeFor(Math, rmTruncate), PS2RegisterMathModel(Math), JImm(0))
+    else
+      J.VectorCallAt(
+        JMem(jrSelf, Integer(NativeInt(@FMath[Math]) - NativeInt(Self))),
+        PS2RegisterMathModel(Math),
+        JImm(0)
+      );
     if Kind in [rkMadd, rkMsub, rkOpMsub] then
     begin
       J.Move(jw32, JMem(jrSelf, Integer(NativeInt(@FJitProductFlags) - NativeInt(Self))), JT0);
@@ -2810,6 +3336,18 @@ begin
   else
   begin
     var Lanes := Mask;
+    var CheckSticky := FEmitLazyFlags and (FIndex = 1);
+    var Known: TJitLabel := -1;
+    if CheckSticky then
+    begin
+      // Only sticky bits survive these deferred events. Once ZS and SS
+      // are set, this result can only contribute underflow/overflow.
+      Known := J.NewLabel;
+      J.Move(jw32, JT3, JImm(0));
+      J.Move(jw32, JT1, JMem(jrSelf, Integer(NativeInt(@S.Status) - NativeInt(Self))));
+      J.Alu(jaAnd, jw32, JT1, JImm($C0));
+      J.Branch(jcEq, jw32, JT1, JImm($C0), Known);
+    end;
     if FEmitLazyFlags then
     begin
       // Only sticky groups survive this event: lane order within them does
@@ -2826,6 +3364,8 @@ begin
     end;
     J.Shift(jsShl, jw32, jrT1, 4);
     J.Alu(jaOr, jw32, JT3, JT1);
+    if CheckSticky then
+      J.Bind(Known);
     J.Alu(jaOr, jw32, JT3, JT0);
     // Sign/zero masks have only four bits; the math routine returns only
     // underflow/overflow groups. One mask covers all groups, none for xyzw.
@@ -3018,12 +3558,32 @@ end;
 procedure TPS2VUCore.EmitStatus;
 begin
   var J := FJit;
-  EmitLazyFlush;
+  // Fold deferred flags and this event into one status update. Only
+  // the latter contributes to the non-sticky bits. Neither lookup
+  // depends on the previous status register's store.
+  if FLazyPending then
+  begin
+    var Lazy := JMem(jrSelf, Integer(NativeInt(@FJitLazyMAC) - NativeInt(Self)));
+    J.Move(jw32, JT1, Lazy);
+    EmitMACGroups;
+    J.Move(jw32, JT4, JT1);
+    J.Move(jw32, Lazy, JImm(0));
+  end;
   J.Move(jw32, JT1, JT3);
   EmitMACGroups;
-  J.Move(jw32, JT0, JT1);
-  J.Shift(jsShl, jw32, jrT0, 6);
-  J.Alu(jaOr, jw32, JT1, JT0);
+  if FLazyPending then
+  begin
+    J.Alu(jaOr, jw32, JT4, JT1);
+    J.Shift(jsShl, jw32, jrT4, 6);
+    J.Alu(jaOr, jw32, JT1, JT4);
+    FLazyPending := False;
+  end
+  else
+  begin
+    J.Move(jw32, JT0, JT1);
+    J.Shift(jsShl, jw32, jrT0, 6);
+    J.Alu(jaOr, jw32, JT1, JT0);
+  end;
   J.Move(jw32, JT0, JMem(jrSelf, Integer(NativeInt(@S.Status) - NativeInt(Self))));
   J.Alu(jaAnd, jw32, JT0, JImm($FF0));
   J.Alu(jaOr, jw32, JT0, JT1);
@@ -3507,6 +4067,21 @@ asm
 end;
 {$ENDIF}
 
+// JT0 is the masked local byte address, dead after forming the pointer.
+// Mark its 128-byte region on native loads and stores as in DataAddress.
+
+procedure TPS2VUCore.EmitTouch;
+begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if (FIndex = 1) and (FDataMask = $3FFF) and PS2VectorAVX2 then
+  begin
+    FJit.Shift(jsShr, jw32, jrT0, 7);
+    FJit.Alu(jaAdd, jw64, JT0, JSelf);
+    FJit.Move(jw8, JMem(jrT0, Integer(NativeInt(@FTouched) - NativeInt(Self))), JImm(1));
+  end;
+{$ENDIF}
+end;
+
 function TPS2VUCore.EmitLower(Op: Cardinal): Boolean;
 var
   J: TJitAsm;
@@ -3731,6 +4306,7 @@ begin
         J.Alu(jaAnd, jw32, JT0, JImm(FDataMask));
         J.Move(jw64, JT2, JS2);
         J.Alu(jaAdd, jw64, JT2, JT0);
+        EmitTouch;
         if Index in [$34, $36] then
         begin
           EmitLowerStore(Ft, Mask, JMem(jrT2, 0), False)
@@ -3902,7 +4478,8 @@ end;
 // In a scheduled run, kept vector registers (see TJitAsm.VectorKeep) hold
 // copies of the VF registers and ACC it read or wrote last, so that reading
 // them again takes no load, nor waits for the store before it. Memory has
-// every value too: a write anything else makes to a register drops its copy
+// every value except a full VF forwarded to its immediate replacement.
+// A write anything else makes to a register drops its copy
 // (KeepForget). Count: the slots (0: none).
 procedure TPS2VUCore.KeepStart(Count: Integer);
 begin
@@ -3964,6 +4541,11 @@ end;
 procedure TPS2VUCore.EmitLoadVF(Dst: TJitVector; Reg: Integer);
 begin
   var J := FJit;
+  if (Dst = jv0) and (Reg <> 0) and (Reg = FForwardVF) then
+  begin
+    FForwardVF := 0;
+    Exit;
+  end;
   if FKeepCount = 0 then
   begin
     J.VectorLoad(Dst, VFOperand(Reg));
@@ -4004,7 +4586,11 @@ begin
     J.VectorBlend(jv1, Src, Lanes);
     Src := jv1;
   end;
-  J.VectorStore(Target, Src);
+  if (Reg = FReplaceVF) and (Lanes = 15) and (Src = jv0) then
+    FForwardVF := Reg
+  else
+    J.VectorStore(Target, Src);
+  // Keep the second source available too when Ft aliases Fs.
   J.VectorKeep(KeepSlot(Reg), Src);
 end;
 
@@ -4245,6 +4831,7 @@ begin
       J.Alu(jaAnd, jw32, JT0, JImm(FDataMask));
       J.Move(jw64, JT3, JMem(jrSelf, Integer(NativeInt(@FData) - NativeInt(Self))));
       J.Alu(jaAdd, jw64, JT3, JT0);
+      EmitTouch;
       var Mask := (Op shr 21) and 15;
       case Kind of
         $00:
@@ -4722,6 +5309,9 @@ end;
 
 function TPS2VUCore.DataAddress(Base: Cardinal): PPS2Reg128;
 begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  FTouched[(Base shr 3) and 127] := 1;
+{$ENDIF}
   Result := PPS2Reg128(FData + ((Base shl 4) and FDataMask));
 end;
 
@@ -5683,6 +6273,14 @@ begin
     FKickPending := False;
     if Assigned(FOnKick) then
     begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+      if (FReuse <> nil) and (TVUReuse(FReuse).FRecording <> nil) then
+      begin
+        for var I := 0 to ((Integer(FKickAddress and 127) + FKickCount * 16 - 1) shr 7) do
+          FTouched[((FKickAddress shr 7) + Cardinal(I)) and 127] := 1;
+        TVUReuse(FReuse).Packet(FKickAddress, @FKickBuf[0], FKickCount);
+      end;
+{$ENDIF}
       FOnKick(FKickAddress, @FKickBuf[0]);
       RefreshFastGate;
     end;
@@ -5983,6 +6581,32 @@ begin
     raise Exception.Create('VU run changed the host rounding');
 {$ENDIF}
   Result := not S.Running;
+end;
+
+procedure TPS2VUCore.RunVIFProgram(Now: Int64);
+begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if FUseJit and PS2VectorAVX2 and (FIndex = 1) and FVectorMemorySafe
+    and (FCodeMask = $3FFF) and (FDataMask = $3FFF)
+    and (RunTrace = nil) and not Assigned(OnRunProgram)
+    and FPacketSink and not FKickPending and Assigned(FOnKick)
+    and not FModel and ((ReadHostMXCSR and $1F80) = $1F80)
+    and (S.Cycles >= 0) and (S.Cycles < High(Int64) - 32000000) then
+  begin
+    if FReuse = nil then
+      FReuse := TVUReuse.Create;
+    var Before := S.Cycles;
+    FPostOnly := True;
+    try
+      TVUReuse(FReuse).Execute(Self, 4000000);
+    finally
+      FPostOnly := False;
+    end;
+    S.BusyUntil := Now + (S.Cycles - Before);
+    Exit;
+  end;
+{$ENDIF}
+  RunProgram(Now, 4000000);
 end;
 
 procedure TPS2VUCore.RunProgram(Now: Int64; MaxPairs: Integer);

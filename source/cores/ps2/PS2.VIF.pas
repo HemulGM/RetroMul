@@ -426,7 +426,11 @@ begin
     RunCapturing(Address);
     Exit;
   end;
-  FVU.RunProgram(Now, 4000000);
+  if (FIndex = 1) and (FGIF <> nil) and FGIF.Threaded and FGIF.DeferWork
+    and (FGIF.TagLog = nil) then
+    FVU.RunVIFProgram(Now)
+  else
+    FVU.RunProgram(Now, 4000000);
   if FVU.S.Running then
     NoteUnfinished(Address);
 end;
@@ -1465,29 +1469,37 @@ begin
   begin
     // Inside an UNPACK nothing stalls the VIF until the command ends: its
     // data words go straight to the unpacker.
-    if (S.Remaining > 1)
+    if (S.Remaining > 0)
       and (S.Command >= $60)
       and (S.HeldCount = 0)
       and not CaptureUnfinished
       and not Stalled
       and not S.WaitVU then
     begin
-      while (Result < Count) and (S.Remaining > 1) do
+      while (Result < Count) and (S.Remaining > 0) do
       begin
-        // (Whole vectors at once where it can, the last word of the command
-        // left to ProcessWord.)
-        var Run := UnpackRun(Data + Result, Min(Count - Result, Integer(S.Remaining) - 1));
+        // Include the last complete vector too. Fill cycles can still need
+        // the trailing masked rows from UnpackWord at the command boundary.
+        var Limit := Integer(S.Remaining);
+        var CL := Integer(S.CYCLE and $FF);
+        if (CL <> 0) and (CycleWL(S.CYCLE) > CL) then
+          Dec(Limit);
+        var Run := UnpackRun(Data + Result, Min(Count - Result, Limit));
         if Run > 0 then
         begin
           Inc(Result, Run);
           Dec(S.Remaining, Run);
-          Continue;
+        end
+        else
+        begin
+          Inc(Words);
+          UnpackWord(Data[Result]);
+          Dec(S.Remaining);
+          Inc(Result);
         end;
-        Inc(Words);
-        UnpackWord(Data[Result]);
-        Dec(S.Remaining);
-        Inc(Result);
       end;
+      if S.Remaining = 0 then
+        FinishCommand;
       Continue;
     end;
     // Inside DIRECT/DIRECTHL the same: whole quadwords go to the GIF as
@@ -1627,8 +1639,8 @@ begin
         Continue;
       end;
     end;
-    // Inside an UNPACK or DIRECT nothing stalls before its last word: the
-    // quadwords up to there at once (Feed takes them all, as one at a time).
+    // Feed can finish an UNPACK in bulk. Keep DIRECT's last word
+    // separate as it can hand a packet to the GIF.
     if (S.Remaining > 5)
       and ((S.Command >= $60) or (((S.Command = $50) or (S.Command = $51)) and PS2VIFRuns))
       and (S.HeldCount = 0)
@@ -1636,7 +1648,7 @@ begin
       and not Stalled
       and not S.WaitVU then
     begin
-      var N := Min(Count - Result, (S.Remaining - 1) div 4);
+      var N := Min(Count - Result, (S.Remaining - Ord(S.Command < $60)) div 4);
       Feed(Data + Result * 4, N * 4);
       Inc(Result, N);
       Continue;

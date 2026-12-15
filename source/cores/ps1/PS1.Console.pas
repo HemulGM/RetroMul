@@ -3,9 +3,10 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.UITypes, Core.Snapshots, Core.CD.Disc,
-  PS1.Types, PS1.Scheduler, PS1.Bus, PS1.GTE, PS1.CPU, PS1.DMA, PS1.Timers,
-  PS1.SIO, PS1.GPU, PS1.CDROM, PS1.SPU, PS1.MDEC, PS1.Exe;
+  System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
+  Core.Emulation.Types, Core.CD.Disc, PS1.Types, PS1.Scheduler, PS1.Bus, PS1.GTE,
+  PS1.CPU, PS1.DMA, PS1.Timers, PS1.SIO, PS1.GPU, PS1.CDROM, PS1.SPU, PS1.MDEC,
+  PS1.Exe;
 
 type
   TPS1Console = class(TPS1IOHandler)
@@ -30,6 +31,8 @@ type
     FPAL: Boolean;
     FBIOSIdentity: TBytes;
     FFrameDone: Boolean;
+    FSurface: IEmulationVideoSurface;
+    FOutputWidth, FOutputHeight: Integer;
     FPixels: TArray<TAlphaColor>;
     FFrameWidth, FFrameHeight: Integer;
     FDisplaySourceWidth: Integer;
@@ -39,6 +42,8 @@ type
     FExeLoaded, FExePending: Boolean;
     FTraceHook: TPS1CPUHook;
     procedure CPUHook(CPU: TPS1CPU);
+    procedure CaptureDisplay;
+    function GetPixels: TArray<TAlphaColor>;
     procedure UpdateHook;
     procedure SetTraceHook(const Value: TPS1CPUHook);
     procedure RequestIRQ(Line: TPS1IRQ);
@@ -74,6 +79,7 @@ type
     function FramesPerSecond: Double;
     // Width/height of the current picture on a 4:3 screen.
     function DisplayAspect: Double;
+    function DisplaySurface(out Width, Height: Integer): IEmulationVideoSurface;
     procedure CopyDisplayPixels(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
     procedure SerializeState(State: TStateArchive);
     property Scheduler: TPS1Scheduler read FScheduler;
@@ -88,7 +94,7 @@ type
     property MDEC: TPS1MDEC read FMDEC;
     property Timers: TPS1Timers read FTimers;
     property PAL: Boolean read FPAL;
-    property Pixels: TArray<TAlphaColor> read FPixels;
+    property Pixels: TArray<TAlphaColor> read GetPixels;
     property FrameWidth: Integer read FFrameWidth;
     property FrameHeight: Integer read FFrameHeight;
     property FrameNumber: UInt64 read FFrameNumber;
@@ -100,7 +106,7 @@ type
 implementation
 
 uses
-  Core.Emulation.Types, System.Hash, System.Math;
+  System.Hash, System.Math;
 
 const
   StateMagic = $53315350; // 'PS1S'
@@ -206,7 +212,7 @@ begin
   FFrameNumber := 0;
   FExePending := FExeLoaded;
   UpdateHook;
-  FGPU.Output(FPixels, FFrameWidth, FFrameHeight);
+  CaptureDisplay;
 end;
 
 procedure TPS1Console.UpdateIRQ;
@@ -237,7 +243,7 @@ begin
   FTimers.VBlank(Active, Time);
   if Active then
   begin
-    FGPU.Output(FPixels, FFrameWidth, FFrameHeight);
+    CaptureDisplay;
     Inc(FFrameNumber);
     FFrameDone := True;
   end;
@@ -455,6 +461,39 @@ begin
   Result := FGPU.DisplayAspect;
 end;
 
+procedure TPS1Console.CaptureDisplay;
+begin
+  FSurface := nil;
+  FGPU.DisplaySize(FFrameWidth, FFrameHeight);
+  // Produce square pixels for a 4:3 screen. Double low-resolution scanlines
+  // when shrinking the width would discard horizontal detail.
+  var Aspect := DisplayAspect;
+  var Lines := 1;
+  if (FFrameHeight < 400) and (FFrameWidth > Round(FFrameHeight * Aspect * 1.05)) then
+    Lines := 2;
+  FOutputHeight := FFrameHeight * Lines;
+  FOutputWidth := EnsureRange(Round(FOutputHeight * Aspect), 16, 1024);
+  FSurface := FGPU.RenderDisplay(FFrameWidth, FOutputWidth, FOutputHeight, Lines);
+  if FSurface = nil then
+    FGPU.Output(FPixels, FFrameWidth, FFrameHeight)
+  else
+    FPixels := nil;
+end;
+
+function TPS1Console.GetPixels: TArray<TAlphaColor>;
+begin
+  if (FPixels = nil) and (FSurface <> nil) then
+    FGPU.DecodeCapture(FPixels);
+  Result := FPixels;
+end;
+
+function TPS1Console.DisplaySurface(out Width, Height: Integer): IEmulationVideoSurface;
+begin
+  Width := FOutputWidth;
+  Height := FOutputHeight;
+  Result := FSurface;
+end;
+
 procedure TPS1Console.CopyDisplayPixels(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer);
 begin
   Width := 0;
@@ -465,14 +504,12 @@ begin
     Exit;
   end;
 
-  // Produce square pixels for a 4:3 screen. Double low-resolution scanlines
-  // when shrinking the width would discard horizontal detail.
-  var Aspect := DisplayAspect;
-  var Lines := 1;
-  if (FFrameHeight < 400) and (FFrameWidth > Round(FFrameHeight * Aspect * 1.05)) then
-    Lines := 2;
-  Height := FFrameHeight * Lines;
-  Width := EnsureRange(Round(Height * Aspect), 16, 1024);
+  if DisplaySurface(Width, Height) <> nil then
+  begin
+    Pixels := FSurface.ReadPixels;
+    Exit;
+  end;
+  var Lines := Height div FFrameHeight;
   // SetLength also makes the buffer unique if an earlier frame still shares it.
   SetLength(Pixels, Width * Height);
   var RowBytes := Width * SizeOf(Pixels[0]);
@@ -604,7 +641,7 @@ begin
     UpdateHook;
     ConnectPorts;
     UpdateIRQ;
-    FGPU.Output(FPixels, FFrameWidth, FFrameHeight);
+    CaptureDisplay;
   end;
 end;
 

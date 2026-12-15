@@ -7,6 +7,9 @@ interface
 uses
   System.Classes, System.IniFiles, System.Types, System.Math.Vectors, FMX.Types,
   FMX.Controls, FMX.Objects, FMX.Graphics, FMX.Types3D, FMX.DisplayLink,
+  {$IFDEF LINUX}
+  Core.Emulation.Types, RM.Vulkan.Compute, RM.Vulkan.FMX.Cairo,
+  {$ENDIF}
   {$IFDEF MSWINDOWS}
   RM.BitmapShaders.D2D,
   {$ENDIF}
@@ -32,8 +35,8 @@ function AlignBitmapOutput(const Bounds: TRectF; const Matrix: TMatrix; Scale: S
 function BitmapFrameDue(const Time, DeltaTime: Double; var NextFrameTime: Double): Boolean;
 
 type
-  // Optional session renderer. The original bitmap remains the authoritative
-  // frame for snapshots, custom shaders and fallback when a device is busy.
+  // Optional session renderer. FrameBitmap resolves the unfiltered original
+  // on demand when Linux is displaying a mapped or device-local frame.
   IBitmapPostProcessor = interface
     ['{0426FB19-0FF2-47CC-ACF4-63A21A693D22}']
     procedure InvalidateInput;
@@ -44,6 +47,11 @@ type
   // Owns Bitmap; changing Bitmap or Settings invalidates the cached GPU output.
   TShaderBitmap = class(TImage)
   private
+    {$IFDEF LINUX}
+    FCairoFrames: TCairoVideoFrames;
+    FOriginal: TEmulationVideoFrame;
+    FOriginalPost: IBitmapPostProcessor;
+    {$ENDIF}
     FBackend: TVideoBackend;
     FPostProcessor: IBitmapPostProcessor;
     FPostProcessed: Boolean;
@@ -68,6 +76,9 @@ type
     FLastPaintMS, FResponseDeadlineMS: Double;
     FScreenRegions: TArray<TRect>;
     FSurfaces: TArray<TBitmapShaderSurface>;
+    {$IFDEF LINUX}
+    procedure ClearDirectFrame;
+    {$ENDIF}
     procedure SetScreenRegions(const Value: TArray<TRect>);
     procedure ReleaseSurfaces;
     function ValidScreenRegions: Boolean;
@@ -95,6 +106,10 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
+    function FrameBitmap: TBitmap;
+    {$IFDEF LINUX}
+    function PresentCairo(const Display: IInterface; Buffer: TVulkanBuffer; const Video: TEmulationVideoFrame): Boolean;
+    {$ENDIF}
     procedure InvalidateFrame;
     procedure ResetHistory;
     procedure LoadShaderFromFile(const FileName: string);
@@ -256,6 +271,9 @@ end;
 
 destructor TShaderBitmap.Destroy;
 begin
+  {$IFDEF LINUX}
+  ClearDirectFrame;
+  {$ENDIF}
   ReleaseShaderResources;
   inherited;
 end;
@@ -378,6 +396,80 @@ begin
   end;
   Mode := NextMode;
   ResetHistory;
+end;
+
+{$IFDEF LINUX}
+procedure TShaderBitmap.ClearDirectFrame;
+begin
+  FreeAndNil(FCairoFrames);
+  FOriginal := Default(TEmulationVideoFrame);
+  FOriginalPost := nil;
+end;
+
+function TShaderBitmap.PresentCairo(const Display: IInterface; Buffer: TVulkanBuffer; const Video: TEmulationVideoFrame): Boolean;
+begin
+  Result := False;
+  var Post: IVulkanBitmapPostProcessor;
+  if Supports(FPostProcessor, IVulkanBitmapPostProcessor, Post) then
+  begin
+    if not Assigned(Video.LoadPixels) and (Video.Frame.Pixels = nil) then
+      Exit;
+    if not Post.CopyDirect(Display, Buffer, Video.Frame.Width, Video.Frame.Height, Video.DirectSurface) then
+      Exit;
+    FreeAndNil(FCairoFrames);
+    FOriginal := Video;
+    FOriginalPost := FPostProcessor;
+  end
+  else
+  begin
+    if FMode <> TBitmapShaderMode.Original then
+      Exit;
+    if FCairoFrames = nil then
+      FCairoFrames := TCairoVideoFrames.Create;
+    try
+      FCairoFrames.Submit(Display, Buffer, Video.DirectSurface, Video.Frame.Width, Video.Frame.Height);
+    except
+      FreeAndNil(FCairoFrames);
+      raise;
+    end;
+    FOriginal := Default(TEmulationVideoFrame);
+    FOriginalPost := nil;
+  end;
+  Result := True;
+end;
+{$ENDIF}
+
+function TShaderBitmap.FrameBitmap: TBitmap;
+begin
+  Result := Bitmap;
+  {$IFDEF LINUX}
+  if FCairoFrames <> nil then
+  begin
+    // Unmap can synchronously trigger DoChanged.
+    var Frames := FCairoFrames;
+    FCairoFrames := nil;
+    try
+      Frames.CopyTo(Result);
+    finally
+      Frames.Free;
+    end;
+  end
+  else if FOriginalPost <> nil then
+  begin
+    FOriginal.ResolvePixels;
+    var Pixels := FOriginal.Frame.Pixels;
+    var Data: TBitmapData;
+    if (Length(Pixels) < Result.Width * Result.Height) or not Result.Map(TMapAccess.Write, Data) then
+      raise EInvalidOperation.Create('Cannot resolve original video frame');
+    try
+      for var Y := 0 to Result.Height - 1 do
+        System.Move(Pixels[Y * Result.Width], Data.GetScanline(Y)^, Result.Width * 4);
+    finally
+      Result.Unmap(Data);
+    end;
+    ClearDirectFrame;
+  end;
+  {$ENDIF}
 end;
 
 procedure TShaderBitmap.InvalidateFrame;
@@ -547,6 +639,9 @@ end;
 
 procedure TShaderBitmap.DoChanged;
 begin
+  {$IFDEF LINUX}
+  ClearDirectFrame;
+  {$ENDIF}
   if FPostProcessor <> nil then
     FPostProcessor.InvalidateInput;
   inherited;
@@ -698,7 +793,7 @@ begin
     end;
     Exit;
   end;
-  if (FFrameScale <> 0) or (FMode <> TBitmapShaderMode.Original) then
+  if (FFrameScale <> 0) or (FMode <> TBitmapShaderMode.Original) {$IFDEF LINUX} or (FCairoFrames <> nil){$ENDIF} then
   begin
     var Size: TSize;
     Frame := AlignBitmapOutput(Frame, AbsoluteMatrix, Scale, Size);
@@ -750,6 +845,12 @@ begin
       FPostProcessed := True;
       Continue;
     end;
+    {$IFDEF LINUX}
+    if (FCairoFrames <> nil) and FCairoFrames.Draw(Canvas, TRectF.Create(FScreenRegions[I]),
+      Bounds, AbsoluteOpacity, DisableInterpolation) then
+      Continue;
+    FrameBitmap;
+    {$ENDIF}
     if UseOriginalOnFailure then
     begin
       Canvas.DrawBitmap(Bitmap, TRectF.Create(FScreenRegions[I]), Bounds, AbsoluteOpacity, DisableInterpolation);
@@ -774,6 +875,11 @@ begin
   {$IFDEF VULKAN_POST}
   // A settings preview and a paused game may have no fresh frame to upload.
   EnsurePostProcessor;
+  {$IFDEF LINUX}
+  if ((FOriginalPost <> nil) and (FOriginalPost <> FPostProcessor)) or
+    ((FCairoFrames <> nil) and ((FPostProcessor <> nil) or (FMode <> TBitmapShaderMode.Original))) then
+    FrameBitmap;
+  {$ENDIF}
   var Post: IVulkanBitmapPostProcessor;
   if Supports(FPostProcessor, IVulkanBitmapPostProcessor, Post) then
     Post.PrepareBitmap(Bitmap, not DisableInterpolation);
@@ -782,6 +888,17 @@ begin
     Exit;
   var PreviousPost := FPostProcessed;
   FPostProcessed := False;
+  {$IFDEF LINUX}
+  if FCairoFrames <> nil then
+  begin
+    if Bitmap.IsEmpty or (Width <= 0) or (Height <= 0) then
+      Exit;
+    Dest := AlignBitmapOutput(FrameBounds(Canvas.Scale), Canvas.Matrix, Canvas.Scale, PixelSize);
+    if FCairoFrames.Draw(Canvas, Bitmap.BoundsF, Dest, AbsoluteOpacity, DisableInterpolation) then
+      Exit;
+    FrameBitmap;
+  end;
+  {$ENDIF}
   if (FMode = TBitmapShaderMode.Original) and (FFrameScale = 0) and (FPostProcessor = nil) then
   begin
     inherited;
@@ -811,6 +928,9 @@ begin
     FPostProcessed := True;
     Exit;
   end;
+  {$IFDEF LINUX}
+  FrameBitmap;
+  {$ENDIF}
   if UseOriginalOnFailure then
   begin
     Canvas.DrawBitmap(Bitmap, Bitmap.BoundsF, Dest, AbsoluteOpacity, DisableInterpolation);

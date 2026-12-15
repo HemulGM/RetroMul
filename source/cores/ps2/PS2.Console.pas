@@ -97,7 +97,7 @@ type
     FAheadThread: TPS2VU1Thread;
     // Host scheduling only: pause speculation after an expensive JIT replay.
     FAheadAdaptive: Boolean;
-    FAheadRetryAt: Int64;
+    FAheadRetryAt, FAheadRetryDelay: Int64;
     // Running ahead: views the domain thread posts (the EE side keeps the
     // one at FViewDone, the last up to its time).
     FViews: TArray<TPS2DomainView>;
@@ -260,7 +260,10 @@ const
   SPU2Batch = 32;
   SPU2BatchCycles = SPU2Batch * (PS2EEClock div PS2SPU2Rate);
   VU1ReplayMinPairs = 65536;
-  VU1ReplayCooldown = Int64(PS2EEClock);
+  // Wait in guest cycles. An isolated collision should not serialize the
+  // following second of unrelated VU work. Repeated collisions still back off.
+  VU1RetryMin = Int64(PS2EEClock) div 500;
+  VU1RetryMax = Int64(PS2EEClock);
 
 { TPS2Console }
 
@@ -282,7 +285,7 @@ begin
   VU0.VU1Domain := VU1Domain;
   VU0.Clock := @Scheduler.Now;
   VU0.OnStartVU1 := StartVU1;
-  VU1.Core.OnKick := VU1Kick;
+  VU1.Core.PacketSink := VU1Kick;
   CPU := TEECPU.Create(Bus, VU0, @Scheduler.Now, @Scheduler.Deadline);
   Bus.CPU := CPU;
   Bus.OnCodeWritten := VUCodeWritten;
@@ -702,6 +705,7 @@ begin
   if (FAheadThread <> nil) and VU1Domain.Ahead then
     StopAhead;
   FAheadRetryAt := 0;
+  FAheadRetryDelay := 0;
   Scheduler.Reset;
   DomainScheduler.Reset;
   VU1Domain.Reset;
@@ -1287,7 +1291,13 @@ begin
         begin
           var ReplayedPairs := VU1.Core.Executed - InitialPairs;
           if (ReplayedPairs >= VU1ReplayMinPairs) and (ReplayedPairs >= SpeculativePairs div 2) then
-            FAheadRetryAt := Scheduler.Now + VU1ReplayCooldown;
+          begin
+            if (FAheadRetryDelay <> 0) and (Scheduler.Now - FAheadRetryAt <= VU1RetryMin) then
+              FAheadRetryDelay := Min(VU1RetryMax, FAheadRetryDelay * 2)
+            else
+              FAheadRetryDelay := VU1RetryMin;
+            FAheadRetryAt := Scheduler.Now + FAheadRetryDelay;
+          end;
         end;
       end;
       Sound := True;
@@ -1936,6 +1946,7 @@ begin
   begin
     // (The domain caught up with the EE when the snapshot was taken.)
     FAheadRetryAt := 0;
+    FAheadRetryDelay := 0;
     VU1Domain.Now := Scheduler.Now;
     DomainScheduler.Reset;
     DomainScheduler.ScheduleAt(TPS2Event.VIF1, Scheduler.Due(TPS2Event.VIF1));

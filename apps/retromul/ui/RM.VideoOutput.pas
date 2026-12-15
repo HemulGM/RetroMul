@@ -21,7 +21,7 @@ type
     FBridge: TVideoTexture;
     FBitmap: TBitmap;
     procedure ReleaseBridge;
-    function TryCopyDirect(DirectId: UInt64; Bitmap: TBitmap; const Post: IVulkanBitmapPostProcessor): Boolean;
+    function TryCopyDirect(const Video: TEmulationVideoFrame; Target: TShaderBitmap; const Post: IVulkanBitmapPostProcessor): Boolean;
     {$ENDIF}
   public
     // Negotiate before starting the worker. Software cores need no GPU device.
@@ -94,15 +94,20 @@ begin
   FDisplay := nil;
 end;
 
-function TVideoOutput.TryCopyDirect(DirectId: UInt64; Bitmap: TBitmap; const Post: IVulkanBitmapPostProcessor): Boolean;
+function TVideoOutput.TryCopyDirect(const Video: TEmulationVideoFrame; Target: TShaderBitmap; const Post: IVulkanBitmapPostProcessor): Boolean;
 begin
   Result := False;
   try
-    Result := FVulkan.TryPresentDirectFrame(DirectId,
+    var Bitmap := Target.Bitmap;
+    Result := FVulkan.TryPresentDirectFrame(Video.DirectId,
       function(const Display: IInterface; Buffer: TVulkanBuffer): Boolean
       begin
         if (Display = nil) or (Buffer = nil) then
           Exit(False);
+        {$IFDEF LINUX}
+        if Buffer.Owner.PresentationId = VulkanMappedPresentation then
+          Exit(Target.PresentCairo(Display, Buffer, Video));
+        {$ENDIF}
         if (FDisplay <> Display) or (FBitmap <> Bitmap) then
           ReleaseBridge;
         if FBridge <> nil then
@@ -163,7 +168,7 @@ begin
   // to FMX. Resolve its current frame normally until the next session.
   if Target.Backend = vbFMX then
     ReleaseBridge
-  else if (Video.DirectId <> 0) and (FVulkan <> nil) and TryCopyDirect(Video.DirectId, Bitmap, Post) then
+  else if (Video.DirectId <> 0) and (FVulkan <> nil) and TryCopyDirect(Video, Target, Post) then
   begin
     Target.InvalidateFrame;
     Exit(True);

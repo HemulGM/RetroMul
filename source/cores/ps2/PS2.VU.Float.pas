@@ -173,7 +173,11 @@ const
   C253: array[0..3] of Integer = (253, 253, 253, 253);
   C252: array[0..3] of Integer = (252, 252, 252, 252);
   // Exponent fields (shifted to bits 23..30).
+  C96Field: array[0..3] of Cardinal = ($30000000, $30000000, $30000000, $30000000);
+  C189Max: array[0..3] of Cardinal = ($5EFFFFFF, $5EFFFFFF, $5EFFFFFF, $5EFFFFFF);
   C252Field: array[0..3] of Cardinal = (252 shl 23, 252 shl 23, 252 shl 23, 252 shl 23);
+  C252Max: array[0..3] of Cardinal = ($7E7FFFFF, $7E7FFFFF, $7E7FFFFF, $7E7FFFFF);
+  CMaskShift: array[0..3] of Cardinal = ($FFFFFF00, $FFFFFF00, $FFFFFF00, $FFFFFF00);
   C64Field: array[0..3] of Cardinal = (64 shl 23, 64 shl 23, 64 shl 23, 64 shl 23);
   C64: array[0..3] of Integer = (64, 64, 64, 64);
   C254: array[0..3] of Integer = (254, 254, 254, 254);
@@ -1072,131 +1076,60 @@ asm
 @@Done:
 end;
 
+function RegisterMaddExact(Context: Pointer): NativeUInt; forward;
+
+function RegisterMsubExact(Context: Pointer): NativeUInt; forward;
+
+// Shared AVX2 product. R10D selects MUL, MADD or MSUB and RCX holds
+// ACC for the latter two. MulLostBitLanes preserves both. A fast product
+// has no O/U flags, so pass it straight to ADD after PS2 rounding.
+// The slow path combines flags from both operations.
 // MulRegisters and AddRegisters where the host rounds toward zero (the
 // caller has checked): the fast path's host arithmetic rounds as the PS2's.
+function AddRegistersRZ(Context: Pointer): NativeUInt; forward;
+
+function ProductRZ(Context: Pointer): NativeUInt; forward;
+
 function MulRegistersRZ(Context: Pointer): NativeUInt;
 asm
         .       NOFRAME
-        vpand   xmm2, xmm0, [rip + CExpMask]
-        vpand   xmm3, xmm1, [rip + CExpMask]
-        vpsrld  xmm2, xmm2, 23
-        vpsrld  xmm3, xmm3, 23
-        vpcmpeqd xmm4, xmm2, [rip + C255]
-        vpcmpeqd xmm5, xmm3, [rip + C255]
-        vpor    xmm4, xmm4, xmm5
-        vptest  xmm4, xmm4
-        jnz     @@No
-        vpxor   xmm4, xmm4, xmm4
-        vpcmpeqd xmm5, xmm2, xmm4
-        vpand   xmm4, xmm5, [rip + CAbsMask]
-        vpandn  xmm0, xmm4, xmm0
-        vpxor   xmm4, xmm4, xmm4
-        vpcmpeqd xmm4, xmm3, xmm4
-        vpor    xmm5, xmm5, xmm4
-        vpand   xmm4, xmm4, [rip + CAbsMask]
-        vpandn  xmm1, xmm4, xmm1
-        vpaddd  xmm2, xmm2, xmm3
-        vpsubd  xmm2, xmm2, [rip + C127]
-        vmovdqu xmm3, [rip + COne]
-        vpcmpgtd xmm3, xmm3, xmm2
-        vpcmpgtd xmm4, xmm2, [rip + C253]
-        vpor    xmm3, xmm3, xmm4
-        vpandn  xmm5, xmm5, xmm3
-        vptest  xmm5, xmm5
-        jnz     @@No
-  // A lane of A with mantissa 0 may lose the multiplier's bit.
-        vpand   xmm2, xmm0, [rip + CMantissa]
-        vpxor   xmm3, xmm3, xmm3
-        vpcmpeqd xmm2, xmm2, xmm3
-        vptest  xmm2, xmm2
-        jnz     @@Lost
-        vmulps  xmm0, xmm0, xmm1
-        XOR     eax, eax
-        vzeroupper
-        ret
-
-@@Lost:
-        call    MulLostBitLanes
-        vmulps  xmm0, xmm0, xmm1
-        vpaddd  xmm0, xmm0, xmm4
-        XOR     eax, eax
-        vzeroupper
-        ret
-
-@@No:
-        vzeroupper
-        jmp     RegisterMulExact
+        XOR     r10d, r10d
+        jmp     ProductRZ
 end;
 
-function AddRegistersRZ(Context: Pointer): NativeUInt;
+function MaddRegistersRZ(Context: Pointer): NativeUInt;
 asm
         .       NOFRAME
-        vpand   xmm2, xmm0, [rip + CExpMask]
-        vpand   xmm3, xmm1, [rip + CExpMask]
-        vpsrld  xmm2, xmm2, 23
-        vpsrld  xmm3, xmm3, 23
-        vpmaxsd xmm4, xmm2, xmm3
-        vpcmpgtd xmm5, xmm4, [rip + C253]
-        vptest  xmm5, xmm5
-        jnz     @@No
-        vmovdqu xmm5, [rip + C25]
-        vpcmpgtd xmm5, xmm5, xmm4
-        vpxor   xmm4, xmm4, xmm4
-        vpmaxsd xmm2, xmm2, xmm3
-        vpcmpeqd xmm2, xmm2, xmm4
-        vpandn  xmm5, xmm2, xmm5
-        vptest  xmm5, xmm5
-        jnz     @@No
-        vpand   xmm2, xmm0, [rip + CExpMask]
-        vpcmpeqd xmm2, xmm2, xmm4
-        vpand   xmm2, xmm2, [rip + CAbsMask]
-        vpandn  xmm0, xmm2, xmm0
-        vpand   xmm3, xmm1, [rip + CExpMask]
-        vpcmpeqd xmm3, xmm3, xmm4
-        vpand   xmm3, xmm3, [rip + CAbsMask]
-        vpandn  xmm1, xmm3, xmm1
+        mov     r10d, 1
+        jmp     ProductRZ
+end;
+
+function MsubRegistersRZ(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+        mov     r10d, 2
+        jmp     ProductRZ
+end;
+
+function ProductRZ(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+  // Zero or exponents 96..189 in both operands guarantee an ordinary
+  // product or zero. Check the actual exponent sum outside this range.
         vpand   xmm2, xmm0, [rip + CAbsMask]
         vpand   xmm3, xmm1, [rip + CAbsMask]
-        vpcmpgtd xmm3, xmm3, xmm2
-        vpand   xmm2, xmm3, xmm1
-        vpandn  xmm4, xmm3, xmm0
-        vpor    xmm2, xmm2, xmm4
-        vpand   xmm4, xmm3, xmm0
-        vpandn  xmm3, xmm3, xmm1
-        vpor    xmm3, xmm3, xmm4
-        vpslld  xmm0, xmm2, 1
-        vpsrld  xmm0, xmm0, 24
-        vpslld  xmm1, xmm3, 1
-        vpsrld  xmm1, xmm1, 24
-        vpsubd  xmm0, xmm0, xmm1
-        vpsubd  xmm0, xmm0, [rip + COne]
-        vpxor   xmm4, xmm4, xmm4
-        vpmaxsd xmm0, xmm0, xmm4
-        vmovdqu xmm1, [rip + COne]
-        vpsllvd xmm1, xmm1, xmm0
-        vpsubd  xmm1, xmm4, xmm1
-        vpand   xmm3, xmm3, xmm1
-        vpcmpgtd xmm0, xmm0, [rip + C23]
-        vpandn  xmm3, xmm0, xmm3
-        vaddps  xmm0, xmm2, xmm3
-        XOR     eax, eax
-        vzeroupper
-        ret
-
-@@No:
-        vzeroupper
-        jmp     RegisterAddExact
-end;
-
-// MulRegistersRZ and AddRegistersRZ where the host rounds to nearest: the
-// host result, then one unit toward zero where it was rounded away from
-// zero, is the truncated result. Exponents are kept where every value
-// involved is normal and finite whatever FTZ/DAZ say (the rest: the exact
-// routines). The product's error is exact by FMA (MulRegistersRN needs the
-// host's FMA3), the sum's by Fast2Sum (the larger magnitude first).
-function MulRegistersRN(Context: Pointer): NativeUInt;
-asm
-        .       NOFRAME
+        vpmaxsd xmm5, xmm2, xmm3
+        vmovdqu xmm4, [rip + C96Field]
+        vpcmpgtd xmm5, xmm5, [rip + C189Max]
+        vpcmpgtd xmm4, xmm4, xmm2
+        vpand   xmm2, xmm2, xmm4
+        vmovdqu xmm4, [rip + C96Field]
+        vpcmpgtd xmm4, xmm4, xmm3
+        vpand   xmm3, xmm3, xmm4
+        vpor    xmm2, xmm2, xmm3
+        vpor    xmm2, xmm2, xmm5
+        vptest  xmm2, xmm2
+        jz      @@Normal
         vpand   xmm2, xmm0, [rip + CExpMask]
         vpand   xmm3, xmm1, [rip + CExpMask]
         vpsrld  xmm2, xmm2, 23
@@ -1224,98 +1157,253 @@ asm
         vpandn  xmm5, xmm5, xmm3
         vptest  xmm5, xmm5
         jnz     @@No
+
+@@Normal:
         vmulps  xmm2, xmm0, xmm1
-        vmovaps xmm3, xmm2
-        vfmsub231ps xmm3, xmm0, xmm1         // error: A * B - product, exact
-        vxorps  xmm4, xmm3, xmm2
-        vpsrad  xmm4, xmm4, 31                // error and product of opposite signs
-        vpand   xmm5, xmm3, [rip + CAbsMask]
         vpxor   xmm3, xmm3, xmm3
-        vpcmpeqd xmm5, xmm5, xmm3
-        vpandn  xmm4, xmm5, xmm4              // ... and an error at all
-        vpaddd  xmm2, xmm2, xmm4              // one unit toward zero there
-  // A lane of A with mantissa 0 may lose the multiplier's bit.
         vpand   xmm4, xmm0, [rip + CMantissa]
         vpcmpeqd xmm4, xmm4, xmm3
-        vptest  xmm4, xmm4
+        vpand   xmm5, xmm0, [rip + CExpMask]
+        vptest  xmm4, xmm5
         jnz     @@Lost
         vmovdqa xmm0, xmm2
-        XOR     eax, eax
-        vzeroupper
-        ret
+        jmp     @@Product
 
 @@Lost:
         call    MulLostBitLanes
         vpaddd  xmm0, xmm2, xmm4
+
+@@Product:
+        test    r10d, r10d
+        jz      @@Mul
+        vmovdqa xmm1, xmm0
+        cmp     r10d, 2
+        jne     @@Add
+        vxorps  xmm1, xmm1, [rip + CSignMask]
+
+@@Add:
+        vmovdqu xmm0, [rcx]
+        jmp     AddRegistersRZ
+
+@@Mul:
+        XOR     eax, eax
+        ret
+
+@@No:
+        cmp     r10d, 1
+        je      RegisterMaddExact
+        cmp     r10d, 2
+        je      RegisterMsubExact
+        jmp     RegisterMulExact
+end;
+
+function AddRegistersRZ(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+  // The larger magnitude must be zero or an ordinary value. With an
+  // exponent of at least 64 any denormal in the smaller lane is dropped
+  // by alignment alone. Leave pairs of denormals to the exact routine.
+        vpand   xmm2, xmm0, [rip + CAbsMask]
+        vpand   xmm3, xmm1, [rip + CAbsMask]
+        vpmaxsd xmm4, xmm2, xmm3
+        vmovdqu xmm5, [rip + C64Field]
+        vpcmpgtd xmm5, xmm5, xmm4
+        vptest  xmm4, xmm5
+        jnz     @@No
+        vpcmpgtd xmm5, xmm4, [rip + C252Max]
+        vptest  xmm5, xmm5
+        jnz     @@No
+        vpsrld  xmm2, xmm2, 23
+        vpsrld  xmm3, xmm3, 23
+        vpaddd  xmm4, xmm2, [rip + COne]
+        vpaddd  xmm5, xmm3, [rip + COne]
+        vpsubusw xmm3, xmm3, xmm4
+        vpsubusw xmm2, xmm2, xmm5
+        vmovdqu xmm4, [rip + CMaskShift]
+        vpsllvd xmm3, xmm4, xmm3
+        vpsllvd xmm2, xmm4, xmm2
+        vpsrad  xmm3, xmm3, 8
+        vpsrad  xmm2, xmm2, 8
+        vpand   xmm0, xmm0, xmm3
+        vpand   xmm3, xmm1, xmm2
+        vaddps  xmm0, xmm0, xmm3
+        XOR     eax, eax
+        ret
+
+@@No:
+        jmp     RegisterAddExact
+end;
+
+// MulRegistersRZ and AddRegistersRZ where the host rounds to nearest: the
+// host result, then one unit toward zero where it was rounded away from
+// zero, is the truncated result. Exponents are kept where every value
+// involved is normal and finite whatever FTZ/DAZ say (the rest: the exact
+// routines). The product's error is exact by FMA (MulRegistersRN needs the
+// host's FMA3), the sum's by Fast2Sum (the larger magnitude first).
+function AddRegistersRN(Context: Pointer): NativeUInt; forward;
+
+function ProductRN(Context: Pointer): NativeUInt; forward;
+
+function MulRegistersRN(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+        XOR     r10d, r10d
+        jmp     ProductRN
+end;
+
+function MaddRegistersRN(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+        mov     r10d, 1
+        jmp     ProductRN
+end;
+
+function MsubRegistersRN(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+        mov     r10d, 2
+        jmp     ProductRN
+end;
+
+function ProductRN(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+  // Most transformation coefficients have exponents in [96,189].
+  // Their product before normalization has exponent [65,251], so
+  // the residual is exact. Accept signed zero too, but never let
+  // a denormal reach the host multiplier, even paired with zero.
+        vpand   xmm2, xmm0, [rip + CAbsMask]
+        vpand   xmm3, xmm1, [rip + CAbsMask]
+        vpmaxsd xmm5, xmm2, xmm3
+        vmovdqu xmm4, [rip + C96Field]
+        vpcmpgtd xmm5, xmm5, [rip + C189Max]
+        vpcmpgtd xmm4, xmm4, xmm2
+        vpand   xmm2, xmm2, xmm4
+        vmovdqu xmm4, [rip + C96Field]
+        vpcmpgtd xmm4, xmm4, xmm3
+        vpand   xmm3, xmm3, xmm4
+        vpor    xmm2, xmm2, xmm3
+        vpor    xmm2, xmm2, xmm5
+        vptest  xmm2, xmm2
+        jz      @@Normal
+        vpand   xmm2, xmm0, [rip + CExpMask]
+        vpand   xmm3, xmm1, [rip + CExpMask]
+        vpsrld  xmm2, xmm2, 23
+        vpsrld  xmm3, xmm3, 23
+        vpcmpeqd xmm4, xmm2, [rip + C255]
+        vpcmpeqd xmm5, xmm3, [rip + C255]
+        vpor    xmm4, xmm4, xmm5
+        vptest  xmm4, xmm4
+        jnz     @@No
+        vpxor   xmm4, xmm4, xmm4
+        vpcmpeqd xmm5, xmm2, xmm4
+        vpand   xmm4, xmm5, [rip + CAbsMask]
+        vpandn  xmm0, xmm4, xmm0
+        vpxor   xmm4, xmm4, xmm4
+        vpcmpeqd xmm4, xmm3, xmm4
+        vpor    xmm5, xmm5, xmm4
+        vpand   xmm4, xmm4, [rip + CAbsMask]
+        vpandn  xmm1, xmm4, xmm1
+        vpaddd  xmm2, xmm2, xmm3
+        vpsubd  xmm2, xmm2, [rip + C127]
+        vmovdqu xmm3, [rip + C64]
+        vpcmpgtd xmm3, xmm3, xmm2
+        vpcmpgtd xmm4, xmm2, [rip + C252]
+        vpor    xmm3, xmm3, xmm4
+        vpandn  xmm5, xmm5, xmm3
+        vptest  xmm5, xmm5
+        jnz     @@No
+
+@@Normal:
+        vmulps  xmm2, xmm0, xmm1
+        vmovaps xmm3, xmm2
+        vfmsub231ps xmm3, xmm0, xmm1         // error: A * B - product, exact
+        vandps  xmm4, xmm2, [rip + CSignMask]
+        vxorps  xmm4, xmm3, xmm4
+  // The exponent guard leaves every nonzero residual normal, even
+  // with FTZ/DAZ. Compare after applying the product sign: both signed
+  // zeros compare equal and only a nonzero opposite sign subtracts 1.
+        vpxor   xmm3, xmm3, xmm3
+        vcmpps  xmm4, xmm4, xmm3, 1
+        vpaddd  xmm2, xmm2, xmm4              // one unit toward zero there
+  // A lane of A with mantissa 0 may lose the multiplier's bit.
+        vpand   xmm4, xmm0, [rip + CMantissa]
+        vpcmpeqd xmm4, xmm4, xmm3
+        vpand   xmm5, xmm0, [rip + CExpMask]
+        vptest  xmm4, xmm5
+        jnz     @@Lost
+        vmovdqa xmm0, xmm2
+        jmp     @@Product
+
+@@Lost:
+        call    MulLostBitLanes
+        vpaddd  xmm0, xmm2, xmm4
+
+@@Product:
+        test    r10d, r10d
+        jz      @@Mul
+        vmovdqa xmm1, xmm0
+        cmp     r10d, 2
+        jne     @@Add
+        vxorps  xmm1, xmm1, [rip + CSignMask]
+
+@@Add:
+        vmovdqu xmm0, [rcx]
+        jmp     AddRegistersRN
+
+@@Mul:
         XOR     eax, eax
         vzeroupper
         ret
 
 @@No:
         vzeroupper
+        cmp     r10d, 1
+        je      RegisterMaddExact
+        cmp     r10d, 2
+        je      RegisterMsubExact
         jmp     RegisterMulExact
 end;
 
 function AddRegistersRN(Context: Pointer): NativeUInt;
 asm
         .       NOFRAME
-        vpand   xmm2, xmm0, [rip + CExpMask]
-        vpand   xmm3, xmm1, [rip + CExpMask]
-        vpsrld  xmm2, xmm2, 23
-        vpsrld  xmm3, xmm3, 23
+  // The larger magnitude must be zero or an ordinary value. With an
+  // exponent of at least 64 any denormal in the smaller lane is dropped
+  // by alignment alone. Leave pairs of denormals to the exact routine.
+        vpand   xmm2, xmm0, [rip + CAbsMask]
+        vpand   xmm3, xmm1, [rip + CAbsMask]
         vpmaxsd xmm4, xmm2, xmm3
+        vmovdqu xmm5, [rip + C64Field]
+        vpcmpgtd xmm5, xmm5, xmm4
+        vptest  xmm4, xmm5
+        jnz     @@No
+        vpsrld  xmm4, xmm4, 23
         vpcmpgtd xmm5, xmm4, [rip + C252]
         vptest  xmm5, xmm5
         jnz     @@No
-        vmovdqu xmm5, [rip + C64]
-        vpcmpgtd xmm5, xmm5, xmm4
-        vpxor   xmm4, xmm4, xmm4
-        vpmaxsd xmm2, xmm2, xmm3
-        vpcmpeqd xmm2, xmm2, xmm4
-        vpandn  xmm5, xmm2, xmm5
-        vptest  xmm5, xmm5
-        jnz     @@No
-        vpand   xmm2, xmm0, [rip + CExpMask]
-        vpcmpeqd xmm2, xmm2, xmm4
-        vpand   xmm2, xmm2, [rip + CAbsMask]
-        vpandn  xmm0, xmm2, xmm0
-        vpand   xmm3, xmm1, [rip + CExpMask]
-        vpcmpeqd xmm3, xmm3, xmm4
-        vpand   xmm3, xmm3, [rip + CAbsMask]
-        vpandn  xmm1, xmm3, xmm1
-        vpand   xmm2, xmm0, [rip + CAbsMask]
-        vpand   xmm3, xmm1, [rip + CAbsMask]
-        vpcmpgtd xmm3, xmm3, xmm2
-        vpand   xmm2, xmm3, xmm1
-        vpandn  xmm4, xmm3, xmm0
-        vpor    xmm2, xmm2, xmm4
-        vpand   xmm4, xmm3, xmm0
-        vpandn  xmm3, xmm3, xmm1
-        vpor    xmm3, xmm3, xmm4
-        vpslld  xmm0, xmm2, 1
-        vpsrld  xmm0, xmm0, 24
-        vpslld  xmm1, xmm3, 1
-        vpsrld  xmm1, xmm1, 24
-        vpsubd  xmm0, xmm0, xmm1
-        vpsubd  xmm0, xmm0, [rip + COne]
-        vpxor   xmm4, xmm4, xmm4
-        vpmaxsd xmm0, xmm0, xmm4
-        vmovdqu xmm1, [rip + COne]
-        vpsllvd xmm1, xmm1, xmm0
-        vpsubd  xmm1, xmm4, xmm1
+        vpcmpgtd xmm5, xmm3, xmm2
+        vpminsd xmm2, xmm2, xmm3
+        vpsrld  xmm2, xmm2, 23
+        vpsubd  xmm2, xmm4, xmm2
+        vpsubusw xmm2, xmm2, [rip + COne]
+        vblendvps xmm3, xmm1, xmm0, xmm5
+        vblendvps xmm0, xmm0, xmm1, xmm5
+        vpcmpeqd xmm1, xmm1, xmm1
+        vpsllvd xmm1, xmm1, xmm2
+        vpcmpgtd xmm2, xmm2, [rip + C23]
         vpand   xmm3, xmm3, xmm1
-        vpcmpgtd xmm0, xmm0, [rip + C23]
-        vpandn  xmm3, xmm0, xmm3
-        vaddps  xmm0, xmm2, xmm3              // sum of the larger and the smaller
-        vsubps  xmm1, xmm0, xmm2
-        vsubps  xmm1, xmm3, xmm1              // error, exact (Fast2Sum)
-        vxorps  xmm4, xmm1, xmm0
-        vpsrad  xmm4, xmm4, 31
-        vpand   xmm5, xmm1, [rip + CAbsMask]
-        vpxor   xmm2, xmm2, xmm2
-        vpcmpeqd xmm5, xmm5, xmm2
-        vpandn  xmm4, xmm5, xmm4
-        vpaddd  xmm0, xmm0, xmm4
+        vpandn  xmm3, xmm2, xmm3
+  // Fast2Sum: (sum - large) is exact. Compare it directly with
+  // small in the direction of large, avoiding a second subtraction.
+  // Cancellation is exact and the two signed zeros compare equal.
+        vaddps  xmm2, xmm0, xmm3
+        vandps  xmm4, xmm0, [rip + CSignMask]
+        vsubps  xmm1, xmm2, xmm0
+        vxorps  xmm3, xmm3, xmm4
+        vxorps  xmm1, xmm1, xmm4
+        vcmpps  xmm4, xmm3, xmm1, 1
+        vpaddd  xmm0, xmm2, xmm4
         XOR     eax, eax
         vzeroupper
         ret
@@ -2202,6 +2290,20 @@ begin
         Result := @MsubRegistersRN512
       else
         Result := @MaddRegistersRN512;
+    end
+    else if (Mode = rmNearest) and VectorFMA then
+    begin
+      if Subtract then
+        Result := @MsubRegistersRN
+      else
+        Result := @MaddRegistersRN;
+    end
+    else if Mode = rmTruncate then
+    begin
+      if Subtract then
+        Result := @MsubRegistersRZ
+      else
+        Result := @MaddRegistersRZ;
     end
     else if Subtract then
       Result := @RegisterMsubExact

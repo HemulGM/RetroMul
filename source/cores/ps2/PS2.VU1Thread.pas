@@ -22,6 +22,9 @@
 interface
 
 uses
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  Core.PerformanceHints,
+  {$ENDIF}
   System.SysUtils, System.Classes, System.SyncObjs, System.Diagnostics,
   System.Generics.Collections, PS2.VU1Domain;
 
@@ -128,6 +131,7 @@ type
     function PostRead(Key: Integer; Time: Int64; Source, Data: PByte; Size: Integer): Int64;
     function ReplayAnswer(Kind: Integer; Time: Int64): Int64;
   protected
+    procedure ExecuteWorker;
     procedure Execute; override;
   public
     // EE side: the time up to which it has taken outputs, work, ends of
@@ -229,6 +233,22 @@ begin
 end;
 
 procedure TPS2VU1Thread.Execute;
+begin
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  var Hints := TEmulationPerformanceHints.Create(16683333, 'PS2 VU1Thread', True, 1);
+  try
+    Hints.PrioritizeWorker := True;
+    Hints.BeginWork;
+{$ENDIF}
+    ExecuteWorker;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  finally
+    Hints.Free;
+  end;
+{$ENDIF}
+end;
+
+procedure TPS2VU1Thread.ExecuteWorker;
 begin
   NameThreadForDebugging('PS2 VU1 ahead');
   while not Terminated do

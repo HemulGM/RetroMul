@@ -4,13 +4,13 @@ interface
 
 uses
   System.Types, System.UITypes, FMX.Graphics, RM.BitmapShaders, RM.ShaderBitmap,
-  Core.Emulation.Vulkan, RM.Vulkan.Compute;
+  Core.Emulation.Types, Core.Emulation.Vulkan, RM.Vulkan.Compute;
 
 type
   IVulkanBitmapPostProcessor = interface(IBitmapPostProcessor)
-    ['{16593E1A-0C08-4468-AB2E-D68E6A7DC47D}']
+    ['{BB01FE41-5254-48CC-9398-942B1645138C}']
     procedure Upload(const Pixels: TArray<TAlphaColor>; Width, Height: Integer);
-    procedure CopyDirect(const Display: IInterface; Buffer: TVulkanBuffer; Width, Height: Integer);
+    function CopyDirect(const Display: IInterface; Buffer: TVulkanBuffer; Width, Height: Integer; const Surface: IEmulationVideoSurface = nil): Boolean;
     function LastError: string;
     function IsCustom: Boolean;
     function UsesSharedTexture: Boolean;
@@ -26,6 +26,7 @@ implementation
 
 uses
   System.SysUtils, System.Math, FMX.Types, RM.BitmapShaders.Compute,
+  {$IFDEF LINUX}RM.Vulkan.FMX.Cairo, {$ENDIF}
   RM.Vulkan.Loader, RM.Vulkan.Bindings, RM.Vulkan.FMX.Presentation;
 
 type
@@ -44,6 +45,7 @@ type
     destructor Destroy; override;
     procedure Resize(Device: TVulkanCompute; const Size: TSize);
     procedure Publish(Commands: TVulkanCommands);
+    procedure CopyToBitmap;
   end;
 
   // One device, pipeline and unscaled input per session, even for an atlas.
@@ -55,6 +57,8 @@ type
     FCommands: TVulkanCommands;
     FKernel: TVulkanKernel;
     FInput, FParameterBuffer: TVulkanBuffer;
+    FDirectBuffer: TVulkanBuffer;
+    FSurface: IEmulationVideoSurface;
     FValues: TArray<Single>;
     FValuesDirty: Boolean;
     FWidth, FHeight: Integer;
@@ -65,14 +69,14 @@ type
     procedure EnsureKernel;
     procedure ReleaseDevice;
     procedure Disable(const E: Exception);
-    procedure Prepare(Width, Height: Integer);
+    procedure Prepare(Width, Height: Integer; NeedInput: Boolean = True);
     procedure Render(Screen: TScreen; const Size: TSize; Mode: TBitmapShaderMode; const Settings: TBitmapShaderSettings; DeltaMS: Single);
   public
     destructor Destroy; override;
     procedure InvalidateInput;
     procedure ResetHistory;
     procedure Upload(const Pixels: TArray<TAlphaColor>; Width, Height: Integer);
-    procedure CopyDirect(const Display: IInterface; Buffer: TVulkanBuffer; Width, Height: Integer);
+    function CopyDirect(const Display: IInterface; Buffer: TVulkanBuffer; Width, Height: Integer; const Surface: IEmulationVideoSurface = nil): Boolean;
     function TryDraw(Index: Integer; const Region: TRect; const Canvas: TCanvas; const Dest: TRectF; const Size: TSize; Mode: TBitmapShaderMode; const Settings: TBitmapShaderSettings; Opacity, DeltaMS: Single; Dirty: Boolean): Boolean;
     function LastError: string;
     function IsCustom: Boolean;
@@ -166,7 +170,7 @@ begin
   if Bitmap = nil then
     Bitmap := TBitmap.Create;
   Bitmap.SetSize(Size.Width, Size.Height);
-  if Device.Presentation then
+  if Device.Presentation {$IFDEF LINUX} and (Device.PresentationId <> VulkanMappedPresentation){$ENDIF} then
   try
     Bridge := CreateVideoTexture(Bitmap, Device);
   except
@@ -211,6 +215,15 @@ begin
   end;
   // Unavailable external memory or incompatible canvas. Read only the result.
   Output.Invalidate;
+  {$IFDEF LINUX}
+  Valid := True;
+  {$ELSE}
+  CopyToBitmap;
+  {$ENDIF}
+end;
+
+procedure TScreen.CopyToBitmap;
+begin
   var Data: TBitmapData;
   if not Bitmap.Map(TMapAccess.Write, Data) then
     raise EVulkanError.Create('Cannot map the filtered bitmap');
@@ -232,7 +245,7 @@ end;
 
 procedure TVulkanPostProcessor.ReleaseDevice;
 begin
-  FReady := False;
+  InvalidateInput;
   FreeAndNil(FCommands);
   FreeAndNil(FKernel);
   FreeAndNil(FParameterBuffer);
@@ -261,6 +274,8 @@ end;
 procedure TVulkanPostProcessor.InvalidateInput;
 begin
   FReady := False;
+  FDirectBuffer := nil;
+  FSurface := nil;
   for var Screen in FScreens do
     if Screen <> nil then
       Screen.Valid := False;
@@ -276,7 +291,7 @@ begin
     end;
 end;
 
-procedure TVulkanPostProcessor.Prepare(Width, Height: Integer);
+procedure TVulkanPostProcessor.Prepare(Width, Height: Integer; NeedInput: Boolean);
 begin
   InvalidateInput;
   if FDevice = nil then
@@ -298,14 +313,15 @@ begin
   end;
   if FCommands = nil then
     FCommands := FDevice.CreateCommands(0, True);
-  if (FInput = nil) or (FWidth <> Width) or (FHeight <> Height) then
+  if (FWidth <> Width) or (FHeight <> Height) then
   begin
     ResetHistory;
     FreeAndNil(FInput);
-    FInput := FDevice.CreateBuffer(BufferSize(FDevice, Width, Height), vbkShared);
     FWidth := Width;
     FHeight := Height;
   end;
+  if NeedInput and (FInput = nil) then
+    FInput := FDevice.CreateBuffer(BufferSize(FDevice, Width, Height), vbkShared);
 end;
 
 // A standalone preview or paused frame has no TVideoOutput producer.
@@ -352,8 +368,9 @@ begin
   end;
 end;
 
-procedure TVulkanPostProcessor.CopyDirect(const Display: IInterface; Buffer: TVulkanBuffer; Width, Height: Integer);
+function TVulkanPostProcessor.CopyDirect(const Display: IInterface; Buffer: TVulkanBuffer; Width, Height: Integer; const Surface: IEmulationVideoSurface): Boolean;
 begin
+  Result := False;
   if FError <> '' then
     Exit;
   try
@@ -367,9 +384,20 @@ begin
       FQueue := Queue;
       FDevice := Buffer.Owner;
     end;
-    Prepare(Width, Height);
-    if Buffer.Size < FInput.Size then
+    if Buffer.Size < BufferSize(FDevice, Width, Height) then
       Exit;
+    // Immutable scanout surfaces keep their storage alive across repaints.
+    // Bind them directly. Transient callbacks still need a private snapshot.
+    if (Surface <> nil) and (Buffer.Usage and VK_BUFFER_USAGE_STORAGE_BUFFER_BIT <> 0) and
+      (Buffer.Size <= FDevice.Properties.limits.maxStorageBufferRange) then
+    begin
+      Prepare(Width, Height, False);
+      FSurface := Surface;
+      FDirectBuffer := Buffer;
+      FReady := True;
+      Exit(True);
+    end;
+    Prepare(Width, Height);
     // The producer holds its queue gate only for this callback. Snapshot
     // into private storage so resize and LCD repaints need no borrowed frame.
     FCommands.Start;
@@ -378,6 +406,7 @@ begin
     FCommands.FullBarrier;
     FCommands.Run;
     FReady := True;
+    Result := True;
   except
     on E: Exception do
       Disable(E);
@@ -403,7 +432,10 @@ begin
   P.Saturation := EnsureRange(Settings.Saturation, 0.0, 2.0);
   P.Temperature := EnsureRange(Settings.Temperature, -1.0, 1.0);
   var Response := (Mode = TBitmapShaderMode.LCD) and (Settings.LCDResponseMS > 0);
-  FKernel.Bind(0, FInput);
+  if FDirectBuffer <> nil then
+    FKernel.Bind(0, FDirectBuffer)
+  else
+    FKernel.Bind(0, FInput);
   if IsCustom then
   begin
     P.Pass := Ord(FLinear);
@@ -436,6 +468,8 @@ begin
   if Mode = TBitmapShaderMode.Original then
     P.Pass := Ord(FLinear);
   FCommands.Start;
+  if FDirectBuffer <> nil then
+    FCommands.FullBarrier;
   if Response then
   begin
     if not Screen.HistoryValid or (DeltaMS > 0) then
@@ -497,6 +531,15 @@ begin
           FQueue.Leave;
       end;
     end;
+    {$IFDEF LINUX}
+    if Screen.Bridge = nil then
+    begin
+      if DrawCairoFrame(Canvas, Screen.Output.Data, Size.Width, Size.Height, Screen.Bitmap.BoundsF,
+        Dest, Opacity, True) then
+        Exit(True);
+      Screen.CopyToBitmap;
+    end;
+    {$ENDIF}
     Canvas.DrawBitmap(Screen.Bitmap, Screen.Bitmap.BoundsF, Dest, Opacity, True);
     Result := True;
   except

@@ -2,7 +2,13 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  Core.Platforms.PS1.Video,
+  {$IFDEF VULKAN_PRESENT}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   Core.Emulation.Types, Core.InputConfig, System.SysUtils, System.Classes,
   System.IniFiles, System.SyncObjs, System.UITypes, Core.Storage, Core.Emulation,
   Core.Snapshots, Core.CD.Disc, PS1.Console, PS1.SIO,
@@ -19,7 +25,7 @@ type
 
   TPS1ExtraKeyMap = array[0..1, TPS1Extra] of UInt32;
 
-  TPS1Config = class(TEmulatorConfigBase)
+  TPS1Config = class(TPS1VideoConfig)
   private
     FKeys: TPS1KeyMap;
     FExtraKeys: TPS1ExtraKeyMap;
@@ -77,6 +83,8 @@ type
     FInputs: TPS1PadInputs;
     FPause, FReset, FAudioEnabled, FAvailable: Boolean;
     FVolume: Single;
+    FAdapterLUID: UInt64;
+    FSurface: IEmulationVideoSurface;
     FFrame: TEmulatorFrame;
     FRumbleLevel: Byte;
     // Worker-thread state.
@@ -110,6 +118,7 @@ type
     procedure ChangeDisc(Disc: TCDDisc);
     procedure RequestReset;
     procedure StopAndSave;
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
     function TakeError(Audio: Boolean): string;
     procedure Snapshot(const Name: string; Loading: Boolean);
@@ -118,11 +127,16 @@ type
     property InputPorts: TCoreInputPorts read GetInputPorts write SetInputPorts;
   end;
 
-  TPS1CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IPS1ControllerInput, IEmulationRumbleOutput, IEmulationDiscControl, IEmulationAchievements, IEmulationAchievementDisc)
+  TPS1CoreAdapter = class(TInterfacedObject, IEmulationCore, IEmulationInputPorts, IEmulationSnapshotLocation, IEmulationAudioDiagnostics, IPS1ControllerInput, IEmulationRumbleOutput, IEmulationDiscControl, IEmulationAchievements, IEmulationAchievementDisc
+    {$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
     FConfigObject: TPS1Config;
+    FAdapterLUID: UInt64;
+    {$IFDEF VULKAN_PRESENT}
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FWorker: TPS1Worker;
     FDisc: TCDDisc;
     FBIOS, FExe, FIdentity: TBytes;
@@ -175,6 +189,11 @@ type
     function GetSnapshotDirectory: string;
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
+    {$IFDEF VULKAN_PRESENT}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
     function TakeError: string;
     function TakeAudioError: string;
@@ -187,6 +206,7 @@ type
 implementation
 
 uses
+  {$IFDEF VULKAN_PRESENT}  PS1.GPU.Vulkan, {$ENDIF}
   RM.Platforms.PS1, Core.PerformanceHints, System.Math, System.Diagnostics,
   System.IOUtils, Core.SavePaths, Core.EmulatorRegistry, PS1.Types, PS1.Firmware,
   PS1.CDROM, PS1.LibCrypt;
@@ -247,6 +267,7 @@ end;
 
 procedure TPS1Config.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  inherited;
   FBIOSFile := Ini.ReadString('Hardware', 'BIOS', '');
   FAllowBootWithoutSBI := Ini.ReadBool('System', 'AllowBootWithoutSBI', False);
   FVideo := Ini.ReadString('System', 'Video', 'auto').ToLower;
@@ -267,6 +288,7 @@ end;
 
 procedure TPS1Config.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  inherited;
   Ini.WriteString('Hardware', 'BIOS', FBIOSFile);
   Ini.WriteBool('System', 'AllowBootWithoutSBI', FAllowBootWithoutSBI);
   Ini.WriteString('System', 'Video', FVideo);
@@ -434,12 +456,22 @@ end;
 
 function TPS1Worker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TPS1Worker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FAvailable;
     if Result then
     begin
       Frame := FFrame;
+      Surface := FSurface;
+      FSurface := nil;
       FFrame.Pixels := nil;
       FAvailable := False;
     end;
@@ -486,13 +518,18 @@ end;
 procedure TPS1Worker.Publish(Console: TPS1Console);
 begin
   var Frame: TEmulatorFrame;
-  var BufferIndex := Integer(Console.FrameNumber and 1);
-  Console.CopyDisplayPixels(FPublishPixels[BufferIndex], Frame.Width, Frame.Height);
-  Frame.Pixels := FPublishPixels[BufferIndex];
+  var Surface := Console.DisplaySurface(Frame.Width, Frame.Height);
+  if Surface = nil then
+  begin
+    var BufferIndex := Integer(Console.FrameNumber and 1);
+    Console.CopyDisplayPixels(FPublishPixels[BufferIndex], Frame.Width, Frame.Height);
+    Frame.Pixels := FPublishPixels[BufferIndex];
+  end;
   Frame.FrameNumber := Console.FrameNumber;
   Frame.FramesPerSecond := FRate.Sample;
   FLock.Acquire;
   try
+    FSurface := Surface;
     FFrame := Frame;
     FAvailable := True;
   finally
@@ -673,6 +710,9 @@ begin
       {$IFDEF CPUARM64}
       Hints.PreferredCpu := EmulationCpu;
       {$ENDIF}
+      {$ENDIF}
+      {$IFDEF VULKAN_PRESENT}
+      ConfigurePS1Video(FConsole.GPU, FAdapterLUID);
       {$ENDIF}
       FConsole.InsertDisc(FDisc);
       LoadCards(FConsole);
@@ -1155,6 +1195,7 @@ begin
   FPorts := LoadCoreInputPorts(FStorage, ROM_SYSTEM_PS1, GetConfig.FileName);
   FWorker.InputPorts := FPorts;
   Configure;
+  FWorker.FAdapterLUID := FAdapterLUID;
   FWorker.Start;
 end;
 
@@ -1165,6 +1206,9 @@ begin
 
   FWorker.StopAndSave;
   FError := FWorker.TakeError(False);
+  {$IFDEF VULKAN_PRESENT}
+  FDirect.Clear;
+  {$ENDIF}
   FreeAndNil(FWorker);
 end;
 
@@ -1270,6 +1314,33 @@ begin
   if FWorker <> nil then
     FWorker.Snapshot(Name, True);
 end;
+
+{$IFDEF VULKAN_PRESENT}
+function TPS1CoreAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  if FWorker <> nil then
+    Exit(False);
+  if FConfigObject.SoftwareRenderer then
+    AdapterLUID := 0;
+  FAdapterLUID := AdapterLUID;
+  Result := FAdapterLUID <> 0;
+end;
+
+function TPS1CoreAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  Configure;
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TPS1CoreAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
 
 function TPS1CoreAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin

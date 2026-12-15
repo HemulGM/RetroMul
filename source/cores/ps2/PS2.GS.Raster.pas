@@ -23,15 +23,20 @@
 interface
 
 uses
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  Core.PerformanceHints,
+  {$ENDIF}
   Core.Emulation.Types, PS2.GS.Scanout, System.SysUtils, System.Classes,
   System.Math, System.SyncObjs, Core.Snapshots, PS2.Types, PS2.GS.Memory,
   RM.Vulkan.TexScale;
 
 const
- {$IFDEF PS2_VULKAN}
+  {$IFDEF PS2_VULKAN}
   PS2VulkanSupported = True;
+  PS2DefaultRenderer = 'vulkan-hle';
   {$ELSE}
   PS2VulkanSupported = False;
+  PS2DefaultRenderer = 'threads';
   {$ENDIF}
 
   GSRegPRIM = $00;
@@ -337,7 +342,7 @@ type
     procedure DrawTriangle(const V0, V1, V2: TPS2GSVertex; AlreadyOffered: Boolean);
     procedure FillTriangle(const T: TPS2GSTriangle; Y, X0, X1: Integer; E0, E1, Step0, Step1: Int64);
     procedure PrepareLevel(Level: Integer);
-    procedure DrawSprite(const V0, V1: TPS2GSVertex);
+    procedure DrawSprite(const V0, V1: TPS2GSVertex; AlreadyOffered: Boolean);
     procedure LogWatch(X, Y: Integer; WriteFB, WriteZ: Boolean; R, G, B, A: Integer; Z: Cardinal);
     procedure LogSprite(const V0, V1: TPS2GSVertex);
     procedure LogTriangle(const V0, V1, V2: TPS2GSVertex);
@@ -358,7 +363,7 @@ type
     function ClampCoord(C, Size, Mode, MinC, MaxC: Integer): Integer; inline;
   public
     constructor Create(Owner: TPS2GSRaster; Band, BandCount: Integer; CountOnly: Boolean);
-    procedure Draw(const Command: TPS2GSCommand; TriangleDeclined: Boolean = False);
+    procedure Draw(const Command: TPS2GSCommand; AlreadyOffered: Boolean = False);
     property PixelsDrawn: Int64 read FPixels;
   end;
 
@@ -499,6 +504,7 @@ type
     procedure CopyLocal(Buf, Pos, Reg: UInt64);
     procedure Kick(DrawingKick: Boolean; EmptyNative: Boolean = False);
     procedure SetupDraw;
+    procedure DrawSpriteList(Data: PPS2Reg128; Count: Integer);
     function ShadowTriangle(const V0, V1, V2: TPS2GSVertex): PPS2GSCoverageMemo;
     procedure Draw(Kind: TPS2GSPrimitive; const V0, V1, V2: TPS2GSVertex; var EmptyNative: Boolean);
     procedure QueueDraw(const F: TPS2GSFootprint);
@@ -573,6 +579,8 @@ type
     destructor Destroy; override;
     procedure Reset;
     procedure WriteRegister(Index: Integer; Value: UInt64);
+    function WritePackedVertices(Data: PPS2Reg128; Count: Integer): Boolean;
+    function WriteSpriteList(Data: PPS2Reg128; Count: Integer): Boolean;
     procedure WriteImage(const Data: TPS2Reg128);
     // Image quadwords Data, Data + Stride, ... (Count of them) as WriteImage
     // writes them, at once where it would write them here (not queued for
@@ -592,7 +600,9 @@ type
     property Memory: TPS2GSMemory read GetMemory;
     // The same where only Pages are read (the display): Async, it waits for
     // the worker only when what it has not finished drawing may write them.
-    function MemoryFor(const Pages: TPS2GSPages; ForDisplay: Boolean = False): TPS2GSMemory;
+    // With DeferDisplay, try the device image first and request any
+    // missing native pages with MemoryFor before using the CPU pointer.
+    function MemoryFor(const Pages: TPS2GSPages; ForDisplay: Boolean = False; DeferDisplay: Boolean = False): TPS2GSMemory;
     function PagesNeed(const Pages: TPS2GSPages): Int64;
     // Whether MemoryFor(Pages) would not wait.
     function PagesDrawn(const Pages: TPS2GSPages): Boolean;
@@ -727,9 +737,9 @@ type
   TPS2GSWorker = class(TThread)
   private
     const
-      // (Room for bursts of slow drawing, about two fields of entries: the
-      // emulation threads go on meanwhile.)
-      RingBits = 18;
+      // Leave space for a burst of register and image writes while the
+      // previous field finishes. This is the asynchronous GS worker only.
+      RingBits = 19;
       RingSize = 1 shl RingBits;
       RingMask = RingSize - 1;
       SpinRounds = 4000;
@@ -742,6 +752,7 @@ type
       EntryVertex = 132;
       EntryVertexOnly = 133;
       EntryEmptyTriangle = 134;
+      EntrySprites = 135;
       ReadSlots = 8;
   private
     type
@@ -754,6 +765,9 @@ type
   private
     FInner: TPS2GSRaster;
     DisplayFence, QueueId: Int64;
+    // The device can already display a prefix that is still newer than
+    // CPU memory. Only the worker or the drained producer reads this.
+    FDisplayDone: Int64;
     FRing: TArray<TEntry>;
     // Three arrays share the original logical entry number, ownership and
     // release/acquire boundary. IMAGE bytes can be copied contiguously.
@@ -796,6 +810,7 @@ type
     procedure Fail(const Message: string);
     procedure CheckFailed;
   protected
+    procedure ExecuteWorker;
     procedure Execute; override;
   public
     constructor Create(Inner: TPS2GSRaster);
@@ -812,7 +827,7 @@ type
     procedure Drain(Synced: Boolean; ForDisplay: Boolean = False);
     // Whether the first Count entries are drawn (Lines.Synced).
     function DrawnThrough(Count: Int64): Boolean;
-    function NativeThrough(Count: Int64): Boolean;
+    function DisplayThrough(Count: Int64): Boolean;
     property Inner: TPS2GSRaster read FInner;
     // Entries queued so far.
     property Written: Int64 read FWrite;
@@ -2448,11 +2463,16 @@ begin
     Sync;
 end;
 
-function TPS2GSRaster.MemoryFor(const Pages: TPS2GSPages; ForDisplay: Boolean): TPS2GSMemory;
+function TPS2GSRaster.MemoryFor(const Pages: TPS2GSPages; ForDisplay, DeferDisplay: Boolean): TPS2GSMemory;
 begin
   if FWorker = nil then
   begin
-    SyncPages(Pages);
+    {$IFDEF PS2_VULKAN}
+    if FHLE and ForDisplay and DeferDisplay and (FAccelerator <> nil) then
+      TPS2GSHLE(FAccelerator).SyncDisplay
+    else
+    {$ENDIF}
+      SyncPages(Pages);
     Exit(FMemory);
   end;
   FWorker.DisplayFence := -1;
@@ -2481,11 +2501,18 @@ begin
     // Decide from a consumed prefix, not the worker's incidental progress
     // when the emulation thread first requests the scaled scanout.
     FWorker.Drain(False);
-    if not FWorker.NativeThrough(Need) then
+    if not FWorker.DisplayThrough(Need) then
       FWorker.Drain(True, True);
   end
   else if not FWorker.DrawnThrough(Need) then
-    FWorker.Drain(True, ForDisplay);
+  begin
+    if FHLE and not ForDisplay then
+      Drawing.SyncPages(Pages)
+    else
+      FWorker.Drain(True, ForDisplay);
+  end;
+  if ForDisplay and FHLE and not DeferDisplay then
+    Drawing.SyncPages(Pages);
   if ForDisplay then
     FScanWrite := FWorker.Written;
   if ForDisplay and TrackDisplayRGB then
@@ -2582,7 +2609,7 @@ begin
     begin
       if (GSWriterQueueId <> Id) or (GSCompletedPrefix = nil) then
         raise Exception.Create('GS queue identity changed');
-      var ForceSync := not Worker.NativeThrough(Need);
+      var ForceSync := not Worker.DisplayThrough(Need);
       if ForceSync then
       begin
 {$IFDEF PS2_VULKAN}
@@ -2598,7 +2625,10 @@ begin
           end;
         end;
         try
-          Owner.Sync;
+          if R <> nil then
+            TPS2GSHLE(Owner.FAccelerator).SyncDisplay
+          else
+            Owner.Sync;
         finally
           if R <> nil then
             R.EndDisplayFence;
@@ -2995,6 +3025,23 @@ begin
     Inc(FCoverageUsed);
 end;
 
+function ClipSprite(const FD: TPS2GSDraw; X0, Y0, X1, Y1: Integer; out PX0, PY0, PX1, PY1: Integer): Boolean; inline;
+begin
+  PX0 := Integer(Sar(Min(X0, X1) + 15, 4));
+  PX1 := Integer(Sar(Max(X0, X1) + 15, 4));
+  PY0 := Integer(Sar(Min(Y0, Y1) + 15, 4));
+  PY1 := Integer(Sar(Max(Y0, Y1) + 15, 4));
+  if PX0 < FD.SX0 then
+    PX0 := FD.SX0;
+  if PY0 < FD.SY0 then
+    PY0 := FD.SY0;
+  if PX1 > FD.SX1 + 1 then
+    PX1 := FD.SX1 + 1;
+  if PY1 > FD.SY1 + 1 then
+    PY1 := FD.SY1 + 1;
+  Result := (PX0 < PX1) and (PY0 < PY1);
+end;
+
 // (The state goes into FCommand with Move, the vertices with CopyVertex: a
 // record copy compiles to REP MOVSQ, slow here.)
 // The asynchronous worker does not count pixels; its front raster already
@@ -3053,7 +3100,12 @@ begin
             EmptyNative := Covered = 0;
         end;
       gpSprite:
-        Inc(FPixels, SpriteCoverage(V0.X, V0.Y, V1.X, V1.Y, FD.SX0, FD.SY0, FD.SX1, FD.SY1));
+        begin
+          // The clipped inclusive rectangle is also the exact GS sample count.
+          HasRect := PrimRect(Kind, V0, V1, V2, FD.SX0, FD.SY0, FD.SX1, FD.SY1, X0, Y0, X1, Y1);
+          if HasRect then
+            Inc(FPixels, Int64(X1 - X0 + 1) * (Y1 - Y0 + 1));
+        end;
     else
       begin
         FCommand.Kind := Kind;
@@ -3069,7 +3121,7 @@ begin
     end;
     // The pages it may write, gathered while it draws through the same
     // buffers as the ones before.
-    if Kind <> gpTriangle then
+    if not (Kind in [gpTriangle, gpSprite]) then
       HasRect := PrimRect(Kind, V0, V1, V2, FD.SX0, FD.SY0, FD.SX1, FD.SY1, X0, Y0, X1, Y1);
     if HasRect then
     begin
@@ -3180,13 +3232,25 @@ begin
   if FastHLEFront
     and FHLE
     and FUncounted
-    and (Kind = gpTriangle)
+    and (Kind in [gpTriangle, gpSprite])
     and (FAccelerator <> nil)
     and (PrimLog = nil)
     and (WatchX < 0) then
   begin
     FRoute := rtNone;
-    if BorrowTriangle(V0, V1, V2) then
+    var Accepted: Boolean;
+    if Kind = gpSprite then
+    begin
+      // The HLE builds LOD from the vertices. Keep the worker's original
+      // state so a sprite strip can reuse its bindings and CLUT check.
+      var X0, Y0, X1, Y1: Integer;
+      if not ClipSprite(FD, V0.X, V0.Y, V1.X, V1.Y, X0, Y0, X1, Y1) then
+        Exit;
+      Accepted := FAccelerator.Sprite(FD, V0, V1, X0, Y0, X1, Y1, 0);
+    end
+    else
+      Accepted := BorrowTriangle(V0, V1, V2);
+    if Accepted then
     begin
       NoteRoute;
       Exit;
@@ -3363,6 +3427,110 @@ end;
 function SingleOf(V: Cardinal): Single; inline;
 begin
   Result := PSingle(@V)^;
+end;
+
+// Owned PATH1 triples on the async shadow only. Each vertex goes through
+// Kick, including ADC and the coverage memo. No transfer or worker register
+// entries occur between these attributes. Keep the packed register image
+// as well as FCurrent, including the last value of each XYZF register.
+// A detached REGLIST run has no intermediate register or memory
+// observers. Publish it atomically, reserving one ring slot per sprite:
+// the final attributes occupy the first slot and the original packet
+// fits in the remaining vertex storage (32*N <= 52*(N-1) for N >= 3).
+function TPS2GSRaster.WriteSpriteList(Data: PPS2Reg128; Count: Integer): Boolean;
+begin
+  Result := False;
+  if (Count < 3) or (Count > $7FFF) or not GsVertexQueue or not FShadow
+    or (FWorker = nil) or not FHLE or (FQueueCount <> 0) or (Regs[GSRegPRIM] and 7 <> 6)
+    or (PrimLog <> nil) or (WatchX >= 0) then
+    Exit;
+  var Index := Integer(FWorker.FWrite and TPS2GSWorker.RingMask);
+  if (Index + Count > TPS2GSWorker.RingSize) or
+    (FWorker.FWrite - FWorker.FConsumedSeen + Count > TPS2GSWorker.RingSize) then
+    Exit;
+  var Last := Data + 2 * Count - 1;
+  Regs[GSRegUV] := Last.Lo;
+  Regs[GSRegXYZ2] := Last.Hi;
+  FCurrent.X := Integer(Last.UW[2] and $FFFF);
+  FCurrent.Y := Integer(Last.UW[2] shr 16);
+  FCurrent.U := Integer(Last.UW[0] and $3FFF);
+  FCurrent.V := Integer((Last.UW[0] shr 16) and $3FFF);
+  FCurrent.Z := Last.UW[3];
+  FWorker.FKinds[Index] := TPS2GSWorker.EntrySprites;
+  FWorker.FRing[Index].Csr := HostControlWord;
+  FWorker.FRing[Index].Value := Count;
+  CopyVertex(FCurrent, FWorker.FVertices[Index]);
+  Move(Data^, FWorker.FVertices[Index + 1], Count * 2 * SizeOf(TPS2Reg128));
+  Inc(FWorker.FWrite, Count);
+  FWorker.FDrained := 0;
+  DrawSpriteList(Data, Count);
+  FWorker.CompleteVertex(False);
+  Result := True;
+end;
+
+procedure TPS2GSRaster.DrawSpriteList(Data: PPS2Reg128; Count: Integer);
+begin
+  SetupDraw;
+  var Off := Regs[GSRegXYOFFSET_1 + FD.Ctx];
+  var OX := Integer(Off and $FFFF);
+  var OY := Integer((Off shr 32) and $FFFF);
+  var A: ^TPS2GSVertex := @FQueue[0];
+  var B: ^TPS2GSVertex := @FQueue[1];
+  CopyVertex(FCurrent, A^);
+  CopyVertex(FCurrent, B^);
+  for var I := 1 to Count do
+  begin
+    A.X := Integer(Data.UW[2] and $FFFF) - OX;
+    A.Y := Integer(Data.UW[2] shr 16) - OY;
+    A.U := Integer(Data.UW[0] and $3FFF);
+    A.V := Integer((Data.UW[0] shr 16) and $3FFF);
+    A.Z := Data.UW[3];
+    Inc(Data);
+    B.X := Integer(Data.UW[2] and $FFFF) - OX;
+    B.Y := Integer(Data.UW[2] shr 16) - OY;
+    B.U := Integer(Data.UW[0] and $3FFF);
+    B.V := Integer((Data.UW[0] shr 16) and $3FFF);
+    B.Z := Data.UW[3];
+    Inc(Data);
+    var Empty := False;
+    Draw(gpSprite, A^, B^, B^, Empty);
+  end;
+end;
+
+function TPS2GSRaster.WritePackedVertices(Data: PPS2Reg128; Count: Integer): Boolean;
+begin
+  Result := GsVertexQueue and FShadow and (FWorker <> nil) and
+    (FAccelerator = nil) and (PrimLog = nil);
+  if not Result then
+    Exit;
+  for var I := 1 to Count do
+  begin
+    Regs[GSRegST] := Data.Lo;
+    FCurrent.S := SingleOf(Data.UW[0]);
+    FCurrent.T := SingleOf(Data.UW[1]);
+    FCurrent.Q := SingleOf(Data.UW[2]);
+    var RGBA := UInt64(Data.UW[2]) shl 32;
+    Inc(Data);
+    FCurrent.R := Data.UW[0] and $FF;
+    FCurrent.G := Data.UW[1] and $FF;
+    FCurrent.B := Data.UW[2] and $FF;
+    FCurrent.A := Data.UW[3] and $FF;
+    Regs[GSRegRGBAQ] := RGBA or Cardinal(FCurrent.R or (FCurrent.G shl 8) or
+        (FCurrent.B shl 16) or (FCurrent.A shl 24));
+    Inc(Data);
+    FCurrent.X := Data.UW[0] and $FFFF;
+    FCurrent.Y := Data.UW[1] and $FFFF;
+    FCurrent.Z := (Data.UW[2] shr 4) and $FFFFFF;
+    FCurrent.F := (Data.UW[3] shr 4) and $FF;
+    var Drawing := (Data.UW[3] and $8000) = 0;
+    var Reg := GSRegXYZF2;
+    if not Drawing then
+      Reg := GSRegXYZF3;
+    Regs[Reg] := Cardinal(FCurrent.X or (FCurrent.Y shl 16)) or
+      (UInt64(FCurrent.Z) shl 32) or (UInt64(FCurrent.F) shl 56);
+    Kick(Drawing);
+    Inc(Data);
+  end;
 end;
 
 procedure TPS2GSRaster.WriteRegister(Index: Integer; Value: UInt64);
@@ -3608,12 +3776,24 @@ begin
     Attr := (Attr and 7) or (Regs[GSRegPRMODE] and not UInt64(7));
   var C := Integer((Attr shr 9) and 1);
   var Off := Regs[GSRegXYOFFSET_1 + C];
-  // (Vertices are copied with CopyVertex.)
-  var V: TPS2GSVertex;
-  CopyVertex(FCurrent, V);
-  V.X := FCurrent.X - Integer(Off and $FFFF);
-  V.Y := FCurrent.Y - Integer((Off shr 32) and $FFFF);
+  // A strip feeds the queue directly on both the shadow and worker.
+  // Keep the same physical order for snapshots and ADC-only vertices.
   var Prim := Integer(Regs[GSRegPRIM] and 7);
+  var V: TPS2GSVertex;
+  if Prim = 4 then
+  begin
+    var Dest: ^TPS2GSVertex;
+    Dest := @FQueue[FQueueCount];
+    CopyVertex(FCurrent, Dest^);
+    Dest.X := FCurrent.X - Integer(Off and $FFFF);
+    Dest.Y := FCurrent.Y - Integer((Off shr 32) and $FFFF);
+  end
+  else
+  begin
+    CopyVertex(FCurrent, V);
+    V.X := FCurrent.X - Integer(Off and $FFFF);
+    V.Y := FCurrent.Y - Integer((Off shr 32) and $FFFF);
+  end;
   case Prim of
     0:
       begin
@@ -3671,7 +3851,6 @@ begin
       end;
     4:
       begin
-        CopyVertex(V, FQueue[FQueueCount]);
         Inc(FQueueCount);
         if FQueueCount = 3 then
         begin
@@ -3722,7 +3901,7 @@ begin
   Result := (FBandCount <= 1) or ((Cardinal(Y) shr 3) mod Cardinal(FBandCount) = Cardinal(FBand));
 end;
 
-procedure TPS2GSDrawer.Draw(const Command: TPS2GSCommand; TriangleDeclined: Boolean);
+procedure TPS2GSDrawer.Draw(const Command: TPS2GSCommand; AlreadyOffered: Boolean);
 begin
   FD := Command.D;
   FWatch := (FOwner.WatchX >= 0) and (FOwner.PrimLog <> nil);
@@ -3742,9 +3921,9 @@ begin
     gpLine:
       DrawLine(Command.V[0], Command.V[1]);
     gpTriangle:
-      DrawTriangle(Command.V[0], Command.V[1], Command.V[2], TriangleDeclined);
+      DrawTriangle(Command.V[0], Command.V[1], Command.V[2], AlreadyOffered);
     gpSprite:
-      DrawSprite(Command.V[0], Command.V[1]);
+      DrawSprite(Command.V[0], Command.V[1], AlreadyOffered);
   end;
 end;
 
@@ -4766,7 +4945,7 @@ begin
   end;
 end;
 
-procedure TPS2GSDrawer.DrawSprite(const V0, V1: TPS2GSVertex);
+procedure TPS2GSDrawer.DrawSprite(const V0, V1: TPS2GSVertex; AlreadyOffered: Boolean);
 begin
   if not FCountOnly and FD.UseLod then
     if FD.FST then
@@ -4781,26 +4960,16 @@ begin
   var X1 := V1.X;
   var Y0 := V0.Y;
   var Y1 := V1.Y;
-  var PX0 := Integer(Sar(Min(X0, X1) + 15, 4));
-  var PX1 := Integer(Sar(Max(X0, X1) + 15, 4));
-  var PY0 := Integer(Sar(Min(Y0, Y1) + 15, 4));
-  var PY1 := Integer(Sar(Max(Y0, Y1) + 15, 4));
-  if PX0 < FD.SX0 then
-    PX0 := FD.SX0;
-  if PY0 < FD.SY0 then
-    PY0 := FD.SY0;
-  if PX1 > FD.SX1 + 1 then
-    PX1 := FD.SX1 + 1;
-  if PY1 > FD.SY1 + 1 then
-    PY1 := FD.SY1 + 1;
-  if (PX0 >= PX1) or (PY0 >= PY1) then
+  var PX0, PY0, PX1, PY1: Integer;
+  if not ClipSprite(FD, X0, Y0, X1, Y1, PX0, PY0, PX1, PY1) then
     Exit;
   if FCountOnly then
   begin
     Inc(FPixels, Int64(PX1 - PX0) * (PY1 - PY0));
     Exit;
   end;
-  if (Self = FOwner.FDrawer) and (FOwner.FAccelerator <> nil) and (FOwner.PrimLog = nil) and (FOwner.WatchX < 0) then
+  if not AlreadyOffered and (Self = FOwner.FDrawer) and (FOwner.FAccelerator <> nil) and
+    (FOwner.PrimLog = nil) and (FOwner.WatchX < 0) then
     if FOwner.FAccelerator.Sprite(FD, V0, V1, PX0, PY0, PX1, PY1, FLod) then
     begin
       Inc(FPixels, Int64(PX1 - PX0) * (PY1 - PY0));
@@ -6313,6 +6482,21 @@ begin
       end;
     Exit;
   end;
+{$IF Defined(PS2_VULKAN) and not Defined(GS_RACECHECK)}
+  if FHLE and not Queueing and (FAccelerator <> nil) then
+  begin
+    var Buf := Regs[GSRegBITBLTBUF];
+    var Pos := Regs[GSRegTRXPOS];
+    var Reg := Regs[GSRegTRXREG];
+    var Src := Default(TPS2GSPages);
+    var Dst := Default(TPS2GSPages);
+    AddAreaPages(Src, Buf shl 32, Pos shl 32, Reg);
+    AddAreaPages(Dst, Buf, Pos, Reg);
+    SyncSoftware;
+    if TPS2GSHLE(FAccelerator).CopyLocal(Buf, Pos, Reg, Src, Dst) then
+      Exit;
+  end;
+{$ENDIF}
   // The first CPU worker can start the copy as soon as it is published.
   // Its source/destination may alias deferred GPU work, so finish that work
   // even when ordinary software drawing remains queued on the workers.
@@ -6855,6 +7039,22 @@ end;
 
 procedure TPS2GSWorker.Execute;
 begin
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  var Hints := TEmulationPerformanceHints.Create(16683333, 'PS2 GSWorker', True, 2);
+  try
+    Hints.PrioritizeWorker := True;
+    Hints.BeginWork;
+{$ENDIF}
+    ExecuteWorker;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  finally
+    Hints.Free;
+  end;
+{$ENDIF}
+end;
+
+procedure TPS2GSWorker.ExecuteWorker;
+begin
   var Csr := HostControlWord;
   if GsWorkerLoop then
     FInner.SetHostRounding(TRoundingMode((Csr shr 13) and 3));
@@ -6925,7 +7125,10 @@ begin
                 end;
               end;
               try
-                FInner.Sync;
+                if R <> nil then
+                  TPS2GSHLE(FInner.FAccelerator).SyncDisplay
+                else
+                  FInner.Sync;
               finally
                 if R <> nil then
                   R.EndDisplayFence;
@@ -6947,7 +7150,7 @@ begin
                 FReads[K] := nil;
               end;
             end;
-          EntryVertex, EntryVertexOnly, EntryEmptyTriangle:
+          EntryVertex, EntryVertexOnly, EntryEmptyTriangle, EntrySprites:
             begin
               if E.Csr <> Csr then
               begin
@@ -6961,7 +7164,14 @@ begin
               if (FInner.FAccelerator <> nil) and FInner.FAccelerator.Staging then
                 FInner.FAccelerator.CommitStaged;
               CopyVertex(FVertices[Position and RingMask], FInner.FCurrent);
-              FInner.Kick(Kind <> EntryVertexOnly, Kind = EntryEmptyTriangle);
+              if Kind = EntrySprites then
+              begin
+                var Packet := @FVertices[(Position and RingMask) + 1];
+                Inc(Position, Integer(E.Value) - 1);
+                FInner.DrawSpriteList(PPS2Reg128(Packet), Integer(E.Value));
+              end
+              else
+                FInner.Kick(Kind <> EntryVertexOnly, Kind = EntryEmptyTriangle);
             end;
           GSRegXYZF2, GSRegXYZ2, GSRegXYZF3, GSRegXYZ3:
             begin
@@ -6992,6 +7202,11 @@ begin
         BandsDone := Position;
       if (FInner.FAccelerator = nil) or not FInner.FAccelerator.Newer then
         GpuDone := Position;
+      {$IFDEF PS2_VULKAN}
+      if FInner.FHLE and (FInner.FAccelerator <> nil) and
+        not TPS2GSHLE(FInner.FAccelerator).DisplayPending then
+        FDisplayDone := BandsDone;
+      {$ENDIF}
       if Min(BandsDone, GpuDone) <> Synced then
       begin
         Synced := Min(BandsDone, GpuDone);
@@ -7177,9 +7392,9 @@ begin
   Publish;
 end;
 
-function TPS2GSWorker.NativeThrough(Count: Int64): Boolean;
+function TPS2GSWorker.DisplayThrough(Count: Int64): Boolean;
 begin
-  Result := TInterlocked.Read(FLines.Synced) >= Count;
+  Result := (FDisplayDone >= Count) or (TInterlocked.Read(FLines.Synced) >= Count);
 end;
 
 function TPS2GSWorker.DrawnThrough(Count: Int64): Boolean;
@@ -7201,7 +7416,9 @@ begin
   WaitConsumed(FWrite);
   if Synced and ForDisplay then
     DisplayFence := FWrite;
-  if Synced then
+  // A display resolve can leave pages newer on the device. A following
+  // snapshot or renderer switch must still issue a full synchronization.
+  if Synced and not (ForDisplay and FInner.FHLE) then
     FDrained := 2
   else if FDrained = 0 then
     FDrained := 1;

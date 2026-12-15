@@ -201,12 +201,10 @@ uses
   HW.HostFPU
   {$IFDEF VULKAN_PRESENT}, PS2.GS.Scanout{$ENDIF};
 
-{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 const
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   OrderedDisplaySupported = True;
 {$ELSE}
-
-const
   OrderedDisplaySupported = False;
 {$ENDIF}
 
@@ -647,7 +645,12 @@ begin
         // read. No predicted precision bit is installed on either worker.
         var NativePages := Default(TPS2GSPages);
         if (Surface = nil) and (Length(P) <> W * H * S * S) then
+        begin
           CircuitPages(Display, Circuit, NativePages);
+          // The ordered HLE cut can leave the display on the device.
+          // Only the native composition fallback consumes these CPU pages.
+          Owner.MemoryFor(NativePages);
+        end;
         Composer.PostPixels(Display, NativePages, Memory, Field, S, DisplayControlWord, P1, P2, True, Surface, True);
       finally
         RestoreDisplayWord(Prior);
@@ -726,9 +729,9 @@ begin
   end;
   if (Scale > 1) or Direct then
   begin
-    // Native memory remains coherent for guest reads; display pixels come
-    // from the retained high-resolution targets, not that native resolve.
-    var Memory := FRaster.MemoryFor(Pages, True);
+    // Try the retained images before materializing any native pages.
+    var Memory := FRaster.MemoryFor(Pages, True, True);
+    var Missing := Default(TPS2GSPages);
     var P1, P2: TArray<Cardinal>;
     var Surface: IEmulationVideoSurface;
     var Output: PEmulationVideoSurface := nil;
@@ -755,10 +758,18 @@ begin
           Pixels,
           Output
         );
+        if (Surface = nil) and (Length(Pixels) <> W * H * Scale * Scale) then
+          CircuitPages(D, N, Missing);
         if N = 1 then
           P1 := Pixels
         else
           P2 := Pixels;
+      end;
+    for var Mask in Missing do
+      if Mask <> 0 then
+      begin
+        Memory := FRaster.MemoryFor(Missing);
+        Break;
       end;
     ComposePixels(D, Memory, Number, Scale, P1, P2, Surface);
     Exit;

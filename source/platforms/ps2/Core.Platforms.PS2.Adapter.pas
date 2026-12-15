@@ -56,14 +56,9 @@ type
     // 'german', 'italian', 'dutch', 'portuguese' or 'russian'.
     property Language: string read FLanguage write FLanguage;
     function ConsoleLanguage: TPS2Language;
-    // GS drawing (Video/Renderer): 'threads' (default: band threads beside
-    // the emulation), 'single' (on the emulation thread), or experimental
-    // 'vulkan' (Vulkan LLE, also read as 'vulkan-lle': supported
-    // sprites/triangle pixels on the GPU, bit exact, other draws on the band
-    // threads), or experimental 'vulkan-hle' (Vulkan HLE: every primitive on the
-    // GPU's own pipelines, fast but not bit exact). But for 'single' the GS
-    // front end and its renderer run on a thread
-    // of its own (TPS2GSRaster.Async) on hosts with four logical processors.
+    // Vulkan HLE ('vulkan-hle') is the default on Vulkan builds.
+    // 'vulkan' (alias 'vulkan-lle') selects compute rendering.
+    // 'threads' and 'single' select the software renderer.
     property Renderer: string read FRenderer write FRenderer;
     // HLE enhancements, captured when the worker starts; other renderers stay native.
     property Resolution: Integer read FResolution write FResolution;
@@ -134,7 +129,7 @@ type
     FFrame: TEmulatorFrame;
     FSurface: IEmulationVideoSurface;
     FAdapterLUID: UInt64;
-    FDisplayAttached, FResetScreen: Boolean;
+    FDisplayAttached, FResetScreen, FDirectPacing: Boolean;
     FQueuedFrames: TArray<TQueuedField>;
     FLastReady, FLastPeriod, FLastField, FPeriodNTSC, FPeriodPAL: Int64;
     FQueueFirst, FQueueCount: Integer;
@@ -148,6 +143,7 @@ type
     procedure CloseDisplayInterval(NextWork: Int64; KeepDelay: Boolean);
     procedure ClearFramesLocked;
     procedure QueueFrameLocked(const Frame: TEmulatorFrame; const Surface: IEmulationVideoSurface; Period: Int64);
+    function QueueLimitLocked: Integer; inline;
     function ReaderHasRoom: Boolean;
     procedure ReportError(const Text: string);
     procedure AudioFailure(E: Exception);
@@ -283,7 +279,7 @@ uses
   System.Math, System.Diagnostics, System.Hash, System.IOUtils, System.StrUtils,
   RM.Platforms.PS2, Core.SavePaths, System.Generics.Collections, PS2.ELF,
   PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster, Core.Archive.Container,
-  Core.ArchiveStorage, Core.PerformanceHints;
+  Core.ArchiveStorage, Core.PerformanceHints, HW.JIT;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -351,7 +347,8 @@ begin
   FRegion := 'auto';
   FVideo := 'auto';
   FLanguage := 'auto';
-  FRenderer := 'threads';
+  FRenderer := PS2DefaultRenderer;
+  FRecompiler := JitSupported;
   FResolution := 1;
 end;
 
@@ -400,19 +397,19 @@ begin
   if (FVideo <> 'ntsc') and (FVideo <> 'pal') then
     FVideo := 'auto';
   FLanguage := Ini.ReadString('System', 'Language', 'auto').ToLower;
-  FRenderer := Ini.ReadString('Video', 'Renderer', 'threads').ToLower;
+  FRenderer := Ini.ReadString('Video', 'Renderer', PS2DefaultRenderer).Trim.ToLower;
   FResolution := EnsureRange(Ini.ReadInteger('Video', 'Resolution', FResolution), 1, 8);
   FTextureScale := EnsureRange(Ini.ReadInteger('Video', 'TextureScale', FTextureScale), 0, TexScaleMax);
   if FTextureScale = 1 then
     FTextureScale := 0;
   FTextureFilter := TexScaleFilterFromName(Ini.ReadString('Video', 'TextureFilter',
       TexScaleFilterName(FTextureFilter)));
-  FRecompiler := SameText(Ini.ReadString('Emulation', 'Execution', 'interpreter'), 'jit');
+  FRecompiler := JitSupported and not SameText(Ini.ReadString('Emulation', 'Execution', 'jit').Trim, 'interpreter');
   if FRenderer = 'vulkan-lle' then
     FRenderer := 'vulkan';
-  if (FRenderer <> 'single') and
+  if (FRenderer <> 'single') and (FRenderer <> 'threads') and
     (not PS2VulkanSupported or ((FRenderer <> 'vulkan') and (FRenderer <> 'vulkan-hle'))) then
-    FRenderer := 'threads';
+    FRenderer := PS2DefaultRenderer;
   for var P := 0 to 1 do
   begin
     var Section := 'Keys';
@@ -436,10 +433,14 @@ begin
   Ini.WriteInteger('Video', 'Resolution', FResolution);
   Ini.WriteInteger('Video', 'TextureScale', FTextureScale);
   Ini.WriteString('Video', 'TextureFilter', TexScaleFilterName(FTextureFilter));
-  if FRecompiler then
-    Ini.WriteString('Emulation', 'Execution', 'jit')
-  else
-    Ini.WriteString('Emulation', 'Execution', 'interpreter');
+  // A build without JIT must not overwrite another build's choice.
+  if JitSupported then
+  begin
+    if FRecompiler then
+      Ini.WriteString('Emulation', 'Execution', 'jit')
+    else
+      Ini.WriteString('Emulation', 'Execution', 'interpreter');
+  end;
   for var P := 0 to 1 do
   begin
     var Section := 'Keys';
@@ -541,6 +542,7 @@ begin
     Dec(FQueueCount);
   end;
   FLastPeriod := 0;
+  FDirectPacing := False;
   FFrame := Default(TEmulatorFrame);
   FSurface := nil;
   FAvailable := False;
@@ -553,6 +555,7 @@ begin
     if FDisplayAttached = Value then
       Exit;
     FDisplayAttached := Value;
+    FDirectPacing := False;
     FLastPeriod := 0;
     if Value then
       SetLength(FQueuedFrames, 8)
@@ -597,9 +600,13 @@ begin
     var Now := TStopwatch.GetTimeStamp;
     Due := Now;
     if (FLastPeriod = Period) and (FLastField < High(Int64)) and (Frame.FrameNumber = FLastField + 1) then
-      // Only spread an early completed picture. A genuinely late field is
-      // ready immediately, and this clock can never add more than one field.
-      Due := Min(Now + Period, Max(Now, FLastReady + Period));
+      // A late field is immediately available. ReaderHasRoom bounds
+      // the native queue. Capping individual deadlines would bunch up
+      // consecutive fields when the async GS finishes a burst.
+      if FDirectPacing then
+        Due := Max(Now, FLastReady + Period)
+      else
+        Due := Min(Now + Period, Max(Now, FLastReady + Period));
   end;
   FQueuedFrames[Index].Earliest := Due;
   FLastReady := Due;
@@ -608,11 +615,20 @@ begin
   Inc(FQueueCount);
 end;
 
+function TPS2Worker.QueueLimitLocked: Integer;
+begin
+  if not FDirectPacing then
+    Exit(4);
+  // Sound throttles the worker in whole audio blocks. Leave room for
+  // one additional field to accommodate the uneven wake-up intervals.
+  Result := 2 + Ord(FAudioEnabled);
+end;
+
 function TPS2Worker.ReaderHasRoom: Boolean;
 begin
   FLock.Acquire;
   try
-    Result := FQueueCount < 4;
+    Result := FQueueCount < QueueLimitLocked;
   finally
     FLock.Release;
   end;
@@ -642,7 +658,7 @@ begin
       FQueuedFrames[FQueueFirst] := Default(TQueuedField);
       FQueueFirst := (FQueueFirst + 1) mod Length(FQueuedFrames);
       Dec(FQueueCount);
-      if FQueueCount = 3 then
+      if FQueueCount = QueueLimitLocked - 1 then
         FWake.SetEvent;
       Exit(True);
     end;
@@ -802,7 +818,8 @@ begin
   FLock.Acquire;
   try
     Frame.FramesPerSecond := FRate.Sample;
-    if FDisplayAttached and (Scaled or (FQueueCount > 0)) then
+    FDirectPacing := FDisplayAttached and not Scaled and (Surface <> nil);
+    if FDisplayAttached and (Scaled or FDirectPacing or (FQueueCount > 0)) then
     begin
       if FAvailable then
       begin
@@ -812,7 +829,7 @@ begin
         FAvailable := False;
       end;
       var Period: Int64 := 0;
-      if Scaled then
+      if Scaled or FDirectPacing then
         if FConsole.GS.PresentedPAL then
           Period := FPeriodPAL
         else
@@ -971,6 +988,7 @@ begin
             TransferSnapshot(Name, Loading);
           end);
         var Paused, ResetRequested, Enabled, ScreenConsumer: Boolean;
+        var DirectPeriod: Int64;
         var Volume: Single;
         var Inputs: TPS2PadInputs;
         var GSThreads: Integer;
@@ -979,6 +997,10 @@ begin
         try
           Paused := FPause;
           ScreenConsumer := FDisplayAttached;
+          if FDirectPacing then
+            DirectPeriod := FLastPeriod
+          else
+            DirectPeriod := 0;
           ResetRequested := FReset;
           FReset := False;
           Inputs := FInputs;
@@ -993,6 +1015,9 @@ begin
           FLock.Release;
         end;
         var BeginWork := TStopwatch.GetTimeStamp;
+        // A failed HLE initialization leaves software drawing active. Only
+        // retry when the user selects HLE again, not on every field.
+        var StartHLE := HLE and not PreviousHLE;
         if (HLE <> PreviousHLE)
           or (GSAsync <> PreviousAsync)
           or (Vulkan <> PreviousVulkan)
@@ -1008,14 +1033,17 @@ begin
         end;
         // (The GS as the kick thread left it.)
         FConsole.GIF.Join;
-        // HLE goes before the rest when it stops, after them when it starts
-        // (on the GS worker once there is one).
+        // SetAsync moves drawing to a different raster. Enable Vulkan only
+        // after that move so startup does not create the device twice.
         if not HLE then
           FConsole.GS.Raster.HLE := False;
-        FConsole.GS.Raster.Vulkan := Vulkan;
+        if not Vulkan then
+          FConsole.GS.Raster.Vulkan := False;
         FConsole.GS.Raster.Threads := GSThreads;
         FConsole.GS.Raster.Async := GSAsync;
-        if HLE then
+        if Vulkan then
+          FConsole.GS.Raster.Vulkan := True
+        else if StartHLE then
           FConsole.GS.Raster.HLE := True;
         FConsole.GIF.Threaded := GSAsync;
         FConsole.VU1.Core.UseJit := Recompiler;
@@ -1079,7 +1107,7 @@ begin
         // only when the device has room for its samples.
         if Enabled and not FAudioFailed and (FAudio <> nil) then
         try
-          if not FAudio.CanAdvance then
+          if not FAudio.CanAdvance(DirectPeriod > 0) then
           begin
             FWake.WaitFor(1);
             Continue;
@@ -1104,13 +1132,19 @@ begin
         var Samples := FConsole.IOP.Hardware.SPU2.TakeSamples;
         if Enabled and not FAudioFailed then
         try
+          var WorkTicks := TStopwatch.GetTimeStamp - BeginWork + FDisplayWaitTicks;
           if FAudio = nil then
+          begin
             FAudio := TPS2AudioPlayback.Create;
+            // No audio was playing during cold JIT and device startup.
+            // Do not seed the tempo estimator with this one-off delay.
+            WorkTicks := 0;
+          end;
           if HLE then
             FAudio.EnqueueTimed(
               Samples,
               Volume,
-              TStopwatch.GetTimeStamp - BeginWork + FDisplayWaitTicks,
+              WorkTicks,
               TStopwatch.Frequency
             )
           else
@@ -1142,6 +1176,9 @@ begin
         begin
           // Without sound, pace the emulated time.
           var Target := FDeadline + (FConsole.Scheduler.Now - FClockGuest) * (TStopwatch.Frequency / PS2EEClock);
+          // Let direct output precompute two fields. QueueFrameLocked
+          // releases them on the PAL/NTSC clock.
+          Target := Target - 2 * DirectPeriod;
           var Remaining := (Target - TStopwatch.GetTimeStamp) * 1000 / TStopwatch.Frequency;
           if Remaining > 0 then
             FWake.WaitFor(Min(100, Ceil(Remaining)))

@@ -2,7 +2,13 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
+  Core.Platforms.PS1.Video,
+  {$IFDEF VULKAN_PRESENT}
+  Core.Emulation.Vulkan,
+  {$ENDIF}
   System.SysUtils, System.Classes, System.IniFiles, System.SyncObjs,
   Core.Storage, Core.Emulation, Core.Emulation.Types, Core.InputConfig,
   Core.Archive.Container, Core.Snapshots, PS1.Arcade, PS1.Arcade.ROMs;
@@ -14,7 +20,7 @@ const
 type
   TPSArcadeKeys = array[TEmulatorButton] of UInt32;
 
-  TPSArcadeConfig = class(TEmulatorConfigBase)
+  TPSArcadeConfig = class(TPS1VideoConfig)
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
@@ -37,6 +43,8 @@ type
     FInput: TEmulatorInput;
     FPointerX, FPointerY: Double;
     FPointerValid, FPointerSet: Boolean;
+    FAdapterLUID: UInt64;
+    FSurface: IEmulationVideoSurface;
     FFrame: TEmulatorFrame;
     FOutputRate: TEmulationFrameRate;
     FCoins: array[0..1] of Integer;
@@ -56,11 +64,13 @@ type
     procedure RequestReset;
     procedure InsertCoin(Port: Integer);
     procedure Snapshot(const Name: string; Loading: Boolean);
+    function TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
     function TakeError(Audio: Boolean = False): string;
   end;
 
-  TPSArcadeAdapter = class(TInterfacedObject, IEmulationCore, IEmulationSnapshotLocation, IEmulationVirtualControls, IEmulationInputPorts, IEmulationLiveSettings, IEmulationAudioDiagnostics, IEmulationPointerInput, IEmulationMouseInput)
+  TPSArcadeAdapter = class(TInterfacedObject, IEmulationCore, IEmulationSnapshotLocation, IEmulationVirtualControls, IEmulationInputPorts, IEmulationLiveSettings, IEmulationAudioDiagnostics, IEmulationPointerInput, IEmulationMouseInput
+    {$IFDEF VULKAN_PRESENT}, IEmulationVulkanOutput{$ENDIF})
   private
     FRomSet: TPSArcadeSet;
     FROM: TPSArcadeRegions;
@@ -70,6 +80,10 @@ type
     FError, FAudioError: string;
     FConfig: IEmulatorConfig;
     FOptions: TPSArcadeConfig;
+    FAdapterLUID: UInt64;
+    {$IFDEF VULKAN_PRESENT}
+    FDirect: TVulkanFrameSlot;
+    {$ENDIF}
     FWorker: TPSArcadeWorker;
     FPorts: TCoreInputPorts;
     FKeyboard, FGamepad: TEmulatorInput;
@@ -98,6 +112,11 @@ type
     function GetInputState: TEmulatorInput;
     procedure SaveSnapshot(const Name: string);
     procedure LoadSnapshot(const Name: string);
+    {$IFDEF VULKAN_PRESENT}
+    function ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+    function TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+    function TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+    {$ENDIF}
     function TryGetFrame(out Frame: TEmulatorFrame): Boolean;
     function TakeError: string;
     function TakeAudioError: string;
@@ -112,6 +131,7 @@ type
 implementation
 
 uses
+  {$IFDEF VULKAN_PRESENT}  PS1.GPU.Vulkan, {$ENDIF}
   System.UITypes, System.Diagnostics, System.Math, Core.SavePaths,
   Core.Platforms.PS1.Playback;
 
@@ -134,6 +154,7 @@ end;
 
 procedure TPSArcadeConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  inherited;
   FirmwareDirectory := Ini.ReadString('PSArcade', 'FirmwareDirectory', '');
   DIP := EnsureRange(Ini.ReadInteger('PSArcade', 'DIP', -1), -1, 15);
   for var Port := 0 to 1 do
@@ -143,6 +164,7 @@ end;
 
 procedure TPSArcadeConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  inherited;
   Ini.WriteString('PSArcade', 'FirmwareDirectory', FirmwareDirectory);
   Ini.WriteInteger('PSArcade', 'DIP', DIP);
   for var Port := 0 to 1 do
@@ -268,12 +290,25 @@ end;
 
 function TPSArcadeWorker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  var Surface: IEmulationVideoSurface;
+  Result := TakeFrame(Frame, Surface);
+  if Result and (Surface <> nil) then
+    Frame.Pixels := Surface.ReadPixels;
+end;
+
+function TPSArcadeWorker.TakeFrame(out Frame: TEmulatorFrame; out Surface: IEmulationVideoSurface): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FFrameReady;
     if Result then
+    begin
       Frame := FFrame;
-    FFrameReady := False;
+      Surface := FSurface;
+      FSurface := nil;
+      FFrame.Pixels := nil;
+      FFrameReady := False;
+    end;
   finally
     FLock.Release;
   end;
@@ -283,13 +318,16 @@ procedure TPSArcadeWorker.PublishFrame(Running: Boolean);
 begin
   var Console := FBoard.Console;
   var Frame: TEmulatorFrame;
-  Console.CopyDisplayPixels(Frame.Pixels, Frame.Width, Frame.Height);
+  var Surface := Console.DisplaySurface(Frame.Width, Frame.Height);
+  if Surface = nil then
+    Console.CopyDisplayPixels(Frame.Pixels, Frame.Width, Frame.Height);
   Frame.FrameNumber := Console.FrameNumber;
   FLock.Acquire;
   try
     Frame.FramesPerSecond := 0;
     if Running then
       Frame.FramesPerSecond := FOutputRate.Sample;
+    FSurface := Surface;
     FFrame := Frame;
     FFrameReady := True;
   finally
@@ -355,6 +393,9 @@ begin
   var Deadline := Double(TStopwatch.GetTimeStamp);
   try
     try
+      {$IFDEF VULKAN_PRESENT}
+      ConfigurePS1Video(FBoard.Console.GPU, FAdapterLUID);
+      {$ENDIF}
       if FStorage.Exists(FSavePath) then
       begin
         SavedEEPROM := FStorage.ReadBytes(FSavePath);
@@ -549,6 +590,7 @@ begin
     Exit;
   FWorker := TPSArcadeWorker.Create(FRomSet, FROM, FStorage, FIdentity, FSavePath, FSnapshotPath, FOptions.DIP);
   ApplyLiveSettings;
+  FWorker.FAdapterLUID := FAdapterLUID;
   FWorker.Start;
 end;
 
@@ -565,6 +607,9 @@ begin
   var AudioError := FWorker.TakeError(True);
   if AudioError <> '' then
     FAudioError := AudioError;
+  {$IFDEF VULKAN_PRESENT}
+  FDirect.Clear;
+  {$ENDIF}
   FreeAndNil(FWorker);
 end;
 
@@ -670,6 +715,32 @@ begin
     raise EInvalidOpException.Create('The PS1 arcade core is stopped.');
   FWorker.Snapshot(Name, True);
 end;
+
+{$IFDEF VULKAN_PRESENT}
+function TPSArcadeAdapter.ConfigureDirectOutput(AdapterLUID: UInt64): Boolean;
+begin
+  if FWorker <> nil then
+    Exit(False);
+  if FOptions.SoftwareRenderer then
+    AdapterLUID := 0;
+  FAdapterLUID := AdapterLUID;
+  Result := FAdapterLUID <> 0;
+end;
+
+function TPSArcadeAdapter.TryGetVideoFrame(out Video: TEmulationVideoFrame): Boolean;
+begin
+  Video := Default(TEmulationVideoFrame);
+  var Surface: IEmulationVideoSurface;
+  Result := (FWorker <> nil) and FWorker.TakeFrame(Video.Frame, Surface);
+  if Result then
+    FDirect.Acquire(Surface, Video);
+end;
+
+function TPSArcadeAdapter.TryPresentDirectFrame(DirectId: UInt64; const Consumer: TVulkanFrameConsumer): Boolean;
+begin
+  Result := FDirect.Present(DirectId, Consumer);
+end;
+{$ENDIF}
 
 function TPSArcadeAdapter.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin

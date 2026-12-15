@@ -11,6 +11,12 @@ uses
   System.Classes, System.SysUtils, System.Diagnostics, System.SyncObjs,
   RM.Vulkan.PipelineState, RM.Vulkan.Bindings, RM.Vulkan.Loader;
 
+{$IFDEF LINUX}
+const
+  // Zero disables direct output. GL adapter IDs always have their low bit set.
+  VulkanMappedPresentation = UInt64(2);
+{$ENDIF}
+
 type
   TVulkanComputeFeatures = record
     Int64, Int16, Int8, Float64: Boolean;
@@ -254,7 +260,7 @@ type
     FName: string;
     FValidation: Boolean;
     FGraphics: Boolean;
-    FPresentation: Boolean;
+    FPresentation, FExternalPresentation: Boolean;
     FAdapterLUID: UInt64;
     FInstanceVersion, FAPIVersion: Cardinal;
     procedure Initialize(const DeviceName: string; Validation, Graphics: Boolean; MaxAPIVersion: Cardinal);
@@ -340,6 +346,11 @@ constructor TVulkanCompute.CreateForPresentation(AdapterId: UInt64; Validation, 
 begin
   inherited Create;
   FPresentation := True;
+  {$IFDEF LINUX}
+  FExternalPresentation := AdapterId <> VulkanMappedPresentation;
+  {$ELSE}
+  FExternalPresentation := True;
+  {$ENDIF}
   FQueueGate := TCriticalSection.Create;
   FAdapterLUID := AdapterId;
   Initialize('', Validation, Graphics, VK_API_VERSION_1_2);
@@ -553,7 +564,7 @@ begin
     if P.apiVersion < VK_API_VERSION_1_1 then
       Continue;
     {$IF Defined(MSWINDOWS) or Defined(LINUX)}
-    if FPresentation and not MatchesAdapter(FAPI, Device, FAdapterLUID) then
+    if FExternalPresentation and not MatchesAdapter(FAPI, Device, FAdapterLUID) then
       Continue;
     {$ENDIF}
     var DeviceText := string(UTF8String(PAnsiChar(@P.deviceName[0])));
@@ -822,7 +833,7 @@ begin
     EnableExtension('VK_KHR_external_memory_win32');
   end;
   {$ELSEIF Defined(ANDROID) or Defined(LINUX)}
-  if FPresentation then
+  if FExternalPresentation then
   begin
     if not HasExtension('VK_KHR_external_semaphore_fd') then
       raise EVulkanError.Create('Vulkan external semaphore FDs unavailable');
@@ -849,7 +860,7 @@ begin
   if FPresentation and not Assigned(FAPI.vkGetMemoryWin32HandlePropertiesKHR) then
     raise EVulkanError.Create('The Vulkan driver does not expose Win32 memory import.');
   {$ELSEIF Defined(ANDROID) or Defined(LINUX)}
-  if FPresentation and (not Assigned(FAPI.vkGetSemaphoreFdKHR) or
+  if FExternalPresentation and (not Assigned(FAPI.vkGetSemaphoreFdKHR) or
     {$IFDEF ANDROID}
     not Assigned(FAPI.vkImportSemaphoreFdKHR) or not Assigned(FAPI.vkGetAndroidHardwareBufferPropertiesANDROID)
     {$ELSE}

@@ -14,10 +14,12 @@
 //   are whole page rows tall, and rows drawn are held a page row at a time.
 //   The depth buffer (ZBP, ZPSM, the frame's width) is the target's depth
 //   image, its value over the format's range.
-// - Textures are decoded on the CPU (CLUT, TEXA) to RGBA8 with their mipmap
-//   levels and compared with the GS blocks they came from; a target drawn in
-//   the texture's own format and width is sampled from its image (a copy of
-//   it when the draw renders into it).
+// - The device buffer holds the native 4 MiB GS address space. A newer
+//   target resolves to that buffer in GS order. CPU readers fetch only the
+//   pages they need. The CPU path is retained for unsupported operations.
+// - Texture levels and CLUTs are decoded to RGBA8 on the GPU where possible.
+//   Compatible render targets are sampled directly from their images, or
+//   from a copy when the draw also renders into the same image.
 // - Holds and watches are sets of GS pages. The raster reports its own
 //   accesses to GS memory (transfers, CLUT loads, local copies, the display)
 //   through the accelerator's page calls: the targets newer there are stored
@@ -146,6 +148,15 @@ type
     Push: TPS2HLEPush;
   end;
 
+  PPS2HLEBatch = ^TPS2HLEBatch;
+
+  TPS2HLEBatch = record
+    Pass: TPS2HLEPass;
+    Texture: VkDescriptorSet;
+    Scissor: VkRect2D;
+    First, Count: Integer;
+  end;
+
   TPS2HLEDisplay = record
     Target: TPS2HLETarget;
     Version: Int64;
@@ -156,8 +167,33 @@ type
 
   PPS2HLEDisplay = ^TPS2HLEDisplay;
 
+  TVRAMStorePush = packed record
+    BP, BW, Format, X0, Y0, W, H, Scale, Mode, Bits: Cardinal;
+    SourceBP, SourceBW, SourceFormat, SX, SY: Cardinal;
+  end;
+
+  TPS2PageEffectPush = packed record
+    Base, DataAt, Mask, Blend: Cardinal;
+  end;
+
   TPS2GSVulkanHLE = class(TVulkanHLERenderer)
   private
+    // A held image supersedes device VRAM. A device-owned page supersedes
+    // CPU memory until an actual host access or an explicit full sync.
+    FDevicePages: TPS2GSPages;
+    FStoreKernel: TVulkanKernel;
+    FEffectKernel: TVulkanKernel;
+    FBlendTable: TVulkanBuffer;
+    FBlendChart: TPS2HLETarget;
+    FBlendWeights: array[0..3] of Integer;
+    FEffectInputs: array[0..1] of VkBuffer;
+    FEffectState: TPS2GSDraw;
+    FEffectClut: TPS2GSClut;
+    FStrips: array[0..127] of Cardinal;
+    FEffectPending: Boolean;
+    FEffects, FEffectSprites: Int64;
+    FStorePlane: TVulkanBuffer;
+    FDeviceStores, FDeviceCopies, FDownloads, FDownloadBytes, FPaletteDecodes: Int64;
     FMemory: TPS2GSMemory;
     FClut: PWord;
     FWorkerState: PPS2GSDraw;
@@ -189,6 +225,14 @@ type
     FColorEnableCmd, FColorEquationCmd, FColorMaskCmd: TVkSetColorState;
 
     FBlendSetups: Int64;
+    // Blends waiting for the end of the current attachment pass. Only
+    // disjoint triangles may pass them. Never spans a render-pass boundary.
+    FPendingBlends: array[0..15] of TPS2HLEBatch;
+    FBlendCount: Integer;
+    FDelayBlend: Boolean;
+    FBlendLeft, FBlendTop, FBlendRight, FBlendBottom: Integer;
+    FBatchLeft, FBatchTop, FBatchRight, FBatchBottom: Integer;
+    FGroupedDraws: Int64;
     FHeld, FWatched: TPS2GSPages;
     FTextureWatchRun: Int64;
     FStoredPageRuns: array[0..511] of Int64;
@@ -312,8 +356,6 @@ type
     FDirectLoads, FDirectPixels: Int64;
     function LoadColorImage(T: TPS2HLETarget; Addr: Cardinal): Boolean;
   private
-    FUploadSources: array[0..3] of VkBuffer;
-    FUploadSourceCount: Integer;
     FColorGpuLoads, FDepthGpuLoads: Int64;
     // The texture being looked up: its GS blocks as runs of bytes (and the
     // CLUT's entries it takes, last), the pages of those blocks.
@@ -369,7 +411,7 @@ type
     procedure HoldNewDepthRows(T: TPS2HLETarget; Y1, Y2: Integer);
     procedure HoldTarget(T: TPS2HLETarget);
     function BandRows(T: TVulkanHLETarget): Integer;
-    function UploadSet(Buffer: TVulkanBuffer): Integer;
+    procedure PrepareUpload;
     function UploadTargetGpu(T: TPS2HLETarget; Depth: Boolean): Boolean;
     procedure Store(T: TPS2HLETarget; Color, Depth: Boolean);
     procedure StoreOverlapping(const Pages: TPS2GSPages);
@@ -386,15 +428,32 @@ type
     procedure NoteDisplayStore(T: TPS2HLETarget; IsDepth: Boolean);
     function OwnsDisplayRect(T: TPS2HLETarget; X, Y, W, H: Integer; const Pages: TPS2GSPages): Boolean;
     procedure PrepareMirror;
+    function PageSprite(const D: TPS2GSDraw; const A, B: TPS2GSVertex; X0, Y0, X1, Y1: Integer): Boolean;
+    function FixedBlendTable(Weight: Integer): Cardinal;
+    procedure FinishEffect;
+    procedure PrepareStore;
+    procedure RequireHost(const Pages: TPS2GSPages);
+    procedure HostRange(Addr, Bytes: Cardinal);
+    procedure RequireDevice(const Pages: TPS2GSPages);
+    procedure MarkDevice(const Pages: TPS2GSPages);
+    procedure ResolvePlane(T: TPS2HLETarget; Z: Boolean);
+    procedure DispatchStore(var P: TVRAMStorePush);
     function PaletteInput: Integer;
     function PaletteLevel(T: TVulkanHLETexture; L, W, H: Integer; Src, Pal: PCardinal; Count: Integer): Boolean;
     function DecodeImage(T: TVulkanHLETexture; Level, W, H: Integer; const Push; Size: Cardinal): Boolean;
     procedure SyncMirror(Addr, Size: Cardinal);
-    function DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Palette: PCardinal; Count: Integer): Boolean;
+    function DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Count: Integer): Boolean;
     procedure ApplyBindings;
+    procedure PreparePipelines;
+    procedure PrepareComputePipelines;
+    procedure EnsureKernel(Kind: TPS2GSKernel);
     function DrawPipeline(Key: UInt64; var Pass: TPS2HLEPass): VkPipeline;
     procedure ApplyDynamic(Key: UInt64; NewPipe: Boolean);
-    procedure BindPass(Index: Integer);
+    procedure BindPass(const Pass: TPS2HLEPass);
+    procedure BindResources(T: TPS2HLETarget; Blended: Boolean; Texture: VkDescriptorSet; const Scissor: VkRect2D);
+    procedure BatchBounds(X1, Y1, X2, Y2: Integer); inline;
+    procedure FinishBatch;
+    procedure DrainBlends;
     procedure Emit(const D: TPS2GSDraw; V: PPS2HLEVertex; Count: Integer; X1, Y1, X2, Y2: Integer);
     procedure CreateBlend;
     procedure CreateBlendTarget(T: TPS2HLETarget);
@@ -444,10 +503,12 @@ type
     function PointOrLine(const D: TPS2GSDraw; Kind: TPS2GSPrimitive; const V0, V1: TPS2GSVertex): Boolean;
     // The raster is about to read Reads and write Writes of GS memory.
     procedure Access(const Reads, Writes: TPS2GSPages);
-    // Everything drawn back to GS memory (Sync, counted).
-    procedure SyncAll;
-    // Something is held or watched (accesses must be reported).
+    function CopyLocal(Buf, Pos, Reg: UInt64; const Reads, Writes: TPS2GSPages): Boolean;
+    // A display cut can keep GS memory on the device until a CPU read.
+    procedure SyncAll(DisplayOnly: Boolean = False);
+    // The raster must report accesses to held, watched or device-owned pages.
     function Pending: Boolean;
+    function DisplayPending: Boolean;
     function Describe: string;
     procedure BeginDisplayFence;
     procedure EndDisplayFence;
@@ -462,10 +523,13 @@ type
   private
     FRenderer: TPS2GSVulkanHLE;
     FCalls: Integer;
-    procedure Update; inline;
+    FDisplayPending: Boolean;
+    procedure Update;
   public
     constructor Create(Memory: TPS2GSMemory; Clut: PWord; Resolution: Integer = 1; TextureScale: Integer = 0; TextureFilter: TTexScaleFilter = tfXBRZ; AdapterLUID: UInt64 = 0);
     destructor Destroy; override;
+    function CopyLocal(Buf, Pos, Reg: UInt64; const Reads, Writes: TPS2GSPages): Boolean;
+    procedure SyncDisplay;
     procedure Sync; override;
     procedure ReadPages(First, Last: Integer); override;
     procedure WritePages(First, Last: Integer); override;
@@ -476,6 +540,7 @@ type
     function PointOrLine(const D: TPS2GSDraw; Kind: TPS2GSPrimitive; const V0, V1: TPS2GSVertex): Boolean; override;
     procedure Fragment(X, Y: Integer; Z: Cardinal; R, G, B, A, F, U, V: Integer; Lod: Single); override;
     procedure EndTriangle; override;
+    property DisplayPending: Boolean read FDisplayPending;
     property Renderer: TPS2GSVulkanHLE read FRenderer;
   end;
 
@@ -499,7 +564,7 @@ const
 implementation
 
 uses
-  HW.HostFPU
+  System.Threading, HW.HostFPU
   {$IFDEF VULKAN_PRESENT}, RM.Vulkan.Scanout{$ENDIF};
 
 const
@@ -514,8 +579,17 @@ const
   FLAG_ALPHA1 = 16;
   FLAG_BLEND = 32;
   FLAG_COMPACT_TEXTURE = 512;
+  PipelineShaderBlend = UInt64(1) shl 22;
+  PipelineDirect = UInt64(1) shl 25;
+  MirrorEnabled = True;
+  ImageLoadEnabled = True;
+  DecodeSetsPerSlot = 64;
 
 type
+  TMirrorDecodePush = packed record
+    BP, BW, Format, X, Y, W, H, PaletteAt, TA0, TA1, AEM, NarrowPalette: Cardinal;
+  end;
+
   // A texture as EnsureTexture looks it up (CachedTexture's request).
   TPS2HLETexRequest = record
     D: PPS2GSDraw;
@@ -1046,9 +1120,11 @@ begin
   if AdapterLUID <> 0 then
   try
     Compute := TVulkanCompute.CreateForPresentation(AdapterLUID, Validate, True);
-    if not Compute.Features.DualSrcBlend then FreeAndNil(Compute);
+    if not Compute.Features.DualSrcBlend then
+      FreeAndNil(Compute);
   except
-    on EVulkanError do Compute := nil;
+    on EVulkanError do
+      Compute := nil;
   end;
   {$ENDIF}
   if (Compute = nil) and not TryCreateVulkanCompute(Compute, Error, '', Validate, True) then
@@ -1074,8 +1150,24 @@ end;
 
 procedure TPS2GSHLE.Update;
 begin
-  FPending := FRenderer.Pending;
+  // Only a page transition can change either pending flag.
+  if FRevision = FRenderer.Revision then
+    Exit;
+  FDisplayPending := FRenderer.DisplayPending;
+  FPending := FDisplayPending or AnyPage(FRenderer.FDevicePages);
   FRevision := FRenderer.Revision;
+end;
+
+function TPS2GSHLE.CopyLocal(Buf, Pos, Reg: UInt64; const Reads, Writes: TPS2GSPages): Boolean;
+begin
+  Result := FRenderer.CopyLocal(Buf, Pos, Reg, Reads, Writes);
+  Update;
+end;
+
+procedure TPS2GSHLE.SyncDisplay;
+begin
+  FRenderer.SyncAll(True);
+  Update;
 end;
 
 procedure TPS2GSHLE.Sync;
@@ -1207,7 +1299,8 @@ begin
     and Compute.Features.SignedZeroInfNan64;
 {$ENDIF}
   inherited Create(Compute, Resolution, SizeOf(TPS2HLEVertex), SizeOf(TPS2HLEPush), 1024, 1024);
-  FUsePagePins := Resolution > 1;
+  FDeviceResolve := GetEnvironmentVariable('PS2_HLE_RESIDENT') <> '0';
+  FUsePagePins := FDeviceResolve or (Resolution > 1);
   FAPI.vkGetPhysicalDeviceFormatProperties(Compute.PhysicalDevice, FDepthFormat, @Props);
   FCanSampleZ :=
     (Resolution > 1)
@@ -1257,11 +1350,17 @@ begin
     FColorUsage := FColorUsage or VK_IMAGE_USAGE_STORAGE_BIT;
     CreateBlend;
   end;
+  PreparePipelines;
 end;
 
 destructor TPS2GSVulkanHLE.Destroy;
 begin
-  // What is drawn goes back to GS memory (TVulkanHLERenderer.Destroy).
+  if FDeviceResolve and (FTargets <> nil) and Pending then
+  try
+    SyncAll;
+  except
+      // Destruction must still release the device after device loss.
+  end;
   inherited;
 end;
 
@@ -1277,6 +1376,20 @@ begin
   FreeAndNil(FPackTable);
   FreeAndNil(FMirrorKernel);
   FreeAndNil(FMirrorDecoded);
+  FreeAndNil(FEffectKernel);
+  FreeAndNil(FBlendTable);
+  FillChar(FBlendWeights, SizeOf(FBlendWeights), 0);
+  FillChar(FEffectInputs, SizeOf(FEffectInputs), 0);
+  if FBlendChart <> nil then
+  begin
+    if FBlendChart.Framebuffer <> 0 then
+      FAPI.vkDestroyFramebuffer(FDevice, FBlendChart.Framebuffer, nil);
+    DestroyImage(FBlendChart.Color);
+    DestroyImage(FBlendChart.Depth);
+    FreeAndNil(FBlendChart);
+  end;
+  FreeAndNil(FStoreKernel);
+  FreeAndNil(FStorePlane);
   FreeAndNil(FMirrorRAM);
   FreeAndNil(FImageDecode);
   FreeAndNil(FImageLoader);
@@ -1537,13 +1650,140 @@ begin
   FStateValid := False;
 end;
 
+// Compile only the kernels. The large scratch buffers and their bindings
+// still belong to the first transfer that actually needs them.
+procedure TPS2GSVulkanHLE.EnsureKernel(Kind: TPS2GSKernel);
+begin
+  case Kind of
+    TPS2GSKernel.HLEUpload:
+      if FUploadKernel = nil then
+        FUploadKernel := FCompute.CreateKernel(PS2GSKernelCode(Kind, FScale),
+          2, SizeOf(TPS2HLEUploadPush), [], 1);
+    TPS2GSKernel.VRAMStore:
+      if FStoreKernel = nil then
+        FStoreKernel := FCompute.CreateKernel(PS2GSKernelCode(Kind), 2, SizeOf(TVRAMStorePush), [], 1);
+    TPS2GSKernel.ColorLoad2:
+      if FImageLoader = nil then
+        FImageLoader := TVulkanKernel.Create(FCompute, PS2GSKernelCode(Kind),
+          1, SizeOf(TPS2HLEUploadPush), [], Length(FImageOwners), 'main', 1);
+    TPS2GSKernel.DecodeImage:
+      if FImageDecode = nil then
+        FImageDecode := TVulkanKernel.Create(FCompute, PS2GSKernelCode(Kind),
+          2, SizeOf(TMirrorDecodePush), [], DecodeSetsPerSlot * Length(FDecodeBanks), 'main', 1);
+    TPS2GSKernel.MirrorDecode:
+      if FMirrorKernel = nil then
+        FMirrorKernel := FCompute.CreateKernel(PS2GSKernelCode(Kind),
+          3, SizeOf(TMirrorDecodePush), [], Length(FDecodeSources));
+    TPS2GSKernel.PageEffect:
+      if FEffectKernel = nil then
+        FEffectKernel := FCompute.CreateKernel(PS2GSKernelCode(Kind),
+          3, SizeOf(TPS2PageEffectPush), [], Length(FEffectInputs));
+  end;
+end;
+
+procedure TPS2GSVulkanHLE.PrepareComputePipelines;
+
+  procedure Prepare(Kind: TPS2GSKernel);
+  begin
+    try
+      EnsureKernel(Kind);
+    except
+      // Speculative only. On first use the normal path retries and reports
+      // any error for the required variant.
+      on EVulkanError do
+        Exit;
+    end;
+  end;
+
+begin
+  if MirrorEnabled then
+  begin
+    Prepare(TPS2GSKernel.HLEUpload);
+    if ImageLoadEnabled and (FScale <= 2) and FShaderBlend then
+      Prepare(TPS2GSKernel.ColorLoad2);
+    if Slot.Upload.Size <= FCompute.Properties.limits.maxStorageBufferRange then
+    begin
+      Prepare(TPS2GSKernel.MirrorDecode);
+      if FTextureStore then
+        Prepare(TPS2GSKernel.DecodeImage);
+    end;
+  end;
+  if FDeviceResolve then
+  begin
+    Prepare(TPS2GSKernel.VRAMStore);
+    if (FScale <= 2) and (Slot.Upload.Size <= FCompute.Properties.limits.maxStorageBufferRange) then
+      Prepare(TPS2GSKernel.PageEffect);
+  end;
+end;
+
+// With dynamic depth and colour the entire draw pipeline set is bounded
+// by two sampling modes and two blend paths. Build it before the first
+// field. Odd scales always use the direct sampler (see SetupState).
+procedure TPS2GSVulkanHLE.PreparePipelines;
+var
+  Keys: array[0..3] of UInt64;
+  Handles: array[0..3] of VkPipeline;
+  Count: Integer;
+
+  procedure AddSamplingModes(Base: UInt64);
+  begin
+    Keys[Count] := Base or PipelineDirect;
+    Inc(Count);
+    if not Odd(FScale) then
+    begin
+      Keys[Count] := Base;
+      Inc(Count);
+    end;
+  end;
+
+begin
+  Count := 0;
+  if FDynDepth and FDynColor then
+    AddSamplingModes(0);
+  // Shader blending has no colour attachment state in the key.
+  if FDynDepth and FShaderBlend then
+    AddSamplingModes(PipelineShaderBlend);
+  FillChar(Handles, SizeOf(Handles), 0);
+  try
+    // PipelineFor reads immutable modules, layouts and passes. Workers
+    // never access the dictionary or the recording command buffer.
+    TParallel.for (0, Count,
+      procedure(I: Integer)
+      begin
+        if I = Count then
+        begin
+          PrepareComputePipelines;
+          Exit;
+        end;
+        try
+          Handles[I] := PipelineFor(Keys[I]);
+        except
+          // An optional variant may never be used. Retry through the
+          // regular checked creation path if a draw actually needs it.
+          on EVulkanError do
+            Handles[I] := 0;
+        end;
+      end);
+    for var I := 0 to Count - 1 do
+      if Handles[I] <> 0 then
+      begin
+        CachePipeline(Keys[I], Handles[I]);
+        Handles[I] := 0;
+      end;
+  finally
+    for var I := 0 to Count - 1 do
+      if Handles[I] <> 0 then
+        FAPI.vkDestroyPipeline(FDevice, Handles[I], nil);
+  end;
+end;
+
 // Key bits: 0 blend, 1-5 source factor, 6-10 destination factor, 11-12 blend
 // operation, 13-16 colour write mask, 17 depth test, 18 depth write, 19-21
 // depth compare, 22 shader blending (no colour attachment: bits 0-16 unused).
 function TPS2GSVulkanHLE.DrawPipeline(Key: UInt64; var Pass: TPS2HLEPass): VkPipeline;
 begin
   if FDirectSampling then
-    Key := Key or (UInt64(1) shl 25);
+    Key := Key or PipelineDirect;
   Pass.NativeKey := Key;
   if FDynDepth then
     Key := Key and not (UInt64($1F) shl 17);
@@ -1555,8 +1795,13 @@ end;
 procedure TPS2GSVulkanHLE.ApplyDynamic(Key: UInt64; NewPipe: Boolean);
 begin
   var Diff := Key xor FPrevKey;
-  if NewPipe or not FDynKnown then
-    Diff := High(UInt64);
+  // Both pipelines declare the same dynamic depth states. The
+  // storage-image pass has no color attachments and can invalidate
+  // the fixed-function color state when switching back.
+  if not FDynKnown then
+    Diff := High(UInt64)
+  else if NewPipe then
+    Diff := Diff or $1FFFF;
   var Cmd := Slot.Cmd.Handle;
   if FDynDepth and ((Diff and (UInt64($1F) shl 17)) <> 0) then
   begin
@@ -1567,7 +1812,7 @@ begin
     if (Diff and (UInt64(7) shl 19)) <> 0 then
       FDepthCompareCmd(Cmd, (Key shr 19) and 7);
   end;
-  if FDynColor and ((Key and (UInt64(1) shl 22)) = 0) and ((Diff and $1FFFF) <> 0) then
+  if FDynColor and ((Key and PipelineShaderBlend) = 0) and ((Diff and $1FFFF) <> 0) then
   begin
     var E := Cardinal(Key and 1);
     var Mask := Cardinal((Key shr 13) and 15);
@@ -1616,7 +1861,7 @@ begin
   Stages[0].module := FVertexModule;
   Stages[1].stage := VK_SHADER_STAGE_FRAGMENT_BIT;
   Stages[1].module := FFragmentModule;
-  var Blended := ((Key shr 22) and 1) <> 0;
+  var Blended := (Key and PipelineShaderBlend) <> 0;
   if Blended then
     Stages[1].module := FBlendModule;
   Binding.binding := 0;
@@ -1724,7 +1969,7 @@ begin
     Info.layout := FBlendLayout;
     Info.renderPass := FBlendPass;
   end;
-  if ((Key shr 25) and 1) <> 0 then
+  if (Key and PipelineDirect) <> 0 then
     Stages[1].module := FDirectProgram[Blended];
   Info.basePipelineIndex := -1;
   CheckVulkan(FAPI.vkCreateGraphicsPipelines(FDevice, 0, 1, @Info, nil, @Result), 'vkCreateGraphicsPipelines');
@@ -1734,6 +1979,7 @@ end;
 
 function TPS2GSVulkanHLE.MemoryEquals(Addr: Cardinal; Data: PByte; Size: Cardinal): Boolean;
 begin
+  HostRange(Addr, Size);
   var A := Addr and MemMask;
   var First := Min(Size, PS2GSMemorySize - A);
   Result := VulkanHLEEqualBytes(FMemory.Data + A, Data, First) and ((First = Size) or
@@ -1742,6 +1988,7 @@ end;
 
 procedure TPS2GSVulkanHLE.ReadMemory(Addr: Cardinal; Data: PByte; Size: Cardinal);
 begin
+  HostRange(Addr, Size);
   var A := Addr and MemMask;
   var First := Min(Size, PS2GSMemorySize - A);
   Move((FMemory.Data + A)^, Data^, First);
@@ -1785,7 +2032,12 @@ end;
 
 function TPS2GSVulkanHLE.Pending: Boolean;
 begin
-  Result := AnyPage(FHeld) or AnyPage(FWatched);
+  Result := DisplayPending or AnyPage(FDevicePages);
+end;
+
+function TPS2GSVulkanHLE.DisplayPending: Boolean;
+begin
+  Result := FEffectPending or AnyPage(FHeld) or AnyPage(FWatched);
 end;
 
 { Targets }
@@ -2019,7 +2271,8 @@ begin
 end;
 
 const
-  MirrorEnabled = True;
+  // One flag byte after a 4 KiB shadow marks a device-only version.
+  DevicePinSize = 4096 + 1;
 
 const
   PinAudit = False;
@@ -2030,6 +2283,8 @@ const
 
 function TPS2GSVulkanHLE.NativePin(Index: Integer): TBytes;
 begin
+  if (FDevicePages[Index shr 6] and (Cardinal(1) shl ((Index shr 1) and 31))) <> 0 then
+    Exit(FGPUPins[Index]);
   var Src := FMemory.Data + Index * 4096;
   if FPinScope and (FPinSeen[Index] = FPinEpoch) then
   begin
@@ -2081,6 +2336,17 @@ begin
   for var P := Integer(Off shr 12) to Integer((Off + Bytes) shr 12) - 1 do
   begin
     var Pg := (Integer(Base shr 12) + P) and 1023;
+    // The target owns the reference for the entire comparison.
+    var Pin := Pointer(T.Pins[Z].Pages[P]);
+    if (FDevicePages[Pg shr 6] and (Cardinal(1) shl ((Pg shr 1) and 31))) <> 0 then
+    begin
+      if Pointer(FGPUPins[Pg]) <> Pin then
+        Exit;
+      Continue;
+    end;
+    // A superseded GPU version may never have been downloaded.
+    if (Pin = nil) or ((Length(T.Pins[Z].Pages[P]) = DevicePinSize) and (PByte(Pin)[DevicePinSize - 1] <> 0)) then
+      Exit;
     var Source := FMemory.Data + Pg * 4096;
     if FPinScope and (FPinSeen[Pg] = FPinEpoch) and (Pointer(FNativePins[Pg]) = Pointer(T.Pins[Z].Pages[P])) then
     begin
@@ -2117,7 +2383,6 @@ begin
     Total := T.ZBytes;
   end;
   if not FUsePagePins
-    or (FScale <= 1)
     or (Total = 0)
     or (Total > PS2GSMemorySize)
     or (((Base or Total or First or Bytes) and 4095) <> 0)
@@ -2139,12 +2404,13 @@ begin
   for var I := Integer(First shr 12) to Integer((First + Bytes) shr 12) - 1 do
   begin
     var P := (Integer(Base shr 12) + I) and 1023;
-    if Immediate then
+    if Immediate or ((FDevicePages[P shr 6] and (Cardinal(1) shl ((P shr 1) and 31))) <> 0) then
     begin
       if FGPUPins[P] = nil then
         raise Exception.Create('Missing uploaded GS page');
       T.Pins[Z].Pages[I] := FGPUPins[P];
-      Inc(FAfterUpload, 4096);
+      if Immediate then
+        Inc(FAfterUpload, 4096);
     end
     else
       T.Pins[Z].Pages[I] := NativePin(P);
@@ -2216,9 +2482,274 @@ begin
     Exit;
   FMirrorRAM :=
     FCompute
-    .CreateBuffer(PS2GSMemorySize, vbkDevice, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    .CreateBuffer(PS2GSMemorySize, vbkDevice, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
   if not FUsePagePins then
     SetLength(FMirrorShadow, PS2GSMemorySize);
+end;
+
+procedure TPS2GSVulkanHLE.PrepareStore;
+begin
+  PrepareMirror;
+  if FStorePlane <> nil then
+    Exit;
+  EnsureKernel(TPS2GSKernel.VRAMStore);
+  FStorePlane := FCompute.CreateBuffer(HLEUploadCapacity, vbkDevice,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  FStoreKernel.Bind(0, 0, FMirrorRAM);
+  FStoreKernel.Bind(0, 1, FStorePlane);
+end;
+
+function NextPageRun(const Pages: TPS2GSPages; var Next: Integer; out Base, Bytes: Cardinal): Boolean;
+begin
+  while Next < 512 do
+  begin
+    if Pages[Next shr 5] = 0 then
+      Next := (Next or 31) + 1
+    else if (Pages[Next shr 5] and (Cardinal(1) shl (Next and 31))) <> 0 then
+      Break
+    else
+      Inc(Next);
+  end;
+  Result := Next < 512;
+  if not Result then
+    Exit;
+  Base := Cardinal(Next) shl PageShift;
+  repeat
+    Inc(Next);
+  until (Next = 512) or ((Pages[Next shr 5] and (Cardinal(1) shl (Next and 31))) = 0);
+  Bytes := (Cardinal(Next) shl PageShift) - Base;
+end;
+
+procedure TPS2GSVulkanHLE.RequireHost(const Pages: TPS2GSPages);
+var
+  Needed: TPS2GSPages;
+  Base, Bytes: Cardinal;
+begin
+  if not Meets(Pages, FDevicePages) then
+    Exit;
+  for var I := 0 to High(Needed) do
+    Needed[I] := Pages[I] and FDevicePages[I];
+  Record_;
+  EndPass;
+  Slot.Cmd.FullBarrier;
+  var Next := 0;
+  while NextPageRun(Needed, Next, Base, Bytes) do
+    Slot.Cmd.Copy(FMirrorRAM, FReadback, Base, Base, Bytes);
+  SubmitReadback;
+  Inc(FDownloads);
+  Inc(FStats.Readbacks);
+  Next := 0;
+  while NextPageRun(Needed, Next, Base, Bytes) do
+  begin
+    FReadback.Invalidate(Base, Bytes);
+    Move((FReadback.Data + Base)^, (FMemory.Data + Base)^, Bytes);
+    Inc(FDownloadBytes, Bytes);
+    for var J := Integer(Base shr 12) to Integer((Base + Bytes) shr 12) - 1 do
+    begin
+      // Materialize the immutable version also retained by any target pins.
+      Move((FMemory.Data + J * 4096)^, FGPUPins[J][0], 4096);
+      FGPUPins[J][DevicePinSize - 1] := 0;
+      FNativePins[J] := FGPUPins[J];
+    end;
+  end;
+  for var I := 0 to High(Needed) do
+    FDevicePages[I] := FDevicePages[I] and not Needed[I];
+  Inc(FRevision);
+end;
+
+procedure TPS2GSVulkanHLE.HostRange(Addr, Bytes: Cardinal);
+begin
+  if not AnyPage(FDevicePages) then
+    Exit;
+  var Pages := Default(TPS2GSPages);
+  AddRange(Pages, Addr and MemMask, Bytes);
+  RequireHost(Pages);
+end;
+
+procedure TPS2GSVulkanHLE.RequireDevice(const Pages: TPS2GSPages);
+var
+  Needed: TPS2GSPages;
+  Base, Bytes: Cardinal;
+begin
+  for var I := 0 to High(Needed) do
+    Needed[I] := Pages[I] and not FDevicePages[I];
+  var Next := 0;
+  while NextPageRun(Needed, Next, Base, Bytes) do
+    SyncMirror(Base, Bytes);
+end;
+
+procedure TPS2GSVulkanHLE.MarkDevice(const Pages: TPS2GSPages);
+var
+  Base, Bytes: Cardinal;
+begin
+  var Next := 0;
+  while NextPageRun(Pages, Next, Base, Bytes) do
+    for var J := Integer(Base shr 12) to Integer((Base + Bytes) shr 12) - 1 do
+    begin
+      // The extra byte marks a version without host bytes. Its identity
+      // alone is sufficient for target reuse until a CPU reader arrives.
+      if (Length(FGPUPins[J]) <> DevicePinSize) or (EmulationBufferReferences(Pointer(FGPUPins[J])) <> 1) then
+      begin
+        FGPUPins[J] := nil;
+        SetLength(FGPUPins[J], DevicePinSize);
+      end;
+      FGPUPins[J][DevicePinSize - 1] := 1;
+    end;
+  for var I := 0 to High(Pages) do
+    FDevicePages[I] := FDevicePages[I] or Pages[I];
+  Inc(FRevision);
+end;
+
+procedure TPS2GSVulkanHLE.DispatchStore(var P: TVRAMStorePush);
+begin
+  P.Bits := 32;
+  var Groups := (P.W + 7) shr 3;
+  if Is16(P.Format) then
+  begin
+    P.Bits := 16;
+    Groups := ((P.X0 and 15) + P.W + 15) shr 4;
+  end
+  else if Is24(P.Format) then
+    P.Bits := 24;
+  Slot.Cmd.FullBarrier;
+  Slot.Cmd.Dispatch(FStoreKernel, Groups, (P.H + 7) shr 3, 1, P, SizeOf(P));
+end;
+
+procedure TPS2GSVulkanHLE.ResolvePlane(T: TPS2HLETarget; Z: Boolean);
+begin
+  var P := Default(TVRAMStorePush);
+  var Region := Default(VkBufferImageCopy);
+  var Image := T.Color.Image;
+  var X1 := Min(T.X2, T.Width - 1);
+  var Y1 := Min(T.Y2, T.Height - 1);
+  P.X0 := Max(T.X1, 0);
+  P.Y0 := Max(T.Y1, 0);
+  P.BP := T.Addr shr 8;
+  P.BW := T.Stride shr 6;
+  P.Format := T.Format;
+  P.Scale := FScale;
+  Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+  if Z then
+  begin
+    Image := T.Depth.Image;
+    X1 := Min(T.ZX2, T.Width - 1);
+    Y1 := Min(T.ZY2, T.Height - 1);
+    P.X0 := Max(T.ZX1, 0);
+    P.Y0 := Max(T.ZY1, 0);
+    P.BP := T.ZAddr shr 8;
+    P.Format := T.ZPSM;
+    P.Mode := 1 + Ord(FD24);
+    Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_DEPTH_BIT;
+  end;
+  if (X1 < Integer(P.X0)) or (Y1 < Integer(P.Y0)) then
+    Exit;
+  if FScale > 1 then
+  begin
+    MarkStoreOwner(T, Z);
+    if FCapturingDisplay then
+      NoteDisplayStore(T, Z);
+  end;
+  PrepareStore;
+  Record_;
+  EndPass;
+  // Include fragment storage writes and both attachment stages.
+  ImageBarrier;
+  var Pages := Default(TPS2GSPages);
+  AddRectPages(Pages, P.BP, P.BW, P.Format, P.X0, P.Y0, X1, Y1);
+  RequireDevice(Pages);
+  P.W := Cardinal(X1 + 1) - P.X0;
+  Region.imageSubresource.layerCount := 1;
+  Region.imageOffset.x := P.X0 * P.Scale;
+  Region.imageExtent.width := P.W * P.Scale;
+  Region.imageExtent.depth := 1;
+  // Limit each copy to the scratch allocation and a single VRAM lap.
+  // This also orders overlapping depth rows for mixed 16/32-bit targets.
+  var Rows := Cardinal(HLEUploadCapacity) div (P.W * P.Scale * P.Scale * 4);
+  var PageHeight := Cardinal(PageRowsOf(P.Format));
+  var LapRows := (Cardinal(512) div P.BW) * PageHeight;
+  while Integer(P.Y0) <= Y1 do
+  begin
+    P.H := Min(Cardinal(Y1 + 1) - P.Y0, Min(Rows, LapRows - P.Y0 mod PageHeight));
+    Region.imageOffset.y := P.Y0 * P.Scale;
+    Region.imageExtent.height := P.H * P.Scale;
+    Slot.Cmd.FullBarrier;
+    FAPI.vkCmdCopyImageToBuffer(Slot.Cmd.Handle, Image, VK_IMAGE_LAYOUT_GENERAL, FStorePlane.Handle, 1, @Region);
+    DispatchStore(P);
+    Inc(P.Y0, P.H);
+  end;
+  MarkDevice(Pages);
+  Inc(FDeviceStores);
+end;
+
+function TPS2GSVulkanHLE.CopyLocal(Buf, Pos, Reg: UInt64; const Reads, Writes: TPS2GSPages): Boolean;
+const
+  Formats =[ PSMCT32,  PSMCT24,  PSMCT16,  PSMCT16S,  PSMZ32,  PSMZ24,  PSMZ16,  PSMZ16S,
+      PSMT8,  PSMT4,  PSMT8H,  PSMT4HL,  PSMT4HH];
+begin
+  if FEffectPending then
+    FinishEffect;
+  Result := False;
+  // The host loop is sequential. Aliasing transfers must see prior pixels
+  // in that exact order, including destination pitch and coordinate wraps.
+  if not FDeviceResolve or Meets(Reads, Writes) then
+    Exit;
+  var P := Default(TVRAMStorePush);
+  P.BP := (Buf shr 32) and $3FFF;
+  P.BW := (Buf shr 48) and 63;
+  P.Format := (Buf shr 56) and 63;
+  P.SourceBP := Buf and $3FFF;
+  P.SourceBW := (Buf shr 16) and 63;
+  P.SourceFormat := (Buf shr 24) and 63;
+  P.X0 := (Pos shr 32) and $7FF;
+  P.Y0 := (Pos shr 48) and $7FF;
+  P.SX := Pos and $7FF;
+  P.SY := (Pos shr 16) and $7FF;
+  P.W := Reg and $FFF;
+  P.H := (Reg shr 32) and $FFF;
+  P.Mode := 3;
+  P.Scale := 1;
+  if (P.W = 0) or (P.H = 0) or not (P.Format in Formats) or not (P.SourceFormat in Formats) then
+    Exit;
+  var PW := Cardinal(64);
+  var PH := Cardinal(PageRowsOf(P.Format));
+  var Pitch := P.BW;
+  if P.Format in [PSMT8, PSMT4] then
+  begin
+    PW := 128;
+    PH := 64 shl Ord(P.Format = PSMT4);
+    Pitch := (Pitch + 1) shr 1;
+  end;
+  var Cols := (P.X0 + P.W - 1) div PW - P.X0 div PW + 1;
+  var Rows := (P.Y0 + P.H - 1) div PH - P.Y0 div PH + 1;
+  if ((Rows > 1) and (Cols > Pitch)) or ((Rows - 1) * Pitch + Cols > 512) then
+    Exit;
+  var Both: TPS2GSPages;
+  for var I := 0 to High(Both) do
+    Both[I] := Reads[I] or Writes[I];
+  if Meets(Both, FHeld) then
+    StoreOverlapping(Both);
+  if Meets(Writes, FWatched) then
+    WatchFault(Writes);
+  PrepareStore;
+  Record_;
+  EndPass;
+  Slot.Cmd.FullBarrier;
+  RequireDevice(Both);
+  DispatchStore(P);
+  MarkDevice(Writes);
+  if FScale > 1 then
+  begin
+    FDisplayStoreCount := 0;
+    for var J := 0 to 511 do
+      if Writes[J shr 5] and (Cardinal(1) shl (J and 31)) <> 0 then
+        FPageOwners[J].Target := nil;
+  end;
+  Inc(FDeviceCopies);
+  if (FDeviceCopies and 255) = 0 then
+    Submit;
+  NewRun;
+  Result := True;
 end;
 
 procedure TPS2GSVulkanHLE.SyncMirror(Addr, Size: Cardinal);
@@ -2250,7 +2781,10 @@ begin
   for var I := Integer(Addr shr 12) to Integer(Last) do
   begin
     var Same: Boolean;
-    if FUsePagePins then
+    // Device-owned pages are already current in this mirror.
+    if (FDevicePages[I shr 6] and (Cardinal(1) shl ((I shr 1) and 31))) <> 0 then
+      Same := True
+    else if FUsePagePins then
     begin
       var Pin := NativePin(I);
       Same := Pointer(Pin) = Pointer(FGPUPins[I]);
@@ -2276,8 +2810,6 @@ begin
 end;
 
 function TPS2GSVulkanHLE.DecodeImage(T: TVulkanHLETexture; Level, W, H: Integer; const Push; Size: Cardinal): Boolean;
-const
-  SetsPerSlot = 32;
 begin
   Result := False;
   if not FTextureStore
@@ -2296,18 +2828,7 @@ begin
     Inc(Id);
   if Id = Length(FDecodeBanks) then
     Exit;
-  if FImageDecode = nil then
-    FImageDecode :=
-      TVulkanKernel.Create(
-      FCompute,
-      PS2GSKernelCode(TPS2GSKernel.DecodeImage),
-      2,
-      Size,
-      [],
-      SetsPerSlot * Length(FDecodeBanks),
-      'main',
-      1
-    );
+  EnsureKernel(TPS2GSKernel.DecodeImage);
   FDecodeBanks[Id].Upload := S.Upload.Handle;
   if FDecodeBanks[Id].RecordingNumber <> S.RecordingNumber then
   begin
@@ -2315,12 +2836,12 @@ begin
     FDecodeBanks[Id].Issued := 0;
     FDecodeBanks[Id].RecordingNumber := S.RecordingNumber;
   end;
-  if FDecodeBanks[Id].Issued >= SetsPerSlot then
+  if FDecodeBanks[Id].Issued >= DecodeSetsPerSlot then
   begin
     Inc(FImageSetLimit);
     Exit;
   end;
-  var SetId := Id * SetsPerSlot + FDecodeBanks[Id].Issued;
+  var SetId := Id * DecodeSetsPerSlot + FDecodeBanks[Id].Issued;
   if FDecodeBanks[Id].Issued = FDecodeBanks[Id].Initialized then
   begin
     FImageDecode.Bind(SetId, 0, FMirrorRAM);
@@ -2338,18 +2859,15 @@ begin
   Result := True;
 end;
 
-function TPS2GSVulkanHLE.DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Palette: PCardinal; Count: Integer): Boolean;
-type
-  TPush = packed record
-    BP, BW, Format, X, Y, W, H, PaletteAt, TA0, TA1, AEM: Cardinal;
-  end;
+function TPS2GSVulkanHLE.DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Count: Integer): Boolean;
 begin
   Result := False;
   var R := PPS2HLETexRequest(Request);
   var D := R.D;
   if not MirrorEnabled
     or (T.Scale <> 1)
-    or (W * H < 2048)
+    or ((W * H < 2048) and not (FDeviceResolve and (Meets(FTexPages, FDevicePages)
+    or ((Count <> 0) and (W * H >= 256)))))
     or (W * H > 1048576)
     or not (D.TPSM
     in [PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMZ32, PSMZ24, PSMZ16, PSMZ16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH])
@@ -2367,11 +2885,13 @@ begin
   var Off: Int64 := 0;
   if Count > 0 then
   begin
-    var Data := StageUpload(4 * Count, Off);
-    Move(Palette^, Data^, Count * 4);
-    Slot.Upload.Flush(Off, 4 * Count);
+    var Bytes := 2 * FClutCount;
+    var Data := StageUpload(Bytes, Off);
+    Move(FClutCopy[0], Data^, Bytes);
+    Slot.Upload.Flush(Off, Bytes);
+    Inc(FPaletteDecodes);
   end;
-  var P: TPush;
+  var P: TMirrorDecodePush;
   P.BP := D.LevelTBP[L];
   P.BW := D.LevelTBW[L];
   P.Format := D.TPSM;
@@ -2380,6 +2900,7 @@ begin
   P.W := W;
   P.H := H;
   P.PaletteAt := Off div 4;
+  P.NarrowPalette := Ord(not D.Clut32);
   P.TA0 := D.TA0;
   P.TA1 := D.TA1;
   P.AEM := Ord(D.AEM);
@@ -2389,15 +2910,15 @@ begin
     Inc(FMirrorTexels, Int64(W) * H);
     Exit(True);
   end;
-  if FMirrorKernel = nil then
+  if FMirrorDecoded = nil then
   begin
+    EnsureKernel(TPS2GSKernel.MirrorDecode);
     FMirrorDecoded :=
       FCompute.CreateBuffer(
       PS2GSMemorySize,
       vbkDevice,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT
     );
-    FMirrorKernel := FCompute.CreateKernel(PS2GSKernelCode(TPS2GSKernel.MirrorDecode), 3, SizeOf(TPush), [], 4);
   end;
   var Id := 0;
   while (Id < 4) and (FDecodeSources[Id] <> 0) and (FDecodeSources[Id] <> Slot.Upload.Handle) do
@@ -2430,47 +2951,16 @@ begin
   Result := True;
 end;
 
-function TPS2GSVulkanHLE.UploadSet(Buffer: TVulkanBuffer): Integer;
+procedure TPS2GSVulkanHLE.PrepareUpload;
 begin
-  if FUploadKernel = nil then
-  begin
-    FUploadScratch :=
-      FCompute.CreateBuffer(
-      HLEUploadCapacity,
-      vbkDevice,
-      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-    );
-    FUploadKernel :=
-      FCompute.CreateKernel(
-      PS2GSKernelCode(TPS2GSKernel.HLEUpload, FScale),
-      2,
-      SizeOf(TPS2HLEUploadPush),
-      [],
-      Length(FUploadSources)
-    );
-  end;
-  for var I := 0 to FUploadSourceCount - 1 do
-    if FUploadSources[I] = Buffer.Handle then
-      Exit(I);
-  Result := -1;
-  if FUploadSourceCount >= Length(FUploadSources) then
+  if FUploadScratch <> nil then
     Exit;
-  Result := FUploadSourceCount;
-  // Sets are immutable after their first use: earlier queued dispatches may
-  // still refer to this same staging buffer and the shared scratch buffer.
-  FUploadKernel.Bind(Result, 0, Buffer);
-  FUploadKernel.Bind(Result, 1, FUploadScratch);
-  FUploadSources[Result] := Buffer.Handle;
-  Inc(FUploadSourceCount);
+  EnsureKernel(TPS2GSKernel.HLEUpload);
+  FUploadScratch := FCompute.CreateBuffer(HLEUploadCapacity, vbkDevice,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  FUploadKernel.Bind(0, 0, FMirrorRAM);
+  FUploadKernel.Bind(0, 1, FUploadScratch);
 end;
-
-// A target's colour (any frame format) or its 24/16-bit depth loaded on the
-// GPU: the raw GS bytes are staged, the compute shader unswizzles them into
-// the image's layout with integer operations only (16/24-bit depth values
-// have at most 24 significant bits, so their normalized Single is built
-// exactly), then copied into the image. False: the CPU path loads it.
-const
-  ImageLoadEnabled = True;
 
 function TPS2GSVulkanHLE.LoadColorImage(T: TPS2HLETarget; Addr: Cardinal): Boolean;
 begin
@@ -2494,18 +2984,7 @@ begin
     if Free < 0 then
       Exit;
     Id := Free;
-    if FImageLoader = nil then
-      FImageLoader :=
-        TVulkanKernel.Create(
-        FCompute,
-        PS2GSKernelCode(TPS2GSKernel.ColorLoad2),
-        1,
-        SizeOf(TPS2HLEUploadPush),
-        [],
-        Length(FImageOwners),
-        'main',
-        1
-      );
+    EnsureKernel(TPS2GSKernel.ColorLoad2);
     // The previous target leaves this slot only after its GPU work is done.
     FImageLoader.Bind(Id, 0, FMirrorRAM);
     FImageLoader.BindImage(Id, 0, T.Color.View);
@@ -2534,8 +3013,9 @@ var
 begin
   FJustUploaded := nil;
   Result := False;
-  // Small native targets are cheaper on the CPU than a dispatch.
-  if (FScale = 1) and (Int64(T.Width) * T.Height < 16384) then
+  // Preserve the host store path's small-target threshold. A device
+  // resolve can feed even a small target without a round trip.
+  if not FDeviceResolve and (FScale = 1) and (Int64(T.Width) * T.Height < 16384) then
     Exit;
   var Addr := T.Addr;
   var Format := T.Format;
@@ -2544,7 +3024,7 @@ begin
   var Aspect: Cardinal := VK_IMAGE_ASPECT_COLOR_BIT;
   if Depth then
   begin
-    if FD24 or not (T.ZPSM in [PSMZ24, PSMZ16, PSMZ16S]) then
+    if FD24 or not (T.ZPSM in [PSMZ32, PSMZ24, PSMZ16, PSMZ16S]) then
       Exit;
     Addr := T.ZAddr;
     Format := T.ZPSM;
@@ -2554,48 +3034,36 @@ begin
   end
   else if not (Format in [PSMCT32, PSMCT24, PSMCT16, PSMCT16S]) then
     Exit;
-  if (Bytes > PS2GSMemorySize)
-    or (Bytes > HLEUploadCapacity)
-    or (Slot.Upload.Size > FCompute.Properties.limits.maxStorageBufferRange) then
+  if not MirrorEnabled or (Bytes > PS2GSMemorySize) then
     Exit;
-  var Offset: Int64;
-  var SetIndex: Integer;
-  if MirrorEnabled and (UInt64(Addr) + Bytes <= PS2GSMemorySize) then
+  PrepareMirror;
+  Record_;
+  EndPass;
+  Slot.Cmd.FullBarrier;
+  var First := Min(Bytes, PS2GSMemorySize - Addr);
+  SyncMirror(Addr, First);
+  if First < Bytes then
+    SyncMirror(0, Bytes - First);
+  if not Depth and LoadColorImage(T, Addr) then
   begin
-    PrepareMirror;
-    Record_;
-    EndPass;
-    Slot.Cmd.FullBarrier;
-    SyncMirror(Addr, Bytes);
-    if not Depth and LoadColorImage(T, Addr) then
+    Inc(FColorGpuLoads);
+    if FUsePagePins then
     begin
-      Inc(FColorGpuLoads);
-      if FUsePagePins then
-      begin
-        FJustUploaded := T;
-        FJustDepth := False;
-      end;
-      Exit(True);
+      FJustUploaded := T;
+      FJustDepth := False;
     end;
-    Offset := Addr;
-    SetIndex := UploadSet(FMirrorRAM);
-  end
-  else
-  begin
-    var P := StageUpload(Bytes, Offset);
-    ReadMemory(Addr, P, Bytes);
-    Slot.Upload.Flush(Offset, Bytes);
-    SetIndex := UploadSet(Slot.Upload);
+    Exit(True);
   end;
-  if SetIndex < 0 then
-    Exit;
-  FUploadKernel.ActiveSet := SetIndex;
-  Push.OffsetWords := Cardinal(Offset div 4);
+  PrepareUpload;
+  Push.OffsetWords := Addr div 4;
   Push.WidthPages := T.Stride shr 6;
   Push.Format := Format;
   Push.Scale := FScale;
   Push.Width := T.Width * FScale;
   Push.Depth := Ord(Depth);
+  // Z32 has more significand bits than the normalized D32 image.
+  if Depth and (Format = PSMZ32) then
+    Push.Depth := 1 + Ord(GetRoundMode);
   var Rows := BandRows(T);
   var Y0 := 0;
   while Y0 < T.Height do
@@ -2622,7 +3090,7 @@ begin
     Inc(FDepthGpuLoads)
   else
     Inc(FColorGpuLoads);
-  if FUsePagePins and MirrorEnabled and (UInt64(Addr) + Bytes <= PS2GSMemorySize) then
+  if FUsePagePins then
   begin
     FJustUploaded := T;
     FJustDepth := Depth;
@@ -2637,6 +3105,7 @@ var
 begin
   if UploadTargetGpu(TPS2HLETarget(T), False) then
     Exit;
+  HostRange(T.Addr, T.Bytes);
   A.Init(Integer(T.Format), T.Addr shr 8, T.Stride shr 6);
   var Rows := BandRows(T);
   var PageRows := PageRowsOf(T.Format);
@@ -2703,6 +3172,7 @@ begin
     Inc(FDepthLoads);
     Exit;
   end;
+  HostRange(T.ZAddr, T.ZBytes);
   A.Init(Integer(T.ZPSM), T.ZAddr shr 8, T.Stride shr 6);
   var Rows := BandRows(T);
   var PageRows := PageRowsOf(T.ZPSM);
@@ -2827,11 +3297,11 @@ begin
     HoldDepthRows(T, T.ZHeldY1, T.ZHeldY2);
 end;
 
-// The colour of the box drawn (Color) and the depth of the box written
-// (Depth) back into GS memory, with one wait for the GPU. The depth is
-// equal to GS memory afterwards; the colour's bookkeeping is the caller's.
+// Track which scaled targets contributed to this display cut.
 procedure TPS2GSVulkanHLE.BeginDisplayFence;
 begin
+  if FEffectPending then
+    FinishEffect;
   FDisplayStoreCount := 0;
   FCapturingDisplay := True;
 end;
@@ -2945,6 +3415,21 @@ var
   Regions: array[0..1] of VkBufferImageCopy;
   A: TPS2GSAddressing;
 begin
+  if FDeviceResolve then
+  begin
+    // Pin each plane before a later alias changes the same GS pages.
+    if Color and T.Dirty then
+      ResolvePlane(T, False);
+    if Depth and T.ZDirty then
+    begin
+      ResolvePlane(T, True);
+      T.ZDirty := False;
+      T.ZStale := False;
+      if not CapturePins(T, True, 0, T.ZBytes) then
+        T.ZLoaded := False;
+    end;
+    Exit;
+  end;
   if FScale > 1 then
   begin
     if Color and T.Dirty then
@@ -4261,11 +4746,14 @@ var
   Held: TPS2GSPages;
 begin
   var Any := False;
-  FPartialStoreMask := @Pages;
-  try
-    BeginStoreBatch;
-  finally
-    FPartialStoreMask := nil;
+  if not FDeviceResolve then
+  begin
+    FPartialStoreMask := @Pages;
+    try
+      BeginStoreBatch;
+    finally
+      FPartialStoreMask := nil;
+    end;
   end;
   try
     for var V in FTargets do
@@ -4319,7 +4807,8 @@ begin
       end;
     end;
   finally
-    EndStoreBatch;
+    if not FDeviceResolve then
+      EndStoreBatch;
   end;
   if not Any then
     Exit;
@@ -4369,19 +4858,25 @@ end;
 procedure TPS2GSVulkanHLE.Flush(Reason: TPS2HLEFlush);
 begin
   Inc(FFlushes[Reason]);
-  FlushAll;
+  FlushAll(False);
 end;
 
-procedure TPS2GSVulkanHLE.SyncAll;
+procedure TPS2GSVulkanHLE.SyncAll(DisplayOnly: Boolean);
 begin
+  if FEffectPending then
+    FinishEffect;
   Inc(FFlushes[frSync]);
-  Sync;
+  FlushAll(False);
+  if not DisplayOnly then
+    RequireHost(FDevicePages);
 end;
 
 procedure TPS2GSVulkanHLE.Access(const Reads, Writes: TPS2GSPages);
 var
   Both: TPS2GSPages;
 begin
+  if FEffectPending then
+    FinishEffect;
   if (FScale > 1) and AnyPage(Writes) then
   begin
     if not FCapturingDisplay then
@@ -4403,6 +4898,7 @@ begin
     Both[I] := Reads[I] or Writes[I];
   if Meets(Both, FHeld) then
     StoreOverlapping(Both);
+  RequireHost(Both);
   if Meets(Writes, FWatched) then
     WatchFault(Writes);
 end;
@@ -5163,7 +5659,7 @@ end;
 function TPS2GSVulkanHLE.TextureMatches(T: TVulkanHLETexture; Request: Pointer): Boolean;
 begin
   GatherTexture(PPS2HLETexRequest(Request));
-  Result := SameSource(T, FTexBytes);
+  Result := not Meets(FTexPages, FDevicePages) and SameSource(T, FTexBytes);
 end;
 
 procedure TPS2GSVulkanHLE.DecodeTexture(T: TVulkanHLETexture; Request: Pointer);
@@ -5174,7 +5670,14 @@ begin
   var R := PPS2HLETexRequest(Request);
   var D := R.D;
   GatherTexture(R);
-  KeepSource(T, FTexBytes);
+  if Meets(FTexPages, FDevicePages) then
+  begin
+    // A version watched by pages is reusable, stale host bytes are not.
+    T.Source := nil;
+    T.Checkable := True;
+  end
+  else
+    KeepSource(T, FTexBytes);
   var PSM := Integer(D.TPSM);
   // A palettized texture's indices as colours (as TPS2GSDrawer.TexelFrom).
   var Indices := 0;
@@ -5184,17 +5687,7 @@ begin
     PSMT4, PSMT4HL, PSMT4HH:
       Indices := 16;
   end;
-  for var I := 0 to Indices - 1 do
-  begin
-    var Index := I + D.ClutOffset;
-    if D.Clut32 then
-    begin
-      Index := Index and 255;
-      Pal[I] := Cardinal(FClut[Index]) or (Cardinal(FClut[Index + 256]) shl 16);
-    end
-    else
-      Pal[I] := ExpandTexA(FClut[Index and 511], D.TA0, D.TA1, D.AEM);
-  end;
+  var HostReady := False;
   var Words := PCardinal(FMemory.Data);
   var Halves := PWord(FMemory.Data);
   var Bytes := FMemory.Data;
@@ -5216,8 +5709,24 @@ begin
         H := T.Height;
       end;
     end;
-    if DecodeMirror(T, R, L, X0, Y0, W, H, @Pal[0], Indices) then
+    if DecodeMirror(T, R, L, X0, Y0, W, H, Indices) then
       Continue;
+    if not HostReady then
+    begin
+      RequireHost(FTexPages);
+      for var I := 0 to Indices - 1 do
+      begin
+        var Index := I + D.ClutOffset;
+        if D.Clut32 then
+        begin
+          Index := Index and 255;
+          Pal[I] := Cardinal(FClut[Index]) or (Cardinal(FClut[Index + 256]) shl 16);
+        end
+        else
+          Pal[I] := ExpandTexA(FClut[Index and 511], D.TA0, D.TA1, D.AEM);
+      end;
+      HostReady := True;
+    end;
     A.Init(PSM, D.LevelTBP[L], D.LevelTBW[L]);
     var P := LevelTexels(T, W, H);
     var NativeInput := P;
@@ -5380,7 +5889,7 @@ end;
 
 function TPS2GSVulkanHLE.SameStateFull(const D: TPS2GSDraw): Boolean;
 begin
-  Result := CompareMem(@D, @FLast, SizeOf(TPS2GSDraw));
+  Result := VulkanHLEEqualBytes(@D, @FLast, SizeOf(TPS2GSDraw));
   if not Result and (FPassCount = 1) then
   begin
     // Vertex-only and already-resolved fields do not alter a single-pass batch.
@@ -5400,10 +5909,10 @@ begin
     Previous.FB24 := False;
     Current.DstRead := False;
     Previous.DstRead := False;
-    Result := CompareMem(@Current, @Previous, SizeOf(TPS2GSDraw));
+    Result := VulkanHLEEqualBytes(@Current, @Previous, SizeOf(TPS2GSDraw));
   end;
   if Result and D.TME and IsPalettized(D.TPSM) then
-    Result := CompareMem(FClut, @FLastClut[0], SizeOf(TPS2GSClut));
+    Result := VulkanHLEEqualBytes(FClut, @FLastClut[0], SizeOf(TPS2GSClut));
 end;
 
 // A side's blend weight (TPS2HLEPush.Blend): C times c plus One (C -1..1,
@@ -5514,7 +6023,7 @@ begin
   try
     var Watch := TStopwatch.StartNew;
     Inc(FSetups);
-    FlushDraw;
+    FinishBatch;
     FStateValid := False;
     FPassCount := 0;
     FZScale := DepthRange(D.ZPSM);
@@ -5889,7 +6398,7 @@ begin
       Push.FbMsk := D.FBMSK;
       Push.AlphaTest := Cardinal(D.AREF) or (Cardinal(D.ATST) shl 8);
       var Key :=
-        (UInt64(1) shl 22)
+        PipelineShaderBlend
         or (UInt64(Ord(DepthTest or FDepthWrites)) shl 17)
         or (UInt64(Ord(FDepthWrites)) shl 18)
         or (UInt64(Compare) shl 19);
@@ -5945,67 +6454,174 @@ procedure TPS2GSVulkanHLE.ApplyBindings;
 begin
   var T := TPS2HLETarget(FTarget);
   FNextLocal := (FSampledImage <> T.Color.Image) and (FSampledImage <> T.Depth.Image);
+  var local := FLocalEdges and FCurrentLocal and FNextLocal and
+    (FPass = T) and (FPassRenderPass = FRenderPass) and
+    (FPassCount = 1) and not FFeedback and not FRecheckOwnRead;
+  if not local then
+    DrainBlends;
+  FDelayBlend := local and FBlended;
+  if FDelayBlend then
+    Exit;
   if FBlended then
     BeginPass(T, FBlendPass, T.BlendFramebuffer)
   else
     BeginPass(T, FRenderPass, T.Framebuffer);
+  BindResources(T, FBlended, FTexSet, FScissor);
+end;
+
+procedure TPS2GSVulkanHLE.BindResources(T: TPS2HLETarget; Blended: Boolean; Texture: VkDescriptorSet; const Scissor: VkRect2D);
+begin
   var Cmd := Slot.Cmd.Handle;
   // (Set 0 and the push constants are alike in both layouts.)
-  if FTexSet <> FBoundSet then
+  if Texture <> FBoundSet then
   begin
-    FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FLayout, 0, 1, @FTexSet, 0, nil);
-    FBoundSet := FTexSet;
+    FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FLayout, 0, 1, @Texture, 0, nil);
+    FBoundSet := Texture;
   end;
-  if FBlended and (T.BlendSet <> FBoundTargetSet) then
+  if Blended and (T.BlendSet <> FBoundTargetSet) then
   begin
     FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FBlendLayout, 1, 1, @T.BlendSet, 0, nil);
     FBoundTargetSet := T.BlendSet;
   end;
-  if not FScissorValid or not CompareMem(@FScissor, @FBoundScissor, SizeOf(VkRect2D)) then
+  if not FScissorValid or not CompareMem(@Scissor, @FBoundScissor, SizeOf(VkRect2D)) then
   begin
-    FAPI.vkCmdSetScissor(Cmd, 0, 1, @FScissor);
-    FBoundScissor := FScissor;
+    FAPI.vkCmdSetScissor(Cmd, 0, 1, @Scissor);
+    FBoundScissor := Scissor;
     FScissorValid := True;
   end;
 end;
 
-// Multi-pass batches contain a single complete GS primitive.
-procedure TPS2GSVulkanHLE.FlushDraw;
+procedure TPS2GSVulkanHLE.BatchBounds(X1, Y1, X2, Y2: Integer);
+begin
+  if FDrawCount = 0 then
+  begin
+    FBatchLeft := X1;
+    FBatchRight := X2;
+    FBatchTop := Y1;
+    FBatchBottom := Y2;
+  end
+  else
+  begin
+    FBatchLeft := Min(FBatchLeft, X1);
+    FBatchRight := Max(FBatchRight, X2);
+    FBatchTop := Min(FBatchTop, Y1);
+    FBatchBottom := Max(FBatchBottom, Y2);
+  end;
+end;
+
+// A single-sample color/depth pair, no feedback, no other storage
+// writes. Preserve the order of every potentially overlapping draw.
+// Leave a full native pixel on both sides for subpixel rasterization.
+procedure TPS2GSVulkanHLE.FinishBatch;
 begin
   if FDrawCount = 0 then
     Exit;
+  if FDelayBlend then
+  begin
+    var B: PPS2HLEBatch := @FPendingBlends[FBlendCount];
+    B.Pass := FPasses[0];
+    B.Texture := FTexSet;
+    B.Scissor := FScissor;
+    B.First := FDrawFirst;
+    B.Count := FDrawCount;
+    if FBlendCount = 0 then
+    begin
+      FBlendLeft := FBatchLeft;
+      FBlendTop := FBatchTop;
+      FBlendRight := FBatchRight;
+      FBlendBottom := FBatchBottom;
+    end
+    else
+    begin
+      FBlendLeft := Min(FBlendLeft, FBatchLeft);
+      FBlendTop := Min(FBlendTop, FBatchTop);
+      FBlendRight := Max(FBlendRight, FBatchRight);
+      FBlendBottom := Max(FBlendBottom, FBatchBottom);
+    end;
+    FDrawCount := 0;
+    Inc(FBlendCount);
+    if FBlendCount = Length(FPendingBlends) then
+      DrainBlends;
+    Exit;
+  end;
+  if FBlendCount <> 0 then
+  begin
+    if (FBatchRight + 2 < FBlendLeft) or (FBatchLeft > FBlendRight + 2)
+      or (FBatchBottom + 2 < FBlendTop) or (FBatchTop > FBlendBottom + 2) then
+      Inc(FGroupedDraws)
+    else
+    begin
+      var Count := FDrawCount;
+      FDrawCount := 0;
+      DrainBlends;
+      ApplyBindings;
+      FDrawCount := Count;
+    end;
+  end;
   var Cmd := Slot.Cmd.Handle;
   for var P := 0 to FPassCount - 1 do
   begin
-    BindPass(P);
+    if FBoundPass <> P then
+    begin
+      BindPass(FPasses[P]);
+      FBoundPass := P;
+    end;
     FAPI.vkCmdDraw(Cmd, FDrawCount, 1, FDrawFirst, 0);
     Inc(FStats.Draws);
   end;
   FDrawCount := 0;
 end;
 
-procedure TPS2GSVulkanHLE.BindPass(Index: Integer);
+// BeginPass closes the old pass through FlushDraw. Empty the queue
+// first so this nested flush cannot replay anything a second time.
+procedure TPS2GSVulkanHLE.DrainBlends;
 begin
-  if FBoundPass = Index then
+  if FBlendCount = 0 then
     Exit;
+  var T := TPS2HLETarget(FPass);
+  var N := FBlendCount;
+  FBlendCount := 0;
+  FDelayBlend := False;
+  var NextLocal := FNextLocal;
+  FNextLocal := True;
+  BeginPass(T, FBlendPass, T.BlendFramebuffer);
+  FNextLocal := NextLocal;
+  for var I := 0 to N - 1 do
+  begin
+    var B: PPS2HLEBatch := @FPendingBlends[I];
+    BindResources(T, True, B.Texture, B.Scissor);
+    BindPass(B.Pass);
+    FAPI.vkCmdDraw(Slot.Cmd.Handle, B.Count, 1, B.First, 0);
+    Inc(FStats.Draws);
+  end;
+  FBoundPass := -1;
+end;
+
+procedure TPS2GSVulkanHLE.FlushDraw;
+begin
+  FinishBatch;
+  DrainBlends;
+end;
+
+procedure TPS2GSVulkanHLE.BindPass(const Pass: TPS2HLEPass);
+begin
   var Cmd := Slot.Cmd.Handle;
-  var NewPipe := FPasses[Index].Pipeline <> FBoundPipeline;
+  var NewPipe := Pass.Pipeline <> FBoundPipeline;
   if NewPipe then
   begin
-    FAPI.vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FPasses[Index].Pipeline);
-    FBoundPipeline := FPasses[Index].Pipeline;
+    FAPI.vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, Pass.Pipeline);
+    FBoundPipeline := Pass.Pipeline;
   end;
   if FDynDepth or FDynColor then
-    ApplyDynamic(FPasses[Index].NativeKey, NewPipe);
+    ApplyDynamic(Pass.NativeKey, NewPipe);
   FAPI.vkCmdPushConstants(
     Cmd,
-    FPasses[Index].Layout,
+    Pass.Layout,
     VK_SHADER_STAGE_VERTEX_BIT or VK_SHADER_STAGE_FRAGMENT_BIT,
     0,
     SizeOf(TPS2HLEPush),
-    @FPasses[Index].Push
+    @Pass.Push
   );
-  FBoundPass := Index;
 end;
 
 // Count vertices of D drawing pixels X1..X2, Y1..Y2 (inside the scissor).
@@ -6073,7 +6689,18 @@ begin
     (TrackPages and ((X1 shr 6 < T.X1 shr 6) or (X2 shr 6 > T.X2 shr 6)))))
     or (T.ZStale and FDepthUsed and ((ZY1 < T.ZHeldY1) or (ZY2 > T.ZHeldY2))) then
   begin
-    Flush(frStale);
+    if FDeviceResolve then
+    begin
+      Inc(FFlushes[frStale]);
+      var StalePages := Default(TPS2GSPages);
+      if T.Stale then
+        AddRange(StalePages, T.Addr, T.Bytes);
+      if T.ZStale and FDepthUsed then
+        AddRange(StalePages, T.ZAddr, T.ZBytes);
+      StoreOverlapping(StalePages);
+    end
+    else
+      Flush(frStale);
     FNeedY := Y2;
     SetupState(D);
     T := TPS2HLETarget(FTarget);
@@ -6106,6 +6733,11 @@ begin
   // Complete the earlier primitive's alpha-fail pass before this primitive.
   if (FPassCount > 1) and (FDrawCount <> 0) then
     FlushDraw;
+  if FDelayBlend or (FBlendCount <> 0) then
+    if Count = 3 then
+      BatchBounds(X1, Y1, X2, Y2)
+    else
+      BatchBounds(0, 0, T.Width, T.Height);
   AddVertices(V, Count);
   Drawn(T, X1, Y1, X2, Y2);
   if FRecheckOwnRead then
@@ -6120,10 +6752,244 @@ begin
   Inc(FStats.Prims);
 end;
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+// TPS2GSVertex.R through A are four signed dwords starting at byte 16.
+function PackColor(const V: TPS2GSVertex): Cardinal;
+asm
+        .       NOFRAME
+        movdqu  xmm0, [rcx + 16]
+        packssdw xmm0, xmm0
+        packuswb xmm0, xmm0
+        movd    eax, xmm0
+end;
+{$ELSE}
+
 function PackColor(const V: TPS2GSVertex): Cardinal; inline;
 begin
   Result := Cardinal(EnsureRange(V.R, 0, 255)) or (Cardinal(EnsureRange(V.G, 0, 255)) shl 8) or
     (Cardinal(EnsureRange(V.B, 0, 255)) shl 16) or (Cardinal(EnsureRange(V.A, 0, 255)) shl 24);
+end;
+
+{$ENDIF}
+
+// Region-repeat indexed feedback. Split aligned sprites into 8x2 strips.
+// Every strip must sample the very same physical block that it writes.
+// Destination-alpha blending uses (Cs - Cd) * Ad / 128 + Cd. With fixed
+// weight, only accept RGB writes and look up the device blend result.
+function TPS2GSVulkanHLE.PageSprite(const D: TPS2GSDraw; const A, B: TPS2GSVertex; X0, Y0, X1, Y1: Integer): Boolean;
+begin
+  Result := False;
+  var Fresh := FEffectPending and FastHLEFront and (@D = FWorkerState) and FWorkerFresh^;
+  if not Fresh and (not FDeviceResolve or (FScale > 2) or (TextureScale > 1) or
+    not D.TME or not D.FST or not D.TCC or (D.TFX <> 1) or D.Linear or D.UseLod or
+    (D.FPSM <> PSMCT32) or ((D.FBP and 31) <> 0) or (D.TBW <> 2) or
+    (D.LevelTBP[0] <> D.FBP) or (D.LevelTBW[0] <> 2) or
+    (D.TW < 7) or (D.TH < 6) or not D.Clut32 or (D.ClutOffset <> 0) or
+    (D.WMS <> 3) or (D.MINU <> 247) or not (D.MAXU in [0, 8]) or (D.WMT <> 0) or
+    D.FGE or D.ATE or D.DATE or D.FBA or D.PABE or not D.ZMSK or (D.ZTST <> 1) or
+    not D.ColClamp or not D.ABE or (D.BlendA <> 0) or (D.BlendB <> 1) or (D.BlendD <> 1) or
+    ((D.FBMSK <> $00FFFFFF) and (not FShaderBlend or
+    ((D.BlendC <> 1) and not ((D.BlendC = 2) and (D.BlendFix <= 128) and
+    (D.FBMSK = $FF000000) and (FScale = 1))))) or
+    (Slot.Upload.Size > FCompute.Properties.limits.maxStorageBufferRange)) then
+    Exit;
+  if (X0 < 0) or (Y0 < 0) or (X1 > 64) or (Y1 > 32) or
+    ((X0 and 7) <> 0) or ((Y0 and 1) <> 0) or (Y1 - Y0 <> 2) or not (X1 - X0 in [8, 16]) or
+    (A.X <> X0 * 16) or (A.Y <> Y0 * 16) or (B.X <> X1 * 16) or (B.Y <> Y1 * 16) or
+    ((A.U and 15) <> 8) or ((A.V and 15) <> 8) or
+    (B.U - A.U <> B.X - A.X) or (B.V - A.V <> 32) then
+    Exit;
+  var U := A.U shr 4;
+  var V := A.V shr 4;
+  if (V shr 4 <> Y0 shr 3) or ((V and 15) > 14) or (U shr 4 <> X0 shr 3) then
+    Exit;
+  var First := ((Y0 shr 3) * 8 + (X0 shr 3)) * 4 + ((Y0 shr 1) and 3);
+  var Wide := X1 - X0 = 16;
+  if Wide then
+  begin
+    if (U and 15) <> 8 then
+      Exit;
+  end
+  else if (U and 15) > 8 then
+    Exit;
+  if FEffectPending and ((not Fresh and (not VulkanHLEEqualBytes(@D, @FEffectState, SizeOf(D)) or
+    not VulkanHLEEqualBytes(FClut, @FEffectClut[0], SizeOf(FEffectClut)))) or
+    (FStrips[First] <> 0) or (Wide and (FStrips[First + 4] <> 0))) then
+    FinishEffect;
+  if not FEffectPending then
+  begin
+    // The worker invalidates Fresh on any state or CLUT change. Until
+    // FinishEffect it refers to this snapshot, not the last graphics draw.
+    FStateValid := False;
+    if FWorkerFresh <> nil then
+      FWorkerFresh^ := @D = FWorkerState;
+    FEffectState := D;
+    Move(FClut^, FEffectClut[0], SizeOf(FEffectClut));
+    FillChar(FStrips, SizeOf(FStrips), 0);
+    FEffectPending := True;
+    Inc(FRevision);
+  end;
+  var Code := $1000 or (D.MAXU shl 8) or ((V and 15) shl 4);
+  FStrips[First] := Code or (U and 15);
+  if Wide then
+    FStrips[First + 4] := Code;
+  Inc(FEffectSprites);
+  Inc(FStats.Prims);
+  Result := True;
+end;
+
+// The fixed-function UNORM blend can round the two terms separately.
+// Draw every pair of channel values with the ordinary graphics pipeline
+// once per weight. The compute path then sees the device's exact rounding,
+// without a readback. The scratch target never aliases guest memory.
+function TPS2GSVulkanHLE.FixedBlendTable(Weight: Integer): Cardinal;
+const
+  Side = 256;
+  Count = 6 * Side;
+begin
+  var Index := Weight and High(FBlendWeights);
+  Result := 2 + Cardinal(Index);
+  if FBlendWeights[Index] = Weight + 1 then
+    Exit;
+  EndPass;
+  if FBlendChart = nil then
+  begin
+    FBlendChart := TPS2HLETarget.Create;
+    FBlendChart.Width := Side;
+    FBlendChart.Height := Side;
+    CreateAttachments(FBlendChart);
+  end;
+  ReserveVertices(2 * Count);
+  Record_;
+  var Tex := TextureSet(FBlank, 0);
+  FNextLocal := False;
+  BeginPass(FBlendChart, FRenderPass, FBlendChart.Framebuffer);
+  var Rect := Default(VkRect2D);
+  Rect.extent.width := Side;
+  Rect.extent.height := Side;
+  BindResources(FBlendChart, False, Tex, Rect);
+  FDirectSampling := True;
+  for var Layer := 0 to 1 do
+  begin
+    var Pass := Default(TPS2HLEPass);
+    Pass.Layout := FLayout;
+    Pass.Push.NdcX := 2.0 / Side;
+    Pass.Push.NdcY := 2.0 / Side;
+    var Key := (UInt64(15) shl 13) or (UInt64(VK_COMPARE_OP_ALWAYS) shl 19);
+    if Layer <> 0 then
+    begin
+      Key := Key or 1 or (UInt64(VK_BLEND_FACTOR_ONE) shl 1) or (UInt64(VK_BLEND_FACTOR_SRC1_ALPHA) shl 6);
+      Pass.Push.Flags := FLAG_BLEND;
+      Pass.Push.Blend := WeightCode(1, 0) or (WeightCode(-1, 1) shl 3) or
+        (2 shl 6) or (Cardinal(Weight) shl 8) or (1 shl 17) or (1 shl 18);
+    end;
+    Pass.Pipeline := DrawPipeline(Key, Pass);
+    BindPass(Pass);
+    var First := Slot.VertexCount;
+    var V := PPS2HLEVertex(Slot.Vertices.Data + Int64(First) * SizeOf(TPS2HLEVertex));
+    var C := Default(TPS2HLEVertex);
+    C.Q := 1;
+    C.LodQ := 1;
+    for var I := 0 to Side - 1 do
+    begin
+      C.Color := $80000000 or (Cardinal(I) * $10101);
+      for var J := 0 to 5 do
+      begin
+        var X := Ord(J in [1, 3, 5]);
+        var Y := Ord(J in [2, 4, 5]);
+        if Layer = 0 then
+        begin
+          C.X := X * Side;
+          C.Y := I + Y;
+        end
+        else
+        begin
+          C.X := I + X;
+          C.Y := Y * Side;
+        end;
+        V^ := C;
+        Inc(V);
+      end;
+    end;
+    Inc(Slot.VertexCount, Count);
+    FAPI.vkCmdDraw(Slot.Cmd.Handle, Count, 1, First, 0);
+  end;
+  EndPass;
+  Slot.Cmd.FullBarrier;
+  var Region := Default(VkBufferImageCopy);
+  Region.bufferOffset := Index * Side * Side * 4;
+  Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+  Region.imageSubresource.layerCount := 1;
+  Region.imageExtent.width := Side;
+  Region.imageExtent.height := Side;
+  Region.imageExtent.depth := 1;
+  FAPI.vkCmdCopyImageToBuffer(Slot.Cmd.Handle, FBlendChart.Color.Image, VK_IMAGE_LAYOUT_GENERAL,
+    FBlendTable.Handle, 1, @Region);
+  Slot.Cmd.FullBarrier;
+  FBlendWeights[Index] := Weight + 1;
+end;
+
+procedure TPS2GSVulkanHLE.FinishEffect;
+begin
+  FEffectPending := False;
+  if FWorkerFresh <> nil then
+    FWorkerFresh^ := False;
+  Inc(FRevision);
+  var Pages := Default(TPS2GSPages);
+  var Page := (FEffectState.FBP shr 5) and 511;
+  Pages[Page shr 5] := Cardinal(1) shl (Page and 31);
+  FlushDraw;
+  if Meets(Pages, FHeld) then
+    StoreOverlapping(Pages);
+  if Meets(Pages, FWatched) then
+    WatchFault(Pages);
+  PrepareMirror;
+  EnsureKernel(TPS2GSKernel.PageEffect);
+  if FBlendTable = nil then
+    FBlendTable := FCompute.CreateBuffer(Length(FBlendWeights) * 256 * 256 * 4, vbkDevice,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  var Blend := Cardinal(Ord(FEffectState.FBMSK <> $00FFFFFF));
+  if (Blend <> 0) and (FEffectState.BlendC = 2) then
+    Blend := FixedBlendTable(FEffectState.BlendFix);
+  Record_;
+  EndPass;
+  Slot.Cmd.FullBarrier;
+  RequireDevice(Pages);
+  var Offset: Int64;
+  var Bytes := 256 * SizeOf(Cardinal) + SizeOf(FStrips);
+  var Data := PCardinal(StageUpload(Bytes, Offset));
+  for var I := 0 to 255 do
+    Data[I] := Cardinal(FEffectClut[I]) or (Cardinal(FEffectClut[I + 256]) shl 16);
+  Move(FStrips, Data[256], SizeOf(FStrips));
+  Slot.Upload.Flush(Offset, Bytes);
+  var Id := 0;
+  if (FEffectInputs[0] <> 0) and (FEffectInputs[0] <> Slot.Upload.Handle) then
+    Id := 1;
+  if FEffectInputs[Id] = 0 then
+  begin
+    FEffectKernel.Bind(Id, 0, FMirrorRAM);
+    FEffectKernel.Bind(Id, 1, Slot.Upload);
+    FEffectKernel.Bind(Id, 2, FBlendTable);
+    FEffectInputs[Id] := Slot.Upload.Handle;
+  end;
+  FEffectKernel.ActiveSet := Id;
+  var P: TPS2PageEffectPush;
+  P.Base := Page shl 11;
+  P.DataAt := Offset div 4;
+  P.Mask := FEffectState.FBMSK;
+  P.Blend := Blend;
+  Slot.Cmd.FullBarrier;
+  Slot.Cmd.Dispatch(FEffectKernel, 8, 4, 1, P, SizeOf(P));
+  MarkDevice(Pages);
+  if FScale > 1 then
+  begin
+    FDisplayStoreCount := 0;
+    FPageOwners[Page].Target := nil;
+  end;
+  Inc(FEffects);
+  if (FEffects and 255) = 0 then
+    Submit;
+  NewRun;
 end;
 
 function NativeCenterBias(Scale: Integer): Double; inline;
@@ -6140,10 +7006,16 @@ begin
   Result := True;
   if (D.ZTST = 0) or (X0 >= X1) or (Y0 >= Y1) then
     Exit;
-  if D.FBW = 0 then
+  if (D.FBW = 0) or not FitsTarget(D, Y1 - 1) then
+  begin
+    if FEffectPending then
+      FinishEffect;
     Exit(False);
-  if not FitsTarget(D, Y1 - 1) then
-    Exit(False);
+  end;
+  if (D.TPSM = PSMT8) and (D.TBP = D.FBP) and PageSprite(D, V0, V1, X0, Y0, X1, Y1) then
+    Exit;
+  if FEffectPending then
+    FinishEffect;
   // Texture coordinates at the corners (1/16 texels), along x and along y.
   var UA, UB, TA, TB: Double;
   if D.FST then
@@ -6263,13 +7135,18 @@ begin
 end;
 
 function TPS2GSVulkanHLE.Triangle(const D: TPS2GSDraw; const V0, V1, V2: TPS2GSVertex; X0, Y0, X1, Y1: Integer): Boolean;
+var
+  Bias, ZFactor: Double;
+  Width, Height: Integer;
 
   procedure Put(var P: TPS2HLEVertex; const V, Colored: TPS2GSVertex);
   begin
-    var Bias: Double := NativeCenterBias(FScale);
     P.X := V.X / 16 + Bias;
     P.Y := V.Y / 16 + Bias;
-    P.Z := DepthOf(D, V.Z);
+    var Z := V.Z;
+    if not FDepthClamp and (Z > D.ZMax) then
+      Z := D.ZMax;
+    P.Z := Z * ZFactor;
     P.Color := PackColor(Colored);
     if D.FST then
     begin
@@ -6280,8 +7157,8 @@ function TPS2GSVulkanHLE.Triangle(const D: TPS2GSDraw; const V0, V1, V2: TPS2GSV
     end
     else
     begin
-      P.S := V.S * ((1 shl D.TW) * 16);
-      P.T := V.T * ((1 shl D.TH) * 16);
+      P.S := V.S * Width;
+      P.T := V.T * Height;
       P.Q := V.Q;
       P.LodQ := V.Q;
     end;
@@ -6289,6 +7166,8 @@ function TPS2GSVulkanHLE.Triangle(const D: TPS2GSDraw; const V0, V1, V2: TPS2GSV
   end;
 
 begin
+  if FEffectPending then
+    FinishEffect;
   Result := True;
   if (D.ZTST = 0) or (X0 >= X1) or (Y0 >= Y1) then
     Exit;
@@ -6301,6 +7180,10 @@ begin
   var Dest := PPS2HLEVertex(@FVertices[0]);
   if Sl <> nil then
     Dest := PPS2HLEVertex(Sl.Vertices.Data + Int64(Sl.VertexCount) * SizeOf(TPS2HLEVertex));
+  Bias := NativeCenterBias(FScale);
+  ZFactor := 1.0 / FZScale;
+  Width := (1 shl D.TW) * 16;
+  Height := (1 shl D.TH) * 16;
   // Flat shading takes the last vertex's colour.
   if D.IIP then
   begin
@@ -6317,6 +7200,8 @@ begin
     Emit(D, Dest, 3, X0, Y0, X1 - 1, Y1 - 1)
   else
   begin
+    if FDelayBlend or (FBlendCount <> 0) then
+      BatchBounds(X0, Y0, X1 - 1, Y1 - 1);
     Inc(Sl.VertexCount, 3);
     Inc(FDrawCount, 3);
     var T := TPS2HLETarget(FTarget);
@@ -6363,6 +7248,8 @@ var
   end;
 
 begin
+  if FEffectPending then
+    FinishEffect;
   Result := True;
   if D.ZTST = 0 then
     Exit;
@@ -6587,8 +7474,11 @@ end;
 
 function TPS2GSVulkanHLE.ReadCircuit(Circuit: Integer; BP, BW, PSM: Cardinal; X, Y, W, H: Integer; out Pixels: TArray<Cardinal>; Certified: Boolean; Direct: PEmulationVideoSurface): Boolean;
 begin
+  if FEffectPending then
+    FinishEffect;
   FReadSurface := nil;
-  if Direct <> nil then Direct^ := nil;
+  if Direct <> nil then
+    Direct^ := nil;
   Result := ReadCircuitRaw(Circuit, BP, BW, PSM, X, Y, W, H, Pixels, Certified, Direct);
   if not TrackDisplayRGB then
     Exit;
@@ -6637,7 +7527,8 @@ begin
   end;
   // At native resolution there is no scaled CPU composition to replace.
   // Only an exact, coherent match may stand in for the native page reader.
-  if (FScale = 1) and (Direct <> nil) and ((Found = nil) or Is16(PSM)) then Exit;
+  if (FScale = 1) and (Direct <> nil) and ((Found = nil) or Is16(PSM)) then
+    Exit;
   var Extra := Found = nil;
   if Certified and (PSM = PSMCT32) and (Found = nil) and (FDisplayStoreCount > 0) then
   begin
@@ -6731,6 +7622,14 @@ begin
     end;
   if Found = nil then
     Exit;
+  if Mixed then
+  begin
+    var Native := Default(TPS2GSPages);
+    AddRectPages(Native, BP, BW, PSM, X, Y, X + W - 1, Y + H - 1);
+    for var I := 0 to High(Native) do
+      Native[I] := Native[I] and not Allowed[I];
+    RequireHost(Native);
+  end;
   if Direct <> nil then
   begin
     var Scaled := DirectFrame(Found, OX * FScale, OY * FScale, W * FScale, H * FScale,
@@ -6769,8 +7668,10 @@ begin
       end;
     end
     {$ENDIF};
-    if Direct^ <> nil then Exit(True);
-    if FScale = 1 then Exit;
+    if Direct^ <> nil then
+      Exit(True);
+    if FScale = 1 then
+      Exit;
   end;
   FReadSurface := Found;
   var Cache: PPS2HLEDisplay := @FDisplay[Circuit];
@@ -6917,13 +7818,16 @@ begin
     + Format(
     ' rgb_repairs=%d rgb_blocks=%d rgb_protected=%d rgb_threats=%d rgb_phys=%d',
     [FRGBRepairs, FRGBBlocks, FRGBProtected, FRGBThreat, FRGBPhysical]);
+  Result := Result + Format(' resident=%d device_stores=%d device_copies=%d downloads=%d download_bytes=%d gpu_palettes=%d',
+    [Ord(FDeviceResolve), FDeviceStores, FDeviceCopies, FDownloads, FDownloadBytes, FPaletteDecodes]);
+  Result := Result + Format(' page_effects=%d effect_sprites=%d', [FEffects, FEffectSprites]);
   Result := Result + Format(' image_loads=%d image_pixels=%d', [FDirectLoads, FDirectPixels]);
   Result :=
     Result
     + Format(
     ' scope_pin=%d scope_match=%d scope_oracle=%d scope_revert=%d',
     [FNativeFast, FMatchFast, FProofBytes, FReverted]);
-  Result := Result + Format(' local_cuts=%d global_ends=%d', [FLocalCuts, FFencedEnds]);
+  Result := Result + Format(' local_cuts=%d global_ends=%d grouped_draws=%d', [FLocalCuts, FFencedEnds, FGroupedDraws]);
   Result :=
     Result
     + Format(

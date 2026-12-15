@@ -21,8 +21,10 @@ type
     DirectBlend,
     DepthPack,
     DecodeImage,
-    PaletteHybrid
-  );
+    PaletteHybrid,
+    VRAMStore,
+    PageEffect
+    );
 
 const
   PS2GSEntryPoint: AnsiString = 'main';
@@ -32,14 +34,8 @@ function PS2GSKernelCode(Kernel: TPS2GSKernel; Scale: Integer = 1): TArray<Cardi
 implementation
 
 uses
-  System.SysUtils,
-  System.Classes,
-  System.SyncObjs,
-  PTS.Component,
-  PTS.Compiler,
-  PTS.Source,
-  PTS.Diagnostics,
-  RM.Vulkan.Loader;
+  System.SysUtils, System.Classes, System.SyncObjs, PTS.Component, PTS.Compiler,
+  PTS.Source, PTS.Diagnostics, RM.Vulkan.Loader;
 
 {$R 'PS2GS.Pascal.res' 'PS2GS.Pascal.rc'}
 
@@ -60,7 +56,9 @@ const
     'PS2_GS_DIRECT_BLEND',
     'PS2_GS_DEPTH_PACK',
     'PS2_GS_DECODE_IMAGE',
-    'PS2_GS_PALETTE_HYBRID'
+    'PS2_GS_PALETTE_HYBRID',
+    'PS2_GS_VRAM_STORE',
+    'PS2_GS_PAGE_EFFECT'
   );
   SourceNames: array[TPS2GSKernel] of string = (
     'PS2GSHLEVert.pasm',
@@ -77,7 +75,9 @@ const
     'PS2GSDirectBlend.pasm',
     'PS2GSDepthPack.pasm',
     'PS2GSDecodeImage.pasm',
-    'PS2GSPaletteHybrid.pasm'
+    'PS2GSPaletteHybrid.pasm',
+    'PS2GSVRAMStore.pasm',
+    'PS2GSPageEffect.pasm'
   );
 
 var
@@ -120,18 +120,18 @@ begin
     var Compiled: TCompilationResult;
     try
       Compiled := Compiler.Compile(ResourceText(ResourceNames[Kernel]), [
-        TSourceText.Create('PS2GSHLEPush.pasm', ResourceText('PS2_GS_HLE_PUSH')),
-        TSourceText.Create('PS2GSLLETypes.pasm', ResourceText('PS2_GS_LLE_TYPES')),
-        TSourceText.Create('PS2GSLLETables.pasm', ResourceText('PS2_GS_LLE_TABLES')),
-        TSourceText.Create('PS2GSLLEPixel.pasm', ResourceText('PS2_GS_LLE_PIXEL')),
-        TSourceText.Create('PS2GSLLETriangleInputs.pasm', ResourceText('PS2_GS_LLE_TRIANGLE_INPUTS')),
-        TSourceText.Create('PS2GSLLETriangleMath.pasm', ResourceText('PS2_GS_LLE_TRIANGLE_MATH')),
-        TSourceText.Create('PS2GSHLEFragment.pasm', ResourceText('PS2_GS_HLE_SHADE')),
-        TSourceText.Create('PS2GSUploadScale.pasm', Format('const UploadScale: Cardinal = %d;', [Scale]))]);
+          TSourceText.Create('PS2GSHLEPush.pasm', ResourceText('PS2_GS_HLE_PUSH')),
+          TSourceText.Create('PS2GSLLETypes.pasm', ResourceText('PS2_GS_LLE_TYPES')),
+          TSourceText.Create('PS2GSAddress.pasm', ResourceText('PS2_GS_ADDRESS')),
+          TSourceText.Create('PS2GSLLETables.pasm', ResourceText('PS2_GS_LLE_TABLES')),
+          TSourceText.Create('PS2GSLLEPixel.pasm', ResourceText('PS2_GS_LLE_PIXEL')),
+          TSourceText.Create('PS2GSLLETriangleInputs.pasm', ResourceText('PS2_GS_LLE_TRIANGLE_INPUTS')),
+          TSourceText.Create('PS2GSLLETriangleMath.pasm', ResourceText('PS2_GS_LLE_TRIANGLE_MATH')),
+          TSourceText.Create('PS2GSHLEFragment.pasm', ResourceText('PS2_GS_HLE_SHADE')),
+          TSourceText.Create('PS2GSUploadScale.pasm', Format('const UploadScale: Cardinal = %d;', [Scale]))]);
     except
       on E: EShaderError do
-        raise EVulkanError.CreateFmt('%s(%d,%d): %s',
-          [E.Position.FileName, E.Position.Line, E.Position.Column, E.Message]);
+        raise EVulkanError.CreateFmt('%s(%d,%d): %s', [E.Position.FileName, E.Position.Line, E.Position.Column, E.Message]);
     end;
     if (Length(Compiled.SPIRV) < 20) or (Length(Compiled.SPIRV) mod SizeOf(Cardinal) <> 0) then
       raise EVulkanError.Create('Invalid SPIR-V from Pascal shader: ' + SourceNames[Kernel]);
@@ -166,3 +166,4 @@ finalization
   CacheLock.Free;
 
 end.
+

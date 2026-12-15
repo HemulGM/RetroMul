@@ -28,17 +28,20 @@ begin
       'chained blocks and exact SIMD arithmetic. Uncommon operations retain interpreter helpers. Applies during play. ' +
       'Speed depends on the game.',
       'Emulation', 'Execution', SettingChoices(['Interpreter', 'Recompiler (JIT, experimental)'],
-        ['interpreter', 'jit']), 'interpreter', True);
+        ['interpreter', 'jit']), 'jit', True);
   end;
   Context.Heading('GroupPS2Rendering', 'PS2 rendering');
   if PS2VulkanSupported then
   begin
-    Context.AddChoice('RowPS2Renderer', 'Graphics Synthesizer',
+    // The old LLE name must still select LLE now that the default is HLE.
+    if SameText(Context.Draft.ReadString('Video', 'Renderer', '').Trim, 'vulkan-lle') then
+      Context.Draft.WriteString('Video', 'Renderer', 'vulkan');
+    Context.AddChoice('RowPS2Renderer', 'Renderer',
       'Software rendering; Vulkan LLE: the same pixels drawn by compute shaders for 32/24-bit targets, direct/palettized ' +
       'textures and mipmapping (unsupported draws and devices use the CPU; it may be slower); or Vulkan HLE: every ' +
       'primitive drawn by the GPU''s own pipelines, fast, not pixel for pixel (some effects are not right yet). Applies ' +
-      'during play.', 'Video', 'Renderer', SettingChoices(['Software, multithreaded', 'Software, one thread',
-          'Vulkan LLE (experimental)', 'Vulkan HLE (experimental)'], ['threads', 'single', 'vulkan', 'vulkan-hle']), 'threads', True);
+      'during play.', 'Video', 'Renderer', SettingChoices(['Vulkan LLE (experimental)', 'Vulkan HLE (experimental)',
+          'Software, multithreaded', 'Software, one thread'], ['vulkan', 'vulkan-hle', 'threads', 'single']), PS2DefaultRenderer, True);
     Context.AddChoice('RowPS2Resolution', 'Internal resolution',
       'How many times the native PS2 resolution Vulkan HLE draws at. Software and Vulkan LLE stay at 1x. Higher values ' +
       'need more GPU memory and readback bandwidth. Applies after stopping and starting the game.',
@@ -56,9 +59,9 @@ begin
         ['xbrz', 'hybrid', 'bicubic']), 'xbrz', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   end
   else
-    Context.AddChoice('RowPS2Renderer', 'Graphics Synthesizer', 'Software rendering. Applies during play.',
+    Context.AddChoice('RowPS2Renderer', 'Renderer', 'Software rendering. Applies during play.',
       'Video', 'Renderer', SettingChoices(['Software, multithreaded', 'Software, one thread'],
-        ['threads', 'single']), 'threads', True);
+        ['threads', 'single']), PS2DefaultRenderer, True);
   Context.Heading('GroupPS2System', 'System');
   Context.AddChoice('RowPS2BIOSMode', 'BIOS',
     'High-level emulation needs no BIOS. Automatic boots a PlayStation 2 BIOS found in the settings, beside the game, ' +

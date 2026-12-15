@@ -31,7 +31,7 @@ begin
     if ZFormat then
       Block := Block xor 24;
     var Column := (X and 1) or ((Y and 1) shl 1) or (((X shr 1) and 3) shl 2) or (((Y shr 1) and 3) shl 4);
-    Raw := SourceWords[PC.OffsetWords + (Page shl 11) + (Block shl 6) + Column];
+    Raw := SourceWords[(PC.OffsetWords + (Page shl 11) + (Block shl 6) + Column) and $FFFFF];
   end
   else
   begin
@@ -54,7 +54,7 @@ begin
         or ((Y and 2) shl 4)
         or ((Y and 4) shl 4);
     var At := (Page shl 12) + (Block shl 7) + Column;
-    Raw := (SourceWords[PC.OffsetWords + (At shr 1)] shr ((At and 1) * 16)) and $FFFF;
+    Raw := (SourceWords[(PC.OffsetWords + (At shr 1)) and $FFFFF] shr ((At and 1) * 16)) and $FFFF;
   end;
   var Value: Cardinal;
   if Small then

@@ -2,11 +2,18 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   RM.Settings.Platform, RM.Settings.Builder, System.IniFiles;
 
 type
-  TPS1Settings = class(TSettingsPlatform)
+  TPS1VideoSettings = class(TSettingsPlatform)
+  public
+    procedure Video(Context: TSettingsPageBuilder); override;
+  end;
+
+  TPS1Settings = class(TPS1VideoSettings)
   public
     procedure PrepareSave(Draft: TMemIniFile); override;
   public
@@ -19,10 +26,21 @@ type
 implementation
 
 uses
-  System.SysUtils;
+  System.SysUtils, Core.Platforms.PS1.Video;
+
+procedure TPS1VideoSettings.Video(Context: TSettingsPageBuilder);
+begin
+  {$IFDEF VULKAN_PRESENT}
+  Context.AddChoice('RowPS1Renderer', 'Renderer',
+    'Use automatic or Vulkan output for GPU rendering. If Vulkan is unavailable, the CPU takes over. Reopen the game to apply.',
+    'Video', 'Renderer', SettingChoices(['Vulkan', 'CPU (software)'], [PS1RendererVulkan, PS1RendererCPU]),
+    PS1RendererVulkan).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  {$ENDIF}
+end;
 
 procedure TPS1Settings.Video(Context: TSettingsPageBuilder);
 begin
+  inherited;
   Context.Heading('GroupPS1System', 'System');
   with Context.AddPath('RowPS1BIOS', 'BIOS file', 'Optional 512 KiB PlayStation BIOS. Without it, a BIOS beside the game or the built-in one is used.', 'Hardware', 'BIOS', '', False) do
   begin

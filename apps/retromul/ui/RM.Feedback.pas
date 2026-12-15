@@ -306,7 +306,7 @@ begin
     try
       if not Host.ImageCanvas.Bitmap.IsEmpty then
       begin
-        ImageScreenshot.Bitmap.Assign(Host.ImageCanvas.Bitmap);
+        ImageScreenshot.Bitmap.Assign(Host.ImageCanvas.FrameBitmap);
         var Stream := TMemoryStream.Create;
         try
           ImageScreenshot.Bitmap.SaveToStream(Stream);

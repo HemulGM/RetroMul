@@ -6,9 +6,7 @@ uses
   System.StartUpCopy,
   System.Classes,
   FMX.Forms,
-  {$IFDEF LINUX}
-  RM.Vulkan.FMX.Linux.Canvas,
-  {$ELSEIF Defined(IOS)}
+  {$IFDEF IOS}
   FMX.Skia,
   {$ENDIF }
   Core.Input.Touch in '..\..\source\runtime\Core.Input.Touch.pas',
@@ -1248,11 +1246,8 @@ uses
 {$R *.res}
 
 begin
-  // GLES TBitmapCtx on Android and the OpenGL canvas on Linux expose the
-  // render target needed by external Vulkan images. Set before the first form.
-  {$IFDEF LINUX}
-  ConfigureFMXLinuxGPUCanvas;
-  {$ELSEIF Defined(IOS)}
+  // Linux keeps FMXLinux's native Cairo canvas, including for Vulkan video.
+  {$IFDEF IOS}
   GlobalUseSkia := True;
   {$ENDIF}
   Application.Initialize;

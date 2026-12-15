@@ -19,7 +19,7 @@ uses
   Core.PlatformServices, Core.Snapshots, PS1.Arcade.ROMs,
   Core.Platforms.PSArcade.Adapter, RM.Input, RM.Input.Gamepads, RM.Input.Runtime,
   RM.Gamepad.Factory, RM.Platforms.System32.Gamepads, RM.Platforms.Presentation,
-  RM.Settings.Catalog, RM.Settings.Platform, RM.Settings.Builder,
+  RM.Settings.Catalog, RM.Platforms.PS1.Settings, RM.Settings.Builder,
   RM.Settings.Runtime, RM.Settings.Callouts, RM.Settings.Devices,
   RM.ControlsHelp.Content, RM.Session.Runtime, RM.Window.Layout;
 
@@ -44,7 +44,7 @@ const
     '23.9,79 25,79 Z M61,79 L66,79 L66,89 L61,89 Z M70,79 L75,79 L75,89 L70,89 Z';
 
 type
-  TPSArcadeSettings = class(TSettingsPlatform)
+  TPSArcadeSettings = class(TPS1VideoSettings)
   public
     function HasConfiguration: Boolean; override;
     procedure Configuration(Context: TSettingsPageBuilder); override;

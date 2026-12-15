@@ -1,4 +1,4 @@
-// Unswizzle staged GS bytes and replicate native pixels at the device scale.
+// Unswizzle device GS bytes and replicate native pixels at the device scale.
 // The immutable scale module is supplied by the host and keyed in its cache.
 {$I PS2GSUploadScale.pasm}
 
@@ -35,7 +35,7 @@ begin
       Block := Block xor 24;
     var Column := (X and 1) or ((Y and 1) shl 1) or (((X shr 1) and 3) shl 2) or
       (((Y shr 1) and 3) shl 4);
-    Raw := SourceWords[PC.OffsetWords + (Page shl 11) + (Block shl 6) + Column];
+    Raw := SourceWords[(PC.OffsetWords + (Page shl 11) + (Block shl 6) + Column) and $FFFFF];
   end
   else
   begin
@@ -54,19 +54,35 @@ begin
     var Column := ((X and 1) shl 1) or ((X and 2) shl 2) or ((X and 4) shl 2) or
       ((X and 8) shr 3) or ((Y and 1) shl 2) or ((Y and 2) shl 4) or ((Y and 4) shl 4);
     var At := (Page shl 12) + (Block shl 7) + Column;
-    Raw := (SourceWords[PC.OffsetWords + (At shr 1)] shr ((At and 1) * 16)) and $FFFF;
+    Raw := (SourceWords[(PC.OffsetWords + (At shr 1)) and $FFFFF] shr ((At and 1) * 16)) and $FFFF;
   end;
   var Value: Cardinal;
   if PC.Depth <> 0 then
   begin
-    Raw := Raw and (if Small then Cardinal($FFFF) else Cardinal($FFFFFF));
+    if PC.Format <> $30 then
+      Raw := Raw and (if Small then Cardinal($FFFF) else Cardinal($FFFFFF));
     Value := 0;
     if Raw <> 0 then
     begin
       var HighBit := FindMSB(Raw);
       var RangeBits := if Small then 16 else 24;
-      Value := (Cardinal(HighBit + 127 - RangeBits) shl 23) or
-        ((Raw shl Cardinal(23 - HighBit)) and $7FFFFF);
+      if PC.Format = $30 then
+        RangeBits := 32;
+      Value := Cardinal(HighBit + 127 - RangeBits) shl 23;
+      if HighBit <= 23 then
+        Value := Value or ((Raw shl Cardinal(23 - HighBit)) and $7FFFFF)
+      else
+      begin
+        // Positive Z32. Build the significand and round discarded bits
+        // according to the host mode, including carry into the exponent.
+        var Shift := Cardinal(HighBit - 23);
+        var Half := Cardinal(1) shl (Shift - 1);
+        var Tail := Raw and ((Half shl 1) - 1);
+        Value := Value or ((Raw shr Shift) and $7FFFFF);
+        if ((PC.Depth = 3) and (Tail <> 0)) or
+          ((PC.Depth = 1) and ((Tail > Half) or ((Tail = Half) and ((Value and 1) <> 0)))) then
+          Value := Value + 1;
+      end;
     end;
   end
   else if Small then

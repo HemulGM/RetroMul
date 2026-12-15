@@ -204,6 +204,8 @@ type
     // The compiled blocks its code goes on to after its last instruction:
     // where its branch went (0), past its end (1).
     Chain: array[0..1] of PEEBlock;
+    // A second destination at indirect exits (e.g. a shared return).
+    Alternate: PEEBlock;
     // Only polls (FindPoll): a conditional branch back to PC ends it, and a
     // turn computes the same from the same memory; its loads. With the block
     // before it (PollsWith): PollFirst, whether the two are such a turn
@@ -325,7 +327,7 @@ type
     // The block whose code ran last (its predecessors' time is counted).
     FJitLast: PEEBlock;
     function JitCompile(B: PEEBlock): Pointer;
-    procedure JitEmitChain(B: PEEBlock; K: Integer);
+    procedure JitEmitChain(B: PEEBlock; K, Executed: Integer);
     function JitLink(B: PEEBlock; K: Integer): Pointer;
     function PollCode(const Blocks: array of PEEBlock; LoopPC: Cardinal; var Loads: array of TEEPollLoad; out LoadCount: Integer): Boolean;
     procedure FindPoll(B: PEEBlock);
@@ -333,7 +335,7 @@ type
     procedure SkipCountdown(B: PEEBlock);
     function PollsWith(First, Second: PEEBlock): Boolean;
     function PollQuiet(B: PEEBlock): Boolean;
-    function JitEmitOwn(I: PEEInst; Stop: TJitLabel): Boolean;
+    function JitEmitOwn(I: PEEInst; var Stop: TJitLabel): Boolean;
     procedure JitStop(I: PEEInst);
     procedure MapRange(VBase, Size, Phys: Cardinal; Flags: Cardinal);
     procedure UnmapRange(VBase, Size: Cardinal);
@@ -365,6 +367,7 @@ type
     function Translate(I: PEEInst; A: Cardinal; Writing: Boolean; out Phys: Cardinal): Boolean;
     function FPUResult(D: Double; Overflow, Underflow: Cardinal): Cardinal;
     function FAdd(A, B: Cardinal): Cardinal;
+    function FMul(Fs, Ft: Cardinal): Cardinal;
     function FPUDivide(A, B: Cardinal): Cardinal;
     function FPURoot(V: Cardinal): Cardinal;
     function MultiplyAdd(I: PEEInst; Op: Cardinal): Boolean;
@@ -3236,15 +3239,17 @@ begin
   Result := False;
 end;
 
+function TEECPU.FMul(Fs, Ft: Cardinal): Cardinal;
+begin
+  Result := FPUResult(EEFloatIn(Fs) * EEFloatIn(Ft), SetO, SetU);
+  if PS2MulLosesBit(Fs, Ft) then
+    Dec(Result);
+end;
+
 function TEECPU.OpFMUL(I: PEEInst): Boolean;
 begin
   S.FCR31 := S.FCR31 and not Cardinal(FlagsOU);
-  var Fs := S.FPR[I.S];
-  var Ft := S.FPR[I.T];
-  var P := FPUResult(EEFloatIn(Fs) * EEFloatIn(Ft), SetO, SetU);
-  if PS2MulLosesBit(Fs, Ft) then
-    Dec(P);
-  S.FPR[I.D] := P;
+  S.FPR[I.D] := FMul(S.FPR[I.S], S.FPR[I.T]);
   Result := False;
 end;
 
@@ -3265,9 +3270,7 @@ end;
 function TEECPU.MultiplyAdd(I: PEEInst; Op: Cardinal): Boolean;
 begin
   S.FCR31 := S.FCR31 and not Cardinal(FlagsOU);
-  var P := FPUResult(EEFloatIn(S.FPR[I.S]) * EEFloatIn(S.FPR[I.T]), SetO, SetU);
-  if PS2MulLosesBit(S.FPR[I.S], S.FPR[I.T]) then
-    Dec(P);
+  var P := FMul(S.FPR[I.S], S.FPR[I.T]);
   if (Op and 1) <> 0 then
     P := P xor $80000000;
   var R: Cardinal;
@@ -4939,6 +4942,7 @@ begin
   B.NativeInner := nil;
   B.Chain[0] := nil;
   B.Chain[1] := nil;
+  B.Alternate := nil;
   B.Heat := 0;
   FindPoll(B);
   FindCountdown(B);
@@ -5030,7 +5034,7 @@ const
 
 type
   TEEJitOffsets = record
-    GPR, Hi, Lo, PC, BranchTaken, BranchTarget, Stop, ReadMap, WriteMap, GenMap, FPR: Integer;
+    GPR, Hi, Lo, PC, BranchTaken, BranchTarget, Stop, ReadMap, WriteMap, GenMap, FPR, FCR31: Integer;
     Now, Deadline, Executed, IntPending, ExitRequest, JitFull, JitResetPending, WatchPtr, BlockProfile, History, HistoryPos, JitLast: Integer;
     // TEEBlock's.
     BPC, BGenPtr, BGenPtr2, BGen, BGen2, BInner: Integer;
@@ -5056,6 +5060,7 @@ begin
   O.WriteMap := Integer(NativeUInt(@TEECPU(nil).FWriteMap));
   O.GenMap := Integer(NativeUInt(@TEECPU(nil).FGenMap));
   O.FPR := Integer(NativeUInt(@TEECPU(nil).S.FPR[0]));
+  O.FCR31 := Integer(NativeUInt(@TEECPU(nil).S.FCR31));
   O.Now := Integer(NativeUInt(@TEECPU(nil).Now));
   O.Deadline := Integer(NativeUInt(@TEECPU(nil).Deadline));
   O.Executed := Integer(NativeUInt(@TEECPU(nil).InstructionsExecuted));
@@ -5136,9 +5141,11 @@ begin
   for var K := 0 to B.Count - 1 do
   begin
     var I := B.Insts + K;
-    Stops[K] := J.NewLabel;
+    // Pure native instructions need neither a label nor a cold exit stub.
+    Stops[K] := -1;
     if not JitEmitOwn(I, Stops[K]) then
     begin
+      Stops[K] := J.NewLabel;
       // A COP2 macro operation the coprocessor has as code: called at once
       // while no micro program runs (else the handler waits for it), then
       // the handler's check of an exit request.
@@ -5177,16 +5184,33 @@ begin
     J.BranchTest(jcEq, jw8, JT0, JT0, NotTaken);
     J.Move(jw32, JT0, JMem(jrSelf, O.BranchTarget));
     J.Move(jw32, JMem(jrSelf, O.PC), JT0);
-    JitEmitChain(B, 0);
+    JitEmitChain(B, 0, B.Count);
   end;
   J.Bind(NotTaken);
   J.Move(jw32, JT0, JImm(Int64(Integer(Last.Addr + 4))));
   J.Move(jw32, JMem(jrSelf, O.PC), JT0);
-  JitEmitChain(B, 1);
+  JitEmitChain(B, 1, B.Count);
   // Stopped after instruction K.
   for var K := 0 to B.Count - 1 do
   begin
+    if Stops[K] < 0 then
+      Continue;
     J.Bind(Stops[K]);
+    // A likely branch skipping its slot can still continue in native code.
+    // Charge just the instructions actually executed. Keep nested branches
+    // and exceptional exits on the general path.
+    if (K = B.Count - 2) and ((B.Insts[K].Flags and (IFLikely or IFSlot)) = IFLikely) and
+      ((Last.Flags and IFSlot) <> 0) then
+    begin
+      var Other := J.NewLabel;
+      J.Move(jw8, JT0, JMem(jrSelf, O.Stop));
+      J.Branch(jcNe, jw32, JT0, JImm(StopSkip), Other);
+      J.Move(jw8, JMem(jrSelf, O.Stop), JImm(0));
+      J.Move(jw32, JT0, JImm(Int64(Integer(Last.Addr + 4))));
+      J.Move(jw32, JMem(jrSelf, O.PC), JT0);
+      JitEmitChain(B, 1, K + 1);
+      J.Bind(Other);
+    end;
     J.Move(jw64, JT1, JImm(Int64(NativeUInt(B.Insts + K))));
     J.Call(@TEECPU.JitStop, [JSelf, JT1]);
     J.Move(jw64, JT1, JImm(Int64(NativeUInt(B))));
@@ -5201,7 +5225,7 @@ end;
 // the code of the block RunBlocks would run next, the one in B.Chain[K]
 // (JitLink finds and learns it), as long as RunBlocks would go on to it with
 // nothing else to do first; else back to RunBlocks (all counted: 0).
-procedure TEECPU.JitEmitChain(B: PEEBlock; K: Integer);
+procedure TEECPU.JitEmitChain(B: PEEBlock; K, Executed: Integer);
 begin
   var J := FJit;
   var O := EEJitOff;
@@ -5211,8 +5235,8 @@ begin
   // (The time counters are where the constructor was given them: their
   // addresses as constants.)
   J.Move(jw64, JT1, JImm(Int64(NativeUInt(Now))));
-  J.Alu(jaAdd, jw64, JMem(jrT1, 0), JImm(B.Count));
-  J.Alu(jaAdd, jw64, JMem(jrSelf, O.Executed), JImm(B.Count));
+  J.Alu(jaAdd, jw64, JMem(jrT1, 0), JImm(Executed));
+  J.Alu(jaAdd, jw64, JMem(jrSelf, O.Executed), JImm(Executed));
   J.Move(jw64, JT2, JImm(Int64(NativeUInt(Deadline))));
   J.Move(jw64, JT2, JMem(jrT2, 0));
   J.Branch(jcGe, jw64, JMem(jrT1, 0), JT2, Back);
@@ -5239,7 +5263,19 @@ begin
   J.Move(jw64, JT3, JImm(Int64(NativeUInt(@B.Chain[K]))));
   J.Move(jw64, JT3, JMem(jrT3, 0));
   J.BranchTest(jcEq, jw64, JT3, JT3, Link);
-  J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Link);
+  if (K = 0) and (B.Count >= 2) and
+    ((B.Insts[B.Count - 2].Handler = @TEECPU.OpJR) or (B.Insts[B.Count - 2].Handler = @TEECPU.OpJALR)) then
+  begin
+    var Validate := J.NewLabel;
+    J.Branch(jcEq, jw32, JMem(jrT3, O.BPC), JT0, Validate);
+    J.Move(jw64, JT3, JImm(Int64(NativeUInt(@B.Alternate))));
+    J.Move(jw64, JT3, JMem(jrT3, 0));
+    J.BranchTest(jcEq, jw64, JT3, JT3, Link);
+    J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Link);
+    J.Bind(Validate);
+  end
+  else
+    J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Link);
   // Its code pages unchanged since it was found valid (else JitLink checks).
   J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr));
   J.Move(jw32, JT4, JMem(jrT4, 0));
@@ -5280,6 +5316,8 @@ begin
   if (Next = nil) or (Next.NativeInner = nil) or Next.Spin or Next.Poll or (Next.CountKind <> 0) or
     PollsWith(B, Next) or PollsWith(Next, B) then
     Exit;
+  if (K = 0) and (B.Chain[0] <> nil) and (B.Chain[0].PC <> PC) then
+    B.Alternate := B.Chain[0];
   B.Chain[K] := Next;
   Result := Next;
 end;
@@ -5288,7 +5326,7 @@ end;
 // (registers by I.S, I.T, I.D as the handler takes them); False: not one of
 // these. Stop: where the block stops after I (a likely branch not taken, or
 // the handler of a slow access).
-function TEECPU.JitEmitOwn(I: PEEInst; Stop: TJitLabel): Boolean;
+function TEECPU.JitEmitOwn(I: PEEInst; var Stop: TJitLabel): Boolean;
 var
   J: TJitAsm;
   O: TEEJitOffsets;
@@ -5378,6 +5416,7 @@ var
     J.Move(jw64, JT0, G(I.S));
     J.Branch(Cond, jw64, JT0, B, Taken);
     J.Move(jw8, JMem(jrSelf, O.Stop), JImm(StopSkip));
+    Stop := J.NewLabel;
     J.Jump(Stop);
     J.Bind(Taken);
     J.Move(jw8, JMem(jrSelf, O.BranchTaken), JImm(1));
@@ -5412,6 +5451,7 @@ var
     J.Bind(Slow);
     J.Move(jw64, JT1, JImm(Int64(NativeUInt(I))));
     J.Call(I.Handler, [JSelf, JT1]);
+    Stop := J.NewLabel;
     J.BranchTest(jcNe, jw8, JT0, JT0, Stop);
     J.Bind(Done);
   end;
@@ -5765,6 +5805,75 @@ begin
     J.Move(jw32, JMem(jrT2, 0), JT3);
     Generation;
     SlowCall(Slow, Done);
+  end
+  else if H = @TEECPU.OpBC1 then
+  begin
+    J.Move(jw32, JT0, JMem(jrSelf, O.FCR31));
+    J.Shift(jsShr, jw32, jrT0, 23);
+    J.Alu(jaAnd, jw32, JT0, JImm(1));
+    if (I.Op and $10000) = 0 then
+      J.Alu(jaXor, jw32, JT0, JImm(1));
+    if (I.Op and $20000) <> 0 then
+    begin
+      var Taken := J.NewLabel;
+      J.BranchTest(jcNe, jw32, JT0, JT0, Taken);
+      J.Move(jw8, JMem(jrSelf, O.Stop), JImm(StopSkip));
+      Stop := J.NewLabel;
+      J.Jump(Stop);
+      J.Bind(Taken);
+    end;
+    J.Move(jw8, JMem(jrSelf, O.BranchTaken), JT0);
+    J.Move(jw32, JMem(jrSelf, O.BranchTarget), Imm32);
+  end
+  else if H = @TEECPU.OpCFC1 then
+  begin
+    if I.S >= 16 then
+      J.Move(jw32, JT0, JMem(jrSelf, O.FCR31))
+    else
+      J.Move(jw32, JT0, JImm($2E30));
+    Put32(I.T);
+  end
+  else if H = @TEECPU.OpCTC1 then
+  begin
+    if I.S >= 16 then
+    begin
+      J.Move(jw32, JT0, G(I.T));
+      J.Alu(jaAnd, jw32, JT0, JImm($0083C078));
+      J.Alu(jaOr, jw32, JT0, JImm($01000001));
+      J.Move(jw32, JMem(jrSelf, O.FCR31), JT0);
+    end;
+  end
+  else if H = @TEECPU.OpFMOV then
+  begin
+    J.Move(jw32, JT0, F(I.S));
+    J.Move(jw32, F(I.D), JT0);
+  end
+  else if (H = @TEECPU.OpFADD) or (H = @TEECPU.OpFMUL) or
+    ((H = @TEECPU.OpFPU) and (((I.Op shr 21) and 31) = $10) and ((I.Op and $3F) in [1, 5, 7])) then
+  begin
+    // Direct operands, with the same PS2 rounding and sticky flags as the
+    // interpreter. No decoded instruction or exit check in the helper.
+    J.Alu(jaAnd, jw32, JMem(jrSelf, O.FCR31), JImm(not Integer(FlagsOU)));
+    if (I.Op and $3F) in [5, 7] then
+    begin
+      J.Move(jw32, JT0, F(I.S));
+      if (I.Op and $3F) = 5 then
+        J.Alu(jaAnd, jw32, JT0, JImm($7FFFFFFF))
+      else
+        J.Alu(jaXor, jw32, JT0, JImm($80000000));
+    end
+    else
+    begin
+      J.Move(jw32, JT1, F(I.S));
+      J.Move(jw32, JT2, F(I.T));
+      if (I.Op and $3F) = 1 then
+        J.Alu(jaXor, jw32, JT2, JImm($80000000));
+      if H = @TEECPU.OpFMUL then
+        J.Call(@TEECPU.FMul, [JSelf, JT1, JT2])
+      else
+        J.Call(@TEECPU.FAdd, [JSelf, JT1, JT2]);
+    end;
+    J.Move(jw32, F(I.D), JT0);
   end
   else if H = @TEECPU.OpMFC1 then
   begin

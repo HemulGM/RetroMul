@@ -28,6 +28,9 @@
 interface
 
 uses
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  Core.PerformanceHints,
+  {$ENDIF}
   System.SysUtils, System.Classes, System.SyncObjs, Core.Snapshots, PS2.Types,
   PS2.EE.Bus, PS2.DMAC, PS2.GS, PS2.VU1Domain;
 
@@ -142,7 +145,7 @@ type
     procedure PackedWrite(var P: TPS2GIFPathState; Reg: Integer; const D: TPS2Reg128);
     procedure ReglistWrite(var P: TPS2GIFPathState; Value: UInt64);
     procedure StartPath3Burst;
-    function TransferHere(PathIndex: Integer; Data: PByte; Count: Integer; FromDMA: Boolean): Integer;
+    function TransferHere(PathIndex: Integer; Data: PByte; Count: Integer; FromDMA: Boolean; Detached: Boolean = False): Integer;
     function TransferImageRun(Data: PByte; Count: Integer): Integer;
     procedure KickHere(Memory: PByte; Address, Mask: Cardinal; Count: Integer);
     procedure DrawAt(Data: PByte; Count: Integer; Direct: Boolean; Now: Int64);
@@ -371,6 +374,7 @@ type
     // Spins, then sleeps until this thread drew more (Spins: so far).
     procedure Wait(var Spins: Integer);
   protected
+    procedure ExecuteWorker;
     procedure Execute; override;
   public
     constructor Create(GIF: TPS2GIF);
@@ -402,6 +406,22 @@ begin
 end;
 
 procedure TPS2GIFKicker.Execute;
+begin
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  var Hints := TEmulationPerformanceHints.Create(16683333, 'PS2 GIFKicker', True, 3);
+  try
+    Hints.PrioritizeWorker := True;
+    Hints.BeginWork;
+{$ENDIF}
+    ExecuteWorker;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  finally
+    Hints.Free;
+  end;
+{$ENDIF}
+end;
+
+procedure TPS2GIFKicker.ExecuteWorker;
 begin
   NameThreadForDebugging('PS2 GIF kicks');
   var Control := ControlWord;
@@ -1226,9 +1246,34 @@ begin
       var PathIndex := 1;
       if Direct then
         PathIndex := 2;
+      // A detached PACKED ST/RGBA/XYZF list. Decode the tag normally
+      // (including PRE) and leave the last kick at its exact busy boundary.
+      // The three passes of a strip can share positions but carry distinct
+      // attributes, context, draw enables and texture state.
+      var Tag := PPS2Reg128(Data);
+      var N := Integer(Tag.Lo and $7FFF);
+      if not Direct and not Path[1].Active and (N > 1) and (Count = 1 + 3 * N)
+        and (Tag.Lo shr 58 = 12) and ((Tag.Hi and $FFF) = $412)
+        and FGS.Raster.Async then
+      begin
+        TransferHere(1, Data, 1, False);
+        var V := PPS2Reg128(Data + SizeOf(TPS2Reg128));
+        if FGS.Raster.WritePackedVertices(V, N - 1) then
+        begin
+          Path[1].Loop := N - 1;
+          Path[1].Q := PPS2Reg128(Data + (Count - 6) * SizeOf(TPS2Reg128)).UW[2];
+          Data := Data + (Count - 3) * SizeOf(TPS2Reg128);
+          Count := 3;
+        end
+        else
+        begin
+          Inc(Data, SizeOf(TPS2Reg128));
+          Dec(Count);
+        end;
+      end;
       // Owned data, one EE time, no IRQ writes. Keep the last quad separate:
       // its preceding busy update then leaves exactly the scalar timeline.
-      TransferHere(PathIndex, Data, Count - 1, False);
+      TransferHere(PathIndex, Data, Count - 1, False, True);
       TransferHere(PathIndex, Data + (Count - 1) * SizeOf(TPS2Reg128), 1, False);
     end
     else if not Direct then
@@ -1603,7 +1648,7 @@ end;
 
 // The GS side of Transfer: every one of the Count quadwords (PATH3's were
 // counted by FrontTake already).
-function TPS2GIF.TransferHere(PathIndex: Integer; Data: PByte; Count: Integer; FromDMA: Boolean): Integer;
+function TPS2GIF.TransferHere(PathIndex: Integer; Data: PByte; Count: Integer; FromDMA, Detached: Boolean): Integer;
 begin
   UpdateBusy;
   Result := 0;
@@ -1648,6 +1693,22 @@ begin
         end;
       1:
         begin
+          // Detached UV/XYZ2 sprite lists can span several PATH2 entries.
+          // Keep the final quadword separate (DrawAt's busy update).
+          if Detached and (P.Reg = 0) and (P.NReg = 4) and ((P.Regs and $FFFF) = $5353) then
+          begin
+            var N := (Count - Result) div 2;
+            if N > P.NLoop - P.Loop then
+              N := P.NLoop - P.Loop;
+            if (N >= 3) and FGS.Raster.WriteSpriteList(Q, N) then
+            begin
+              Inc(P.Loop, N);
+              P.Active := P.Loop < P.NLoop;
+              Inc(Q, 2 * N);
+              Inc(Result, 2 * N);
+              Continue;
+            end;
+          end;
           ReglistWrite(P^, Q.Lo);
           if P.Loop < P.NLoop then
             ReglistWrite(P^, Q.Hi);

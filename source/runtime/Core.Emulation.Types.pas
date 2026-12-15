@@ -165,6 +165,9 @@ type
     Regions: TArray<TRect>;
     DirectId: UInt64;
     LoadPixels: TVideoFrameFallback;
+    // Optional lease for consumers that submit work beyond the direct callback.
+    // The corresponding buffer remains immutable while this surface is held.
+    DirectSurface: IEmulationVideoSurface;
     procedure ResolvePixels;
   end;
 
@@ -411,6 +414,7 @@ begin
   if (Frame.Pixels = nil) and Assigned(LoadPixels) then
     Frame.Pixels := LoadPixels();
   LoadPixels := nil;
+  DirectSurface := nil;
   DirectId := 0;
 end;
 

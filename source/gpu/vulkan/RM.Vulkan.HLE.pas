@@ -221,6 +221,10 @@ stdcall
     Vertices: TVulkanBuffer;
     VertexCount: Integer;
     RecordingNumber: Int64;
+    // Evicted textures referenced by this recording or an earlier one.
+    Evicted: TVulkanHLETexture;
+    EvictedBytes: UInt64;
+    EvictedCount: Integer;
     Upload: TVulkanBuffer;
     UploadUsed: Int64;
   end;
@@ -274,7 +278,6 @@ stdcall
       FSlots: array[0..1] of TVulkanHLESlot;
       FSlot: Integer;
       FSetCount: Integer;
-      FPassRenderPass: VkRenderPass;
       // The shown frames' pixels (ReadFrame), reused once their reader let go.
       FFrames: array[0..2] of TArray<TAlphaColor>;
       // The last frame read, and the target and version it was read from.
@@ -301,6 +304,9 @@ stdcall
     function Changing(T: TVulkanHLETexture): Boolean;
   protected
     FCompute: TVulkanCompute;
+    // A device-side StoreTarget may keep recording across cache changes.
+    // Wait before retiring any image referenced by those commands.
+    FDeviceResolve: Boolean;
     FNativeTextureView: Boolean;
     FHostVertices: Boolean;
     FTextureStore: Boolean;
@@ -330,6 +336,7 @@ stdcall
     FTargets: TList<TVulkanHLETarget>;
     // The target being drawn into, and the one of the render pass.
     FTarget, FPass: TVulkanHLETarget;
+    FPassRenderPass: VkRenderPass;
     // Counts runs: what was verified in the current one stands.
     FRun: Int64;
     FUseCounter: Int64;
@@ -385,6 +392,7 @@ stdcall
     procedure AddVertices(V: Pointer; Count: Integer);
 
     // Pipelines and descriptors.
+    procedure CachePipeline(Key: UInt64; Handle: VkPipeline);
     function Pipeline(Key: UInt64): VkPipeline;
     function PipelineFor(Key: UInt64): VkPipeline; virtual; abstract;
     // Key bits: 0 clamp U, 1 clamp V, 2 linear magnification, 3 linear
@@ -399,6 +407,7 @@ stdcall
     // The target of Stride x NeedHeight pixels at Addr in Format: a new one
     // MinHeight tall at least (twice as tall when it grows), MaxHeight at most.
     function FindTarget(Addr, Format, Stride, PixelBytes: Cardinal; NeedHeight, MinHeight, MaxHeight: Integer; FlushOnFull: Boolean = False): TVulkanHLETarget;
+    procedure CreateAttachments(T: TVulkanHLETarget);
     function NewTarget: TVulkanHLETarget; virtual;
     // A new target has its images and framebuffer.
     procedure InitTarget(T: TVulkanHLETarget); virtual;
@@ -458,11 +467,13 @@ stdcall
     // tables) and without the option.
     function ScaleFor(Width, Height: Integer): Integer;
     procedure DestroyTexture(T: TVulkanHLETexture);
+    procedure RetireTexture(T: TVulkanHLETexture; var Tail: PVulkanHLESlot);
+    procedure ReclaimTextures(S: PVulkanHLESlot);
     procedure DestroyRetired;
 
     // Coherence.
     // Every newer target stored, holds and watches released, a new run.
-    procedure FlushAll;
+    procedure FlushAll(RequireIdle: Boolean = True);
     procedure NewRun; virtual;
     procedure NewRunForWrite(Data: Pointer; Size: NativeUInt);
     procedure WatchSource(T: TVulkanHLETexture); virtual;
@@ -1164,13 +1175,24 @@ begin
   CheckVulkan(FAPI.vkCreateDescriptorPool(FDevice, @PoolInfo, nil, @FPool), 'vkCreateDescriptorPool');
 end;
 
+// Takes ownership on success. Only the renderer thread publishes handles.
+procedure TVulkanHLERenderer.CachePipeline(Key: UInt64; Handle: VkPipeline);
+begin
+  FPipelines.Add(Key, Handle);
+  Inc(FStats.Pipelines);
+end;
+
 function TVulkanHLERenderer.Pipeline(Key: UInt64): VkPipeline;
 begin
   if FPipelines.TryGetValue(Key, Result) then
     Exit;
   Result := PipelineFor(Key);
-  FPipelines.Add(Key, Result);
-  Inc(FStats.Pipelines);
+  try
+    CachePipeline(Key, Result);
+  except
+    FAPI.vkDestroyPipeline(FDevice, Result, nil);
+    raise;
+  end;
 end;
 
 function TVulkanHLERenderer.Sampler(Key: Cardinal): VkSampler;
@@ -1281,6 +1303,9 @@ begin
   if S.Cmd.Recording then
     Exit;
   S.Cmd.Start;
+  // Start waited for the previous submission in this slot.
+  if S.Evicted <> nil then
+    ReclaimTextures(S);
   Inc(S.RecordingNumber);
   S.VertexCount := 0;
   S.UploadUsed := 0;
@@ -1485,6 +1510,12 @@ begin
   Info.renderArea.extent.height := T.Height * FScale;
   var Cmd := Slot.Cmd.Handle;
   FAPI.vkCmdBeginRenderPass(Cmd, @Info, VK_SUBPASS_CONTENTS_INLINE);
+  FPass := T;
+  FPassRenderPass := Pass;
+  // A framebuffer-local change keeps the same target, viewport, vertex
+  // buffer and command buffer. The graphics bindings survive EndRenderPass.
+  if local then
+    Exit;
   VP := Default(VkViewport);
   VP.width := T.Width * FScale;
   VP.height := T.Height * FScale;
@@ -1493,8 +1524,6 @@ begin
   var Buffer := Slot.Vertices.Handle;
   Offset := 0;
   FAPI.vkCmdBindVertexBuffers(Cmd, 0, 1, @Buffer, @Offset);
-  FPass := T;
-  FPassRenderPass := Pass;
   FBoundPipeline := 0;
   FBoundSet := 0;
   Unbound;
@@ -1519,9 +1548,6 @@ end;
 { Targets }
 
 function TVulkanHLERenderer.FindTarget(Addr, Format, Stride, PixelBytes: Cardinal; NeedHeight, MinHeight, MaxHeight: Integer; FlushOnFull: Boolean): TVulkanHLETarget;
-var
-  Info: VkFramebufferCreateInfo;
-  Views: array[0..1] of VkImageView;
 
   function OldestClean: TVulkanHLETarget;
   begin
@@ -1568,7 +1594,7 @@ begin
     begin
       // Independent dirty targets can fill the cache. Resolve them together
       // before allocating another set of images and descriptors.
-      FlushAll;
+      FlushAll(False);
       Oldest := OldestClean;
     end;
     if Oldest <> nil then
@@ -1610,26 +1636,34 @@ begin
         Break;
       end;
   if Result.Framebuffer = 0 then
-  begin
-    Result.Color := CreateImage(VK_FORMAT_R8G8B8A8_UNORM, W * FScale, H * FScale, 1, FColorUsage,
-      VK_IMAGE_ASPECT_COLOR_BIT);
-    Result.Depth := CreateImage(FDepthFormat, W * FScale, H * FScale, 1, FDepthUsage, VK_IMAGE_ASPECT_DEPTH_BIT or
-      VK_IMAGE_ASPECT_STENCIL_BIT);
-    Views[0] := Result.Color.View;
-    Views[1] := Result.Depth.View;
-    Info := Default(VkFramebufferCreateInfo);
-    Info.sType := VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    Info.renderPass := FRenderPass;
-    Info.attachmentCount := 2;
-    Info.pAttachments := @Views[0];
-    Info.width := W * FScale;
-    Info.height := H * FScale;
-    Info.layers := 1;
-    CheckVulkan(FAPI.vkCreateFramebuffer(FDevice, @Info, nil, @Result.Framebuffer), 'vkCreateFramebuffer');
-  end;
+    CreateAttachments(Result);
   Changed(Result);
   InitTarget(Result);
   FTargets.Add(Result);
+end;
+
+procedure TVulkanHLERenderer.CreateAttachments(T: TVulkanHLETarget);
+var
+  Info: VkFramebufferCreateInfo;
+  Views: array[0..1] of VkImageView;
+begin
+  var W := T.Width;
+  var H := T.Height;
+  T.Color := CreateImage(VK_FORMAT_R8G8B8A8_UNORM, W * FScale, H * FScale, 1, FColorUsage,
+    VK_IMAGE_ASPECT_COLOR_BIT);
+  T.Depth := CreateImage(FDepthFormat, W * FScale, H * FScale, 1, FDepthUsage, VK_IMAGE_ASPECT_DEPTH_BIT or
+    VK_IMAGE_ASPECT_STENCIL_BIT);
+  Views[0] := T.Color.View;
+  Views[1] := T.Depth.View;
+  Info := Default(VkFramebufferCreateInfo);
+  Info.sType := VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+  Info.renderPass := FRenderPass;
+  Info.attachmentCount := 2;
+  Info.pAttachments := @Views[0];
+  Info.width := W * FScale;
+  Info.height := H * FScale;
+  Info.layers := 1;
+  CheckVulkan(FAPI.vkCreateFramebuffer(FDevice, @Info, nil, @T.Framebuffer), 'vkCreateFramebuffer');
 end;
 
 function TVulkanHLERenderer.NewTarget: TVulkanHLETarget;
@@ -1703,7 +1737,7 @@ begin
     Exit;
   // Another target's newer pixels there go back first.
   if MemoryHeld(T.Addr, T.Bytes) then
-    FlushAll;
+    FlushAll(False);
   LoadTarget(T);
   Changed(T);
   if not CaptureColor(T, True) then
@@ -2231,9 +2265,47 @@ begin
   T.Free;
 end;
 
+// Tail covers all earlier uses on this queue, including a draw still being
+// recorded. Nil means the queue has already finished. Only bound the extra
+// memory in flight here, never drain both slots for a normal cache eviction.
+procedure TVulkanHLERenderer.RetireTexture(T: TVulkanHLETexture; var Tail: PVulkanHLESlot);
+begin
+  if Tail = nil then
+  begin
+    DestroyTexture(T);
+    Exit;
+  end;
+  T.Older := Tail.Evicted;
+  Tail.Evicted := T;
+  Inc(Tail.EvictedCount);
+  Inc(Tail.EvictedBytes, T.Image.AllocationBytes + T.NativeMips.AllocationBytes);
+  if (Tail.EvictedBytes >= 32 * 1024 * 1024) or (Tail.EvictedCount >= MaxTextures) then
+  begin
+    if Tail.Cmd.Recording then
+      Submit;
+    Tail.Cmd.Wait;
+    ReclaimTextures(Tail);
+    Tail := nil;
+  end;
+end;
+
+procedure TVulkanHLERenderer.ReclaimTextures(S: PVulkanHLESlot);
+begin
+  while S.Evicted <> nil do
+  begin
+    var T := S.Evicted;
+    S.Evicted := T.Older;
+    DestroyTexture(T);
+  end;
+  S.EvictedBytes := 0;
+  S.EvictedCount := 0;
+end;
+
 // The GPU has finished (WaitAll).
 procedure TVulkanHLERenderer.DestroyRetired;
 begin
+  for var I := 0 to High(FSlots) do
+    ReclaimTextures(@FSlots[I]);
   for var T in FRetired do
     DestroyTexture(T);
   FRetired.Clear;
@@ -2250,16 +2322,19 @@ procedure TVulkanHLERenderer.EndStoreBatch;
 begin
 end;
 
-procedure TVulkanHLERenderer.FlushAll;
+procedure TVulkanHLERenderer.FlushAll(RequireIdle: Boolean);
 begin
   if FFlushing then
     Exit;
   FFlushing := True;
   var Watch := TStopwatch.StartNew;
   try
-    if not BeginStoreBatch then
-      WaitAll;
-    DestroyRetired;
+    if not FDeviceResolve then
+    begin
+      if not BeginStoreBatch then
+        WaitAll;
+      DestroyRetired;
+    end;
     FStats.WaitSeconds := FStats.WaitSeconds + Watch.Elapsed.TotalSeconds;
     for var T in FTargets do
       if TargetNewer(T) then
@@ -2287,8 +2362,33 @@ begin
             end;
           T.Stale := False;
         end;
-        Inc(FStats.Readbacks);
+        if not FDeviceResolve then
+          Inc(FStats.Readbacks);
       end;
+    var Tail: PVulkanHLESlot := nil;
+    if FDeviceResolve and RequireIdle then
+    begin
+      var Wait := TStopwatch.StartNew;
+      WaitAll;
+      FStats.WaitSeconds := FStats.WaitSeconds + Wait.Elapsed.TotalSeconds;
+      DestroyRetired;
+    end
+    else if FDeviceResolve and ((FRetired.Count <> 0) or (FTextures.Count > MaxTextures)) then
+    begin
+      Tail := Slot;
+      if not Tail.Cmd.Recording then
+      begin
+        Tail := @FSlots[(FSlot + High(FSlots)) mod Length(FSlots)];
+        if Tail.Cmd.Done then
+        begin
+          ReclaimTextures(Tail);
+          Tail := nil;
+        end;
+      end;
+      for var T in FRetired do
+        RetireTexture(T, Tail);
+      FRetired.Clear;
+    end;
     FStats.FlushSeconds := FStats.FlushSeconds + Watch.Elapsed.TotalSeconds;
     ReleaseHolds;
     // Unwatched texture bytes may change from now on: textures are compared
@@ -2309,11 +2409,19 @@ begin
         var Victim := FOldestTexture;
         UnlinkTexture(Victim);
         FTextures.Remove(Victim.Key);
-        DestroyTexture(Victim);
+        RetireTexture(Victim, Tail);
       end;
     end;
+    // A long recording can outgrow the image pool before its fence turns
+    // over. Start the next batch without waiting, leaving headroom for
+    // both slots' returns even for tiny textures that miss the byte cap.
+    if (Tail <> nil) and Tail.Cmd.Recording and
+      ((Tail.EvictedCount >= Length(FRecycle) div Length(FSlots)) or
+      (Tail.EvictedBytes >= 16 * 1024 * 1024)) then
+      Submit;
   finally
-    EndStoreBatch;
+    if not FDeviceResolve then
+      EndStoreBatch;
     FFlushing := False;
   end;
 end;
@@ -2371,7 +2479,12 @@ begin
     Exit;
   // Small lists wait for more: a submission costs the driver more than it
   // saves the GPU (Tekken 6 on the PSP: some 70 lists a frame).
-  if Slot.VertexCount < ReleaseVertices then
+  // The resident GS can keep recording through local memory resolves.
+  // Leave the original submission threshold for host-backed renderers.
+  var Threshold := ReleaseVertices;
+  if FDeviceResolve then
+    Threshold := 2 * ReleaseVertices;
+  if Slot.VertexCount < Threshold then
     Exit;
   if FSlots[(FSlot + 1) mod Length(FSlots)].Cmd.Done then
     Submit;

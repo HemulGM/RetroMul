@@ -55,6 +55,9 @@ type
     function WriteShared(Reg: Cardinal; Value: Byte; FromARM: Boolean): Boolean;
   public
     S: TDCAICAState;
+    FastARM: Boolean;
+    // Host policy, preserved across resets and independent of save states.
+    FastARMCycles: 1..AICACyclesPerSample;
     // CD-DA source mixed into the output (not owned).
     GDROM: TDCGDROM;
     property ARM: TARM7 read FARM;
@@ -88,11 +91,19 @@ const
 constructor TDCAICA.Create(Memory: TDCMemory; Scheduler: TDCScheduler; Interrupts: TDCInterrupts);
 begin
   inherited Create;
+  FastARMCycles := AICACyclesPerSample div 2;
   FMemory := Memory;
   FScheduler := Scheduler;
   FInterrupts := Interrupts;
   FAICA := TAICA.Create(SoundRead, SoundWrite);
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  // Same backing store and mask as SoundRead and SoundWrite.
+  FAICA.SetDSPRAM(FMemory.ARAM, FMemory.ARAMMask);
+  {$ENDIF}
   FARM := TARM7.Create(ARMRead, ARMWrite);
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  FARM.SetCodeRAM(FMemory.ARAM, FMemory.ARAMMask);
+  {$ENDIF}
   Reset(0);
 end;
 
@@ -218,7 +229,12 @@ procedure TDCAICA.GenerateSample;
 begin
   if not S.ARMReset then
   begin
-    Inc(S.Debt, AICACyclesPerSample);
+    // Keep the mixer, timers and IRQ sources at 44.1 kHz. Only the
+    // audio CPU instruction budget is reduced in fast arcade mode.
+    if FastARM then
+      Inc(S.Debt, FastARMCycles)
+    else
+      Inc(S.Debt, AICACyclesPerSample);
     while S.Debt > 0 do
       Dec(S.Debt, FARM.Step(FAICA.FIQ));
   end;

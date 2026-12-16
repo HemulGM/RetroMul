@@ -6,23 +6,21 @@ interface
 
 uses
   System.SysUtils, System.Classes, DC.Console, DC.Types, Naomi.DIMM, Naomi.JVS,
-  Core.Snapshots;
+  Core.Snapshots, DC.Arcade, Core.Emulation.Types;
 
 type
-  TNaomiConsole = class
+  TNaomiConsole = class(TDCArcadeConsole)
   private
     FDimm: TNaomiDIMM;
-    FVertical: Boolean;
   public
     IO: TNaomiJVS;
-    Machine: TDCConsole;
     constructor Create(Dimm: TNaomiDIMM; const Bios: TBytes);
     destructor Destroy; override;
-    procedure Reset;
-    property Vertical: Boolean read FVertical;
-    function SaveBattery: TBytes;
-    procedure LoadBattery(const Data: TBytes);
-    procedure SerializeState(Archive: TStateArchive);
+    procedure Reset; override;
+    procedure SetInput(Player: Integer; const Buttons: TEmulatorButtons; Coin: Boolean); override;
+    function SaveBattery: TBytes; override;
+    procedure LoadBattery(const Data: TBytes); override;
+    procedure SerializeState(Archive: TStateArchive); override;
   end;
 
 implementation
@@ -30,13 +28,15 @@ implementation
 constructor TNaomiConsole.Create(Dimm: TNaomiDIMM; const Bios: TBytes);
 begin
   inherited Create;
+  FBoardName := 'NAOMI';
+  FPlayers := 2;
   FDimm := Dimm;
   var Config := Default(TDCConsoleConfig);
   Config.Arcade := True;
   Config.BootROM := Bios;
   Config.HLEBoot := True;
   Config.Cable := TDCCable.VGA;
-  Machine := TDCConsole.Create(Config);
+  CreateMachine(Config);
   Machine.Holly.G1 := FDimm;
   IO := TNaomiJVS.Create;
   Machine.Maple.Attach(0, 0, IO);
@@ -45,13 +45,30 @@ end;
 
 destructor TNaomiConsole.Destroy;
 begin
-  Machine.Free;
   FDimm.Free;
   inherited;
 end;
 
+procedure TNaomiConsole.SetInput(Player: Integer; const Buttons: TEmulatorButtons; Coin: Boolean);
+const
+  Mask: array[TEmulatorButton] of Word = ($2000, $1000, $0800, $0400, $0200, $0100,
+    0, $8000, $0080, $0040, $0020, $0010, $4000);
+begin
+  if Coin then
+    IO.Coins[Player] := (IO.Coins[Player] + 1) and $3FFF;
+  IO.Buttons[Player] := 0;
+  for var B in Buttons do
+    IO.Buttons[Player] := IO.Buttons[Player] or Mask[B];
+end;
+
 procedure TNaomiConsole.Reset;
 const
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  Tennis2: array[0..3] of AnsiChar = 'BDS0';
+  Tetris: array[0..3] of AnsiChar = 'BGC1';
+  Athletics: array[0..3] of AnsiChar = 'BEH3';
+  Exelica: array[0..3] of AnsiChar = 'BMA1';
+  {$ENDIF}
   RAMBase = $0C000000;
 begin
   Machine.Reset;
@@ -79,6 +96,15 @@ begin
   IO.Reset;
   var Header: array[0..$FFF] of Byte;
   FDimm.CopyData(0, @Header[0], SizeOf(Header));
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  // Only Fast uses these budgets. Identify the set by its header.
+  Machine.Renderer.DenseScene := CompareMem(@Header[$134], @Exelica[0], SizeOf(Exelica));
+  Machine.Renderer.ReduceLayers := CompareMem(@Header[$134], @Tetris[0], SizeOf(Tetris));
+  if CompareMem(@Header[$134], @Tennis2[0], SizeOf(Tennis2)) or
+    CompareMem(@Header[$134], @Athletics[0], SizeOf(Athletics)) or
+    CompareMem(@Header[$134], @Exelica[0], SizeOf(Exelica)) then
+    Machine.AICA.FastARMCycles := 32;
+  {$ENDIF}
   // The orientation mask advertises horizontal (bit 0) and vertical
   // (bit 1) cabinets. Keep the normal layout when both are supported.
   FVertical := (Header[$42B] and 3) = 2;

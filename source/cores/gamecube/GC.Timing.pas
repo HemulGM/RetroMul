@@ -35,7 +35,8 @@ type
     procedure Post(Kind: TGameCubeEventType; Deadline, UserData: UInt64; Relative: Boolean = False);
     procedure Schedule(Kind: TGameCubeEventType; Deadline: UInt64; UserData: UInt64 = 0);
     function Reschedule(Kind: TGameCubeEventType; Deadline: UInt64; UserData: UInt64 = 0): Boolean;
-    function IsScheduled(Kind: TGameCubeEventType; UserData: UInt64 = 0): Boolean;
+    function IsScheduled(Kind: TGameCubeEventType): Boolean; overload;
+    function IsScheduled(Kind: TGameCubeEventType; UserData: UInt64): Boolean; overload;
     function NextDeadline(Clock: UInt64 = 0): UInt64;
     procedure DispatchDue(Clock: UInt64);
     procedure SerializeState(State: TStateArchive; Clock: UInt64 = 0);
@@ -118,6 +119,16 @@ begin
       Exit(Index);
   end;
   Result := -1;
+end;
+
+function TGameCubeTiming.IsScheduled(Kind: TGameCubeEventType): Boolean;
+begin
+  // GX stores the duration of its pending slice in UserData. A new burst
+  // must not postpone that slice or schedule a second one during clock debt.
+  for var Index := 0 to FEvents.Count - 1 do
+    if FEvents.List[Index].Kind = Kind then
+      Exit(True);
+  Result := False;
 end;
 
 function TGameCubeTiming.IsScheduled(Kind: TGameCubeEventType; UserData: UInt64): Boolean;

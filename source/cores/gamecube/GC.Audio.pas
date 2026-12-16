@@ -60,7 +60,7 @@ type
   private
     FRAM: TGameCubeRAM;
     FARAM: TBytes;
-    FBeforeRAM: TGameCubeRAMAccess;
+    FBeforeRAM, FBeforeAudioRead: TGameCubeRAMAccess;
     FControl, FInfo, FMode, FRefresh: Word;
     FAudioSource, FARAMMain, FARAMAux, FARAMCount: Cardinal;
     FAudioControl, FAudioRemaining: Word;
@@ -104,6 +104,7 @@ type
     function StreamInterruptPending: Boolean;
     function ReadAI(Offset: Cardinal; Clock: UInt64): Cardinal;
     procedure WriteAI(Offset, Value: Cardinal; Clock: UInt64);
+    property BeforeAudioRead: TGameCubeRAMAccess read FBeforeAudioRead write FBeforeAudioRead;
     property PCM: TGameCubePCM read FPCM write FPCM;
     property DiscAudio: TGameCubeDiscAudio read FDiscAudio write FDiscAudio;
   end;
@@ -637,7 +638,9 @@ begin
       FillChar(Samples, SizeOf(Samples), 0);
       if FAudioAddress <= Cardinal(FRAM.Size - SizeOf(Samples)) then
       begin
-        if Assigned(FBeforeRAM) then
+        if Assigned(FBeforeAudioRead) then
+          FBeforeAudioRead(FAudioAddress, SizeOf(Samples))
+        else if Assigned(FBeforeRAM) then
           FBeforeRAM(FAudioAddress, SizeOf(Samples));
         for var Sample := 0 to High(Samples) do
         begin

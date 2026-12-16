@@ -22,6 +22,7 @@ type
     // its contents (the ROM font) at their addresses.
     HLEBoot: Boolean;
     Arcade: Boolean;
+    Atomiswave: Boolean;
     Flash: TBytes;
     Region: TDCRegion;
     Cable: TDCCable;
@@ -38,6 +39,7 @@ type
     FSoftReset: Boolean;
     FFrameCount: Int64;
     FRenderFirst, FRenderLast: Cardinal;
+    FTextureRenderer: TDCRenderer;
     procedure DispatchEvent(Event: TDCEvent);
     procedure RequestSoftReset;
     procedure SoftReset;
@@ -47,6 +49,7 @@ type
     procedure StartRender(Sender: Pointer);
     procedure Build;
   public
+    CoinInputs, ExpansionID: Byte;
     Memory: TDCMemory;
     Scheduler: TDCScheduler;
     CPU: TSH4;
@@ -135,7 +138,11 @@ end;
 procedure BusBurst(User: Pointer; Address: Cardinal; Data: PCardinal; Count: Integer);
 begin
   var Console := TDCConsole(User);
-  if (Address shr 26) = 4 then
+  // An aligned store-queue burst is exactly one TA packet. Keep the
+  // regular Holly route for partial FIFOs, YUV and texture transfers.
+  if ((Address and $FD800000) = $10000000) and (Count = 8) and (Console.PVR.FIFOCount = 0) then
+    Console.TA.Write32Bytes(Data)
+  else if (Address shr 26) = 4 then
     Console.Holly.WriteArea4(Address, Data, Count)
   else
     for var I := 0 to Count - 1 do
@@ -206,9 +213,16 @@ begin
   Reset;
 end;
 
+function StableDMAStatus(Physical: Cardinal): Boolean;
+begin
+  // SB_MDST and SB_GDST are plain Holly registers. DMA completion
+  // changes them at scheduler events, never as a result of a read.
+  Result := (Physical = $005F6C18) or (Physical = $005F7418);
+end;
+
 procedure TDCConsole.Build;
 begin
-  Memory := TDCMemory.Create(FConfig.Arcade);
+  Memory := TDCMemory.Create(FConfig.Arcade, FConfig.Atomiswave);
   Scheduler := TDCScheduler.Create;
   var Bus := Default(TSH4Bus);
   Bus.User := Self;
@@ -222,6 +236,7 @@ begin
   Bus.WritePages := @Memory.WritePages;
   Bus.Gens := @Memory.Gens;
   CPU := TSH4.Create(Bus, @Scheduler.Now, @Scheduler.NextDue, FConfig.Arcade);
+  CPU.StableRead := StableDMAStatus;
   // The 32-bit VRAM view, withdrawn over a render in flight (SetRenderPages).
   for var Area in [$0500, $0700] do
     for var P := 0 to Integer(Memory.VRAMMask shr 16) do
@@ -258,6 +273,7 @@ begin
   Maple.Free;
   AICA.Free;
   GDROM.Free;
+  FTextureRenderer.Free;
   Renderer.Free;
   TA.Free;
   PVR.Free;
@@ -411,7 +427,7 @@ begin
         var A := Address and $01FFFFFF;
         if A < $00200000 then
           Result := PCardinal(Memory.Boot + (A and $1FFFFC))^ shr ((A and 3) * 8)
-        else if (A < $00220000) and (not FConfig.Arcade or (A < $00208000)) then
+        else if (A < $00220000) and (not FConfig.Arcade or FConfig.Atomiswave or (A < $00208000)) then
           Result := PCardinal(Memory.Flash + (A and $1FFFC))^ shr ((A and 3) * 8)
         else if (A >= $005F7000) and (A < $005F7100) then
           if Holly.G1 <> nil then
@@ -422,6 +438,10 @@ begin
           Result := Holly.Read(A, Size)
         else if (A >= $005F8000) and (A < $005FA000) then
           Result := PVR.ReadRegister(A - $005F8000) shr ((A and 3) * 8)
+        else if FConfig.Atomiswave and (A = $00600280) then
+          Result := CoinInputs
+        else if FConfig.Atomiswave and (A = $00600284) then
+          Result := ExpansionID
         else if (A >= $00700000) and (A < $00708000) then
           Result := AICA.ReadRegister(A - $00700000, Size)
         else if (A >= $00710000) and (A < $00710010) then
@@ -501,7 +521,8 @@ begin
         begin
           if not FConfig.Arcade then
             Flash.Write(A - $00200000, Cardinal(Value))
-          else if A <= $00208000 - Cardinal(Size) then
+          else if (A <= $00208000 - Cardinal(Size)) or
+            (FConfig.Atomiswave and (A <= $00220000 - Cardinal(Size))) then
             Move(Value, Memory.Flash[A - $00200000], Size);
         end
         else if (A >= $005F7000) and (A < $005F7100) then
@@ -513,6 +534,8 @@ begin
           Holly.Write(A, Cardinal(Value), Size)
         else if (A >= $005F8000) and (A < $005FA000) then
           PVR.WriteRegister(A - $005F8000, Cardinal(Value))
+        else if FConfig.Atomiswave and (A = $00600284) then
+          ExpansionID := Value and $F0
         else if (A >= $00700000) and (A < $00708000) then
           AICA.WriteRegister(A - $00700000, Cardinal(Value), Size)
         else if (A >= $00710000) and (A < $00710010) then
@@ -595,11 +618,24 @@ begin
 end;
 
 procedure TDCConsole.SetRenderPages(Direct: Boolean);
+
+  procedure MapRange(First, Last: Cardinal);
+  begin
+    Memory.MapVRAMPages(First, Last, Direct);
+    for var P := Integer(First shr 16) to Integer((Last - 1) shr 16) and Integer(Memory.VRAMMask shr 16) do
+      for var Area in [$0500, $0700] do
+        CPU.RemapPhysical(Area + P);
+  end;
+
 begin
-  Memory.MapVRAMPages(FRenderFirst, FRenderLast, Direct);
-  for var P := Integer(FRenderFirst shr 16) to Integer((FRenderLast - 1) shr 16) and Integer(Memory.VRAMMask shr 16) do
-    for var Area in [$0500, $0700] do
-      CPU.RemapPhysical(Area + P);
+  MapRange(FRenderFirst, FRenderLast);
+  if Memory.PendingBanks then
+    MapRange(FRenderFirst + $400000, FRenderLast + $400000);
+  if Memory.PendingTail <> 0 then
+  begin
+    MapRange($800000, $800000 + Memory.PendingTail);
+    MapRange($C00000, $C00000 + Memory.PendingTail);
+  end;
 end;
 
 procedure TDCConsole.JoinForMemory;
@@ -619,9 +655,13 @@ begin
   if not Assigned(Memory.Barrier) then
     Exit;
   Renderer.Wait;
+  if FTextureRenderer <> nil then
+    FTextureRenderer.Wait;
   Memory.Barrier := nil;
   TA.OnBusy := nil;
   SetRenderPages(True);
+  Memory.PendingBanks := False;
+  Memory.PendingTail := 0;
 end;
 
 procedure TDCConsole.StartRender(Sender: Pointer);
@@ -633,52 +673,73 @@ begin
   var SavedRound := GetRoundMode;
   SetExceptionMask(exAllArithmeticExceptions);
   SetRoundMode(rmNearest);
-  JoinRender;
+  var Target := Renderer;
+  var Previous: TDCRenderer := nil;
+  var Texture := (PVR.R[PVRFBWSOF1 shr 2] and $1000000) <> 0;
   try
-    Renderer.Render;
-    TA.Rendering := Renderer.Context;
-    // The workers may finish later: every access that could observe their
-    // output (the framebuffer range, the scene's TA context) waits for them
-    // first, so results match a render completed here.
-    if Renderer.RenderAsync then
+    if Renderer.Reduce3D and (Renderer.ISP = nil) and (Renderer.Threads > 1) then
+      if Texture then
+      begin
+        if FTextureRenderer = nil then
+        begin
+          FTextureRenderer := TDCRenderer.Create(Memory, PVR, TA, Renderer);
+          FTextureRenderer.Reduce3D := True;
+          FTextureRenderer.FastRaster := Renderer.FastRaster;
+        end;
+        Target := FTextureRenderer;
+      end
+      else if Memory.PendingBanks then
+        Previous := FTextureRenderer;
+    if Previous = nil then
+      JoinRender;
+    Target.Render(Previous);
+    TA.Rendering := Target.Context;
+    var Base := Target.FramebufferFirst;
+    if Target.RenderAsync then
     begin
-      FRenderFirst := Renderer.FramebufferFirst;
-      FRenderLast := Renderer.FramebufferLast;
+      if Previous <> nil then
+      begin
+        // Composition decodes its textures after the offscreen pass.
+        // Keep all possible texture inputs stable until that job joins.
+        FRenderFirst := 0;
+        FRenderLast := Memory.VRAMMask + 1;
+        Memory.PendingBanks := False;
+        Memory.PendingTail := 0;
+      end
+      else if Texture then
+      begin
+        FRenderFirst := Memory.VRAM64(Base) and not Cardinal($FFF);
+        FRenderLast := FRenderFirst + (((Base and $1FFF) + Target.TextureSpan + $1FFF) shr 13) * $1000;
+        if (Base and $7FFFFF) + Target.TextureSpan > $800000 then
+        begin
+          Memory.PendingTail := FRenderLast - $400000;
+          FRenderLast := $400000;
+        end;
+        Memory.PendingBanks := True;
+      end
+      else
+      begin
+        FRenderFirst := Base;
+        FRenderLast := Target.FramebufferLast;
+      end;
       Memory.PendingFirst := FRenderFirst;
       Memory.PendingLast := FRenderLast;
       Memory.Barrier := JoinForMemory;
       TA.OnBusy := JoinForTA;
       SetRenderPages(False);
-    end;
+    end
+    else if Previous <> nil then
+      JoinRender;
   finally
     SetExceptionMask(SavedMask);
     SetRoundMode(SavedRound);
   end;
-  // Cached textures over the written range are stale.
-  var Base := Renderer.FramebufferFirst;
-  var Size := Renderer.FramebufferLast - Base;
-  if Size > 0 then
-  begin
-    if (PVR.R[PVRFBWSOF1 shr 2] and $1000000) <> 0 then
-    begin
-      // Render to texture: the 64-bit range spreads over both banks.
-      for var P := Integer(Base shr 13) to Integer((Base + Size - 1) shr 13) do
-      begin
-        var Page := Memory.VRAM64(Cardinal(P) shl 13) shr 12;
-        Inc(Memory.VRAMGens[Page]);
-        Inc(Memory.VRAMGens[Page + 1024]);
-      end;
-    end
-    else
-      for var P := Integer(Base shr 12) to Integer((Base + Size - 1) shr 12) do
-        Inc(Memory.VRAMGens[P and High(Memory.VRAMGens)]);
-  end;
-  var RenderCycles := 40000 + Int64(Renderer.PolygonsRendered) * 200;
+  var RenderCycles := 40000 + Int64(Target.PolygonsRendered) * 200;
   // NAOMI software overlaps scene submission with rasterization. A fixed
   // setup cost alone can deliver the render IRQ before the guest starts
   // waiting for it. Approximate a pixel per PVR clock for each tile pass.
   if FConfig.Arcade then
-    Inc(RenderCycles, Int64(Renderer.TileCount) * TileSize * TileSize * 2);
+    Inc(RenderCycles, Int64(Target.TileCount) * TileSize * TileSize * 2);
   Scheduler.Schedule(TDCEvent.Render, Scheduler.Now + RenderCycles);
 end;
 

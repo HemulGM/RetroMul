@@ -100,10 +100,30 @@ begin
   Result := Luma(A) or (U shl 8) or (Luma(B) shl 16) or (V shl 24);
 end;
 
+function ReadCopyDepth(X, Y: Integer): Cardinal;
+begin
+  var Address := EFBWidth * EFBHeight + Clamp(Y, Params.ClampTop, Params.ClampBottom) * EFBWidth + X;
+  Result := Framebuffer[Address];
+end;
+
+function DepthTexturePixel(X, Y: Integer): Cardinal;
+begin
+  var Center := ReadCopyDepth(X, Y);
+  // Z16 copies the upper two depth bytes with separate channel filters.
+  if Params.Filter = 0 then
+    Exit(Center);
+  var Above := ReadCopyDepth(X, Y - 1);
+  var Below := ReadCopyDepth(X, Y + 1);
+  Result := (FilterChannel(Above shr 16, Center shr 16, Below shr 16) shl 16) or
+    (FilterChannel(Above shr 8, Center shr 8, Below shr 8) shl 8);
+end;
+
 function TexturePixel(TileX, TileY, Texel: Integer): Cardinal;
 begin
   var X := Params.X + (TileX * Params.BlockWidth + Texel mod Params.BlockWidth) * Params.TextureStep;
   var Y := Params.Y + (TileY * Params.BlockHeight + Texel div Params.BlockWidth) * Params.TextureStep;
+  if Params.PixelFormat = 3 then
+    Exit(DepthTexturePixel(X, Y));
   if (X >= EFBWidth) or (Y >= EFBHeight) then
     Exit(0);
   Result := UnpackEFBColor(ReadEFBCopyColor(X, Y));

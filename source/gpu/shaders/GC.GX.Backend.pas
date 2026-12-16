@@ -241,9 +241,11 @@ type
   public
     procedure SerializeState(State: TStateArchive; PixelFormat: Cardinal = 0); virtual; abstract;
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); virtual; abstract;
+    procedure PrepareShaders; virtual;
     procedure ResolveMemoryCopy; virtual; abstract;
     // Refine a possible overlap with the aggregate pending range. Backends
     // without exact copy information conservatively retain the barrier.
+    function PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer; virtual;
     function PendingCopyTouches(Address, Count: Cardinal): Boolean; virtual;
     procedure AccessRAM(Address, Count: Cardinal); virtual; abstract;
     procedure NoteRAMWrite(Address, Count: Cardinal); virtual; abstract;
@@ -276,6 +278,7 @@ type
     function BuildDisplayFrame(const Layout: TGameCubeScanout; const RAM: TGameCubeRAM): IGXDeviceFrame; virtual;
     function UploadDisplayFrame(const Frame: TGameCubeXFBFrame): IGXDeviceFrame; virtual;
     procedure ResolveMemoryCopy; overload; virtual;
+    function PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer; virtual;
     function PendingCopyTouches(Address, Count: Cardinal): Boolean; virtual;
     procedure ResolveMemoryCopy(Address, Count: Cardinal); overload; virtual;
     function CanUseTextureCopy(Address, Count: Cardinal): Boolean; virtual;
@@ -354,9 +357,23 @@ begin
   Result := nil;
 end;
 
+procedure TGXBackend.PrepareShaders;
+begin
+end;
+
+function TGXBackend.PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer;
+begin
+  Result := -1;
+end;
+
 function TGXBackend.PendingCopyTouches(Address, Count: Cardinal): Boolean;
 begin
   Result := True;
+end;
+
+function TGXDevice.PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer;
+begin
+  Result := -1;
 end;
 
 function TGXDevice.PendingCopyTouches(Address, Count: Cardinal): Boolean;

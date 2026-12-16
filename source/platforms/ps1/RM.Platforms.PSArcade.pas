@@ -2,7 +2,20 @@
 
 interface
 
-procedure RegisterPSArcadePlatform;
+uses
+  Core.EmulatorRegistry, RM.Input, FMXInput;
+
+type
+  TPSArcadePlatform = class
+  strict private
+    class var
+      FRegistered: Boolean;
+    class function Recognize(Context: TCoreLoadContext): TCoreMatch; static;
+    class procedure LoadLegacyKeys(var Keys: TPlatformInputKeyMap); static;
+    class procedure LoadGamepadPreset(Input: TInputManager; Port: Integer); static;
+  public
+    class procedure RegisterPlatform; static;
+  end;
 
 const
   PSArcadeBoardCaption = 'PS1 arcade board';
@@ -15,13 +28,13 @@ const
 implementation
 
 uses
-  FMXInput, Core.Emulation, Core.EmulatorRegistry, Core.Platforms,
-  Core.PlatformServices, Core.Snapshots, PS1.Arcade.ROMs,
-  Core.Platforms.PSArcade.Adapter, RM.Input, RM.Input.Gamepads, RM.Input.Runtime,
-  RM.Gamepad.Factory, RM.Platforms.System32.Gamepads, RM.Platforms.Presentation,
-  RM.Settings.Catalog, RM.Platforms.PS1.Settings, RM.Settings.Builder,
-  RM.Settings.Runtime, RM.Settings.Callouts, RM.Settings.Devices,
-  RM.ControlsHelp.Content, RM.Session.Runtime, RM.Window.Layout;
+  Core.Emulation, Core.Platforms, Core.PlatformServices, Core.Snapshots,
+  PS1.Arcade.ROMs, Core.Platforms.PSArcade.Adapter, RM.Input.Gamepads,
+  RM.Input.Runtime, RM.Gamepad.Factory, RM.Platforms.System32.Gamepads,
+  RM.Platforms.Presentation, RM.Settings.Catalog, RM.Platforms.PS1.Settings,
+  RM.Settings.Builder, RM.Settings.Runtime, RM.Settings.Callouts,
+  RM.Settings.Devices, RM.ControlsHelp.Content, RM.Session.Runtime,
+  RM.Window.Layout;
 
 const
   PlatformIcon =
@@ -66,7 +79,7 @@ begin
   DIP.ApplyMode := TSettingsApplyMode.OnNextLoad;
 end;
 
-function Recognize(Context: TCoreLoadContext): TCoreMatch;
+class function TPSArcadePlatform.Recognize(Context: TCoreLoadContext): TCoreMatch;
 begin
   Result := nil;
   var RomSet: TPSArcadeSet;
@@ -82,7 +95,7 @@ begin
   end;
 end;
 
-procedure LoadLegacyKeys(var Keys: TPlatformInputKeyMap);
+class procedure TPSArcadePlatform.LoadLegacyKeys(var Keys: TPlatformInputKeyMap);
 var
   Config: IEmulatorConfig;
 begin
@@ -93,7 +106,7 @@ begin
       Keys[Port, Button] := Defaults.Keys[Port, Button];
 end;
 
-procedure LoadGamepadPreset(Input: TInputManager; Port: Integer);
+class procedure TPSArcadePlatform.LoadGamepadPreset(Input: TInputManager; Port: Integer);
 begin
   for var Button := TEmulatorButton.Up to TEmulatorButton.Right do
     AddStandardDirection(Input, Port, PadAction(Port, Button), Ord(Button), True);
@@ -108,8 +121,10 @@ begin
   AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Mode), TGamepadButton.RightStick);
 end;
 
-procedure RegisterPSArcadePlatform;
+class procedure TPSArcadePlatform.RegisterPlatform;
 begin
+  if FRegistered then
+    Exit;
   TPlatformRegistry.RegisterPlatform(TPlatformKind.Arcade, PSArcadeId, PSArcadeName, PSArcadeName,
     'Namco / Capcom', 'Namco System 11 System 12 Capcom ZN-1 ZN-2 PlayStation',
     PSArcadeId, [PSArcadeId, 'namcos11', 'namcos12', 'capcomzn'], [], 'PSArcade', PSArcadeId, 2, '', 75);
@@ -152,6 +167,7 @@ begin
   Definition.LoadGamepadPreset := LoadGamepadPreset;
   RegisterPlatformInput(PSArcadeId, Definition);
   RegisterPlatformGamepads(PSArcadeId, TGamepadSystem32, []);
+  FRegistered := True;
 end;
 
 end.

@@ -18,6 +18,7 @@ const
 
 const
   PauseOnStartupDescription = 'Pause and open the menu when starting from a saved state. New games start immediately.';
+  DCArcadeEmulationModeDescription = 'Fast mode speeds up emulation. On Android ARM64 it simplifies calculations, audio timing and 3D rendering. For better accuracy, select Cycle-accurate.';
   WSEmulationModeDescription = 'Fast batches audio clocks and video processing while preserving hardware timing.';
   GBAEmulationModeDescription = 'Fast reduces CPU scheduling and background rendering overhead while preserving hardware timing.';
   GBEmulationModeDescription = 'Fast processes several hardware clocks together where timing allows.';

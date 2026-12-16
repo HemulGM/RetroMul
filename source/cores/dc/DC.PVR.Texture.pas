@@ -31,11 +31,18 @@ type
     LevelOffset: array[0..10] of Integer;
     LevelShift: array[0..10] of Integer; // log2 width of each level
     Texels: TArray<Cardinal>;
+    // Large 4-bit sprite atlases may be reused with many palette banks.
+    // Only the renderer's preparation thread fills these 8x8 blocks.
+    Blocks: TBytes;
+    Colors4: array[0..15] of Cardinal;
     Format: Integer;
     // Validation.
     FirstPage, LastPage: Integer;
     Gens: TArray<Cardinal>;
+    Revision: Int64;
     PaletteGen: Cardinal;
+    PaletteBase: Integer;
+    PaletteBank: TArray<Cardinal>;
     LastUse: Int64;
     // The scene it was last validated in.
     Checked: Int64;
@@ -45,20 +52,26 @@ type
   private
     FMemory: TDCMemory;
     FTextures: TDictionary<UInt64, TPVRTexture>;
+    FColors16: array[TexARGB1555..TexARGB4444] of TArray<Cardinal>;
     FClock: Int64;
     // The current scene and the texture Get returned last in it.
     FScene: Int64;
+    FPaletteGen: Cardinal;
+    FPaletteHash: UInt64;
     FLast: TPVRTexture;
     FLastKey: UInt64;
     procedure Decode(T: TPVRTexture; const Palette: array of Cardinal; PalFormat: Cardinal; Stride: Integer);
-    function Valid(T: TPVRTexture; PaletteGen: Cardinal): Boolean;
+    function Valid(T: TPVRTexture; const Palette: array of Cardinal; PaletteGen: Cardinal): Boolean;
   public
+    FastScanOrder, SparsePal4: Boolean;
+    procedure PreparePal4(T: TPVRTexture; X0, Y0, X1, Y1: Integer);
     constructor Create(Memory: TDCMemory);
     destructor Destroy; override;
     procedure Clear;
     // Starts a scene: textures are validated against VRAM and the palette
     // once per scene, which must not change them until the next.
     procedure NewScene;
+    function PaletteGeneration(Hash: UInt64): Cardinal;
     // Texture for a TCW and the TSP size bits (U size 5..3, V size 2..0).
     function Get(TCW, TSP: Cardinal; const Palette: array of Cardinal; PalFormat, PaletteGen: Cardinal; Stride: Integer): TPVRTexture;
     // Drops the least recently used half above MaxTextures, never a texture
@@ -175,6 +188,16 @@ begin
   FLast := nil;
 end;
 
+function TPVRTextureCache.PaletteGeneration(Hash: UInt64): Cardinal;
+begin
+  if Hash <> FPaletteHash then
+  begin
+    FPaletteHash := Hash;
+    Inc(FPaletteGen);
+  end;
+  Result := FPaletteGen;
+end;
+
 procedure TPVRTextureCache.NewScene;
 begin
   Inc(FScene);
@@ -212,9 +235,10 @@ begin
   end;
 end;
 
-function TPVRTextureCache.Valid(T: TPVRTexture; PaletteGen: Cardinal): Boolean;
+function TPVRTextureCache.Valid(T: TPVRTexture; const Palette: array of Cardinal; PaletteGen: Cardinal): Boolean;
 begin
-  if ((T.Format = TexPal4) or (T.Format = TexPal8)) and (T.PaletteGen <> PaletteGen) then
+  if ((T.Format = TexPal4) or (T.Format = TexPal8)) and (T.PaletteGen <> PaletteGen) and
+    not CompareMem(@T.PaletteBank[0], @Palette[T.PaletteBase], Length(T.PaletteBank) * SizeOf(Cardinal)) then
     Exit(False);
   for var P := T.FirstPage to T.LastPage do
   begin
@@ -235,6 +259,9 @@ begin
     PalKey := ((TCW shr 21) and $3F) or (PalFormat shl 8);
   var Key := (UInt64(TCW) shl 32) or (UInt64(TSP and $3F) shl 16) or (UInt64((Stride div 32) and $1F) shl 8) or (PalKey and $FF) or
     (UInt64(PalKey shr 8) shl 14);
+  if SparsePal4 and (Format = TexPal4) and ((TCW and $C0000003) = 0) and
+    (((TSP shr 3) and 7) + (TSP and 7) >= 9) then
+    Key := Key or (UInt64(1) shl 31);
   // Polygons in a row often share a texture.
   if (FLast <> nil) and (Key = FLastKey) then
   begin
@@ -244,7 +271,7 @@ begin
   end;
   if FTextures.TryGetValue(Key, Result) then
   begin
-    if (Result.Checked <> FScene) and not Valid(Result, PaletteGen) then
+    if (Result.Checked <> FScene) and not Valid(Result, Palette, PaletteGen) then
       Decode(Result, Palette, PalFormat, Stride);
   end
   else
@@ -262,6 +289,38 @@ begin
   Result.Checked := FScene;
   FLast := Result;
   FLastKey := Key;
+end;
+
+procedure TPVRTextureCache.PreparePal4(T: TPVRTexture; X0, Y0, X1, Y1: Integer);
+begin
+  var W := T.Width;
+  var H := T.Height;
+  var Base := (T.TCW and $1FFFFF) shl 3;
+  var VRAM: PByte := FMemory.VRAM;
+  for var Row := (Y0 + H) shr 3 to (Y1 + H) shr 3 do
+    for var Col := (X0 + W) shr 3 to (X1 + W) shr 3 do
+    begin
+      var X := Col and ((W shr 3) - 1);
+      var Y := Row and ((H shr 3) - 1);
+      var Block := Y * (W shr 3) + X;
+      if T.Blocks[Block] <> 0 then
+        Continue;
+      T.Blocks[Block] := 1;
+      // The low six Morton bits cover a complete 8x8 block, split
+      // between the two VRAM banks. The second X bit selects the bank.
+      var Addr := Base + Cardinal(Twiddle(X * 8, Y * 8, W, H) shr 1);
+      var Src := VRAM + FMemory.VRAM64(Addr);
+      var D: PCardinal := @T.Texels[(Y * W + X) * 8];
+      for var I := 0 to 15 do
+      begin
+        var Bits := PWord(Src + ((I and 1) shl 1) + ((I and 2) shl 21) + (I and 12))^;
+        var P := D + ((I and 1) * 2 + (I and 4)) * W + (I and 2) + ((I and 8) shr 1);
+        P[0] := T.Colors4[Bits and 15];
+        P[W] := T.Colors4[(Bits shr 4) and 15];
+        P[1] := T.Colors4[(Bits shr 8) and 15];
+        P[W + 1] := T.Colors4[Bits shr 12];
+      end;
+    end;
 end;
 
 procedure TPVRTextureCache.Decode(T: TPVRTexture; const Palette: array of Cardinal; PalFormat: Cardinal; Stride: Integer);
@@ -295,6 +354,7 @@ var
   end;
 
 begin
+  T.Revision := FClock;
   VRAM := FMemory.VRAM;
   var TCW := T.TCW;
   var Format := Integer((TCW shr 27) and 7);
@@ -325,6 +385,23 @@ begin
     PalBase := Integer((TCW shr 21) and $3F) * 16
   else if Format = TexPal8 then
     PalBase := Integer((TCW shr 25) and 3) * 256;
+
+  // A palette write can concern a different bank. Keep the raw entries
+  // for validation and convert only once per entry for this decode.
+  var Colors: array[0..255] of Cardinal;
+  if Palettized then
+  begin
+    T.PaletteBase := PalBase;
+    if Format = TexPal4 then
+      SetLength(T.PaletteBank, 16)
+    else
+      SetLength(T.PaletteBank, 256);
+    for var I := 0 to High(T.PaletteBank) do
+    begin
+      T.PaletteBank[I] := Palette[PalBase + I];
+      Colors[I] := PaletteColor(PalBase + I);
+    end;
+  end;
 
   // Levels from largest (0) to smallest; each level's texels follow.
   var LevelCount := 1;
@@ -359,10 +436,14 @@ begin
 
   var Codebook: array[0..1023] of Cardinal;
   var DataBase := Base;
+  var ExpandVQ := VQ and FastScanOrder and (Format in [TexARGB1555, TexRGB565, TexARGB4444]);
   if VQ then
   begin
     for var I := 0 to 1023 do
       Codebook[I] := Read16(Base + Cardinal(I) * 2);
+    if ExpandVQ then
+      for var I := 0 to 1023 do
+        Codebook[I] := DecodeTexel(Codebook[I], Format);
     if Format = TexYUV422 then
       for var I := 0 to 255 do
         for var Row := 0 to 1 do
@@ -380,7 +461,29 @@ begin
     DataBase := Base + 2048;
   end;
 
+  // Share the conversion table between large, uncompressed colour
+  // textures. Smaller levels can reuse a table already built.
+  var RGB: PCardinal := nil;
+  if not VQ and (not ScanOrder or (FastScanOrder and ((RowStride and 3) = 0))) and (Format in [TexARGB1555, TexRGB565, TexARGB4444]) then
+  begin
+    if (Length(FColors16[Format]) = 0) and (Total >= 32768) then
+    begin
+      SetLength(FColors16[Format], 65536);
+      for var I := 0 to 65535 do
+        FColors16[Format][I] := DecodeTexel(I, Format);
+    end;
+    if Length(FColors16[Format]) <> 0 then
+      RGB := @FColors16[Format][0];
+  end;
   var MaxOffset := DataBase;
+  if SparsePal4 and (Format = TexPal4) and ((TCW and $C0000003) = 0) and (Total >= 32768) then
+  begin
+    Move(Colors[0], T.Colors4[0], SizeOf(T.Colors4));
+    SetLength(T.Blocks, Total shr 6);
+    FillChar(T.Blocks[0], Length(T.Blocks), 0);
+    MaxOffset := Base + Cardinal(Total shr 1);
+    LevelCount := 0;
+  end;
   for var L := 0 to LevelCount - 1 do
   begin
     var W := USize shr L;
@@ -422,6 +525,112 @@ begin
       end;
     end;
     var out := T.LevelOffset[L];
+    // A linear row begins on an eight-byte pair of bank words. TCW
+    // alignment, a multiple-of-four stride and W >= 8 guarantee that
+    // each group stays together even where the VRAM address wraps.
+    if ScanOrder and (RGB <> nil) then
+    begin
+      var D: PCardinal := @T.Texels[out];
+      for var Y := 0 to H - 1 do
+      begin
+        var Addr := LevelBase + Cardinal(Y * RowStride * 2);
+        for var X := 0 to (W shr 2) - 1 do
+        begin
+          var Pair := VRAM + FMemory.VRAM64(Addr);
+          var A := PCardinal(Pair)^;
+          var B := PCardinal(Pair + $400000)^;
+          D[0] := RGB[A and $FFFF];
+          D[1] := RGB[A shr 16];
+          D[2] := RGB[B and $FFFF];
+          D[3] := RGB[B shr 16];
+          Inc(Addr, 8);
+          Inc(D, 4);
+        end;
+      end;
+      MaxOffset := LevelBase + Cardinal(((H - 1) * RowStride + W) * 2);
+      Continue;
+    end;
+    // A VQ index selects four texels in column order. Convert the
+    // codebook once and share each index load across both output rows.
+    if ExpandVQ and (W >= 2) and (H >= 2) then
+    begin
+      var XBits: array[0..511] of Integer;
+      for var X := 0 to (W shr 1) - 1 do
+        XBits[X] := Twiddle(X, 0, W shr 1, H shr 1);
+      var D: PCardinal := @T.Texels[out];
+      for var Y := 0 to (H shr 1) - 1 do
+      begin
+        var YBits := Twiddle(0, Y, W shr 1, H shr 1);
+        for var X := 0 to (W shr 1) - 1 do
+        begin
+          var Addr := LevelBase + Cardinal(YBits or XBits[X]);
+          var I := Integer((VRAM + FMemory.VRAM64(Addr))^) * 4;
+          D[0] := Codebook[I];
+          D[W] := Codebook[I + 1];
+          D[1] := Codebook[I + 2];
+          D[W + 1] := Codebook[I + 3];
+          Inc(D, 2);
+        end;
+        Inc(D, W);
+      end;
+      var Last := LevelBase + Cardinal((W * H) div 4 + 1);
+      if Last > MaxOffset then
+        MaxOffset := Last;
+      Continue;
+    end;
+    // V is the low Morton bit. A 2x2 group is one or two bank words.
+    // Rectangular textures also have disjoint X and Y index bits.
+    if (Palettized or (RGB <> nil)) and not VQ and (W >= 2) and (H >= 2) and ((LevelBase and 3) = 0) then
+    begin
+      var XPart: array[0..511] of Integer;
+      for var X := 0 to (W shr 1) - 1 do
+        XPart[X] := Twiddle(X * 2, 0, W, H);
+      var D: PCardinal := @T.Texels[out];
+      for var Y := 0 to (H shr 1) - 1 do
+      begin
+        var YPart := Twiddle(0, Y * 2, W, H);
+        for var X := 0 to (W shr 1) - 1 do
+        begin
+          var Index := YPart or XPart[X];
+          if RGB <> nil then
+          begin
+            var Addr := LevelBase + Cardinal(Index * 2);
+            var Left := PCardinal(VRAM + FMemory.VRAM64(Addr))^;
+            var Right := PCardinal(VRAM + FMemory.VRAM64(Addr + 4))^;
+            D[0] := RGB[Left and $FFFF];
+            D[W] := RGB[Left shr 16];
+            D[1] := RGB[Right and $FFFF];
+            D[W + 1] := RGB[Right shr 16];
+          end
+          else if Format = TexPal8 then
+          begin
+            var Bits := PCardinal(VRAM + FMemory.VRAM64(LevelBase + Cardinal(Index)))^;
+            D[0] := Colors[Bits and 255];
+            D[W] := Colors[(Bits shr 8) and 255];
+            D[1] := Colors[(Bits shr 16) and 255];
+            D[W + 1] := Colors[Bits shr 24];
+          end
+          else
+          begin
+            var Bits := Read16(LevelBase + Cardinal(Index shr 1));
+            D[0] := Colors[Bits and 15];
+            D[W] := Colors[(Bits shr 4) and 15];
+            D[1] := Colors[(Bits shr 8) and 15];
+            D[W + 1] := Colors[Bits shr 12];
+          end;
+          Inc(D, 2);
+        end;
+        Inc(D, W);
+      end;
+      var Last := LevelBase + Cardinal(W * H);
+      if RGB <> nil then
+        Last := LevelBase + Cardinal(W * H * 2)
+      else if Format = TexPal4 then
+        Last := LevelBase + Cardinal((W * H) shr 1);
+      if Last > MaxOffset then
+        MaxOffset := Last;
+      Continue;
+    end;
     for var Y := 0 to H - 1 do
       for var X := 0 to W - 1 do
       begin
@@ -444,10 +653,10 @@ begin
               Texel := Codebook[Index * 4];
           end;
           if Format = TexPal8 then
-            Texel := PaletteColor(PalBase + Integer(Texel and $FF))
+            Texel := Colors[Integer(Texel and $FF)]
           else if Format = TexPal4 then
-            Texel := PaletteColor(PalBase + Integer(Texel and 15))
-          else if Format <> TexYUV422 then
+            Texel := Colors[Integer(Texel and 15)]
+          else if not ExpandVQ and (Format <> TexYUV422) then
             Texel := DecodeTexel(Texel, Format);
         end
         else
@@ -465,10 +674,10 @@ begin
                   B := B shr 4
                 else if (Index and 1) <> 0 then
                   B := B shr 4;
-                Texel := PaletteColor(PalBase + Integer(B and 15));
+                Texel := Colors[Integer(B and 15)];
               end;
             TexPal8:
-              Texel := PaletteColor(PalBase + Integer(Read8(LevelBase + Cardinal(Index))));
+              Texel := Colors[Integer(Read8(LevelBase + Cardinal(Index)))];
             TexYUV422:
               if W = 1 then
                 Texel := DecodeTexel(Read16(LevelBase), TexRGB565)

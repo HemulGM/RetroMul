@@ -32,6 +32,14 @@ interface
 
 {$Q-}{$R-}
 
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+{$DEFINE SH4_NEON}
+uses
+  HW.JIT;
+
+function SH4EmitTransformBounds(Code: TJitAsm; DotOnly: Boolean = False): Pointer;
+{$ENDIF}
+
 type
   // Architectural register order, not the host double's word order.
   TSH4Vector = array[0..3] of Cardinal;
@@ -52,9 +60,9 @@ function SH4FTRV(const Matrix: TSH4Matrix; var Vector: TSH4Vector; var FPSCR: Ca
 // registers swapped: FVm and FVn from FR(m) and FR(n) (multiples of 4) and
 // XMTRX as the whole XF bank. FIPR's Value is then stored FR(n + 2).
 
-function SH4FIPRBanks(const M, N: TSH4Vector; var FPSCR, Value: Cardinal): Boolean;
+function SH4FIPRBanks(const M, N: TSH4Vector; var FPSCR, Value: Cardinal; BoundsCode: Pointer = nil): Boolean;
 
-function SH4FTRVBanks(const XF: TSH4Matrix; var FV: TSH4Vector; var FPSCR: Cardinal): Boolean;
+function SH4FTRVBanks(const XF: TSH4Matrix; var FV: TSH4Vector; var FPSCR: Cardinal; BoundsCode: Pointer = nil): Boolean;
 
 function SH4FSCA(Angle: Cardinal; var FPSCR, SinBits, CosBits: Cardinal): Boolean;
 
@@ -67,6 +75,7 @@ procedure SH4DotCacheStats(out Hits, Misses: Int64);
 {$ENDIF}
 
 implementation
+{$POINTERMATH ON}
 
 {$IF Defined(CPUX64) and Defined(MSWINDOWS)}
 uses
@@ -148,10 +157,16 @@ end;
 
 function SameMatrix(const A, B: TSH4Matrix): Boolean;
 begin
-  for var K := 0 to 7 do
-    if PUInt64(@A[K * 2])^ <> PUInt64(@B[K * 2])^ then
-      Exit(False);
-  Result := True;
+  // Check all sixteen register words, without a loop or an early-exit
+  // branch per pair on the common path with an unchanged matrix.
+  Result := ((PUInt64(@A[0])^ xor PUInt64(@B[0])^) or
+    (PUInt64(@A[2])^ xor PUInt64(@B[2])^) or
+    (PUInt64(@A[4])^ xor PUInt64(@B[4])^) or
+    (PUInt64(@A[6])^ xor PUInt64(@B[6])^) or
+    (PUInt64(@A[8])^ xor PUInt64(@B[8])^) or
+    (PUInt64(@A[10])^ xor PUInt64(@B[10])^) or
+    (PUInt64(@A[12])^ xor PUInt64(@B[12])^) or
+    (PUInt64(@A[14])^ xor PUInt64(@B[14])^)) = 0;
 end;
 
 const
@@ -180,6 +195,14 @@ end;
 function HighestBit(Value: Cardinal): Integer;
 asm
         BSR     EAX, EAX
+end;
+{$ELSEIF Defined(CPUARM64)}
+
+function HighestBit(Value: Cardinal): Integer; inline;
+begin
+  // Every nonzero UInt32 converts exactly to a normal binary64 value.
+  var D: Double := Value;
+  Result := Integer(PUInt64(@D)^ shr 52) - 1023;
 end;
 {$ELSE}
 
@@ -815,7 +838,215 @@ asm
 end;
 {$ENDIF}
 
-function TryNormalTransform(const Matrix: TSH4Matrix; const Vector: TSH4Vector; RZ, DN: Boolean; out Output: TSH4Vector; out Cause: Cardinal): Boolean;
+{$IFDEF SH4_NEON}
+type
+  TBoundsVector = array[0..3] of Integer;
+  TTransformBounds = record
+    Low, High, MaxExponent: TBoundsVector;
+    Truncated: TSH4Vector;
+    // Nonzero only when the two aligned magnitudes differ by one.
+    Ambiguous: array[0..3] of TBoundsVector;
+  end;
+  TBoundsProc = function(Matrix: PSH4Matrix; Vector: PSH4Vector; out Bounds: TTransformBounds): Boolean; cdecl;
+  TBoundsEmitter = class(TJitAsm);
+
+// Use the signed lower endpoint already computed by NEON. Alignment
+// cannot widen the interval, so only ambiguous products can add one.
+// For negative terms the larger magnitude is the lower endpoint.
+function ResolveBounds(const Bounds: TTransformBounds; Row: Integer; const Vector: TSH4Vector;
+  Factors: PCardinal; DotOnly, RZ, DN: Boolean; out Cause: Cardinal): Cardinal;
+begin
+  var Sum := Bounds.Low[Row];
+  var MaxExp := Bounds.MaxExponent[Row];
+  for var J := 0 to 3 do
+  begin
+    var B: Cardinal;
+    if DotOnly then
+    begin
+      if Bounds.Ambiguous[0, J] = 0 then
+        Continue;
+      B := Factors[J];
+    end
+    else
+    begin
+      if Bounds.Ambiguous[J, Row] = 0 then
+        Continue;
+      B := Factors[J * 4 + Row];
+    end;
+    var A := Vector[J];
+    var Shift := 20 + MaxExp - Integer((A shr 23) and $FF) - Integer((B shr 23) and $FF);
+    var M := (A and $7FFFFF) or $800000;
+    var R := (B and $7FFFFF) or $800000;
+    var Hi := (Int64(R) * M + ProductRound) shr Shift;
+    var Exact := (ProductArray(R, M) + ProductRound) shr Shift;
+    if (Hi = Exact) xor (((A xor B) and $80000000) <> 0) then
+      Inc(Sum);
+  end;
+  Result := RoundDotSum(Sum, MaxExp, RZ, DN, Cause);
+end;
+
+function SH4EmitTransformBounds(Code: TJitAsm; DotOnly: Boolean): Pointer;
+begin
+  // Leaf ABI: x0 matrix, x1 vector, x2 bounds. Only volatile x3..4,
+  // v0..7 and v16..31 are used. Lane K is row K throughout. For column
+  // J the LO, HI, EXP, SIGN vectors occupy v(16 + 4*J)..v(19 + 4*J).
+  // These are the same integer intervals as the scalar path below.
+  var A := TBoundsEmitter(Code);
+  // For a dot product each lane holds a term of one sum. In this case
+  // x0 is only four words long. Reduce the exponents before alignment
+  // and reduce the signed endpoints afterwards.
+  var LastColumn := 3;
+  if DotOnly then
+    LastColumn := 0;
+  Result := A.Here;
+  // TSH4 FTRV unsigned bounds: v0 = FV, v1 tracks max exp.
+  A.D($3DC00020); // ldr q0, [x1]
+  A.D($4F000401); // movi v1.4s, #0
+  A.D($4F044405); // movi v5.4s, #0x80, lsl #16
+  A.D($4F0367E6); // movi v6.4s, #0x7f, lsl #24
+  // input validation: unsigned (abs - 00800000) >= 7f000000 catches
+  // subnormals and exponent FF; zero itself must be accepted.
+  A.D($4F000407); // movi v7.4s, #0
+  for var J := 0 to 4 do
+  begin
+    if DotOnly and (J in [1..3]) then
+      Continue;
+    if J = 4 then
+      A.D($3DC00022) // ldr q2, [x1]
+    else
+      A.D($3DC00002 or (J shl 10)); // ldr q2, [x0, J * 16]
+    A.D($6F047402); // bic v2.4s, #0x80, lsl #24
+    A.D($4EA09843); // cmeq v3.4s, v2.4s, #0
+    A.D($6EA58442); // sub v2.4s, v2.4s, v5.4s
+    A.D($4E631C42); // bic v2.16b, v2.16b, v3.16b
+    A.D($6EA264E7); // umax v7.4s, v7.4s, v2.4s
+  end;
+  A.D($6EA63CE7); // cmhs v7.4s, v7.4s, v6.4s
+  A.D($6EB0A8E7); // umaxv s7, v7.4s
+  A.D($1E2600E3); // fmov w3, s7
+  A.D($34000063); // cbz w3, normal
+  A.D($52800000); // mov w0, #0
+  A.D($D65F03C0); // ret
+  A.D($D2A00024); // mov x4, #65536
+  A.D($4E080C87); // dup v7.2d, x4
+  A.D($4F020566); // movi v6.4s, #75
+  for var J := 0 to LastColumn do
+  begin
+    A.D($3DC00002 or (J * $400)); // ldr q2, [x0, #OFFSET]
+    if DotOnly then
+      A.D($3DC00023) // ldr q3,[x1]
+    else
+      A.D($4E040403 or (J * $80000)); // dup v3.4s, v0.s[LANE]
+    A.D($6E231C53 or (J * $4)); // eor SIGN.16b, v2.16b, v3.16b
+    A.D($4F210673 or (J * $84)); // sshr SIGN.4s, SIGN.4s, #31
+    // Extract exponents without the sign bit. Only active terms contribute.
+    A.D($6F290452 or (J * $4)); // ushr EXP.4s, v2.4s, #23
+    A.D($6F290471 or (J * $4)); // ushr HI.4s, v3.4s, #23
+    A.D($6F003432 or (J * $4)); // bic EXP.4s, #1, lsl #8
+    A.D($6F003431 or (J * $4)); // bic HI.4s, #1, lsl #8
+    A.D($6EB16E50 or (J * $40084)); // umin LO.4s, EXP.4s, HI.4s
+    A.D($4EB18652 or (J * $40084)); // add EXP.4s, EXP.4s, HI.4s
+    A.D($6EA63644 or (J * $80)); // cmhi v4.4s, EXP.4s, v6.4s
+    A.D($4EA09A10 or (J * $84)); // cmeq LO.4s, LO.4s, #0
+    A.D($4E701C84 or (J * $40000)); // bic v4.16b, v4.16b, LO.16b
+    A.D($4E241E52 or (J * $84)); // and EXP.16b, EXP.16b, v4.16b
+    A.D($6EB26421 or (J * $40000)); // umax v1.4s, v1.4s, EXP.4s
+    // Keep the significands with their implicit bit, multiply without rounding.
+    A.D($4F295442); // shl v2.4s, v2.4s, #9
+    A.D($4F295463); // shl v3.4s, v3.4s, #9
+    A.D($6F370442); // ushr v2.4s, v2.4s, #9
+    A.D($6F370463); // ushr v3.4s, v3.4s, #9
+    A.D($4EA51C42); // orr v2.16b, v2.16b, v5.16b
+    A.D($4EA51C63); // orr v3.16b, v3.16b, v5.16b
+    A.D($2EA3C050 or (J * $4)); // umull LO.2d, v2.2s, v3.2s
+    A.D($6EA3C051 or (J * $4)); // umull2 HI.2d, v2.4s, v3.4s
+    A.D($4F2E5442); // shl v2.4s, v2.4s, #14
+    A.D($4EA09842); // cmeq v2.4s, v2.4s, #0
+    A.D($0F2C8E03 or (J * $80)); // rshrn v3.2s, LO.2d, #20
+    A.D($4F2C8E23 or (J * $80)); // rshrn2 v3.4s, HI.2d, #20
+    A.D($6EE78610 or (J * $84)); // sub LO.2d, LO.2d, v7.2d
+    A.D($6EE78631 or (J * $84)); // sub HI.2d, HI.2d, v7.2d
+    A.D($0F2C8610 or (J * $84)); // shrn LO.2s, LO.2d, #20
+    A.D($4F2C8630 or (J * $84)); // shrn2 LO.4s, HI.2d, #20
+    // If M is a multiple of 2^18 the lower bound is the upper bound.
+    A.D($6E701C62 or (J * $40000)); // bsl v2.16b, v3.16b, LO.16b
+    A.D($4E241C50 or (J * $4)); // and LO.16b, v2.16b, v4.16b
+    A.D($4E241C71 or (J * $4)); // and HI.16b, v3.16b, v4.16b
+  end;
+  if DotOnly then
+  begin
+    A.D($6EB0A821); // umaxv s1,v1.4s
+    A.D($4E040421); // dup v1.4s,v1.s[0]
+  end;
+  A.D($4F000402); // movi v2.4s, #0
+  A.D($4F000403); // movi v3.4s, #0
+  A.D($6F0007E5); // mvni v5.4s, #31
+  for var J := 0 to LastColumn do
+  begin
+    A.D($6EA18652 or (J * $84)); // sub EXP.4s, EXP.4s, v1.4s
+    A.D($4EA56652 or (J * $84)); // smax EXP.4s, EXP.4s, v5.4s
+    A.D($6EB24610 or (J * $40084)); // ushl LO.4s, LO.4s, EXP.4s
+    A.D($6EB24631 or (J * $40084)); // ushl HI.4s, HI.4s, EXP.4s
+    // Select reversed endpoints for negative contributions, then negate.
+    A.D($6E311E04 or (J * $40080)); // eor v4.16b, LO.16b, HI.16b
+    A.D($3D801044 or (J * $400)); // str q4,[x2,#64 + J * 16]
+    A.D($4E331C84 or (J * $40000)); // and v4.16b, v4.16b, SIGN.16b
+    A.D($6E331C84 or (J * $40000)); // eor v4.16b, v4.16b, SIGN.16b
+    A.D($6E241E10 or (J * $84)); // eor LO.16b, LO.16b, v4.16b
+    A.D($6E241E31 or (J * $84)); // eor HI.16b, HI.16b, v4.16b
+    A.D($6EB38610 or (J * $40084)); // sub LO.4s, LO.4s, SIGN.4s
+    A.D($6EB38631 or (J * $40084)); // sub HI.4s, HI.4s, SIGN.4s
+    A.D($4EB08442 or (J * $40000)); // add v2.4s, v2.4s, LO.4s
+    A.D($4EB18463 or (J * $40000)); // add v3.4s, v3.4s, HI.4s
+  end;
+  if DotOnly then
+  begin
+    A.D($4EB1B842); // addv s2,v2.4s
+    A.D($4EB1B863); // addv s3,v3.4s
+  end;
+  A.D($AD000C42); // stp q2, q3, [x2]
+  A.D($3D800841); // str q1, [x2, #32]
+  if not DotOnly then
+  begin
+    // Normalize both signed interval endpoints in parallel for round-to-zero.
+    // Shift = CLZ(abs(low)) - 8. The hidden one contributes one exponent unit.
+    A.D($4EA0B844); // abs v4.4s,v2.4s
+    A.D($4EA0B865); // abs v5.4s,v3.4s
+    A.D($6EA04886); // clz v6.4s,v4.4s
+    A.D($4F000507); // movi v7.4s,#8
+    A.D($6EA784D0); // sub v16.4s,v6.4s,v7.4s
+    A.D($4F030771); // movi v17.4s,#123
+    A.D($6EB18431); // sub v17.4s,v1.4s,v17.4s
+    A.D($6EA68631); // sub v17.4s,v17.4s,v6.4s
+    A.D($6EB04484); // ushl v4.4s,v4.4s,v16.4s
+    A.D($6EB044A5); // ushl v5.4s,v5.4s,v16.4s
+    // Equal significands with the same shift imply equal binades.
+    // Reject zero, mixed signs and all underflow or overflow cases.
+    A.D($6EA58C92); // cmeq v18.4s,v4.4s,v5.4s
+    A.D($6E231C53); // eor v19.16b,v2.16b,v3.16b
+    A.D($4F0707D4); // movi v20.4s,#254
+    A.D($6EB13694); // cmhi v20.4s,v20.4s,v17.4s
+    A.D($4F210673); // sshr v19.4s,v19.4s,#31
+    A.D($4F375631); // shl v17.4s,v17.4s,#23
+    A.D($4EA09855); // cmeq v21.4s,v2.4s,#0
+    A.D($4EB51E73); // orr v19.16b,v19.16b,v21.16b
+    A.D($4F046416); // movi v22.4s,#128,lsl #24
+    A.D($4E361C56); // and v22.16b,v2.16b,v22.16b
+    A.D($4EA48631); // add v17.4s,v17.4s,v4.4s
+    A.D($4E341E52); // and v18.16b,v18.16b,v20.16b
+    A.D($4EB61E31); // orr v17.16b,v17.16b,v22.16b
+    A.D($4E731E52); // bic v18.16b,v18.16b,v19.16b
+    // A zero result is a sentinel for the scalar interval test.
+    A.D($4E321E31); // and v17.16b,v17.16b,v18.16b
+    A.D($3D800C51); // str q17,[x2,#48]
+  end;
+  A.D($52800020); // mov w0, #1
+  A.D($D65F03C0); // ret
+  A.Flush;
+end;
+{$ENDIF}
+
+function TryNormalTransform(const Matrix: TSH4Matrix; const Vector: TSH4Vector; RZ, DN: Boolean; out Output: TSH4Vector; out Cause: Cardinal; BoundsCode: Pointer): Boolean;
 var
   Mantissa, Exponent, Sign: TSH4Vector;
   LowProduct, HighProduct: array[0..15] of Cardinal;
@@ -826,16 +1057,44 @@ begin
   // FTRV shares one vector between four rows. Decode each operand once,
   // keep the column-major matrix in place, and only recompute ambiguous
   // rows with the full multiplier (without repeating their interval test).
-  {$IF Defined(CPUX64) and Defined(MSWINDOWS)}
+  {$IF (Defined(CPUX64) and Defined(MSWINDOWS)) or Defined(SH4_NEON)}
+  {$IFDEF SH4_NEON}
+  var Bounds: TTransformBounds;
+  if (BoundsCode <> nil) and TBoundsProc(BoundsCode)(@Matrix, @Vector, Bounds) then
+  begin
+    if RZ and (Bounds.Truncated[0] <> 0) and (Bounds.Truncated[1] <> 0) and
+      (Bounds.Truncated[2] <> 0) and (Bounds.Truncated[3] <> 0) then
+    begin
+      Output := Bounds.Truncated;
+      Cause := 1;
+      Exit(True);
+    end;
+    var LowSums := Bounds.Low;
+    var HighSums := Bounds.High;
+    var MaxExponents := Bounds.MaxExponent;
+  {$ELSE}
   if UseAVX2Bounds then
   begin
     var LowSums, HighSums, MaxExponents: TBoundsVector;
     if not TransformBoundsAVX2(Matrix, Vector, DN, LowSums, HighSums, MaxExponents) then
       Exit(False);
+  {$ENDIF}
     Cause := 0;
     for var K := 0 to 3 do
     begin
       var C: Cardinal;
+      {$IFDEF SH4_NEON}
+      if RZ and (Bounds.Truncated[K] <> 0) then
+      begin
+        Output[K] := Bounds.Truncated[K];
+        Cause := Cause or 1;
+        Continue;
+      end;
+      {$ENDIF}
+      {$IFDEF SH4_NEON}
+      if RZ or not TryRoundInterval(LowSums[K], HighSums[K], MaxExponents[K], RZ, DN, Output[K], C) then
+        Output[K] := ResolveBounds(Bounds, K, Vector, @Matrix[0], False, RZ, DN, C);
+      {$ELSE}
       if not TryRoundInterval(LowSums[K], HighSums[K], MaxExponents[K], RZ, DN, Output[K], C) then
       begin
         var Row: TSH4Vector;
@@ -843,6 +1102,7 @@ begin
           Row[J] := Matrix[K + J * 4];
         Output[K] := DotNormalExact(Vector, Row, MaxExponents[K], RZ, DN, C);
       end;
+      {$ENDIF}
       Cause := Cause or C;
     end;
     Exit(True);
@@ -925,7 +1185,7 @@ begin
   Result := True;
 end;
 
-function SH4FIPRBanks(const M, N: TSH4Vector; var FPSCR, Value: Cardinal): Boolean;
+function SH4FIPRBanks(const M, N: TSH4Vector; var FPSCR, Value: Cardinal; BoundsCode: Pointer): Boolean;
 begin
   var Enables := (FPSCR shr 7) and 31;
   if (FPSCR and PrecisionMode) <> 0 then
@@ -945,7 +1205,20 @@ begin
   else
   begin
     {$IFDEF SH4_FTRV_CACHE_STATS}            Inc(VectorCaches.DotMisses);{$ENDIF}
-    Bits := Dot(Swapped(M), Swapped(N), (FPSCR and 3) = 1, (FPSCR and DenormalMode) <> 0, Cause);
+    {$IFDEF SH4_NEON}
+    var Bounds: TTransformBounds;
+    // The aligned integer sum is permutation invariant. Use the two
+    // paired banks directly. Non-normal inputs still use architectural order.
+    if (BoundsCode <> nil) and TBoundsProc(BoundsCode)(PSH4Matrix(@N), @M, Bounds) then
+    begin
+      var RZ := (FPSCR and 3) = 1;
+      var DN := (FPSCR and DenormalMode) <> 0;
+      if not TryRoundInterval(Bounds.Low[0], Bounds.High[0], Bounds.MaxExponent[0], RZ, DN, Bits, Cause) then
+        Bits := ResolveBounds(Bounds, 0, M, @N[0], True, RZ, DN, Cause);
+    end
+    else
+    {$ENDIF}
+      Bits := Dot(Swapped(M), Swapped(N), (FPSCR and 3) = 1, (FPSCR and DenormalMode) <> 0, Cause);
     Entry.M := M;
     Entry.N := N;
     Entry.Value := Bits;
@@ -964,7 +1237,7 @@ begin
   Result := SH4FIPRBanks(Swapped(M), Swapped(N), FPSCR, Value);
 end;
 
-function SH4FTRVBanks(const XF: TSH4Matrix; var FV: TSH4Vector; var FPSCR: Cardinal): Boolean;
+function SH4FTRVBanks(const XF: TSH4Matrix; var FV: TSH4Vector; var FPSCR: Cardinal; BoundsCode: Pointer): Boolean;
 begin
   Result := (((FPSCR shr 7) and 31) and 23) <> 0;
   if (FPSCR and PrecisionMode) <> 0 then
@@ -995,7 +1268,7 @@ begin
     {$IFDEF SH4_FTRV_CACHE_STATS}            Inc(Caches.TransformMisses);{$ENDIF}
     var Vector := Swapped(FV);
     if not TryNormalTransform(Caches.Matrix, Vector, (FPSCR and 3) = 1, (FPSCR and DenormalMode) <> 0, Output,
-      Cause) then
+      Cause, BoundsCode) then
     begin
       Cause := 0;
       for var K := 0 to 3 do

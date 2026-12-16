@@ -61,14 +61,20 @@ const
   GXGeometryMaxTiles = ( GXMaxDrawWidth div GXGeometryTileWidth) * (GXMaxDrawHeight div GXGeometryTileHeight);
   GXGeometryHeaderWords = 20;
   {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_SYNC_VULKAN_RECORDING)}
-  // Amortize rotation of command buffers recorded by the worker.
-  GXDrawBatchLimit = 128;
+  // Submit smaller packets while the worker records ahead of the next
+  // CPU readback. Extra slots avoid waiting to reuse the oldest packet.
+  GXDrawBatchLimit = 64;
+  GXDrawCommandCount = 5;
   {$ELSE}
   GXDrawBatchLimit = 32;
+  GXDrawCommandCount = 3;
   {$ENDIF}
   GXDrawUploadBudget = 8 * 1024 * 1024;
   GXHardwareDrawDataBudget = 4 * 1024 * 1024;
   GXHardwareInputWords = 2 * GXMaxDrawCoordinateCount;
+  GXResidentVertexWords = 24 * 1024 * 1024 div SizeOf(Integer);
+  GXVertexCacheSlots = 8192;
+  GXVertexCacheProbes = 4;
   GXXFClipVertexWords = 30;
   GXDirectVaryingGroups = 14; // 44 triangle words plus one STQ triplet per vertex.
   GXDirectCachedVaryingGroups = 12; // 44 triangle words, three vertex offsets and the STQ map.
@@ -270,7 +276,7 @@ type
   TGXVulkanTextures = class;
 
   // One immutable request per kernel or graphics pipeline. Only the GX thread
-  // touches descriptors and command buffers. The worker publishes completed
+  // touches descriptors and command buffers. Workers publish completed
   // objects, which stay owned by the job until the next matching draw.
   TGXPipelineJob = record
     Kind: TGXShaderKind;
@@ -289,16 +295,33 @@ type
   TGXPipelineCompiler = class(TThread)
   private
     const
+      MaxStartupJobs = 40;
       DepthRules = EFBAttachmentProgrammable + 1;
       LastSlot = DepthRules * (2 + Ord(High(TGXRasterPath))) - 1;
+      // Vertex XF paths never use programmable attachments. Reserve their
+      // last unused slot for indexed draws to the storage-buffer EFB.
+      BufferBatchSlot = LastSlot;
   private
     FOwner: TGXVulkanTextures;
-    FWake: TEvent;
-    FJobs: array[gsRaster..gsRasterClip, -3..LastSlot] of TGXPipelineJob;
-    FQueue: array[0..(Ord(gsRasterClip) - Ord(gsRaster) + 1) * (LastSlot + 4) - 1] of PGXPipelineJob;
+    FWake: TSemaphore;
+    FNext, FCompleted: Integer;
+    FProfileFile: string;
+    FProfileKey, FPrevious, FRequested: TBytes;
+    FHelpers: array[0..6] of TThread;
+    FReady: TEvent;
+    FJobs: array[gsEFBTransfer..gsAttachmentImageTransfer, -3..LastSlot] of TGXPipelineJob;
+    FQueue: array[0..(Ord(gsAttachmentImageTransfer) - Ord(gsEFBTransfer) + 1) * (LastSlot + 4) - 1] of PGXPipelineJob;
     FCount: Integer;
+    procedure LoadProfile(const Title: string);
+    function ProfileIndex(Kind: TGXShaderKind; Slot: Integer): Integer; inline;
+    procedure PrimeDirect(Kind: TGXGeometryShaderKind; Rule: Integer);
+    procedure Prime(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0);
+    procedure FinishStartup;
+    function Enqueue(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0; Path: TGXRasterPath = rpBase): PGXPipelineJob;
     function Request(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0; Path: TGXRasterPath = rpBase): PGXPipelineJob;
     function RequestKernel(Kind: TGXShaderKind; Alternate: Boolean): PGXPipelineJob;
+    function KernelPending(Kind: TGXShaderKind): Boolean;
+    procedure QueueVertexSetup;
     function TakeRaster(Kind: TGXShaderKind; DepthRule: Integer; Batched: Boolean; Vertex: VkShaderModule; Path: TGXRasterPath = rpBase): VkPipeline;
   protected
     procedure Execute; override;
@@ -325,7 +348,9 @@ type
   private
     FCompute: TVulkanCompute;
     FDisplay: IGameCubeDisplayDevice;
-    FXFB, FDisplayPixels, FDisplayUpload, FDisplaySource: TVulkanBuffer;
+    FXFB, FDisplayUpload: TVulkanBuffer;
+    FDisplayPixels, FDisplaySource: array[0..1] of TVulkanBuffer;
+    FDisplaySlot: Integer;
     FXFBSyncReadbacks: array[0..XFBSlots - 1] of TVulkanBuffer;
     FXFBCaptures: array[0..XFBSlots - 1] of TGXCapturedXFB;
     FXFBNext: Integer;
@@ -351,7 +376,7 @@ type
     FEFB, FDeviceInput, FDeviceDraw, FDeviceCoordinates: TVulkanBuffer;
     FTextureReadback: TVulkanBuffer;
     FDrawBatchSize, FDrawBatchCount: Integer;
-    FHardwareBatchReady, FProgrammableBatchRequested: Boolean;
+    FHardwareBatchReady, FProgrammableBatchRequested, FBufferBatchFailed: Boolean;
     FHardwareBatchFailed: array[Boolean] of Boolean;
     FDirectRequested: Boolean;
     FDirectLargeRequested, FDirectLargeFailed, FDirectInterpolationFailed: Boolean;
@@ -377,11 +402,17 @@ type
     FBatchInput, FBatchClipVertices: TVulkanBuffer;
     FBatchXFKernel, FBatchClipKernel: TVulkanKernel;
     FBatchInputWords: TArray<Integer>;
+    FVertexCache: array[0..GXVertexCacheSlots - 1] of record
+      Base, Words: Integer;
+    end;
+    FVertexEnd, FVertexUploaded: Integer;
+    FVertexCacheFull: Boolean;
     FBatchRegistersValid, FBatchRegistersDirty: Boolean;
     FBatchInputCount, FBatchClipCount, FBatchRegisterBase, FBatchXFGroups, FBatchClipGroups: Integer;
     FHardwareTev: TArray<TGXTevKey>;
     FTevEnabled: Boolean;
     FPipelineCompiler: TGXPipelineCompiler;
+    FGeometryPrimed, FGeometryPending: Boolean;
     FTevCompiler: TGXTevCompiler;
     FTevProfileFile: string;
     FTevProfileKey: TBytes;
@@ -408,7 +439,7 @@ type
     FPackedEFBReadback: Boolean;
     FCommands: TVulkanCommands;
     FCommandWorker: TVulkanCommandWorker;
-    FDrawCommands: array[0..2] of TVulkanCommands;
+    FDrawCommands: array[0..GXDrawCommandCount - 1] of TVulkanCommands;
     FDrawCommandIndex: Integer;
     FDynamicMipKernel: TVulkanKernel;
     FGroupKernels: array[Boolean, Boolean] of TVulkanKernel;
@@ -436,7 +467,7 @@ type
     FAttachmentBlendFailed: Boolean;
     FAttachments: array[0..1] of TGXEFBImage;
     FAttachmentPipelines: array[TGXGeometryShaderKind, 0..EFBAttachmentProgrammable] of VkPipeline;
-    FAttachmentBatchPipelines: array[TGXGeometryShaderKind, 0..EFBAttachmentProgrammable] of VkPipeline;
+    FAttachmentBatchPipelines: array[TGXGeometryShaderKind, EFBAttachmentUnavailable..EFBAttachmentProgrammable] of VkPipeline;
     FAttachmentTransferKernel: TVulkanKernel;
     FAttachmentColor, FAttachmentDepth: TVulkanBuffer;
     FAttachmentRequested, FAttachmentFailed, FAttachmentInitialized: Boolean;
@@ -471,6 +502,11 @@ type
     function BuildShaderCode(Kind: TGXShaderKind; Raster, Attachments, Programmable, Batched: Boolean; Tev: PGXTevProgram; Direct: Boolean = False; Interpolate: Boolean = False; CachedXF: Boolean = False): TArray<Cardinal>;
     function ShaderCode(Kind: TGXShaderKind; Raster: Boolean = False; Attachments: Boolean = False; Programmable: Boolean = False; Batched: Boolean = False): TArray<Cardinal>;
     procedure PrepareRasterResources(Programmable: Boolean = False);
+    procedure PrepareDisplay;
+    procedure PrepareDeviceEFB;
+    procedure PrimePipelines(const Title: string);
+    procedure PrimeGeometry;
+    procedure FinishGeometryPrep;
     function PrepareSpanPipeline(Kind: TGXShaderKind): Boolean;
     procedure RecordSpan(Kind: TGXShaderKind; const Push: TPointPush; const Bounds: TGXVulkanPointBounds);
     procedure BindRasterDescriptors(Descriptors: VkDescriptorSet; Programmable: Boolean; Batched: Boolean = False; Direct: Boolean = False; CachedXF: Boolean = False);
@@ -480,6 +516,7 @@ type
     procedure PrepareHardwareBatch;
     procedure PrepareHardwareBatchSet(Programmable: Boolean);
     procedure PrepareBatchGeometry;
+    function CacheBatchVertices(const Input: TGXXFInput; Words: Integer): Integer;
     procedure QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer; const Input: TGXXFInput);
     procedure FlushHardwareBatch;
     function CanQueueHardwareDraw(HasDepth, Programmable: Boolean; CoordinateWords, IndexWords: Integer): Boolean;
@@ -491,6 +528,7 @@ type
     procedure SaveTevProfile;
     procedure PrewarmTev(DepthRule: Integer; Batched: Boolean; Path: TGXRasterPath = rpBase; Vertex: VkShaderModule = 0);
     function PrepareRasterPipeline(Kind: TGXGeometryShaderKind; DepthRule: Integer = -1; Batched: Boolean = False): Boolean;
+    procedure PrepareAttachmentImages;
     procedure PrepareAttachments;
     procedure FlushAttachments(KeepResident: Boolean = False);
     procedure ExtendAttachments(const Bounds: TGXVulkanPointBounds);
@@ -516,6 +554,7 @@ type
     procedure SubmitDraws(WaitForCompletion: Boolean; RetireAll: Boolean = True);
     procedure SubmitFullBatch;
     procedure FlushDraws;
+    function CreateBlitKernel(resident: Boolean): TVulkanKernel;
     procedure PrepareEFBBlitKernel(var Kernel: TVulkanKernel; resident: Boolean);
     procedure BindBlitOutput(Kernel: TVulkanKernel; SetIndex: Integer; Buffer: TVulkanBuffer; Offset: UInt64 = 0; Size: UInt64 = VK_WHOLE_SIZE);
     function BeginEFBBlit(out Kernel: TVulkanKernel; KeepResident: Boolean = False): Boolean;
@@ -592,6 +631,7 @@ type
     {$IFDEF GC_VULKAN_TEXTURES}
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); override;
     procedure ResolveMemoryCopy; overload; override;
+    function PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer; override;
     function PendingCopyTouches(Address, Count: Cardinal): Boolean; override;
     procedure ResolveMemoryCopy(Address, Count: Cardinal); overload; override;
     function CanUseTextureCopy(Address, Count: Cardinal): Boolean; override;
@@ -911,7 +951,21 @@ begin
     Move(Key[0], Data[0], ShaderDigestSize);
     Move(Digest[0], Data[ShaderDigestSize], ShaderDigestSize);
     Move(Bytes[0], Data[2 * ShaderDigestSize], Length(Bytes));
-    Storage.WriteBytes(FileName, Data);
+    // These are disposable, digest-checked artifacts. Publish a complete
+    // file atomically without forcing a disk flush per compiled shader.
+    var Temporary := TPath.Combine(ExtractFilePath(FileName), TGUID.NewGuid.ToString + '.tmp');
+    try
+      var Output := Storage.OpenWrite(Temporary);
+      try
+        Output.WriteBuffer(Data[0], Length(Data));
+      finally
+        Output.Free;
+      end;
+      Storage.Replace(Temporary, FileName);
+    except
+      Storage.Delete(Temporary);
+      raise;
+    end;
   except
     on E: Exception do
       if E is EOutOfMemory then
@@ -1298,6 +1352,8 @@ begin
       '(Y >= Params.ResidentTop) and (Y < Params.ResidentBottom) then ' +
       '    Exit(ImageLoad(ResidentColor, Integer2(X, Y)).X and $FFFFFF);' + sLineBreak +
       '  Result := Framebuffer[Y * EFBWidth + X];', []);
+    Source := StringReplace(Source, '  Result := Framebuffer[Address];',
+      '  Result := ReadResidentWord(Address);', []);
     var ReadbackWord := 'Framebuffer[Source + Row * EFBWidth + Column]';
     Source := StringReplace(Source, ReadbackWord,
       'ReadResidentWord(Source + Row * EFBWidth + Column)', []);
@@ -1429,10 +1485,28 @@ end;
 constructor TGXPipelineCompiler.Create(Owner: TGXVulkanTextures);
 begin
   FOwner := Owner;
-  FWake := TEvent.Create(nil, False, False, '');
+  FReady := TEvent.Create(nil, False, False, '');
+  FWake := TSemaphore.Create(nil, 0, Length(FQueue) + Length(FHelpers) + 1, '');
   inherited Create(False);
   {$IFDEF MSWINDOWS}
   Priority := tpLower;
+  {$ENDIF}
+  {$IF Defined(WIN64) and Defined(CPUX64)}
+  for var Index := 0 to Min(Length(FHelpers), TThread.ProcessorCount div 2 - 1) - 1 do
+  try
+    var Helper := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        Self.Execute;
+      end);
+    Helper.FreeOnTerminate := False;
+    FHelpers[Index] := Helper;
+    Helper.Priority := tpLower;
+    Helper.Start;
+  except
+    on E: EThread do
+      Break;
+  end;
   {$ENDIF}
 end;
 
@@ -1440,15 +1514,113 @@ destructor TGXPipelineCompiler.Destroy;
 begin
   Terminate;
   if FWake <> nil then
-    FWake.SetEvent;
+    for var Index := 0 to Length(FHelpers) do
+      FWake.Release;
+  for var Worker in FHelpers do
+    Worker.Free;
   inherited;
+  FReady.Free;
   FWake.Free;
+  if (FProfileFile <> '') and ((FPrevious = nil) or
+    not CompareMem(@FPrevious[0], @FRequested[0], Length(FRequested))) then
+    for var Value in FRequested do
+      if Value <> 0 then
+      begin
+        try
+          WriteCachePayload(FOwner.FShaderStorage, FProfileFile, FProfileKey, FRequested, Length(FRequested));
+        except
+          on E: EOutOfMemory do
+            ;
+        end;
+        Break;
+      end;
   for var Index := 0 to FCount - 1 do
   begin
     var Job := FQueue[Index];
     Job.Kernel.Free;
     if Job.Pipeline <> 0 then
       FOwner.FCompute.API.vkDestroyPipeline(FOwner.FCompute.Device, Job.Pipeline, nil);
+  end;
+end;
+
+procedure TGXPipelineCompiler.LoadProfile(const Title: string);
+begin
+  if (Title = '') or (FOwner.FShaderStorage = nil) then
+    Exit;
+  var Digest := THashSHA2.Create;
+  Digest.Update('RetroMul GameCube pipeline usage v1');
+  Digest.Update(Title);
+  FProfileKey := Digest.HashAsBytes;
+  FProfileFile := ShaderCacheLocation(FOwner.FShaderStorage, 'pipelines-' + Digest.HashAsString + '.bin');
+  SetLength(FRequested, Length(FQueue));
+  if not ReadCachePayload(FOwner.FShaderStorage, FProfileFile, FProfileKey, Length(FRequested), FPrevious) or
+    (Length(FPrevious) <> Length(FRequested)) then
+    FPrevious := nil;
+end;
+
+function TGXPipelineCompiler.ProfileIndex(Kind: TGXShaderKind; Slot: Integer): Integer;
+begin
+  Result := (Ord(Kind) - Ord(gsEFBTransfer)) * (LastSlot + 4) + Slot + 3;
+end;
+
+procedure TGXPipelineCompiler.Prime(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule);
+begin
+  // A profile may only narrow the built-in list. Never use disk data as
+  // an index, pipeline description, shader or Vulkan handle.
+  if (FCount < MaxStartupJobs) and ((FPrevious = nil) or (FPrevious[ProfileIndex(Kind, Slot)] <> 0)) then
+    Enqueue(Kind, Slot, Vertex);
+end;
+
+procedure TGXPipelineCompiler.PrimeDirect(Kind: TGXGeometryShaderKind; Rule: Integer);
+const
+  VaryingWords = GXDirectVaryingGroups * 4 + 2;
+begin
+  var Slot := (1 + Ord(rpDirect)) * DepthRules + Rule;
+  if not FOwner.FDirectRequested or FOwner.FDirectFailed or (FCount >= MaxStartupJobs) or
+    ((FPrevious <> nil) and (FPrevious[ProfileIndex(Kind, Slot)] = 0)) or
+    (FOwner.FCompute.Properties.limits.maxVertexOutputComponents < VaryingWords + 4) or
+    (FOwner.FCompute.Properties.limits.maxFragmentInputComponents < VaryingWords) then
+    Exit;
+  try
+    if FOwner.FDirectVertex[False, False] = 0 then
+      FOwner.FDirectVertex[False, False] := FOwner.FCompute.CreateShaderModule(
+          FOwner.BuildShaderCode(gsVertexXF, True, True, False, False, nil, True));
+    Enqueue(Kind, Slot, FOwner.FDirectVertex[False, False], rpDirect);
+  except
+    on E: EVulkanError do
+      FOwner.FDirectFailed := True;
+  end;
+end;
+
+procedure TGXPipelineCompiler.FinishStartup;
+begin
+  // Interactive scanout can fall back while shaders compile. Offline
+  // rendering must select the same path independent of thread scheduling.
+  if FOwner.FDisplay <> nil then
+    Exit;
+  while TInterlocked.CompareExchange(FCompleted, 0, 0) < FCount do
+    if FReady.WaitFor(INFINITE) <> wrSignaled then
+      raise EVulkanError.Create('GameCube pipeline warmup wait failed');
+end;
+
+function TGXPipelineCompiler.KernelPending(Kind: TGXShaderKind): Boolean;
+begin
+  var Job := Enqueue(Kind, -2);
+  Result := TInterlocked.CompareExchange(Job.Done, 0, 0) = 0;
+end;
+
+procedure TGXPipelineCompiler.QueueVertexSetup;
+begin
+  Enqueue(gsVertexXF, -2);
+  Enqueue(gsRasterClip, -2);
+  Enqueue(gsRasterCompact, -2);
+  if FOwner.FAttachmentRequested then
+  begin
+    Enqueue(gsRasterBatchCompact, -2);
+    {$IFNDEF GC_DISABLE_GX_BATCH_PREP}
+    Enqueue(gsVertexXF, -3);
+    Enqueue(gsRasterClip, -3);
+    {$ENDIF}
   end;
 end;
 
@@ -1464,7 +1636,9 @@ begin
   // Slot -1 has no attachments. Each block after the single-draw rules
   // represents the attachment rules for one batched vertex path.
   var Slot := DepthRule;
-  if Batched then
+  if Batched and (DepthRule < 0) then
+    Slot := BufferBatchSlot
+  else if Batched then
     Inc(Slot, (1 + Ord(Path)) * DepthRules);
   var Job := Request(Kind, Slot, Vertex, Path);
   if Job = nil then
@@ -1473,7 +1647,7 @@ begin
   Job.Pipeline := 0;
 end;
 
-function TGXPipelineCompiler.Request(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule; Path: TGXRasterPath): PGXPipelineJob;
+function TGXPipelineCompiler.Enqueue(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule; Path: TGXRasterPath): PGXPipelineJob;
 begin
   Result := @FJobs[Kind, Slot];
   if not Result.Submitted then
@@ -1482,31 +1656,46 @@ begin
     Result.resident := (Slot = -3) and (Kind < gsRasterVertex);
     Result.Graphics := Slot >= -1;
     Result.Batched := (Slot >= DepthRules) or ((Slot = -3) and (Kind >= gsRasterVertex));
-    Result.DepthRule := Slot mod DepthRules;
+    if Slot = BufferBatchSlot then
+      Result.DepthRule := EFBAttachmentUnavailable
+    else
+      Result.DepthRule := Slot mod DepthRules;
     Result.Path := Path;
     Result.Vertex := Vertex;
     Result.Submitted := True;
+    // Only the GX decoder publishes jobs. One semaphore credit transfers
+    // ownership of exactly one immutable queue entry to a compiler.
     FQueue[FCount] := Result;
-    TInterlocked.Increment(FCount);
-    FWake.SetEvent;
+    Inc(FCount);
+    FWake.Release;
   end;
-  if TInterlocked.CompareExchange(Result.Done, 0, 0) = 0 then
-    Exit(nil);
+end;
+
+function TGXPipelineCompiler.Request(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule; Path: TGXRasterPath): PGXPipelineJob;
+begin
+  if FRequested <> nil then
+    FRequested[ProfileIndex(Kind, Slot)] := 1;
+  Result := Enqueue(Kind, Slot, Vertex, Path);
+  // Direct presentation has a software fallback. Offline scanout must keep
+  // its deterministic raster path regardless of compiler scheduling.
+  while TInterlocked.CompareExchange(Result.Done, 0, 0) = 0 do
+  begin
+    if FOwner.FDisplay <> nil then
+      Exit(nil);
+    if FReady.WaitFor(INFINITE) <> wrSignaled then
+      raise EVulkanError.Create('GameCube pipeline completion wait failed');
+  end;
   if (Result.Kernel = nil) and (Result.Pipeline = 0) then
     raise EVulkanError.Create('GameCube pipeline creation failed');
 end;
 
 procedure TGXPipelineCompiler.Execute;
 begin
-  var Next := 0;
   while not Terminated do
   begin
-    if Next = TInterlocked.CompareExchange(FCount, 0, 0) then
-    begin
-      FWake.WaitFor(INFINITE);
-      Continue;
-    end;
-    var Job := FQueue[Next];
+    if (FWake.WaitFor(INFINITE) <> wrSignaled) or Terminated then
+      Exit;
+    var Job := FQueue[TInterlocked.Increment(FNext) - 1];
     try
       if Job.Graphics then
       begin
@@ -1522,8 +1711,14 @@ begin
         if not Terminated then
           Job.Pipeline := FOwner.CreateRasterPipeline(Job.DepthRule, Code, 0, Job.Vertex);
       end
+      else if Job.Kind = gsEFBTransfer then
+        Job.Kernel := FOwner.CreateBlitKernel(Job.resident)
       else if Job.Kind >= gsRasterVertex then
-        Job.Kernel := FOwner.CreateSetupKernel(Job.Kind, Job.Batched)
+      begin
+        if Job.Kind = gsAttachmentImageTransfer then
+          FOwner.ShaderCode(gsRasterVertex);
+        Job.Kernel := FOwner.CreateSetupKernel(Job.Kind, Job.Batched);
+      end
       else
         Job.Kernel := FOwner.CreateDrawKernel(Job.Kind, Job.resident);
     except
@@ -1532,7 +1727,8 @@ begin
         ;
     end;
     TInterlocked.Exchange(Job.Done, 1);
-    Inc(Next);
+    TInterlocked.Increment(FCompleted);
+    FReady.SetEvent;
   end;
 end;
 
@@ -1741,7 +1937,7 @@ begin
     (Ord(Key.Kind) <= Ord(High(TGXGeometryShaderKind))) and
     (Key.DepthRule >= -1) and (Key.DepthRule <= EFBAttachmentProgrammable) and
     (PByte(@Key.Batched)^ <= 1) and (Ord(Key.Path) <= Ord(High(TGXRasterPath))) and
-    (not Key.Batched or (Key.DepthRule >= 0)) and
+    (not Key.Batched or (Key.DepthRule >= 0) or (Key.Path = rpBase)) and
     (Key.ProgramState.Count > 0) and (Key.ProgramState.Count <= GXPointTevStages) and CanSpecializeTev(Key);
 end;
 
@@ -1926,7 +2122,8 @@ begin
   FCommandWorker.Free;
   FDisplayCommands.Free;
   FDisplayKernel.Free;
-  FDisplayPixels.Free;
+  for var Pixels in FDisplayPixels do
+    Pixels.Free;
   FDisplayUpload.Free;
   for var Readback in FXFBSyncReadbacks do
     Readback.Free;
@@ -1963,7 +2160,7 @@ begin
         if FAttachmentPipelines[Kind, Rule] <> 0 then
           API.vkDestroyPipeline(Device, FAttachmentPipelines[Kind, Rule], nil);
     for var Kind := Low(TGXGeometryShaderKind) to High(TGXGeometryShaderKind) do
-      for var Rule := 0 to EFBAttachmentProgrammable do
+      for var Rule := EFBAttachmentUnavailable to EFBAttachmentProgrammable do
         if FAttachmentBatchPipelines[Kind, Rule] <> 0 then
           API.vkDestroyPipeline(Device, FAttachmentBatchPipelines[Kind, Rule], nil);
     for var HasDepth := False to True do
@@ -2163,7 +2360,9 @@ end;
 
 function TGXVulkanTextures.TakeDrawKernel(Kind: TGXShaderKind; resident: Boolean): TVulkanKernel;
 begin
-  if FPipelineCompiler = nil then
+  // Consume prebuilt kernels once. Offline misses can still compile directly.
+  if (FPipelineCompiler = nil) or ((FDisplay = nil) and not resident and
+    (FPipelineCompiler.FRequested = nil) and not FPipelineCompiler.FJobs[Kind, -2].Submitted) then
     Exit(CreateDrawKernel(Kind, resident));
   var Job := FPipelineCompiler.RequestKernel(Kind, resident);
   if Job = nil then
@@ -2595,6 +2794,248 @@ begin
   Inc(FSpanDrawCount);
 end;
 
+procedure TGXVulkanTextures.PrepareDeviceEFB;
+begin
+  if FEFB = nil then
+  begin
+    if FDeviceInput = nil then
+    begin
+      SetLength(FDeviceTextureShadow, DeviceTextureBudget);
+      const CachedBytes = DeviceTextureBudget + EFBTextureSlots * EFBTextureSlotBytes;
+      if (FPendingMemoryCopy <> nil) and (FCompute.Properties.limits.maxStorageBufferRange >= CachedBytes) and
+        (EFBTextureSlotBytes mod FCompute.Properties.limits.minStorageBufferOffsetAlignment = 0) then
+      try
+        FDeviceInput := FCompute.CreateBuffer(CachedBytes, vbkDevice);
+        FResidentEFBEnabled := True;
+      except
+        on E: EVulkanError do
+          FResidentEFBEnabled := False;
+      end;
+      if FDeviceInput = nil then
+        FDeviceInput := FCompute.CreateBuffer(DeviceTextureBudget, vbkDevice);
+    end;
+    if FDeviceDraw = nil then
+      FDeviceDraw := FCompute.CreateBuffer(SizeOf(TGXVulkanPointDraw), vbkDevice);
+    if FDeviceCoordinates = nil then
+      FDeviceCoordinates := FCompute.CreateBuffer(GXMaxDrawCoordinateCount * SizeOf(Integer), vbkDevice,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT or
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT or VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    FEFB := FCompute.CreateBuffer(PixelMetricOffset + PixelMetricBytes, vbkDevice);
+    if FDrawKernel <> nil then
+      BindPointDeviceSet;
+    if FDynamicMipKernel <> nil then
+      BindDeviceKernel(FDynamicMipKernel);
+  end;
+end;
+
+procedure TGXVulkanTextures.PrimePipelines(const Title: string);
+const
+  LessOrEqual = 3;
+begin
+  if FGeometryPrimed or (FEFB <> nil) or not FAttachmentRequested or FAttachmentFailed or FRasterFailed or
+    (FCompute.Properties.limits.subPixelPrecisionBits < 4) or
+    (FCompute.Properties.limits.standardSampleLocations = 0) then
+    Exit;
+  if FPipelineCompiler = nil then
+  try
+    FPipelineCompiler := TGXPipelineCompiler.Create(Self);
+  except
+    on E: EThread do
+      Exit;
+  end;
+  // The actual device allocation determines the EFB descriptor count.
+  // Publish neither blit variant before that decision is final.
+  PrepareDeviceEFB;
+  FGeometryPrimed := True;
+  try
+    PrepareRasterResources;
+  except
+    on E: EVulkanError do
+    begin
+      FRasterFailed := True;
+      Exit;
+    end;
+  end;
+  try
+    PrepareAttachmentImages;
+  except
+    on E: EVulkanError do
+    begin
+      FAttachmentFailed := True;
+      Exit;
+    end;
+  end;
+  if FRasterVertex = 0 then
+    FRasterVertex := FCompute.CreateShaderModule(ShaderCode(gsRasterVertex));
+  var Compiler := FPipelineCompiler;
+  Compiler.LoadProfile(Title);
+  Compiler.Prime(gsGeometry, -2);
+  Compiler.Prime(gsEFBTransfer, -2);
+  Compiler.Prime(gsAttachmentImageTransfer, -2);
+  if FAttachmentStorageView <> 0 then
+  begin
+    if FCompute.Features.PixelInterlock then
+    try
+      PrepareRasterResources(True);
+      Compiler.Prime(gsGeometry, EFBAttachmentProgrammable, FRasterVertex);
+    except
+      on E: EVulkanError do
+        FAttachmentBlendFailed := True;
+    end;
+    Compiler.Prime(gsGeometry, -3);
+    Compiler.Prime(gsEFBTransfer, -3);
+  end;
+  for var Kind := gsGeometry to gsGeometryMip do
+  begin
+    Compiler.Prime(Kind, LessOrEqual, FRasterVertex);
+    Compiler.Prime(Kind, TGXPipelineCompiler.DepthRules + LessOrEqual, FRasterVertex);
+  end;
+  Compiler.Prime(gsVertexXF, -2);
+  Compiler.Prime(gsRasterClip, -2);
+  Compiler.Prime(gsRasterCompact, -2);
+  Compiler.Prime(gsRasterBatchCompact, -2);
+  {$IFNDEF GC_DISABLE_GX_BATCH_PREP}
+  Compiler.Prime(gsVertexXF, -3);
+  Compiler.Prime(gsRasterClip, -3);
+  {$ENDIF}
+  Compiler.Prime(gsRasterSetup, -2);
+  Compiler.Prime(gsRaster, -2);
+  Compiler.Prime(gsGeometryMip, -2);
+  if FCompute.Features.PixelInterlock then
+  begin
+    Compiler.Prime(gsGeometryMip, -1, FRasterVertex);
+    Compiler.Prime(gsGeometry, -1, FRasterVertex);
+    if (FAttachmentStorageView <> 0) and not FAttachmentBlendFailed then
+      Compiler.Prime(gsGeometryMip, EFBAttachmentProgrammable, FRasterVertex);
+  end;
+  if FAttachmentStorageView <> 0 then
+    Compiler.Prime(gsGeometryMip, -3);
+  // Direct XF uses a different vertex module and pipeline slot.
+  // Queue its first draws together with the corresponding geometry path.
+  for var Kind in [gsGeometry, gsGeometryMip, gsGeometryFogMip] do
+    Compiler.PrimeDirect(Kind, LessOrEqual);
+  if (Compiler.FPrevious = nil) and (FDisplay = nil) then
+  begin
+    // A switch from attachment rendering to pixel interlock can occur
+    // mid-scene, well after the first textured triangles.
+    if FCompute.Features.PixelInterlock then
+      for var Kind in [gsGeometryFogMip, gsGeometryIndirectFogMip] do
+        Compiler.Prime(Kind, -1, FRasterVertex);
+    for var Kind in [gsGeometryFog, gsGeometryFogMip, gsGeometryIndirectFogMip] do
+    begin
+      Compiler.Prime(Kind, LessOrEqual, FRasterVertex);
+      Compiler.Prime(Kind, TGXPipelineCompiler.DepthRules + LessOrEqual, FRasterVertex);
+      Compiler.Prime(Kind, -2);
+      if FAttachmentStorageView <> 0 then
+        Compiler.Prime(Kind, -3);
+    end;
+  end;
+  // Replay only observed rules from the remaining allowlisted variants.
+  if Compiler.FPrevious <> nil then
+    for var Kind := Low(TGXGeometryShaderKind) to High(TGXGeometryShaderKind) do
+    begin
+      Compiler.Prime(Kind, -2);
+      if FAttachmentStorageView <> 0 then
+        Compiler.Prime(Kind, -3);
+      if FCompute.Features.PixelInterlock then
+      begin
+        Compiler.Prime(Kind, -1, FRasterVertex);
+        if FAttachmentRequested then
+          Compiler.Prime(Kind, TGXPipelineCompiler.BufferBatchSlot, FRasterVertex);
+        if (FAttachmentStorageView <> 0) and not FAttachmentBlendFailed then
+          Compiler.Prime(Kind, EFBAttachmentProgrammable, FRasterVertex);
+      end;
+      for var Rule := 0 to EFBAttachmentNoDepth do
+      begin
+        Compiler.Prime(Kind, Rule, FRasterVertex);
+        Compiler.Prime(Kind, TGXPipelineCompiler.DepthRules + Rule, FRasterVertex);
+        if not (Kind in [gsGeometryIndirectFogZ, gsGeometryIndirectFogZMip]) then
+          Compiler.PrimeDirect(Kind, Rule);
+      end;
+    end;
+  // Older profiles only recorded the tiled kernels for these packets.
+  // Warm the corresponding indexed variants within the existing job cap.
+  if (Compiler.FPrevious <> nil) and FAttachmentRequested then
+    for var Kind := gsGeometry to gsGeometryFogMip do
+    begin
+      if (Compiler.FCount < TGXPipelineCompiler.MaxStartupJobs) and FCompute.Features.PixelInterlock and
+        (Compiler.FPrevious[Compiler.ProfileIndex(Kind, -2)] <> 0) then
+        Compiler.Enqueue(Kind, TGXPipelineCompiler.BufferBatchSlot, FRasterVertex);
+      if (Compiler.FCount < TGXPipelineCompiler.MaxStartupJobs) and
+        (Compiler.FPrevious[Compiler.ProfileIndex(Kind, -3)] <> 0) then
+        Compiler.Enqueue(Kind, TGXPipelineCompiler.DepthRules + EFBAttachmentNoDepth, FRasterVertex);
+    end;
+  if FDisplay <> nil then
+  try
+    PrepareDisplay;
+  except
+    on E: EVulkanError do
+      FDisplayFailed := True;
+  end;
+  Compiler.FinishStartup;
+end;
+
+procedure TGXVulkanTextures.PrimeGeometry;
+begin
+  if not FAttachmentRequested or FAttachmentFailed or FRasterFailed or
+    (FCompute.Properties.limits.subPixelPrecisionBits < 4) or
+    (FCompute.Properties.limits.standardSampleLocations = 0) then
+    Exit;
+  if FPipelineCompiler = nil then
+  try
+    FPipelineCompiler := TGXPipelineCompiler.Create(Self);
+  except
+    on E: EThread do
+      Exit;
+  end;
+
+  // Do not wait on speculative work, even during offline scanout.
+  FPipelineCompiler.Enqueue(gsAttachmentImageTransfer, -2);
+  FGeometryPending := True;
+end;
+
+procedure TGXVulkanTextures.FinishGeometryPrep;
+const
+  LessOrEqual = 3;
+begin
+  if FPipelineCompiler.KernelPending(gsAttachmentImageTransfer) then
+    Exit;
+  FGeometryPending := False;
+  if FAttachmentFailed then
+    Exit;
+  // A tiled geometry pass often precedes hardware triangles. Only the GX
+  // thread creates render passes and binds descriptors to the finished jobs.
+  try
+    PrepareRasterResources;
+    PrepareAttachments;
+    if FRasterVertex = 0 then
+      FRasterVertex := FCompute.CreateShaderModule(ShaderCode(gsRasterVertex));
+  except
+    on E: EVulkanError do
+    begin
+      FAttachmentFailed := True;
+      Exit;
+    end;
+  end;
+  FPipelineCompiler.Enqueue(gsGeometry, LessOrEqual, FRasterVertex);
+  FPipelineCompiler.Enqueue(gsRasterSetup, -2);
+  FPipelineCompiler.QueueVertexSetup;
+  FPipelineCompiler.Enqueue(gsGeometry, TGXPipelineCompiler.DepthRules + LessOrEqual, FRasterVertex);
+  if FAttachmentStorageView <> 0 then
+  begin
+    FPipelineCompiler.Enqueue(gsEFBTransfer, -3);
+    if FCompute.Features.PixelInterlock then
+    try
+      PrepareRasterResources(True);
+      FPipelineCompiler.Enqueue(gsGeometry, EFBAttachmentProgrammable, FRasterVertex);
+    except
+      on E: EVulkanError do
+        FAttachmentBlendFailed := True;
+    end;
+    FPipelineCompiler.Enqueue(gsGeometry, -3);
+  end;
+end;
+
 function TGXVulkanTextures.PrepareRasterPipeline(Kind: TGXGeometryShaderKind; DepthRule: Integer; Batched: Boolean): Boolean;
 begin
   Result := True;
@@ -2609,6 +3050,9 @@ begin
     Exit;
   if DepthRule >= 0 then
   try
+    if (FAttachmentTransferKernel = nil) and (FDisplay <> nil) and
+      (FPipelineCompiler <> nil) and FPipelineCompiler.KernelPending(gsAttachmentImageTransfer) then
+      Exit(False);
     PrepareAttachments;
   except
     on E: EVulkanError do
@@ -2853,7 +3297,7 @@ begin
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_INDEX_BUFFER_BIT or
     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   FHardwarePlanBuffer := FCompute.CreateBuffer(PacketCapacity * SizeOf(TRasterBatchEntry), vbkDevice);
-  FBatchCompactKernel := FCompute.CreateKernel(ShaderCode(gsRasterBatchCompact), 3, 0, EntryPoint);
+  FBatchCompactKernel := TakeSetupKernel(gsRasterBatchCompact, False);
   FBatchCompactKernel.Bind(0, FHardwareCoordinates);
   FBatchCompactKernel.Bind(1, FHardwareIndices);
   FBatchCompactKernel.Bind(2, FHardwarePlanBuffer);
@@ -2893,7 +3337,23 @@ begin
   {$ENDIF}
   if not FHardwareBatchReady then
     Exit;
-  FBatchInput := FCompute.CreateBuffer(GXHardwareInputWords * SizeOf(Integer), vbkDevice);
+  // Reserve the tail for immutable vertex streams. Shader offsets are in
+  // words within the same buffer as the transient headers and XF registers.
+  try
+    SetLength(FBatchInputWords, GXHardwareInputWords + GXResidentVertexWords);
+    FBatchInput := FCompute.CreateBuffer(Length(FBatchInputWords) * SizeOf(Integer), vbkDevice);
+  except
+    on E: EVulkanError do
+      SetLength(FBatchInputWords, GXHardwareInputWords);
+    on E: EOutOfMemory do
+      SetLength(FBatchInputWords, GXHardwareInputWords);
+  end;
+  if FBatchInput = nil then
+    FBatchInput := FCompute.CreateBuffer(GXHardwareInputWords * SizeOf(Integer), vbkDevice);
+  FVertexEnd := GXHardwareInputWords;
+  FVertexUploaded := FVertexEnd;
+  FVertexCacheFull := False;
+  FillChar(FVertexCache, SizeOf(FVertexCache), 0);
   FBatchClipVertices := FCompute.CreateBuffer(GXHardwareInputWords * SizeOf(Integer), vbkDevice);
   FBatchXFKernel := TakeSetupKernel(gsVertexXF, True);
   FBatchXFKernel.Bind(0, FBatchInput);
@@ -2906,18 +3366,116 @@ begin
   FBatchClipKernel.Bind(2, FHardwareCoordinates);
   FBatchClipKernel.Bind(3, FHardwarePlanBuffer);
   FBatchClipKernel.Bind(4, FHardwareIndices);
-  SetLength(FBatchInputWords, GXHardwareInputWords);
   FBatchInputCount := GXBatchInputStart;
+end;
+
+{$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+function EqualGeometry64(A, B: Pointer; Bytes: NativeInt): Boolean;
+asm
+        .       NOFRAME
+  // Compare whole cache lines with SSE2. End the last comparison exactly
+  // at the stream boundary, overlapping the preceding block if necessary.
+        SUB     R8, 64
+        XOR     R9D, R9D
+
+@@Compare:
+        MOVDQU  XMM0, [RCX + R9]
+        MOVDQU  XMM1, [RDX + R9]
+        MOVDQU  XMM2, [RCX + R9 + 16]
+        MOVDQU  XMM3, [RDX + R9 + 16]
+        PCMPEQB XMM0, XMM1
+        PCMPEQB XMM2, XMM3
+        MOVDQU  XMM1, [RCX + R9 + 32]
+        MOVDQU  XMM3, [RDX + R9 + 32]
+        PAND    XMM0, XMM2
+        PCMPEQB XMM1, XMM3
+        MOVDQU  XMM2, [RCX + R9 + 48]
+        MOVDQU  XMM3, [RDX + R9 + 48]
+        PCMPEQB XMM2, XMM3
+        PAND    XMM0, XMM1
+        PAND    XMM0, XMM2
+        PMOVMSKB EAX, XMM0
+        CMP     EAX, $FFFF
+        JNE     @@Different
+        CMP     R9, R8
+        JAE     @@Equal
+        ADD     R9, 64
+        CMP     R9, R8
+        CMOVA   R9, R8
+        JMP     @@Compare
+
+@@Equal:
+        MOV     EAX, 1
+        RET
+
+@@Different:
+        XOR     EAX, EAX
+end;
+{$ENDIF}
+
+function EqualGeometry(A, B: Pointer; Bytes: NativeInt): Boolean; inline;
+begin
+  {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
+  if Bytes >= 64 then
+    Exit(EqualGeometry64(A, B, Bytes));
+  {$ENDIF}
+  Result := CompareMem(A, B, Bytes);
+end;
+
+function TGXVulkanTextures.CacheBatchVertices(const Input: TGXXFInput; Words: Integer): Integer;
+const
+  VertexWords = SizeOf(TGXRawVertex) div SizeOf(Integer);
+begin
+  var Bytes := Words * SizeOf(Integer);
+  var Data := PByte(Input.Vertices);
+  if (Length(FBatchInputWords) > GXHardwareInputWords) and (Words >= VertexWords) then
+  begin
+    // Sample positions only to choose a bucket. Compare the entire decoded
+    // stream, including attributes and matrix indices, before reusing it.
+    var Middle := Data + (Words div (2 * VertexWords)) * SizeOf(TGXRawVertex);
+    var Last := Data + Bytes - SizeOf(TGXRawVertex);
+    var Key := PCardinal(Data)^ xor (PCardinal(Data + 4)^ shr 7) xor (PCardinal(Data + 8)^ shl 5) xor Cardinal(Words);
+    Key := Key xor (PCardinal(Last)^ shl 3) xor (PCardinal(Last + 4)^ shr 3) xor PCardinal(Last + 8)^;
+    Key := Key xor PCardinal(Middle)^ xor (PCardinal(Middle + 4)^ shr 2);
+    Key := Cardinal((UInt64(Key xor (Key shr 16)) * $9E3779B1) and $FFFFFFFF);
+    var First := Integer((Key xor (Key shr 16)) and (GXVertexCacheSlots - 1));
+    var Slot: Integer;
+    for var Probe := 0 to GXVertexCacheProbes - 1 do
+    begin
+      Slot := (First + Probe) and (GXVertexCacheSlots - 1);
+      if FVertexCache[Slot].Words = 0 then
+        Break;
+      if (FVertexCache[Slot].Words = Words) and EqualGeometry(@FBatchInputWords[FVertexCache[Slot].Base], Data, Bytes) then
+        Exit(FVertexCache[Slot].Base);
+    end;
+
+    // Append even on a hash collision. Earlier packets in this batch may
+    // still reference the old range through their own VertexBase.
+    if Words <= Length(FBatchInputWords) - FVertexEnd then
+    begin
+      Result := FVertexEnd;
+      Move(Data^, FBatchInputWords[Result], Bytes);
+      Inc(FVertexEnd, Words);
+      FVertexCache[Slot].Base := Result;
+      FVertexCache[Slot].Words := Words;
+      Exit;
+    end;
+    FVertexCacheFull := True;
+  end;
+
+  Result := FBatchInputCount;
+  Move(Data^, FBatchInputWords[Result], Bytes);
+  Inc(FBatchInputCount, Words);
 end;
 
 procedure TGXVulkanTextures.QueueBatchGeometry(Slot: Integer; const Coordinates: array of Integer; Count, Vertices: Integer; const Input: TGXXFInput);
 
   function RegistersEqual(Base: Integer): Boolean;
   begin
-    Result := CompareMem(@FBatchInputWords[Base], @Input.Registers^[0], GXBatchNormalBase * SizeOf(Integer)) and
-      CompareMem(@FBatchInputWords[Base + GXBatchNormalBase], @Input.Registers^[$400], $68 * SizeOf(Integer)) and
-      CompareMem(@FBatchInputWords[Base + GXBatchPostBase], @Input.Registers^[$500], $180 * SizeOf(Integer)) and
-      CompareMem(@FBatchInputWords[Base + GXBatchControlBase], @Input.Registers^[$1000], $58 * SizeOf(Integer));
+    Result := EqualGeometry(@FBatchInputWords[Base], @Input.Registers^[0], GXBatchNormalBase * SizeOf(Integer)) and
+      EqualGeometry(@FBatchInputWords[Base + GXBatchNormalBase], @Input.Registers^[$400], $68 * SizeOf(Integer)) and
+      EqualGeometry(@FBatchInputWords[Base + GXBatchPostBase], @Input.Registers^[$500], $180 * SizeOf(Integer)) and
+      EqualGeometry(@FBatchInputWords[Base + GXBatchControlBase], @Input.Registers^[$1000], $58 * SizeOf(Integer));
   end;
 
   procedure CopyRegisters(Base: Integer);
@@ -2950,9 +3508,7 @@ begin
     Inc(FBatchInputCount, GXBatchRegisterWords);
   end;
   Packet.RegisterBase := FBatchRegisterBase;
-  Packet.VertexBase := FBatchInputCount;
-  Move(Input.Vertices^, FBatchInputWords[FBatchInputCount], (Count - RegisterEnd) * SizeOf(Integer));
-  Inc(FBatchInputCount, Count - RegisterEnd);
+  Packet.VertexBase := CacheBatchVertices(Input, Count - RegisterEnd);
   Packet.ClipBase := FBatchClipCount;
   Inc(FBatchClipCount, Vertices * GXXFClipVertexWords);
 end;
@@ -3267,6 +3823,12 @@ begin
       FirstWord := 0;
     UpdateDeviceBuffer(FBatchInput, FirstWord * SizeOf(Integer), FBatchInputWords[FirstWord],
       (FBatchInputCount - FirstWord) * SizeOf(Integer));
+    if FVertexUploaded < FVertexEnd then
+    begin
+      UpdateDeviceBuffer(FBatchInput, FVertexUploaded * SizeOf(Integer), FBatchInputWords[FVertexUploaded],
+        (FVertexEnd - FVertexUploaded) * SizeOf(Integer));
+      FVertexUploaded := FVertexEnd;
+    end;
     FBatchRegistersValid := True;
   end;
   if FDirectIndexCount <> 0 then
@@ -3296,12 +3858,27 @@ begin
     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT or VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT or VK_PIPELINE_STAGE_VERTEX_INPUT_BIT or
     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
     VK_ACCESS_SHADER_READ_BIT or VK_ACCESS_INDEX_READ_BIT or VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+  // The XF and clip barriers above cover geometry. The storage EFB also
+  // needs visibility of fragment writes from the previous render pass.
+  if FHardwareTev[0].DepthRule < 0 then
+    FCommands.Barrier(DeviceShaderStages or VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_WRITE_BIT or VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT or VK_ACCESS_SHADER_WRITE_BIT);
   if RunCount = 1 then
     FCommands.DrawStorage(FHardwareRunDraws[0], FHardwareRunPushes[0], SizeOf(TPointPush))
   else
     FCommands.DrawStorageBatch(@FHardwareRunDraws[0], RunCount, FHardwareRunPushes[0], SizeOf(TPointPush));
   Inc(FIndexedDrawCount, RunCount);
   Inc(FRenderPassCount);
+  // Recycle only after recording the entire batch. The next upload follows
+  // the same shader-read to transfer-write barrier as the transient stream.
+  if FVertexCacheFull then
+  begin
+    FillChar(FVertexCache, SizeOf(FVertexCache), 0);
+    FVertexCacheFull := False;
+    FVertexEnd := GXHardwareInputWords;
+    FVertexUploaded := FVertexEnd;
+  end;
   FHardwareBatchCount := 0;
   FHardwareCoordinateCount := 0;
   FHardwareIndexCount := 0;
@@ -3441,7 +4018,7 @@ begin
     Inc(FAttachmentBlendCount);
 end;
 
-procedure TGXVulkanTextures.PrepareAttachments;
+procedure TGXVulkanTextures.PrepareAttachmentImages;
 const
   Formats: array[0..1] of VkFormat = (VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_D32_SFLOAT);
   ColorViews: array[0..1] of VkFormat = (VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R32_UINT);
@@ -3573,10 +4150,16 @@ begin
     CheckVulkan(API.vkCreateFramebuffer(Device, @Frame, nil, @FAttachmentFramebuffer[HasDepth]), 'GameCube EFB framebuffer');
   end;
   FAttachmentDepth := FCompute.CreateBuffer(EFBPlaneBytes, vbkDevice);
+end;
+
+procedure TGXVulkanTextures.PrepareAttachments;
+begin
+  if FAttachmentTransferKernel <> nil then
+    Exit;
+  PrepareAttachmentImages;
   if FAttachmentStorageView <> 0 then
   try
-    FAttachmentTransferKernel := TVulkanKernel.Create(FCompute, ShaderCode(gsAttachmentImageTransfer),
-      2, SizeOf(TGXAttachmentTransferPush), [], 1, EntryPoint, 1);
+    FAttachmentTransferKernel := TakeSetupKernel(gsAttachmentImageTransfer, False);
     FAttachmentTransferKernel.BindImage(0, 0, FAttachmentStorageView);
   except
     on E: EVulkanError do
@@ -3809,6 +4392,16 @@ end;
 function TGXVulkanTextures.CreateSetupKernel(Kind: TGXShaderKind; Batched: Boolean): TVulkanKernel;
 begin
   var Code := ShaderCode(Kind, False, False, False, Batched);
+  case Kind of
+    gsAttachmentImageTransfer:
+      Exit(TVulkanKernel.Create(FCompute, Code, 2, SizeOf(TGXAttachmentTransferPush), [], 1, EntryPoint, 1));
+    gsRasterSetup:
+      Exit(FCompute.CreateKernel(Code, 2, SizeOf(Integer), [], 2, EntryPoint));
+    gsRasterCompact:
+      Exit(FCompute.CreateKernel(Code, 2, 0, EntryPoint));
+    gsRasterBatchCompact:
+      Exit(FCompute.CreateKernel(Code, 3, 0, EntryPoint));
+  end;
   if Kind = gsVertexXF then
     Result := FCompute.CreateKernel(Code, 2 + 2 * Ord(Batched), SizeOf(Integer) * Ord(Batched), EntryPoint)
   else
@@ -3820,6 +4413,8 @@ begin
   if FPipelineCompiler = nil then
     Exit(CreateSetupKernel(Kind, Batched));
   var Job := FPipelineCompiler.RequestKernel(Kind, Batched);
+  if Job = nil then
+    Exit(nil);
   Result := Job.Kernel;
   Job.Kernel := nil;
 end;
@@ -3829,6 +4424,17 @@ begin
   Result := True;
   if FCompactKernel <> nil then
     Exit;
+  if FPipelineCompiler <> nil then
+  begin
+    // Submit independent steps together instead of waiting for each
+    // preceding draw to discover the next missing kernel.
+    FPipelineCompiler.QueueVertexSetup;
+    if FAttachmentRequested and not FHardwareBatchReady and (FDisplay <> nil) and
+      FPipelineCompiler.KernelPending(gsRasterBatchCompact) then
+      Exit(False);
+    if FPipelineCompiler.RequestKernel(gsRasterCompact, False) = nil then
+      Exit(False);
+  end;
   try
     PrepareHardwareBatch;
   except
@@ -3875,7 +4481,7 @@ begin
   FXFKernel.Bind(0, FRasterSetupInput);
   FXFKernel.Bind(1, FClipVertices);
   FClipKernel := TakeSetupKernel(gsRasterClip, False);
-  FCompactKernel := FCompute.CreateKernel(ShaderCode(gsRasterCompact), 2, 0, EntryPoint);
+  FCompactKernel := TakeSetupKernel(gsRasterCompact, False);
   FCompactKernel.Bind(0, FRasterSetupInput);
   FCompactKernel.Bind(1, FDeviceCoordinates);
   for var Index := 0 to Sets - 1 do
@@ -4176,37 +4782,21 @@ begin
   begin
     if FDeviceEFBFailed then
       raise EVulkanError.Create('GameCube Vulkan EFB data is unavailable after a submission failure');
-    if FEFB = nil then
-    begin
-      if FDeviceInput = nil then
-      begin
-        SetLength(FDeviceTextureShadow, DeviceTextureBudget);
-        const CachedBytes = DeviceTextureBudget + EFBTextureSlots * EFBTextureSlotBytes;
-        if (FPendingMemoryCopy <> nil) and (FCompute.Properties.limits.maxStorageBufferRange >= CachedBytes) and
-          (EFBTextureSlotBytes mod FCompute.Properties.limits.minStorageBufferOffsetAlignment = 0) then
-        try
-          FDeviceInput := FCompute.CreateBuffer(CachedBytes, vbkDevice);
-          FResidentEFBEnabled := True;
-        except
-          on E: EVulkanError do
-            FResidentEFBEnabled := False;
-        end;
-        if FDeviceInput = nil then
-          FDeviceInput := FCompute.CreateBuffer(DeviceTextureBudget, vbkDevice);
-      end;
-      if FDeviceDraw = nil then
-        FDeviceDraw := FCompute.CreateBuffer(SizeOf(Draw), vbkDevice);
-      if FDeviceCoordinates = nil then
-        FDeviceCoordinates := FCompute.CreateBuffer(GXMaxDrawCoordinateCount * SizeOf(Integer), vbkDevice,
-          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT or VK_BUFFER_USAGE_TRANSFER_SRC_BIT or VK_BUFFER_USAGE_TRANSFER_DST_BIT or
-          VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT or VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-      FEFB := FCompute.CreateBuffer(PixelMetricOffset + PixelMetricBytes, vbkDevice);
-      if FDrawKernel <> nil then
-        BindPointDeviceSet;
-      if FDynamicMipKernel <> nil then
-        BindDeviceKernel(FDynamicMipKernel);
-    end;
+    PrepareDeviceEFB;
 
+    if FGeometryPending then
+      FinishGeometryPrep
+    else if not FGeometryPrimed and Geometry then
+    begin
+      FGeometryPrimed := True;
+      if not HardwareRaster and (GeometryKind = gsGeometry) then
+        PrimeGeometry;
+    end;
+    // Keep ownership on the CPU until the first GPU draw can also be
+    // resolved or copied to XFB without compiling on the presenting thread.
+    if (FDisplay <> nil) and (FBlitKernel = nil) and (FPipelineCompiler <> nil) and
+      FPipelineCompiler.KernelPending(gsEFBTransfer) then
+      Exit(False);
     var Kernel := FDrawKernel;
     var ResidentDraw := False;
     var UsesMip := HasMip or HasDynamicMip;
@@ -4228,6 +4818,17 @@ begin
       (EFBWrite.State.TrackBounds = 0) and (Bounds.Width <= 64) and (Bounds.Height <= 64) and
       (Bounds.Width * Bounds.Height <= 2048) and (CoordinateCount <= GXSmallCoordinateLimit) and
       not FGroupFailed[UsesMip, False];
+    var PreparedTriangles := HardwareRaster and not GeometrySetup and (CoordinateCount >= GXGeometryHeaderWords) and
+      (Coordinates[0] >= 44) and (GeometryVertices mod 3 = 0) and
+      (Int64(GXGeometryHeaderWords) + Int64(GeometryVertices div 3) * Coordinates[0] = CoordinateCount);
+    // Prepared triangles have a tiled fallback. Request only the indexed
+    // pipeline when the packet fits, including the first draw in the arena.
+    var BatchOnly := PreparedTriangles and FAttachmentRequested and not FHardwareBatchFailed[False] and
+      (FCompute.Properties.limits.maxStorageBufferRange >= GXHardwareCoordinateWords * SizeOf(Integer)) and
+      (CoordinateCount < GXHardwareCoordinateWords) and (GeometryVertices <= GXHardwareIndexWords);
+    {$IFDEF GC_DISABLE_GX_RASTER_BATCH}
+    BatchOnly := False;
+    {$ENDIF}
     var AttachmentDepthRule := -1;
     if HardwareRaster then
     begin
@@ -4244,7 +4845,8 @@ begin
             ((State.TrackBounds <> 0) or (State.ZTextureControl <> 0) or
             ((State.PixelFormat = 1) and (State.BlendMode and 1 <> 0))) then
             AttachmentDepthRule := EFBAttachmentProgrammable;
-          if AttachmentDepthRule >= 0 then
+          BatchOnly := BatchOnly and (AttachmentDepthRule <> EFBAttachmentProgrammable);
+          if (AttachmentDepthRule >= 0) and not BatchOnly then
           try
             if not PrepareRasterPipeline(GeometryKind, AttachmentDepthRule) then
               Exit(False);
@@ -4263,7 +4865,8 @@ begin
         begin
           if not FCompute.Features.PixelInterlock then
             Exit(False);
-          if not PrepareRasterPipeline(GeometryKind) then
+          BatchOnly := BatchOnly and not FBufferBatchFailed and (EFBWrite.State.TrackBounds = 0);
+          if not BatchOnly and not PrepareRasterPipeline(GeometryKind) then
             Exit(False);
         end;
       except
@@ -4352,7 +4955,9 @@ begin
         end
         else if FRasterSetup = nil then
         begin
-          FRasterSetup := FCompute.CreateKernel(ShaderCode(gsRasterSetup), 2, SizeOf(Integer), [], 2, EntryPoint);
+          FRasterSetup := TakeSetupKernel(gsRasterSetup, False);
+          if FRasterSetup = nil then
+            Exit(False);
           FRasterSetup.Bind(0, FRasterSetupInput);
           FRasterSetup.Bind(1, FDeviceCoordinates);
           FRasterSetup.ActiveSet := 1;
@@ -4386,16 +4991,18 @@ begin
       else
         ExtendAttachments(Bounds);
     end;
-    var PreparedTriangles := HardwareRaster and not GeometrySetup and (CoordinateCount >= GXGeometryHeaderWords) and
-      (Coordinates[0] >= 44) and (GeometryVertices mod 3 = 0) and
-      (Int64(GXGeometryHeaderWords) + Int64(GeometryVertices div 3) * Coordinates[0] = CoordinateCount);
     var SetupTriangles := HardwareRaster and GeometrySetup and not FullXF;
     var ProgrammableBatch := AttachmentDepthRule = EFBAttachmentProgrammable;
+    // The fragment shader orders overlapping pixels with ordered interlock.
+    // Keep counters and bounding-box side effects on the individual path.
+    var BufferBatch := (FullXF or PreparedTriangles) and (AttachmentDepthRule < 0) and FCompute.Features.PixelInterlock and
+      (PreparedTriangles or (FBatchClipKernel <> nil)) and not FBufferBatchFailed and (EFBWrite.State.TrackBounds = 0);
     var BatchRaster := (FullXF or PreparedTriangles or SetupTriangles) and not FHardwareBatchFailed[ProgrammableBatch] and
-      (not ProgrammableBatch or FProgrammableBatchRequested) and (AttachmentDepthRule >= 0);
+      (not ProgrammableBatch or FProgrammableBatchRequested) and ((AttachmentDepthRule >= 0) or BufferBatch);
     if BatchRaster then
     try
-      if not FHardwareBatchReady and (PreparedTriangles or SetupTriangles) then
+      if not FHardwareBatchReady and (PreparedTriangles or SetupTriangles) and
+        ((FPipelineCompiler = nil) or (FPipelineCompiler.RequestKernel(gsRasterBatchCompact, False) <> nil)) then
         PrepareHardwareBatch;
       BatchRaster := FHardwareBatchReady;
       if BatchRaster then
@@ -4412,7 +5019,10 @@ begin
     except
       on E: EVulkanError do
       begin
-        FHardwareBatchFailed[ProgrammableBatch] := True;
+        if BufferBatch then
+          FBufferBatchFailed := True
+        else
+          FHardwareBatchFailed[ProgrammableBatch] := True;
         BatchRaster := False;
       end;
     end;
@@ -4438,11 +5048,13 @@ begin
       end;
       BatchRaster := (CoordinateWords < GXHardwareCoordinateWords) and (IndexWords <= GXHardwareIndexWords);
     end;
+    if BatchOnly and not BatchRaster then
+      Exit(False); // No texture offsets or EFB uploads have been committed yet.
     var BatchGeometry := BatchRaster and FullXF and (FBatchClipKernel <> nil);
     var DirectMode: ShortInt := -1;
     // The indirect quad Z-fog shader expands all taps. Use indexed triangle
     // records for this variant to avoid a long synchronous driver compile.
-    if FDirectRequested and BatchGeometry and not ProgrammableBatch and
+    if FDirectRequested and BatchGeometry and not ProgrammableBatch and not BufferBatch and
       not (GeometryKind in [gsGeometryIndirectFogZ, gsGeometryIndirectFogZMip]) and
       (Coordinates[21] in [$80, $88, $90, $98, $A0]) then
     begin
@@ -4454,8 +5066,12 @@ begin
         (FCompute.Properties.limits.maxFragmentInputComponents >= VaryingWords) then
         DirectMode := 0;
     end;
-    if not BatchRaster or not CanQueueHardwareDraw(EFBWrite.State.DepthMode and 1 <> 0,
-      ProgrammableBatch, CoordinateWords, IndexWords) or
+    // A programmable image and a storage-buffer draw share a render pass
+    // handle, but not the EFB backing. Do not mix them or cross a CPU upload.
+    if not BatchRaster or (BufferBatch and (EFBWrite.Upload.RegionCount <> 0)) or
+      ((FHardwareBatchCount <> 0) and ((FHardwareTev[0].DepthRule < 0) <> BufferBatch)) or
+      not CanQueueHardwareDraw(EFBWrite.State.DepthMode and 1 <> 0,
+        ProgrammableBatch or BufferBatch, CoordinateWords, IndexWords) or
       (BatchGeometry and ((CoordinateCount > GXHardwareInputWords - FBatchInputCount) or
       (XFVertexCount * GXXFClipVertexWords > GXHardwareInputWords - FBatchClipCount))) then
       FlushHardwareBatch;
@@ -4488,7 +5104,10 @@ begin
     end;
 
     RecordSmallDraws;
-    if (FHardwareBatchCount <> 0) and not BatchGeometry then
+    // Prepared packets write disjoint coordinate ranges and use no XF
+    // scratch. FlushHardwareBatch publishes all transfers in one barrier.
+    var BatchUpload := BatchGeometry or (BatchRaster and PreparedTriangles);
+    if (FHardwareBatchCount <> 0) and not BatchUpload then
     begin
       // The per-packet path reuses its XF and clip scratch.
       FCommands.Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -4571,7 +5190,7 @@ begin
     end;
     Inc(FDrawBatchSize, EFBBytes + TextureBytes + CoordinateBytes + DrawBytes + AxisBytes);
 
-    if not BatchGeometry then
+    if not BatchUpload then
     begin
       var DestinationStages := Cardinal(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
       if HardwareRaster or SpanRaster then
@@ -4695,16 +5314,32 @@ begin
   Kernel.Bind(SetIndex, 2, Buffer, Offset, Size);
 end;
 
+function TGXVulkanTextures.CreateBlitKernel(resident: Boolean): TVulkanKernel;
+begin
+  var BlitSets := EFBTextureSetBase + EFBTextureSlots * Ord(FResidentEFBEnabled);
+  var Code := ShaderCode(gsEFBTransfer, False, resident);
+  if resident then
+    Result := TVulkanKernel.Create(FCompute, Code, 4, SizeOf(TGXVulkanEFBBlit) + 5 * SizeOf(Integer), [], BlitSets, EntryPoint, 1)
+  else
+    Result := FCompute.CreateKernel(Code, 3, SizeOf(TGXVulkanEFBBlit), [], BlitSets, EntryPoint);
+end;
+
 procedure TGXVulkanTextures.PrepareEFBBlitKernel(var Kernel: TVulkanKernel; resident: Boolean);
 begin
   if Kernel <> nil then
     Exit;
   var BlitSets := EFBTextureSetBase + EFBTextureSlots * Ord(FResidentEFBEnabled);
-  var Code := ShaderCode(gsEFBTransfer, False, resident);
-  if resident then
-    Kernel := TVulkanKernel.Create(FCompute, Code, 4, SizeOf(TGXVulkanEFBBlit) + 5 * SizeOf(Integer), [], BlitSets, EntryPoint, 1)
+  if (FPipelineCompiler = nil) or ((FDisplay = nil) and not resident and
+    (FPipelineCompiler.FRequested = nil) and not FPipelineCompiler.FJobs[gsEFBTransfer, -2].Submitted) then
+    Kernel := CreateBlitKernel(resident)
   else
-    Kernel := FCompute.CreateKernel(Code, 3, SizeOf(TGXVulkanEFBBlit), [], BlitSets, EntryPoint);
+  begin
+    var Job := FPipelineCompiler.RequestKernel(gsEFBTransfer, resident);
+    if Job = nil then
+      Exit;
+    Kernel := Job.Kernel;
+    Job.Kernel := nil;
+  end;
   try
     BindBlitOutput(Kernel, 0, FOutput);
     BindXFB(Kernel);
@@ -4730,6 +5365,8 @@ begin
     Exit(False);
   if not FCommands.Recording then
     FCommands.Start(False);
+  if FGeometryPending then
+    FinishGeometryPrep;
   RecordSmallDraws;
   FlushHardwareBatch;
   if KeepResident and FAttachmentDirty and not FAttachmentShadowValid and (FAttachmentStorageView <> 0) and
@@ -4745,6 +5382,8 @@ begin
   begin
     try
       PrepareEFBBlitKernel(FBlitKernel, False);
+      if FBlitKernel = nil then
+        Exit(False);
     except
       on E: EVulkanError do
       begin
@@ -5410,23 +6049,32 @@ begin
   Result := ConvertDisplay(Source, nil, PendingCapture);
 end;
 
-function TGXVulkanTextures.ConvertDisplay(const Layout: TGameCubeScanout; const Bytes: TBytes; PendingCapture: Boolean): TVulkanBuffer;
 type
   TVIPush = record
     Top, Bottom, Stride, XOffset, Width, Height, Interlaced: Cardinal;
   end;
+
+procedure TGXVulkanTextures.PrepareDisplay;
+begin
+  if FDisplayKernel = nil then
+  begin
+    FDisplayCommands := FCompute.CreateCommands(0, True);
+    FDisplayKernel := FCompute.CreateKernel(ShaderCode(gsVI), 2, SizeOf(TVIPush), [], Length(FDisplayPixels), EntryPoint);
+    for var Slot := 0 to High(FDisplayPixels) do
+    begin
+      FDisplayPixels[Slot] := FCompute.CreateBuffer(720 * 1152 * SizeOf(Cardinal), vbkDevice);
+      FDisplayKernel.Bind(Slot, 1, FDisplayPixels[Slot]);
+    end;
+  end;
+end;
+
+function TGXVulkanTextures.ConvertDisplay(const Layout: TGameCubeScanout; const Bytes: TBytes; PendingCapture: Boolean): TVulkanBuffer;
 begin
   Result := nil;
   if FDisplayFailed or (FDisplay = nil) then
     Exit;
   try
-    if FDisplayKernel = nil then
-    begin
-      FDisplayPixels := FCompute.CreateBuffer(720 * 1152 * SizeOf(Cardinal), vbkDevice);
-      FDisplayCommands := FCompute.CreateCommands;
-      FDisplayKernel := FCompute.CreateKernel(ShaderCode(gsVI), 2, SizeOf(TVIPush), EntryPoint);
-      FDisplayKernel.Bind(1, FDisplayPixels);
-    end;
+    PrepareDisplay;
     // Wait for the previous VI dispatch before rewriting its source or descriptor.
     FDisplayCommands.Wait;
     var Source := FXFB;
@@ -5437,10 +6085,14 @@ begin
       FDisplayUpload.Write(0, Bytes[0], Length(Bytes));
       Source := FDisplayUpload;
     end;
-    if Source <> FDisplaySource then
+    // The adapter publishes one surface at a time under the display gate.
+    // The other slot is free for VI while the consumer copies this field.
+    var Next := FDisplaySlot xor 1;
+    FDisplayKernel.ActiveSet := Next;
+    if Source <> FDisplaySource[Next] then
     begin
-      FDisplayKernel.Bind(0, Source);
-      FDisplaySource := Source;
+      FDisplayKernel.Bind(Next, 0, Source);
+      FDisplaySource[Next] := Source;
     end;
     var Push: TVIPush;
     Push.Top := Layout.Top;
@@ -5460,7 +6112,8 @@ begin
     if PendingCapture and (FCommandWorker <> nil) then
       FCommandWorker.Drain;
     FDisplayCommands.Submit;
-    Result := FDisplayPixels;
+    FDisplaySlot := Next;
+    Result := FDisplayPixels[Next];
   except
     on E: EVulkanError do
     begin
@@ -5501,6 +6154,8 @@ begin
   var Kernel: TVulkanKernel;
   if (Readback = nil) or not BeginEFBBlit(Kernel, not UploadTouchesAttachments(Transfer)) then
     Exit(False);
+  if (Blit.PixelFormat = 3) and (Kernel = FResidentBlitKernel) and FAttachmentDepthInImage then
+    CopyResidentDepth(False);
   UploadEFB(Transfer);
   var Output := FOutput;
   var OutputOffset := 0;
@@ -5528,17 +6183,21 @@ begin
     VK_ACCESS_SHADER_WRITE_BIT or VK_ACCESS_TRANSFER_READ_BIT,
     VK_PIPELINE_STAGE_TRANSFER_BIT or DeviceShaderStages,
     VK_ACCESS_TRANSFER_READ_BIT or VK_ACCESS_TRANSFER_WRITE_BIT or VK_ACCESS_SHADER_READ_BIT);
-  if (TextureSlot >= 0) and (FPendingMemoryCopy <> nil) then
+  // Resident texture slots can be sampled directly. Other copies need
+  // a staging buffer even if publication to MEM1 is deferred.
+  if (TextureSlot < 0) or (FPendingMemoryCopy = nil) then
   begin
-    QueueMemoryCopy(Readback, RAM, Destination, Stride, RowBytes, Blit.Height, True, TextureSlot);
-    Exit(True);
+    FCommands.Copy(Output, Readback, OutputOffset, 0, OutputBytes);
+    FCommands.Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   end;
-  FCommands.Copy(Output, Readback, OutputOffset, 0, OutputBytes);
-  FCommands.Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
   if FPendingMemoryCopy <> nil then
   begin
     QueueMemoryCopy(Readback, RAM, Destination, Stride, RowBytes, Blit.Height, True, TextureSlot);
+    // Start the depth conversion before a subsequent CPU access forces
+    // synchronization. QueueMemoryCopy may already have submitted this batch.
+    if (Blit.PixelFormat = 3) and FCommands.Recording then
+      SubmitFullBatch;
     Exit(True);
   end;
   FlushDraws;
@@ -6237,6 +6896,10 @@ begin
   try
     if FDecoder = nil then
       FDecoder := TGXVulkanTextures.Create(FShaderStorage, FDisplay, FPendingMemoryCopy, FRAMVersions, FShaderTitle);
+    {$IF Defined(WIN64) and Defined(CPUX64)}
+    if (FShaderStorage <> nil) and (GetEnvironmentVariable('RETROMUL_GC_PREWARM') <> '0') then
+      FDecoder.PrimePipelines(FShaderTitle);
+    {$ENDIF}
     // Do not compile a speculative mip variant during boot or state restore.
     if FDecoder.FPipelineCompiler = nil then
       FDecoder.PrepareDynamicMip;
@@ -6495,6 +7158,15 @@ begin
     FPendingMemoryCopy := PendingMemoryCopy;
     FRAMVersions := RAMVersions;
   end;
+end;
+
+function TGXVulkanTextureCache.PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer;
+begin
+  if (FDecoder = nil) or (FDecoder.FMemoryCopyCount > Length(Ranges)) then
+    Exit(-1);
+  Result := FDecoder.FMemoryCopyCount;
+  for var Index := 0 to Result - 1 do
+    Ranges[Index] := FDecoder.FMemoryCopies[Index].Range;
 end;
 
 function TGXVulkanTextureCache.PendingCopyTouches(Address, Count: Cardinal): Boolean;

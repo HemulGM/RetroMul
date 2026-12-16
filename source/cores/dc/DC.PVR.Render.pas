@@ -17,7 +17,14 @@
 
 interface
 
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+{$DEFINE PVR_NEON}
+{$ENDIF}
+
 uses
+  {$IFDEF PVR_NEON}
+  HW.JIT,
+  {$ENDIF}
   System.SysUtils, System.Math, System.Classes, System.SyncObjs, DC.Types,
   DC.Memory, DC.PVR, DC.PVR.TA, DC.PVR.Texture, DC.PVR.Scanout,
   Core.Emulation.Types;
@@ -26,8 +33,35 @@ const
   TileSize = 32;
 
 type
+  {$IFDEF PVR_NEON}
+  // Fixed offsets for the leaf routine below. The texture cache owns
+  // Texels until all workers have completed the current scene.
+  TFilteredPixel = packed record
+    EA, EB, EC: array[0..1] of Single;
+    InvArea: Single;
+    IgnoreAlpha: Cardinal;
+    Z: array[0..2] of Double;
+    UV: array[0..2, 0..1] of Single;
+    Width, Height: Integer;
+    Texels: PCardinal;
+    Modulate, AddRGB, Flags, FogTSP: Cardinal;
+    Channels: array[0..2] of Pointer; // PVertexChannels, valid until the scene completes
+    FlipSize, ClampMask: array[0..1] of Cardinal;
+    CompositeMode: Cardinal;
+  end;
+
+  PFilteredPixel = ^TFilteredPixel;
+
+  TPack565 = procedure(Src: PCardinal; Dest: PWord; Noise: Cardinal); cdecl;
+
+  TDepthSpan = procedure(Plane, Depth: PSingle; Tags: PInteger; Fresh: PByte; Index, Count, Mode: Integer; Offsets: PSingle; PX, ZY: Single); cdecl;
+
+  TFilterProc = function(Params: PFilteredPixel; Dest, BlendMode: Cardinal; PX, PY: Single): Int64; cdecl;
+  {$ENDIF}
+
   // A triangle ready for rasterization: edge and plane equations in pixel
   // space (pixel centres at +0.5).
+
   TRenderTri = record
     Poly: Integer;
     V0, V1, V2: Integer;          // vertex indices in the context
@@ -42,9 +76,14 @@ type
     TopLeft: array[0..2] of Boolean;
     // Mipmap level of the texture and of the second parameter set's.
     Level, Level1: SmallInt;
+    UniformBase, UniformOffset, Solid, SimpleModulate: Boolean;
+    ModulateColor: Cardinal;
     // For RowSpan, per edge with EA <> 0: the edge's X at Y = 0 and its
     // slope (EA * X + EB * Y + EC = 0).
     SpanBase, SpanSlope: array[0..2] of Double;
+    {$IFDEF PVR_NEON}
+    Filter: TFilteredPixel;
+    {$ENDIF}
   end;
 
   PRenderTri = ^TRenderTri;
@@ -71,6 +110,20 @@ type
 
   PTileColors = ^TTileColors;
 
+  TTileDraw = record
+    Revision: Int64;
+    A, B, C: TPVRVertex;
+    ISP, TSP, PCW, TCW: Cardinal;
+    Kind, List: Word;
+  end;
+
+  TCachedTile = record
+    Draws: TArray<TTileDraw>;
+    Count: Integer;
+    Control, Background, Depth, PTRef: Cardinal;
+    Colors: TTileColors;
+  end;
+
   TFieldTile = record
     Colors: TTileColors;
     Written: Boolean;
@@ -91,15 +144,18 @@ type
 
   PTileBuffers = ^TTileBuffers;
 
-  // Translucent fragments of a tile, linked per pixel in submission order,
-  // for sorting by depth.
+  TFragment = record
+    Z: Single;
+    Tag, Prev: Integer;
+  end;
+
+  // Newest first. Prepending keeps a single index per pixel and writes
+  // each fragment once without patching the previous fragment.
   TFragmentBuffer = record
-    Head, Tail: array[0..TileSize * TileSize - 1] of Integer;
-    Z: TArray<Single>;
-    Tag, Next: TArray<Integer>;
-    Count: Integer;
-    SortZ: TArray<Single>;
-    SortTag: TArray<Integer>;
+    Head: array[0..TileSize * TileSize - 1] of Integer;
+    Items: TArray<TFragment>;
+    SortZ: array[0..255] of Single;
+    SortTag: array[0..255] of Integer;
   end;
 
   PFragmentBuffer = ^TFragmentBuffer;
@@ -131,7 +187,8 @@ type
     FPVR: TDCPVR;
     FTA: TDCTA;
     FTextures: TPVRTextureCache;
-    FContext: TPVRContext;
+    FOwnTextures: Boolean;
+    FContext, FSnapshot: TPVRContext;
     FTris: TArray<TRenderTri>;
     FTriCount: Integer;
     FPolys: TArray<TRenderPoly>;
@@ -146,8 +203,8 @@ type
     FBackground: Cardinal;
     FBackgroundDepth: Single;
     FPalette: array[0..1023] of Cardinal;
-    FPaletteGen: Cardinal;
     FPaletteHash: UInt64;
+    FConstantFog: Integer; // -1 when the table depends on depth
     FFogTable: array[0..127] of Word;
     FFogScale: Double;
     FFogColorRAM, FFogColorVert: Cardinal;
@@ -172,10 +229,16 @@ type
     FFieldY: Integer;
     FFieldCenterWeight, FFieldNeighborWeight: Cardinal;
     FFieldTiles: TArray<TFieldTile>;
+    FTileCache: TArray<TCachedTile>;
+    FCacheEnabled, FFastRaster, FReduceLayers, FDenseScene, FReduce3D: Boolean;
+    FSampleShift, FSampleMask, FXShift, FXMask: Integer;
     FCullValue: Single;
     // Triangles still to set up for the current render (by the first thread
     // rendering tiles).
     FSetupPending: Boolean;
+    FDependency: TDCRenderer;
+    FTextureStride: Integer;
+    FPaletteFormat: Cardinal;
     FISP: IEmulationRasterBatch;
     FISPInput, FISPResult: TArray<Single>;
     FISPTile: TArray<Integer>;
@@ -185,6 +248,14 @@ type
     FISPWaiting: Integer;
     FItemOrder: TArray<Integer>;
     FSetupLock: TCriticalSection;
+    {$IFDEF PVR_NEON}
+    FFilterCode: TJitAsm;
+    FDepthSpan: TDepthSpan;
+    FPack565: TPack565;
+    FFilter: TFilterProc;
+    function ShadeGeneric(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal; out Alpha: Integer): Cardinal;
+    {$ENDIF}
+    function RenderCached(N, Slot: Integer): Boolean;
     procedure OrderGroups;
     function ResolveISP: Boolean;
     procedure ReleaseISP;
@@ -192,6 +263,8 @@ type
     procedure Setup;
     procedure RasterOpaqueTiles;
     procedure PackShading(const P: TPVRISPParams; var Next: Integer);
+    procedure InvalidateTarget;
+    function CanQueueTexture: Boolean;
     procedure EnsureSetup;
     procedure RenderGroups(Slot: Integer);
     procedure PrepareEntries;
@@ -207,25 +280,27 @@ type
     procedure RasterOpaque(B: PTileBuffers; TileX, TileY, List, Pass: Integer; Sample: Integer = -1);
     procedure ApplyVolumes(B: PTileBuffers; TileX, TileY, List, Pass: Integer; Translucent: Boolean);
     procedure ShadeOpaque(B: PTileBuffers; TileX, TileY: Integer);
+    function CompositeSlow(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal): Cardinal;
+    function Composite(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal): Cardinal; inline;
     procedure RasterTranslucent(B: PTileBuffers; F: PFragmentBuffer; TileX, TileY, Pass: Integer; Presort: Boolean);
     procedure WriteTile(const Colors: TTileColors; TileX, TileY: Integer);
     procedure WriteField;
     function DepthPass(Mode: Cardinal; Z, Stored: Single): Boolean; inline;
   public
     PolygonsRendered: Integer;
-    constructor Create(Memory: TDCMemory; PVR: TDCPVR; TA: TDCTA);
+    constructor Create(Memory: TDCMemory; PVR: TDCPVR; TA: TDCTA; Share: TDCRenderer = nil);
     destructor Destroy; override;
     // Renders the scene selected by PARAM_BASE/REGION_BASE; returns the
     // number of tiles drawn.
-    function Render: Integer;
+    function Render(Previous: TDCRenderer = nil): Integer;
     // Every tile of the current render, on Threads threads (the caller's
     // included). Tiles are independent, so the result does not depend on it.
     procedure RenderAll;
-    // Starts the tiles on the worker threads and returns True, or renders
-    // them at once (no workers, a single tile, render to texture). Until
-    // Wait the workers write FramebufferFirst..FramebufferLast-1 (linear
-    // VRAM) and read Context; nothing else.
+    // Returns True when the caller must protect the target until Wait.
+    // The texture pass snapshots the TA. Its dependent display pass reads
+    // textures on the worker, so the caller also protects the inputs.
     function RenderAsync: Boolean;
+    function TextureSpan: Cardinal;
     procedure Wait;
     function FramebufferFirst: Cardinal;
     function FramebufferLast: Cardinal;
@@ -233,6 +308,11 @@ type
     property Busy: Boolean read FBusy;
     property Context: TPVRContext read FContext;
     function TileCount: Integer;
+    property DenseScene: Boolean read FDenseScene write FDenseScene;
+    property ReduceLayers: Boolean read FReduceLayers write FReduceLayers;
+    property Reduce3D: Boolean read FReduce3D write FReduce3D;
+    property FastRaster: Boolean read FFastRaster write FFastRaster;
+    property CacheTiles: Boolean read FCacheEnabled write FCacheEnabled;
     property Threads: Integer read FThreads write SetThreads;
   end;
 
@@ -262,7 +342,7 @@ const
   PVRYCoeff = $118;
   PVRFogTable = $200;
   PVRPalette = $1000;
-  DitherMatrix: array[0..15] of Integer = (0, 4, 1, 5, 6, 2, 7, 3, 1, 5, 0, 4, 7, 3, 6, 2);
+  DitherMatrix: array[0..15] of Byte = (0, 4, 1, 5, 6, 2, 7, 3, 1, 5, 0, 4, 7, 3, 6, 2);
 
 function ARGB(A, R, G, B: Integer): Cardinal; inline;
 begin
@@ -290,26 +370,402 @@ begin
   Result := Integer(Cardinal(X) div 255);
 end;
 
+{$IFDEF PVR_NEON}
+type
+  TFilterEmitter = class(TJitAsm);
+
+function EmitPack565(Code: TJitAsm): TPack565;
+begin
+  var A := TFilterEmitter(Code);
+  A.Align(16);
+  Result := TPack565(Pointer(A.Here));
+  // Two 16-pixel groups. The four horizontal dither values repeat.
+  A.D($4E040C50); // dup v16.4s,w2
+  A.D($6F0F0611); // ushr v17.16b,v16.16b,#1
+  A.D($52800043); // mov w3,#2
+  // pack16:
+  A.D($4CDF0000); // ld4 {v0.16b,v1.16b,v2.16b,v3.16b},[x0],#64
+  A.D($6E300C00); // uqadd v0.16b,v0.16b,v16.16b
+  A.D($6E310C21); // uqadd v1.16b,v1.16b,v17.16b
+  A.D($6E300C42); // uqadd v2.16b,v2.16b,v16.16b
+  A.D($2E213844); // shll v4.8h,v2.8b,#8
+  A.D($6E213845); // shll2 v5.8h,v2.16b,#8
+  A.D($2E213826); // shll v6.8h,v1.8b,#8
+  A.D($6E213827); // shll2 v7.8h,v1.16b,#8
+  A.D($2E213812); // shll v18.8h,v0.8b,#8
+  A.D($6E213813); // shll2 v19.8h,v0.16b,#8
+  A.D($6F1B44C4); // sri v4.8h,v6.8h,#5
+  A.D($6F1B44E5); // sri v5.8h,v7.8h,#5
+  A.D($6F154644); // sri v4.8h,v18.8h,#11
+  A.D($6F154665); // sri v5.8h,v19.8h,#11
+  A.D($AC811424); // stp q4,q5,[x1],#32
+  A.D($71000463); // subs w3,w3,#1
+  A.D($54FFFE01); // b.ne pack16
+  A.D($D65F03C0); // ret
+  A.Flush;
+end;
+
+// Four adjacent opaque samples, with exactly the scalar sequence of
+// single-precision operations. Only the two greater depth modes with
+// depth writes use this path. No access outside the covered interval.
+function EmitDepthSpan(Code: TJitAsm): TDepthSpan;
+begin
+  var A := TFilterEmitter(Code);
+  A.Align(16);
+  Result := TDepthSpan(Pointer(A.Here));
+  // x0 points at ZA, ZB, ZC and X0. v2 holds the four pixel centres.
+  A.D($3DC00003); // ldr q3,[x0]
+  A.D($3DC000E2); // ldr q2,[x7]
+  A.D($4E040400); // dup v0.4s,v0.s[0]
+  A.D($4E040421); // dup v1.4s,v1.s[0]
+  A.D($4E1C0464); // dup v4.4s,v3.s[3]
+  A.D($4E140465); // dup v5.4s,v3.s[2]
+  A.D($4E040C86); // dup v6.4s,w4
+  A.D($710018DF); // cmp w6,#6
+  A.D($5A9F13E6); // csetm w6,eq
+  A.D($4E040CC7); // dup v7.4s,w6
+  A.D($6F000430); // mvni v16.4s,#1
+  A.D($4E20D442); // fadd v2.4s,v2.4s,v0.4s
+  A.D($52800087); // mov w7,#4
+  // pixel4:
+  A.D($4EA4D451); // fsub v17.4s,v2.4s,v4.4s
+  A.D($3DC00032); // ldr q18,[x1]
+  A.D($3DC00053); // ldr q19,[x2]
+  A.D($B9400069); // ldr w9,[x3]
+  A.D($4F839231); // fmul v17.4s,v17.4s,v3.s[0]
+  A.D($4EA0AA74); // cmlt v20.4s,v19.4s,#0
+  A.D($6EB08E75); // cmeq v21.4s,v19.4s,v16.4s
+  A.D($4E25D631); // fadd v17.4s,v17.4s,v5.4s
+  A.D($4EA71E94); // orr v20.16b,v20.16b,v7.16b
+  A.D($4E21D631); // fadd v17.4s,v17.4s,v1.4s
+  // Strict depth, except for a background tie or mode 6. Preserve ISPFinished.
+  A.D($4E32E636); // fcmeq v22.4s,v17.4s,v18.4s
+  A.D($6EB2E637); // fcmgt v23.4s,v17.4s,v18.4s
+  A.D($4E341ED6); // and v22.16b,v22.16b,v20.16b
+  A.D($4EB71ED6); // orr v22.16b,v22.16b,v23.16b
+  A.D($4E751ED6); // bic v22.16b,v22.16b,v21.16b
+  A.D($6EB61E32); // bit v18.16b,v17.16b,v22.16b
+  A.D($6EB61CD3); // bit v19.16b,v6.16b,v22.16b
+  A.D($0E612AD6); // xtn v22.4h,v22.4s
+  A.D($3D800032); // str q18,[x1]
+  A.D($3D800053); // str q19,[x2]
+  A.D($0E212AD6); // xtn v22.8b,v22.8h
+  A.D($1E2602CA); // fmov w10,s22
+  A.D($1200C14A); // and w10,w10,#0x01010101
+  A.D($2A0A0129); // orr w9,w9,w10
+  A.D($B9000069); // str w9,[x3]
+  A.D($710010A5); // subs w5,w5,#4
+  A.D($5400014D); // b.le done
+  // The final vector may overlap. Repeating an identical opaque write is idempotent.
+  A.D($710010BF); // cmp w5,#4
+  A.D($1A87B0A8); // csel w8,w5,w7,lt
+  A.D($4E040D18); // dup v24.4s,w8
+  A.D($6E21DB18); // ucvtf v24.4s,v24.4s
+  A.D($8B080821); // add x1,x1,x8,lsl #2
+  A.D($8B080842); // add x2,x2,x8,lsl #2
+  A.D($8B080063); // add x3,x3,x8
+  A.D($4E38D442); // fadd v2.4s,v2.4s,v24.4s
+  A.D($17FFFFDD); // b pixel4
+  // done:
+  A.D($D65F03C0); // ret
+  A.Flush;
+end;
+
+function EmitFilter(Code: TJitAsm): TFilterProc;
+begin
+  // AArch64 leaf. Volatile registers only. Match ShadePixel's single
+  // screen weights, double depth division and single texture coordinates.
+  // Never contract the multiply/add pairs. A negative result leaves edge
+  // wrapping, invalid coordinates and unusual weights to ShadeGeneric.
+  var A := TFilterEmitter(Code);
+  Result := TFilterProc(Pointer(A.Here));
+  // Inputs x0 = TFilteredPixel, s0 = x, s1 = y. Return -1 for a scalar retry.
+  // w1 = destination, w2 = blend instruction or zero for shading only.
+  A.D($2A0103E7); // mov w7,w1
+  A.D($2A0203E8); // mov w8,w2
+  A.D($FD400002); // ldr d2,[x0]
+  A.D($FD400403); // ldr d3,[x0,#8]
+  A.D($FD400804); // ldr d4,[x0,#16]
+  A.D($BD401805); // ldr s5,[x0,#24]
+  A.D($0F809042); // fmul v2.2s,v2.2s,v0.s[0]
+  A.D($0F819063); // fmul v3.2s,v3.2s,v1.s[0]
+  A.D($6D424410); // ldp d16,d17,[x0,#32]
+  A.D($FD401812); // ldr d18,[x0,#48]
+  A.D($0E23D442); // fadd v2.2s,v2.2s,v3.2s
+  A.D($1E6E1007); // fmov d7,#1.0
+  A.D($0E24D442); // fadd v2.2s,v2.2s,v4.2s
+  A.D($0F859042); // fmul v2.2s,v2.2s,v5.s[0]
+  A.D($0E617842); // fcvtl v2.2d,v2.2s
+  // Preserve the original precision and operation order (no FMA).
+  A.D($5E180443); // dup d3,v2.d[1]
+  A.D($1E6238E4); // fsub d4,d7,d2
+  A.D($1E620A10); // fmul d16,d16,d2
+  A.D($1E630A31); // fmul d17,d17,d3
+  A.D($1E635846); // fmin d6,d2,d3
+  A.D($1E633884); // fsub d4,d4,d3
+  A.D($1E712A05); // fadd d5,d16,d17
+  A.D($1E640A52); // fmul d18,d18,d4
+  A.D($1E6458C6); // fmin d6,d6,d4
+  A.D($1E7228A5); // fadd d5,d5,d18
+  A.D($1E6020C8); // fcmp d6,#0.0
+  A.D($5400176B); // b.lt fallback
+  // Only non-negative weights and finite positive vertex depths.
+  A.D($1E6240A6); // fcvt s6,d5
+  A.D($1E2600C5); // fmov w5,s6
+  A.D($1E651A10); // fdiv d16,d16,d5
+  A.D($1E651A31); // fdiv d17,d17,d5
+  A.D($1E651A52); // fdiv d18,d18,d5
+  A.D($6D43D013); // ldp d19,d20,[x0,#56]
+  A.D($FD402415); // ldr d21,[x0,#72]
+  A.D($FD402816); // ldr d22,[x0,#80]
+  A.D($2E21DAD7); // ucvtf v23.2s,v22.2s
+  A.D($1E624210); // fcvt s16,d16
+  A.D($1E624231); // fcvt s17,d17
+  A.D($1E624252); // fcvt s18,d18
+  A.D($0F909273); // fmul v19.2s,v19.2s,v16.s[0]
+  A.D($0F919294); // fmul v20.2s,v20.2s,v17.s[0]
+  A.D($0F9292B5); // fmul v21.2s,v21.2s,v18.s[0]
+  A.D($0E34D673); // fadd v19.2s,v19.2s,v20.2s
+  A.D($0E35D673); // fadd v19.2s,v19.2s,v21.2s
+  // Repeat both axes by masking the integer coordinate after rounding.
+  // Reject unbounded UVs before conversion. Clamp and mirror per tap.
+  A.D($B9406806); // ldr w6,[x0,#104]
+  A.D($2EB3A674); // umaxp v20.2s,v19.2s,v19.2s
+  A.D($1E260281); // fmov w1,s20
+  A.D($52A7F002); // mov w2,#0x3f800000
+  A.D($6B02003F); // cmp w1,w2
+  A.D($54000123); // b.lo in_range
+  A.D($0EA0FA74); // fabs v20.2s,v19.2s
+  A.D($2EB4A694); // umaxp v20.2s,v20.2s,v20.2s
+  A.D($1E260281); // fmov w1,s20
+  A.D($52A89002); // mov w2,#0x44800000
+  A.D($6B02003F); // cmp w1,w2
+  A.D($540013C2); // b.hs fallback
+  A.D($36000046); // tbz w6,#0,in_range
+  A.D($36201386); // tbz w6,#4,fallback
+  // in_range:
+  A.D($2E37DE73); // fmul v19.2s,v19.2s,v23.2s
+  A.D($0F000438); // movi v24.2s,#1
+  A.D($2EB886D8); // sub v24.2s,v22.2s,v24.2s
+  A.D($36000166); // tbz w6,#0,linear
+  A.D($0E21BA74); // fcvtms v20.2s,v19.2s
+  A.D($0E381E94); // and v20.8b,v20.8b,v24.8b
+  A.D($0E043E82); // umov w2,v20.s[0]
+  A.D($0E0C3E83); // umov w3,v20.s[1]
+  A.D($0E043EC4); // umov w4,v22.s[0]
+  A.D($F9402C01); // ldr x1,[x0,#88]
+  A.D($1B040862); // madd w2,w3,w4,w2
+  A.D($BC625820); // ldr s0,[x1,w2,uxtw #2]
+  A.D($2F08A400); // uxtl v0.8h,v0.8b
+  A.D($1400004A); // b modulate
+  // linear:
+  A.D($0E617A73); // fcvtl v19.2d,v19.2s
+  A.D($6F03F414); // fmov v20.2d,#0.5
+  A.D($4EF4D673); // fsub v19.2d,v19.2d,v20.2d
+  A.D($D2E80E01); // mov x1,#0x4070000000000000
+  A.D($4E080C34); // dup v20.2d,x1
+  A.D($6E74DE73); // fmul v19.2d,v19.2d,v20.2d
+  A.D($4E61AA73); // fcvtns v19.2d,v19.2d
+  // Fractional interpolation weights use 8 bits per axis.
+  A.D($0EA12A73); // xtn v19.2s,v19.2d
+  A.D($0F380674); // sshr v20.2s,v19.2s,#8
+  A.D($0F000435); // movi v21.2s,#1
+  A.D($0EB58695); // add v21.2s,v20.2s,v21.2s
+  A.D($2EB466B5); // umax v21.2s,v21.2s,v20.2s
+  A.D($2EB63EB5); // cmhs v21.2s,v21.2s,v22.2s
+  A.D($9E6602A1); // fmov x1,d21
+  A.D($B5000161); // cbnz x1,edges
+  A.D($F9402C01); // ldr x1,[x0,#88]
+  A.D($0E043E82); // umov w2,v20.s[0]
+  A.D($0E0C3E83); // umov w3,v20.s[1]
+  A.D($0E043EC4); // umov w4,v22.s[0]
+  A.D($1B040862); // madd w2,w3,w4,w2
+  A.D($8B224821); // add x1,x1,w2,uxtw #2
+  A.D($FD400020); // ldr d0,[x1]
+  A.D($8B244822); // add x2,x1,w4,uxtw #2
+  A.D($FD400041); // ldr d1,[x2]
+  A.D($14000020); // b taps
+  // edges:
+  // Four lanes x, y, x+1, y+1. Reflect before masking, or clamp
+  // the unmodified signed coordinate. Handles 1x1 mip levels too.
+  A.D($FD404419); // ldr d25,[x0,#136]
+  A.D($FD40481A); // ldr d26,[x0,#144]
+  A.D($0F000435); // movi v21.2s,#1
+  A.D($0EB58695); // add v21.2s,v20.2s,v21.2s
+  A.D($6E1806B4); // ins v20.d[1],v21.d[0]
+  A.D($4E080739); // dup v25.2d,v25.d[0]
+  A.D($4E08075A); // dup v26.2d,v26.d[0]
+  A.D($4E080718); // dup v24.2d,v24.d[0]
+  A.D($4F00041B); // movi v27.4s,#0
+  A.D($4EB98E99); // cmtst v25.4s,v20.4s,v25.4s
+  A.D($4EBB669B); // smax v27.4s,v20.4s,v27.4s
+  A.D($6E391E99); // eor v25.16b,v20.16b,v25.16b
+  A.D($4EB86F7B); // smin v27.4s,v27.4s,v24.4s
+  A.D($4E381F39); // and v25.16b,v25.16b,v24.16b
+  A.D($6E791F7A); // bsl v26.16b,v27.16b,v25.16b
+  A.D($F9402C01); // ldr x1,[x0,#88]
+  A.D($0E043F42); // umov w2,v26.s[0]
+  A.D($0E0C3F43); // umov w3,v26.s[1]
+  A.D($0E043EC4); // umov w4,v22.s[0]
+  A.D($0E143F49); // umov w9,v26.s[2]
+  A.D($0E1C3F4A); // umov w10,v26.s[3]
+  A.D($1B047C63); // mul w3,w3,w4
+  A.D($1B047D4A); // mul w10,w10,w4
+  A.D($8B234823); // add x3,x1,w3,uxtw #2
+  A.D($8B2A482A); // add x10,x1,w10,uxtw #2
+  A.D($BC625860); // ldr s0,[x3,w2,uxtw #2]
+  A.D($BC625941); // ldr s1,[x10,w2,uxtw #2]
+  A.D($BC695862); // ldr s2,[x3,w9,uxtw #2]
+  A.D($BC695943); // ldr s3,[x10,w9,uxtw #2]
+  A.D($6E0C0440); // ins v0.s[1],v2.s[0]
+  A.D($6E0C0461); // ins v1.s[1],v3.s[0]
+  // taps:
+  A.D($0F0707E3); // movi v3.2s,#255
+  A.D($0E231E73); // and v19.8b,v19.8b,v3.8b
+  A.D($4E020664); // dup v4.8h,v19.h[0]
+  A.D($0E0A0665); // dup v5.4h,v19.h[2]
+  A.D($4F00A426); // movi v6.8h,#1,lsl #8
+  A.D($2E6584C7); // sub v7.4h,v6.4h,v5.4h
+  A.D($6E6484C6); // sub v6.8h,v6.8h,v4.8h
+  A.D($0E813802); // zip1 v2.2s,v0.2s,v1.2s
+  A.D($0E817803); // zip2 v3.2s,v0.2s,v1.2s
+  A.D($2F08A442); // uxtl v2.8h,v2.8b
+  A.D($2F08A463); // uxtl v3.8h,v3.8b
+  A.D($4E669C42); // mul v2.8h,v2.8h,v6.8h
+  A.D($4E649462); // mla v2.8h,v3.8h,v4.8h
+  A.D($2E67C040); // umull v0.4s,v2.4h,v7.4h
+  A.D($6E024042); // ext v2.16b,v2.16b,v2.16b,#8
+  A.D($2E658040); // umlal v0.4s,v2.4h,v5.4h
+  A.D($0F108C00); // rshrn v0.4h,v0.4s,#16
+  // modulate:
+  // Modulation and saturating RGB offset in B,G,R,A order.
+  A.D($FD403001); // ldr d1,[x0,#96]
+  // v16..18 still contain the original single perspective weights.
+  // Each vertex has a 16-byte BGRA vector and a 16-byte offset vector.
+  A.D($721F08DF); // tst w6,#0xe
+  A.D($54000420); // b.eq constant_color
+  A.D($A9470801); // ldp x1,x2,[x0,#112]
+  A.D($F9404003); // ldr x3,[x0,#128]
+  A.D($36080206); // tbz w6,#1,offset_color
+  A.D($3DC00022); // ldr q2,[x1]
+  A.D($3DC00043); // ldr q3,[x2]
+  A.D($3DC00064); // ldr q4,[x3]
+  A.D($4F909042); // fmul v2.4s,v2.4s,v16.s[0]
+  A.D($4F919063); // fmul v3.4s,v3.4s,v17.s[0]
+  A.D($4F929084); // fmul v4.4s,v4.4s,v18.s[0]
+  A.D($4E23D442); // fadd v2.4s,v2.4s,v3.4s
+  A.D($4E24D442); // fadd v2.4s,v2.4s,v4.4s
+  A.D($6E21A842); // fcvtnu v2.4s,v2.4s
+  A.D($2E614842); // uqxtn v2.4h,v2.4s
+  A.D($2E214842); // uqxtn v2.8b,v2.8h
+  A.D($6E040441); // ins v1.s[0],v2.s[0]
+  A.D($36100066); // tbz w6,#2,offset_color
+  A.D($52801FE4); // mov w4,#255
+  A.D($4E071C81); // ins v1.b[3],w4
+  // offset_color:
+  A.D($361801C6); // tbz w6,#3,constant_color
+  A.D($3DC00422); // ldr q2,[x1,#16]
+  A.D($3DC00443); // ldr q3,[x2,#16]
+  A.D($3DC00464); // ldr q4,[x3,#16]
+  A.D($4F909042); // fmul v2.4s,v2.4s,v16.s[0]
+  A.D($4F919063); // fmul v3.4s,v3.4s,v17.s[0]
+  A.D($4F929084); // fmul v4.4s,v4.4s,v18.s[0]
+  A.D($4E23D442); // fadd v2.4s,v2.4s,v3.4s
+  A.D($4E24D442); // fadd v2.4s,v2.4s,v4.4s
+  A.D($6E21A842); // fcvtnu v2.4s,v2.4s
+  A.D($2E614842); // uqxtn v2.4h,v2.4s
+  A.D($2E214842); // uqxtn v2.8b,v2.8h
+  A.D($4E071FE2); // ins v2.b[3],wzr
+  A.D($6E0C0441); // ins v1.s[1],v2.s[0]
+  // constant_color:
+  A.D($B9401C01); // ldr w1,[x0,#28]
+  A.D($34000061); // cbz w1,alpha
+  A.D($52801FE1); // mov w1,#255
+  A.D($4E0E1C20); // ins v0.h[3],w1
+  // alpha:
+  A.D($2F08A421); // uxtl v1.8h,v1.8b
+  A.D($0E619C00); // mul v0.4h,v0.4h,v1.4h
+  A.D($0F048402); // movi v2.4h,#128
+  A.D($0E628400); // add v0.4h,v0.4h,v2.4h
+  A.D($2F181400); // usra v0.4h,v0.4h,#8
+  A.D($2F180400); // ushr v0.4h,v0.4h,#8
+  A.D($6E014021); // ext v1.16b,v1.16b,v1.16b,#8
+  A.D($0E618400); // add v0.4h,v0.4h,v1.4h
+  A.D($0F0787E2); // movi v2.4h,#255
+  A.D($2E626C00); // umin v0.4h,v0.4h,v2.4h
+  A.D($0E212800); // xtn v0.8b,v0.8h
+  A.D($340001E8); // cbz w8,store
+  A.D($1E2700E1); // fmov s1,w7
+  A.D($71006D1F); // cmp w8,#27
+  A.D($54000080); // b.eq inverse
+  // SrcAlpha and OneMinusSrcAlpha, including the alpha channel.
+  A.D($0E070402); // dup v2.8b,v0.b[3]
+  A.D($2E205843); // mvn v3.8b,v2.8b
+  A.D($14000003); // b combine
+  // inverse:
+  // OneMinusDstColor and OneMinusSrcColor.
+  A.D($2E205822); // mvn v2.8b,v1.8b
+  A.D($2E205803); // mvn v3.8b,v0.8b
+  // combine:
+  A.D($2E22C004); // umull v4.8h,v0.8b,v2.8b
+  A.D($2E238024); // umlal v4.8h,v1.8b,v3.8b
+  // Both numerators are at most 65025. Exact rounded division by 255.
+  A.D($0F048403); // movi v3.4h,#128
+  A.D($0E638484); // add v4.4h,v4.4h,v3.4h
+  A.D($2F181484); // usra v4.4h,v4.4h,#8
+  A.D($0F088480); // shrn v0.8b,v4.8h,#8
+  // store:
+  A.D($1E260000); // fmov w0,s0
+  A.D($AA058000); // orr x0,x0,x5,lsl #32
+  A.D($D65F03C0); // ret
+  // fallback:
+  A.D($92800000); // mov x0,#-1
+  A.D($D65F03C0); // ret
+  A.Flush;
+end;
+{$ENDIF}
+
 { TDCRenderer }
 
-constructor TDCRenderer.Create(Memory: TDCMemory; PVR: TDCPVR; TA: TDCTA);
+constructor TDCRenderer.Create(Memory: TDCMemory; PVR: TDCPVR; TA: TDCTA; Share: TDCRenderer);
 begin
   inherited Create;
   FMemory := Memory;
   FPVR := PVR;
   FTA := TA;
-  FTextures := TPVRTextureCache.Create(Memory);
+  FFastRaster := True;
+  // Dependent passes never call Prepare concurrently. A shared cache
+  // lets a feedback pass sample the same image as the display pass.
+  FOwnTextures := Share = nil;
+  if FOwnTextures then
+    FTextures := TPVRTextureCache.Create(Memory)
+  else
+    FTextures := Share.FTextures;
   FDone := TEvent.Create(nil, False, False, '');
   FSetupLock := TCriticalSection.Create;
+  {$IFDEF PVR_NEON}
+  FFilterCode := CreateJitLeafAsm(4096);
+  if FFilterCode <> nil then
+  begin
+    FFilter := EmitFilter(FFilterCode);
+    FDepthSpan := EmitDepthSpan(FFilterCode);
+    FPack565 := EmitPack565(FFilterCode);
+  end;
+  {$ENDIF}
   SetThreads(Min(8, Max(1, TThread.ProcessorCount - 1)));
 end;
 
 destructor TDCRenderer.Destroy;
 begin
   SetThreads(1);
+  {$IFDEF PVR_NEON}
+  FFilterCode.Free;
+  {$ENDIF}
   FSetupLock.Free;
   FDone.Free;
-  FTextures.Free;
+  FSnapshot.Free;
+  if FOwnTextures then
+    FTextures.Free;
   inherited;
 end;
 
@@ -369,6 +825,14 @@ procedure TDCRenderer.EnsureSetup;
 begin
   FSetupLock.Enter;
   try
+    if FDependency <> nil then
+    begin
+      FDependency.Wait;
+      FDependency := nil;
+      if FSetupPending then
+        Prepare;
+      InvalidateTarget;
+    end;
     if FSetupPending then
     begin
       FSetupPending := False;
@@ -449,9 +913,91 @@ begin
   FISPJob := nil;
 end;
 
+// Only self-contained tiles with a single pass, no modifiers, no fog
+// and no field filter. Compare actual inputs, including the texture
+// decode serial, in draw order. Always transfer to the current VRAM.
+function TDCRenderer.RenderCached(N, Slot: Integer): Boolean;
+begin
+  Result := False;
+  var Tile := FEntryTile[N];
+  var E := FEntries[N];
+  if not FEntryReset[N] or ((E.Control and $10000000) <> 0) then
+    Exit;
+  var M := @FTileCache[Tile];
+  var Same := (M.Control = E.Control) and (M.Background = FBackground) and
+    (M.Depth = PCardinal(@FBackgroundDepth)^) and (M.PTRef = FPTAlphaRef);
+  var Draws: array[0..31] of TTileDraw;
+  var Count := 0;
+  for var L := 0 to 4 do
+  begin
+    if (E.Lists[L] and $80000000) <> 0 then
+      Continue;
+    var Bin := Tile * 5 + L;
+    if FBinCount[Bin] = 0 then
+      Continue;
+    if Odd(L) or (FBinCount[Bin] > Length(Draws) - Count) then
+      Exit;
+    for var K := FBinStart[Bin] to FBinStart[Bin] + FBinCount[Bin] - 1 do
+    begin
+      var T: PRenderTri := @FTris[FBinItems[K]];
+      var P: PPVRPoly := @FContext.Polys[T.Poly];
+      if P.Pass <> E.Pass then
+        Continue;
+      if (P.TSP and $C00000) <> $800000 then
+        Exit;
+      var D := @Draws[Count];
+      var Tex := FPolys[T.Poly].Texture;
+      D.Revision := 0;
+      if Tex <> nil then
+        D.Revision := Tex.Revision;
+      D.A := FContext.Vertices[T.V0];
+      D.B := FContext.Vertices[T.V1];
+      D.C := FContext.Vertices[T.V2];
+      D.ISP := P.ISP;
+      D.TSP := P.TSP;
+      D.PCW := P.PCW;
+      D.TCW := P.TCW;
+      D.Kind := P.Kind;
+      D.List := L;
+      Inc(Count);
+    end;
+  end;
+  if Count = 0 then
+    Exit;
+  var Bytes := Count * SizeOf(TTileDraw);
+  if Same and (Count = M.Count) and CompareMem(@Draws[0], @M.Draws[0], Bytes) then
+  begin
+    WriteTile(M.Colors, Tile mod FTilesX, Tile div FTilesX);
+    Exit(True);
+  end;
+  RenderEntry(N, Slot);
+  M.Control := E.Control;
+  M.PTRef := FPTAlphaRef;
+  M.Background := FBackground;
+  M.Depth := PCardinal(@FBackgroundDepth)^;
+  if Length(M.Draws) < Count then
+    SetLength(M.Draws, Count);
+  Move(Draws[0], M.Draws[0], Bytes);
+  M.Count := Count;
+  M.Colors := FBuffers[Slot].Color;
+  Result := True;
+end;
+
 procedure TDCRenderer.RenderGroups(Slot: Integer);
 begin
-  EnsureSetup;
+  // Only the lead worker is needed during the serial setup and while
+  // waiting for an earlier render. Wake the tile workers once it's done.
+  if FBusy and FReduce3D then
+  begin
+    if Slot = 1 then
+    begin
+      EnsureSetup;
+      for var I := 1 to High(FWorkers) do
+        FWorkers[I].FStart.SetEvent;
+    end;
+  end
+  else
+    EnsureSetup;
   while True do
   begin
     var G := TInterlocked.Increment(FNextGroup) - 1;
@@ -459,6 +1005,9 @@ begin
       Break;
     if FISPJob <> nil then
       G := FItemOrder[G];
+    if (Length(FTileCache) <> 0) and not FISPReady and (FItemStart[G + 1] = FItemStart[G] + 1) and
+      RenderCached(FItemEntries[FItemStart[G]], Slot) then
+      Continue;
     for var K := FItemStart[G] to FItemStart[G + 1] - 1 do
       RenderEntry(FItemEntries[K], Slot);
   end;
@@ -477,20 +1026,81 @@ begin
   Result := FramebufferFirst + FFBStride * Cardinal(Lines);
 end;
 
+// Do this after input decoding so a feedback texture is invalidated
+// for the next scene, even when the generation pages overlap.
+procedure TDCRenderer.InvalidateTarget;
+begin
+  var Base := FramebufferFirst;
+  var Size := FramebufferLast - Base;
+  if Size > 0 then
+  begin
+    if (FFBBase and $1000000) <> 0 then
+    begin
+      // Render to texture: the 64-bit range spreads over both banks.
+      for var P := Integer(Base shr 13) to Integer((Base + Size - 1) shr 13) do
+      begin
+        var Page := FMemory.VRAM64(Cardinal(P) shl 13) shr 12;
+        Inc(FMemory.VRAMGens[Page]);
+        Inc(FMemory.VRAMGens[Page + 1024]);
+      end;
+    end
+    else
+      for var P := Integer(Base shr 12) to Integer((Base + Size - 1) shr 12) do
+        Inc(FMemory.VRAMGens[P and High(FMemory.VRAMGens)]);
+  end;
+end;
+
+function TDCRenderer.TextureSpan: Cardinal;
+begin
+  Result := FFBStride * Min(Cardinal(FTilesY * TileSize), ((FFBClipY shr 16) and $3FF) + 1);
+end;
+
+function TDCRenderer.CanQueueTexture: Boolean;
+begin
+  // Only the secondary renderer may outlive its TA buffer. Restrict
+  // writes to disjoint RGB565 rows with a representable bank range.
+  Result := not FOwnTextures and (FSampleShift = 2) and (FFBBase and $1000007 = $1000000) and
+    (FFBCtrl and 7 = 1) and (FFBStride and 7 = 0) and
+    (FFBStride >= 2 * Min(Cardinal(FTilesX * TileSize), ((FFBClipX shr 16) and $7FF) + 1)) and
+    (FramebufferFirst + TextureSpan <= FMemory.VRAMMask + 1);
+end;
+
 function TDCRenderer.RenderAsync: Boolean;
 begin
   Wait;
-  if (Length(FWorkers) = 0) or (FItemCount < 2) or ((FFBBase and $1000000) <> 0) then
+  if FDependency = nil then
+    InvalidateTarget;
+  if (Length(FWorkers) = 0) or (FItemCount < 2) or
+    (((FFBBase and $1000000) <> 0) and not CanQueueTexture) then
   begin
     RenderAll;
     Exit(False);
+  end;
+  if (FFBBase and $1000000) <> 0 then
+  begin
+    // A composite pass releases this TA buffer before the workers finish.
+    if FSnapshot = nil then
+      FSnapshot := TPVRContext.Create;
+    FSnapshot.PolyCount := FContext.PolyCount;
+    FSnapshot.VertexCount := FContext.VertexCount;
+    if Length(FSnapshot.Polys) < FContext.PolyCount then
+      SetLength(FSnapshot.Polys, Length(FContext.Polys));
+    if Length(FSnapshot.Vertices) < FContext.VertexCount then
+      SetLength(FSnapshot.Vertices, Length(FContext.Vertices));
+    if FContext.PolyCount > 0 then
+      Move(FContext.Polys[0], FSnapshot.Polys[0], FContext.PolyCount * SizeOf(TPVRPoly));
+    Move(FContext.Vertices[0], FSnapshot.Vertices[0], FContext.VertexCount * SizeOf(TPVRVertex));
+    FContext := FSnapshot;
   end;
   FNextGroup := 0;
   FPending := Length(FWorkers);
   FDone.ResetEvent;
   FBusy := True;
-  for var W in FWorkers do
-    W.FStart.SetEvent;
+  if FReduce3D then
+    FWorkers[0].FStart.SetEvent
+  else
+    for var W in FWorkers do
+      W.FStart.SetEvent;
   Result := True;
 end;
 
@@ -556,9 +1166,27 @@ begin
     Result := EnsureRange(Floor(Log2(Footprint)), 0, Texture.Levels - 1);
 end;
 
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+// Bounds are clipped to a small positive viewport. Raster workers use
+// nearest-even, so the low bits give the nearest integer exactly.
+function ClippedEdge(X: Single; Limit: Integer; Upper: Boolean): Integer; inline;
+begin
+  if not (X > 0) then
+    Exit(0);
+  if X >= Limit then
+    Exit(Limit);
+  var Rounded: Single := X + 12582912.0;
+  Result := PCardinal(@Rounded)^ and $3FFFFF;
+  if Upper then
+    Inc(Result, Ord(Result < X))
+  else
+    Dec(Result, Ord(Result > X));
+end;
+{$ENDIF}
+
 procedure TDCRenderer.AddTriangle(Poly: Integer; I0, I1, I2: Integer; Volume: Integer);
 begin
-  var V := FContext.Vertices;
+  var V: PPVRVertex := @FContext.Vertices[0];
   var X0 := V[I0].X;
   var Y0 := V[I0].Y;
   var X1 := V[I1].X;
@@ -629,22 +1257,181 @@ begin
   var Height := FTilesY * TileSize;
   if (MaxXF < 0) or (MaxYF < 0) or (MinXF > Width) or (MinYF > Height) then
     Exit;
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  T.MinX := ClippedEdge(MinXF, Width - 1, False);
+  T.MaxX := ClippedEdge(MaxXF, Width - 1, True);
+  T.MinY := ClippedEdge(MinYF, Height - 1, False);
+  T.MaxY := ClippedEdge(MaxYF, Height - 1, True);
+  {$ELSE}
   T.MinX := EnsureRange(Floor(MinXF), 0, Width - 1);
   T.MaxX := EnsureRange(Ceil(MaxXF), 0, Width - 1);
   T.MinY := EnsureRange(Floor(MinYF), 0, Height - 1);
   T.MaxY := EnsureRange(Ceil(MaxYF), 0, Height - 1);
+  {$ENDIF}
+  if FSampleMask <> 0 then
+  begin
+    // Reject triangles lying entirely between sampled columns or rows
+    // before binning them and computing their texture parameters.
+    T.MinX := (T.MinX + FXMask) and not FXMask;
+    T.MinY := (T.MinY + FSampleMask) and not FSampleMask;
+    if (T.MinX > T.MaxX) or (T.MinY > T.MaxY) then
+      Exit;
+  end;
   T.Level := MipLevel(T^, V[I0], V[I1], V[I2], FPolys[Poly].Texture, P.TSP);
   T.Level1 := MipLevel(T^, V[I0], V[I1], V[I2], FPolys[Poly].Texture1, P.TSP1);
+  T.UniformBase := (V[I0].Base = V[I2].Base) and (V[I1].Base = V[I2].Base);
+  T.UniformOffset := (V[I0].Offset = V[I2].Offset) and (V[I1].Offset = V[I2].Offset);
+  // Common sprite modes: level zero, modulate RGB or RGBA, no fog
+  // or offset. Keep the same perspective weights even for flat sprites.
+  T.SimpleModulate := (FPolys[Poly].Texture <> nil) and (T.Level = 0) and
+    (((P.TSP and $C00000) = $800000) or (((P.TSP and $C00000) = 0) and (FConstantFog = 0))) and
+    ((P.TSP and $80040) = $40) and (((P.TCW shr 27) and 7) <> TexBump) and
+    (T.UniformBase or ((P.ISP and $00800000) = 0) or (P.Kind <> PolyStrip)) and
+    (((P.ISP and $01000000) = 0) or (T.UniformOffset and (V[I2].Offset = 0)));
+  T.Solid := FReduce3D and (FPolys[Poly].Texture = nil) and
+    ((P.TSP and $C00000) = $800000) and (T.UniformBase or
+    ((P.ISP and $00800000) = 0) or (P.Kind <> PolyStrip));
+  T.ModulateColor := V[I2].Base;
+  if ((P.TSP and $100000) = 0) or (not T.Solid and ((P.TSP and $80) = 0)) then
+    T.ModulateColor := T.ModulateColor or $FF000000;
+  {$IFDEF PVR_NEON}
+  // With positive finite depths and nonnegative screen weights, the
+  // perspective weights are normalized. Constant colours then round
+  // exactly as they do in ShadePixel. No shadow or second-volume pixels
+  // are sent to the leaf.
+  var Q: PFilteredPixel := @T.Filter;
+  Q.Texels := nil;
+  Q.CompositeMode := 0;
+  var Image := FPolys[Poly].Texture;
+  var Smooth := ((P.ISP and $00800000) <> 0) and (P.Kind = PolyStrip);
+  var AddOffset := (P.ISP and $01000000) <> 0;
+  if FFastRaster and Assigned(FFilter) and (Image <> nil) and
+    ((P.TSP and $C0) <> $80) and (((P.TCW shr 27) and 7) <> TexBump) and
+    (V[I0].Z > 0) and (V[I1].Z > 0) and (V[I2].Z > 0) and
+    (((V[I0].Z < 1E30) and (V[I1].Z < 1E30) and (V[I2].Z < 1E30)) or
+    (FReduce3D and (V[I0].Z = V[I1].Z) and (V[I0].Z = V[I2].Z) and (V[I0].Z < 1E35))) then
+  begin
+    for var K := 0 to 1 do
+    begin
+      Q.EA[K] := T.EA[K];
+      Q.EB[K] := T.EB[K];
+      Q.EC[K] := T.EC[K];
+    end;
+    Q.InvArea := T.InvArea;
+    Q.IgnoreAlpha := P.TSP and $80000;
+    // Flag bits 0..4 select nearest filtering, vertex modulation,
+    // opaque vertex alpha, vertex offset and two-axis repeat.
+    Q.Flags := Ord((P.TSP and $6000) = 0);
+    if Smooth then
+    begin
+      if not T.UniformBase and ((P.TSP and $C0) <> 0) then
+      begin
+        Q.Flags := Q.Flags or 2;
+        if (P.TSP and $100080) <> $100080 then
+          Q.Flags := Q.Flags or 4;
+      end;
+      if AddOffset and not T.UniformOffset then
+        Q.Flags := Q.Flags or 8;
+      if (Q.Flags and $A) <> 0 then
+      begin
+        Q.Channels[0] := @FChannels[I0];
+        Q.Channels[1] := @FChannels[I1];
+        Q.Channels[2] := @FChannels[I2];
+      end;
+    end;
+    if (P.TSP and $78000) = 0 then
+      Q.Flags := Q.Flags or 16;
+    Q.FogTSP := P.TSP;
+    if ((P.TSP and $C00000) = 0) and (FConstantFog = 0) then
+      Q.FogTSP := $800000;
+    // A nonzero mode proves that the leaf can shade and blend in
+    // one call. The modifier bit still has to be tested per sample.
+    if ((Q.FogTSP and $C00000) = $800000) and ((P.TSP shr 26) in [27, 37]) then
+      Q.CompositeMode := P.TSP shr 26;
+    Q.Z[0] := V[I0].Z;
+    Q.Z[1] := V[I1].Z;
+    Q.Z[2] := V[I2].Z;
+    Q.UV[0, 0] := V[I0].U;
+    Q.UV[0, 1] := V[I0].V;
+    Q.UV[1, 0] := V[I1].U;
+    Q.UV[1, 1] := V[I1].V;
+    Q.UV[2, 0] := V[I2].U;
+    Q.UV[2, 1] := V[I2].V;
+    var L := Min(Integer(T.Level), Image.Levels - 1);
+    Q.Width := Max(1, Image.Width shr L);
+    Q.Height := Max(1, Image.Height shr L);
+    Q.FlipSize[0] := Ord((P.TSP and $40000) <> 0) * Q.Width;
+    Q.FlipSize[1] := Ord((P.TSP and $20000) <> 0) * Q.Height;
+    Q.ClampMask[0] := Cardinal(-Ord((P.TSP and $10000) <> 0));
+    Q.ClampMask[1] := Cardinal(-Ord((P.TSP and $8000) <> 0));
+    Q.Texels := @Image.Texels[Image.LevelOffset[L]];
+    Q.Modulate := T.ModulateColor;
+    if (P.TSP and $C0) = 0 then
+      Q.Modulate := $FFFFFFFF;
+    Q.AddRGB := 0;
+    if AddOffset then
+      Q.AddRGB := V[I2].Offset and $FFFFFF;
+  end;
+  {$ENDIF}
   Inc(FTriCount);
 end;
 
 procedure TDCRenderer.Prepare;
+
+  procedure PrepareAtlas(T: TPVRTexture; const P: TPVRPoly);
+  begin
+    var W := T.Width;
+    var H := T.Height;
+    if P.TwoVolume or (P.Count < 3) then
+    begin
+      FTextures.PreparePal4(T, 0, 0, W - 1, H - 1);
+      Exit;
+    end;
+    var U0: Single := 1;
+    var V0: Single := 1;
+    var U1: Single := 0;
+    var V1: Single := 0;
+    for var I := P.First to P.First + P.Count - 1 do
+    begin
+      var V: PPVRVertex := @FContext.Vertices[I];
+      if not ((V.Z > 0) and (V.Z < 1E35) and (V.U >= 0) and (V.U <= 1) and
+        (V.V >= 0) and (V.V <= 1)) then
+      begin
+        FTextures.PreparePal4(T, 0, 0, W - 1, H - 1);
+        Exit;
+      end;
+      U0 := Min(U0, V.U);
+      U1 := Max(U1, V.U);
+      V0 := Min(V0, V.V);
+      V1 := Max(V1, V.V);
+    end;
+    // Include a guard for the bilinear footprint and rounded weights.
+    var X0 := Trunc(U0 * W) - 2;
+    var X1 := Trunc(U1 * W) + 2;
+    var Y0 := Trunc(V0 * H) - 2;
+    var Y1 := Trunc(V1 * H) + 2;
+    if (P.TSP and $10000) <> 0 then
+    begin
+      X0 := Max(0, X0);
+      X1 := Min(W - 1, X1);
+    end;
+    if (P.TSP and $8000) <> 0 then
+    begin
+      Y0 := Max(0, Y0);
+      Y1 := Min(H - 1, Y1);
+    end;
+    FTextures.PreparePal4(T, X0, Y0, X1, Y1);
+  end;
+
 begin
   var Mark := FTextures.Clock;
+  FTextures.FastScanOrder := FFastRaster;
+  FTextures.SparsePal4 := FReduce3D and (FISP = nil);
   FTextures.NewScene;
+  var PaletteGen := FTextures.PaletteGeneration(FPaletteHash);
   SetLength(FPolys, FContext.PolyCount);
-  var Stride := Integer(FPVR.R[PVRTextControl shr 2] and 31) * 32;
-  var PalFormat := FPVR.R[PVRPalRamCtrl shr 2] and 3;
+  var Stride := FTextureStride;
+  var PalFormat := FPaletteFormat;
   for var I := 0 to FContext.PolyCount - 1 do
   begin
     var P := FContext.Polys[I];
@@ -654,22 +1441,17 @@ begin
     RP.Shadow := (P.PCW and $80) <> 0;
     if (P.Kind <> PolyModifier) and ((P.ISP and $02000000) <> 0) then
     begin
-      RP.Texture := FTextures.Get(P.TCW, P.TSP, FPalette, PalFormat, FPaletteGen, Stride);
+      RP.Texture := FTextures.Get(P.TCW, P.TSP, FPalette, PalFormat, PaletteGen, Stride);
+      if RP.Texture.Blocks <> nil then
+        PrepareAtlas(RP.Texture, P);
       if P.TwoVolume then
-        RP.Texture1 := FTextures.Get(P.TCW1, P.TSP1, FPalette, PalFormat, FPaletteGen, Stride);
+      begin
+        RP.Texture1 := FTextures.Get(P.TCW1, P.TSP1, FPalette, PalFormat, PaletteGen, Stride);
+        if RP.Texture1.Blocks <> nil then
+          PrepareAtlas(RP.Texture1, P);
+      end;
     end;
     FPolys[I] := RP;
-    if (P.Kind = PolyStrip) and ((P.ISP and $00800000) <> 0) then
-    begin
-      if Length(FChannels) < Length(FContext.Vertices) then
-        SetLength(FChannels, Length(FContext.Vertices));
-      for var K := P.First to P.First + P.Count - 1 do
-        for var S := 0 to 3 do
-        begin
-          FChannels[K].Base[S] := (FContext.Vertices[K].Base shr (S * 8)) and $FF;
-          FChannels[K].Offset[S] := (FContext.Vertices[K].Offset shr (S * 8)) and $FF;
-        end;
-    end;
   end;
   FTextures.Trim(4096, Mark);
 end;
@@ -681,6 +1463,17 @@ begin
   for var I := 0 to FContext.PolyCount - 1 do
   begin
     var P: PPVRPoly := @FContext.Polys[I];
+    if (P.Kind = PolyStrip) and ((P.ISP and $00800000) <> 0) then
+    begin
+      if Length(FChannels) < Length(FContext.Vertices) then
+        SetLength(FChannels, Length(FContext.Vertices));
+      for var K := P.First to P.First + P.Count - 1 do
+        for var S := 0 to 3 do
+        begin
+          FChannels[K].Base[S] := (FContext.Vertices[K].Base shr (S * 8)) and $FF;
+          FChannels[K].Offset[S] := (FContext.Vertices[K].Offset shr (S * 8)) and $FF;
+        end;
+    end;
     case P.Kind of
       PolyStrip:
         // Every other strip triangle is reversed to keep one winding;
@@ -804,17 +1597,8 @@ begin
   if (FISP = nil) or (FTriCount = 0) or (FTriCount > ISPReplayTag) or
     (Length(FEntries) > 4096) or (Length(FBinItems) > 1048576) then
     Exit;
-  // Zero density always selects the first entry at fraction zero.
-  // A uniform table also removes the dependence on perspective depth.
   var FogFactor := FFogTable[0] shr 8;
-  ConstantFog := True;
-  if FFogScale <> 0 then
-    for var Entry in FFogTable do
-      if Entry <> FogFactor * 257 then
-      begin
-        ConstantFog := False;
-        Break;
-      end;
+  ConstantFog := FConstantFog >= 0;
   var Headers := Integer(Length(FEntries)) * ISPEntryWords;
   var Next := Headers;
   var P: TPVRISPParams;
@@ -1169,7 +1953,50 @@ begin
 end;
 {$IFDEF DC_CHECKED}{$Q+}{$R+}{$ENDIF}
 
-function TDCRenderer.Render: Integer;
+function HasPerspective(Context: TPVRContext): Boolean;
+begin
+  // Leave flat sprite lists and menus at their original resolution,
+  // even when a game submits many sprites.
+  for var I := 0 to Context.PolyCount - 1 do
+  begin
+    var P: PPVRPoly := @Context.Polys[I];
+    if (P.Kind <> PolyStrip) or (P.Count < 3) then
+      Continue;
+    var Z := Context.Vertices[P.First].Z;
+    for var K := P.First + 1 to P.First + P.Count - 1 do
+      if Context.Vertices[K].Z <> Z then
+        Exit(True);
+  end;
+  Result := False;
+end;
+
+function HeavyOverlay(Context: TPVRContext): Boolean;
+begin
+  // Estimate the translucent fill of flat effects. Small HUD elements
+  // alone should not trigger a coarser grid. Count twice the area of
+  // each triangle and stop after roughly 1.5 screens at VGA resolution.
+  var Area: Single := 0;
+  for var I := 0 to Context.PolyCount - 1 do
+  begin
+    var P: PPVRPoly := @Context.Polys[I];
+    if P.List <> TAListTranslucent then
+      Continue;
+    for var K := P.First + 2 to P.First + P.Count - 1 do
+    begin
+      var A: PPVRVertex := @Context.Vertices[K - 2];
+      var B: PPVRVertex := @Context.Vertices[K - 1];
+      var C: PPVRVertex := @Context.Vertices[K];
+      var D := Abs((A.X - C.X) * (B.Y - C.Y) - (A.Y - C.Y) * (B.X - C.X));
+      if D > 512 then
+        Area := Area + Min(D, Single(640 * 480 * 2));
+      if Area >= 640 * 480 * 3 then
+        Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
+function TDCRenderer.Render(Previous: TDCRenderer): Integer;
 begin
   PolygonsRendered := 0;
   FContext := FTA.Find(FPVR.R[PVRParamBase shr 2] and FMemory.VRAMMask);
@@ -1180,16 +2007,22 @@ begin
     FPalette[I] := FPVR.R[(PVRPalette shr 2) + I];
     Hash := HashStep(Hash, FPalette[I]);
   end;
-  if Hash <> FPaletteHash then
-  begin
-    FPaletteHash := Hash;
-    Inc(FPaletteGen);
-  end;
+  FPaletteHash := Hash;
   for var I := 0 to 127 do
     FFogTable[I] := Word(FPVR.R[(PVRFogTable shr 2) + I]);
   // FOG_DENSITY: an 8-bit mantissa (1.7 fixed point) and a signed exponent.
   var Density := FPVR.R[PVRFogDensity shr 2];
   FFogScale := ((Density shr 8) and $FF) / 128.0 * IntPower(2, ShortInt(Density and $FF));
+  // Zero density selects entry zero at fraction zero. A uniform table
+  // has the same value at every index and interpolation fraction.
+  FConstantFog := FFogTable[0] shr 8;
+  if FFogScale <> 0 then
+    for var Entry in FFogTable do
+      if Entry <> FConstantFog * 257 then
+      begin
+        FConstantFog := -1;
+        Break;
+      end;
   FFogColorRAM := FPVR.R[PVRFogColRAM shr 2];
   FFogColorVert := FPVR.R[PVRFogColVert shr 2];
   FShadowScale := FPVR.R[PVRFPUShadScale shr 2];
@@ -1249,12 +2082,59 @@ begin
     for var Tile := 0 to High(FFieldTiles) do
       FFieldTiles[Tile].Written := False;
   end;
+  // Use one sample per 2x2 block in large 3D scenes, or per 4x4
+  // block for render-to-texture passes. Keep guest
+  // coordinates, texture footprints and framebuffer layout intact.
+  var FullWidth := False;
+  FSampleShift := 0;
+  if FReduce3D and (FISP = nil) and (FContext <> nil) and
+    (FFieldY < 0) and (FScaleX = 1) and
+    (FTilesX >= 16) and (FTilesY >= 12) then
+  begin
+    if FContext.VertexCount < 1500 then
+    begin
+      if FReduceLayers and (FContext.VertexCount >= 800) and HeavyOverlay(FContext) then
+        FSampleShift := 1;
+    end
+    else if HasPerspective(FContext) then
+      FSampleShift := 1 + Ord(((FFBBase and $1000000) <> 0) or (FDenseScene and (FContext.VertexCount >= 16000)))
+    else if FReduceLayers then
+    begin
+      // Keep every column of the playfield, including one-pixel lines.
+      FullWidth := True;
+      FSampleShift := 1;
+    end;
+  end;
+  // Composition of a reduced offscreen image does not need a full
+  // shading pass. Keep unrelated 2D scenes at native resolution.
+  if (Previous <> nil) and (FFieldY < 0) and (FScaleX = 1) and (FContext <> nil) then
+    for var I := 0 to FContext.PolyCount - 1 do
+      if ((FContext.Polys[I].ISP and $02000000) <> 0) and
+        ((FContext.Polys[I].TCW and $1FFFFF) shl 3 = Previous.FramebufferFirst) then
+      begin
+        FSampleShift := 1;
+        Break;
+      end;
+  FSampleMask := (1 shl FSampleShift) - 1;
+  FXShift := FSampleShift;
+  if FullWidth then
+    FXShift := 0;
+  FXMask := (1 shl FXShift) - 1;
+  if (FSampleShift = 0) and FFastRaster and FCacheEnabled and (FISP = nil) and (FContext <> nil) and (FFieldY < 0) and
+    (FTilesX * FTilesY <= 512) then
+    SetLength(FTileCache, FTilesX * FTilesY)
+  else
+    FTileCache := nil;
   PrepareEntries;
   FISPReady := False; // A background-only frame has no Setup pass.
   FSetupPending := False;
+  FTextureStride := Integer(FPVR.R[PVRTextControl shr 2] and 31) * 32;
+  FPaletteFormat := FPVR.R[PVRPalRamCtrl shr 2] and 3;
+  FDependency := Previous;
   if FContext <> nil then
   begin
-    Prepare;
+    if FDependency = nil then
+      Prepare;
     FSetupPending := True;
     PolygonsRendered := FContext.PolyCount;
   end
@@ -1281,6 +2161,33 @@ asm
 
 @Done:
 end;
+{$ELSEIF Defined(CPUARM64)}
+
+// The raster threads run in round-to-nearest/even. At 1.5 * 2^52
+// successive doubles are exactly one unit apart, also for negative
+// offsets. The texture path bounds its coordinates before scaling.
+
+function RasterRound(X: Double): Int64; inline;
+begin
+  var D: Double := X + 6755399441055744.0;
+  Result := PInt64(@D)^ - Int64($4338000000000000);
+end;
+
+function RoundInt(X: Double): Int64; inline;
+begin
+  if (X >= -2251799813685248.0) and (X <= 2251799813685248.0) then
+    Result := RasterRound(X)
+  else
+    Result := Round(X);
+end;
+
+function FloorInt(X: Double): Integer; inline;
+begin
+  // Only called on bounded texture coordinates and in-tile spans.
+  Result := Integer(RasterRound(X));
+  if Result > X then
+    Dec(Result);
+end;
 {$ELSE}
 
 function RoundInt(X: Double): Int64; inline;
@@ -1294,19 +2201,18 @@ begin
 end;
 {$ENDIF}
 
-{$IFDEF CPUX64}
+{$IF Defined(CPUX64) or Defined(CPUARM64)}
 
 const
   RoundMagic: Single = 12582912; // 1.5 * 2^23: sums round to integers
-  ChannelLow: Single = 0.5;
   ChannelHigh: Single = 255;
 
-// Clamp255(RoundInt(X)); between 0.5 and 255 by single-precision addition,
+// Clamp255(RoundInt(X)); between 0 and 255 by single-precision addition,
 // which rounds as the conversion does (the current rounding mode): the sum
 // is 1.5 * 2^23 + the integer, which its low mantissa bits hold.
 function ChannelRound(X: Single): Cardinal; inline;
 begin
-  if (X > ChannelLow) and (X < ChannelHigh) then
+  if (X >= 0) and (X <= ChannelHigh) then
   begin
     var S: Single := X + RoundMagic;
     Result := (PCardinal(@S)^ and $7FFFFF) - $400000;
@@ -1347,44 +2253,23 @@ end;
 // A sample on an edge belongs to the triangle only for left/top edges, so
 // triangles sharing an edge cover each pixel once. The terms that depend on
 // the row only (EB * PY per edge, ZB * (PY - Y0)) are computed per row.
-type
-  TCoverRow = record
-    BY: array[0..2] of Single;
-    ZY: Single;
-  end;
-
 const
   SingleZero: Single = 0;
-
-function CoverRow(const T: TRenderTri; PY: Single): TCoverRow; inline;
-begin
-  Result.BY[0] := T.EB[0] * PY;
-  Result.BY[1] := T.EB[1] * PY;
-  Result.BY[2] := T.EB[2] * PY;
-  Result.ZY := T.ZB * (PY - T.Y0);
-end;
-
-function CoversRow(const T: TRenderTri; const R: TCoverRow; PX: Single; var Z: Single): Boolean; inline;
-begin
-  Result := False;
-  var E: Single := T.EA[0] * PX + R.BY[0] + T.EC[0];
-  if (E < SingleZero) or ((E = SingleZero) and not T.TopLeft[0]) then
-    Exit;
-  E := T.EA[1] * PX + R.BY[1] + T.EC[1];
-  if (E < SingleZero) or ((E = SingleZero) and not T.TopLeft[1]) then
-    Exit;
-  E := T.EA[2] * PX + R.BY[2] + T.EC[2];
-  if (E < SingleZero) or ((E = SingleZero) and not T.TopLeft[2]) then
-    Exit;
-  Result := True;
-  Z := T.ZC + T.ZA * (PX - T.X0) + R.ZY;
-end;
 
 // Conservative range of tile columns X0..X1 whose sample centres can be
 // inside the triangle on the row at PY (Left: the tile's first column);
 // coverage is still tested exactly per sample. The margin, 1 + (|EB * PY| +
 // |EC|) * 1E-6 / |EA|, exceeds the rounding of the single-precision edge
 // functions. Narrow ranges are left to the per-sample tests.
+function RasterAbs(X: Double): Double; inline;
+begin
+{$IFDEF CPUARM64}
+  PUInt64(@Result)^ := PUInt64(@X)^ and UInt64($7FFFFFFFFFFFFFFF);
+{$ELSE}
+  Result := Abs(X);
+{$ENDIF}
+end;
+
 function RowSpan(const T: TRenderTri; PY: Single; Left: Integer; var X0, X1: Integer): Boolean;
 begin
   if X1 - X0 < 4 then
@@ -1393,14 +2278,14 @@ begin
   begin
     if T.EA[K] = 0 then
     begin
-      var Magnitude := Abs(Double(T.EB[K]) * PY) + Abs(Double(T.EC[K]));
+      var Magnitude := RasterAbs(Double(T.EB[K]) * PY) + RasterAbs(Double(T.EC[K]));
       var C := Double(T.EB[K]) * PY + T.EC[K];
       if C < -(Magnitude * 1E-6 + 1E-30) then
         Exit(False);
       Continue;
     end;
     var Along := T.SpanSlope[K] * PY;
-    var Margin := 1 + (Abs(Along) + Abs(T.SpanBase[K])) * 1E-6;
+    var Margin := 1 + (RasterAbs(Along) + RasterAbs(T.SpanBase[K])) * 1E-6;
     var Bound := Along + T.SpanBase[K] - Left - 0.5;
     // Within X0..X1 (0..TileSize-1) where rounded.
     if T.EA[K] > 0 then
@@ -1421,6 +2306,104 @@ begin
     end;
   end;
   Result := X0 <= X1;
+end;
+
+// RowSpan is conservative. Each edge equation is monotone across a
+// row, including after each of the single-precision roundings. Trim
+// the failing end only: increasing edges own their boundary, decreasing
+// ones do not. Horizontal edges either keep or reject the whole span.
+function SpanEdge(A, B, C, PX: Single): Single; inline;
+begin
+  Result := A * PX + B + C;
+end;
+
+// On the sparse arcade grid intersect each edge directly at the
+// sample centre. Increasing edges include a tie, decreasing ones do not.
+function SampleSpan(const T: TRenderTri; PY: Single; Left: Integer; var X0, X1: Integer; out ZY: Single): Boolean;
+begin
+  var Origin := Left + 0.5;
+  for var K := 0 to 2 do
+    if T.EA[K] > 0 then
+    begin
+      var Bound := T.SpanSlope[K] * PY + T.SpanBase[K] - Origin;
+      if Bound > X1 then
+        Exit(False);
+      if Bound > X0 then
+        X0 := -FloorInt(-Bound);
+    end
+    else if T.EA[K] < 0 then
+    begin
+      var Bound := T.SpanSlope[K] * PY + T.SpanBase[K] - Origin;
+      if Bound <= X0 then
+        Exit(False);
+      if Bound <= X1 then
+        X1 := -FloorInt(-Bound) - 1;
+    end
+    else
+    begin
+      var E: Single := T.EB[K] * PY + T.EC[K];
+      if (E < SingleZero) or ((E = SingleZero) and not T.TopLeft[K]) then
+        Exit(False);
+    end;
+  ZY := T.ZB * (PY - T.Y0);
+  Result := True;
+end;
+
+function CoveredSpan(const T: TRenderTri; PY: Single; Left: Integer; var X0, X1: Integer; out ZY: Single): Boolean;
+begin
+  if not RowSpan(T, PY, Left, X0, X1) then
+    Exit(False);
+  var Origin: Single := Left + 0.5;
+  for var K := 0 to 2 do
+  begin
+    var A := T.EA[K];
+    var B: Single := T.EB[K] * PY;
+    var C := T.EC[K];
+    if A > 0 then
+    begin
+      while SpanEdge(A, B, C, Origin + X0) < SingleZero do
+      begin
+        Inc(X0);
+        if X0 > X1 then
+          Exit(False);
+      end;
+    end
+    else if A < 0 then
+    begin
+      while SpanEdge(A, B, C, Origin + X1) <= SingleZero do
+      begin
+        Dec(X1);
+        if X0 > X1 then
+          Exit(False);
+      end;
+    end
+    else
+    begin
+      var E: Single := B + C;
+      if (E < SingleZero) or ((E = SingleZero) and not T.TopLeft[K]) then
+        Exit(False);
+    end;
+  end;
+  ZY := T.ZB * (PY - T.Y0);
+  Result := True;
+end;
+
+// Every edge equation is monotone in X and Y. If the first and last
+// rows both cover the entire rectangle, the intermediate rows do too.
+// Reuse the normal edge tests to retain their rounding and top-left rule.
+function CoversRectangle(const T: TRenderTri; Left, Top, X0, X1, Y0, Y1: Integer): Boolean;
+begin
+  var X := X0;
+  var Last := X1;
+  var ZY: Single;
+  if not CoveredSpan(T, Top + Y0 + 0.5, Left, X, Last, ZY) or (X <> X0) or (Last <> X1) then
+    Exit(False);
+  Result := CoveredSpan(T, Top + Y1 + 0.5, Left, X, Last, ZY) and (X = X0) and (Last = X1);
+end;
+
+function SpanDepth(const T: TRenderTri; PX, ZY: Single): Single; inline;
+begin
+  Result := T.ZC + T.ZA * (PX - T.X0) + ZY;
 end;
 
 function TDCRenderer.DepthPass(Mode: Cardinal; Z, Stored: Single): Boolean;
@@ -1451,24 +2434,28 @@ begin
   case (TSP shr 22) and 3 of
     0, 3:
       begin
-        // Look-up table indexed by FOG_DENSITY * (1/w) on a log scale: for
-        // X = 1.m * 2^E (X >= 1) the index is E * 16 plus the top four
-        // mantissa bits; the bits below interpolate between the entry's
-        // two values.
-        var X: Double := FFogScale * Z;
-        var Index := 0;
-        var Fraction := 0;
-        if X >= 1 then
+        var Factor := FConstantFog;
+        if Factor < 0 then
         begin
-          var Bits := PUInt64(@X)^;
-          var E := Integer((Bits shr 52) and $7FF) - 1023;
-          Index := E * 16 + Integer((Bits shr 48) and 15);
-          if Index > 127 then
-            Index := 127;
-          Fraction := Integer(((Bits and UInt64($FFFFFFFFFFFF)) * UInt64(255) + UInt64($800000000000)) shr 48);
+          // Look-up table indexed by FOG_DENSITY * (1/w) on a log scale: for
+          // X = 1.m * 2^E (X >= 1) the index is E * 16 plus the top four
+          // mantissa bits; the bits below interpolate between the entry's
+          // two values.
+          var X: Double := FFogScale * Z;
+          var Index := 0;
+          var Fraction := 0;
+          if X >= 1 then
+          begin
+            var Bits := PUInt64(@X)^;
+            var E := Integer((Bits shr 52) and $7FF) - 1023;
+            Index := E * 16 + Integer((Bits shr 48) and 15);
+            if Index > 127 then
+              Index := 127;
+            Fraction := Integer(((Bits and UInt64($FFFFFFFFFFFF)) * UInt64(255) + UInt64($800000000000)) shr 48);
+          end;
+          var Entry := FFogTable[Index];
+          Factor := Lerp8(Entry shr 8, Entry and $FF, Fraction);
         end;
-        var Entry := FFogTable[Index];
-        var Factor := Lerp8(Entry shr 8, Entry and $FF, Fraction);
         var FogColor := FFogColorRAM;
         if ((TSP shr 22) and 3) = 3 then
         begin
@@ -1552,8 +2539,11 @@ begin
   var Texels: PCardinal := @T.Texels[T.LevelOffset[Level]];
   var FU := U * W;
   var FV := V * H;
-  if IsNaNDouble(FU) or IsNaNDouble(FV) or (Abs(FU) > 1E8) or (Abs(FV) > 1E8) then
+  if IsNaNDouble(FU) or IsNaNDouble(FV) or (RasterAbs(FU) > 1E8) or (RasterAbs(FV) > 1E8) then
     Exit(T.Texels[0]);
+  // Texture dimensions at every mip level are powers of two.
+  if (TSP and $7E000) = 0 then
+    Exit(Texels[((FloorInt(FV) and (H - 1)) shl T.LevelShift[Level]) + (FloorInt(FU) and (W - 1))]);
   if ((TSP shr 13) and 3) = 0 then
     Exit(Texels[WrapCoord(FloorInt(FV), H, ClampV, FlipV) * W + WrapCoord(FloorInt(FU), W, ClampU, FlipU)]);
   // Bilinear (trilinear passes are treated as bilinear on one level).
@@ -1562,20 +2552,40 @@ begin
   // Texel and weight from one rounding: X0 = Floor(FU), FX = Round((FU - X0)
   // * 256) except that FX = 256 becomes X0 + 1, FX = 0, the same blend.
   // (Bits 8..39 of the 64-bit product hold the integer part.)
+  {$IFDEF CPUARM64}
+  // Both coordinates were bounded to 1E8 before subtracting 0.5.
+  var NU := RasterRound(FU * 256);
+  var NV := RasterRound(FV * 256);
+  {$ELSE}
   var NU := RoundInt(FU * 256);
   var NV := RoundInt(FV * 256);
+  {$ENDIF}
   var X0 := Integer(NU shr 8);
   var Y0 := Integer(NV shr 8);
   var FX := Integer(NU and 255);
   var FY := Integer(NV and 255);
-  var XA := WrapCoord(X0, W, ClampU, FlipU);
-  var XB := WrapCoord(X0 + 1, W, ClampU, FlipU);
-  var YA := WrapCoord(Y0, H, ClampV, FlipV) * W;
-  var YB := WrapCoord(Y0 + 1, H, ClampV, FlipV) * W;
-  var C00 := Texels[YA + XA];
-  var C10 := Texels[YA + XB];
-  var C01 := Texels[YB + XA];
-  var C11 := Texels[YB + XB];
+  var C00, C10, C01, C11: Cardinal;
+  if (Cardinal(X0) < Cardinal(W - 1)) and (Cardinal(Y0) < Cardinal(H - 1)) then
+  begin
+    var Pos := Y0 * W + X0;
+    C00 := Texels[Pos];
+    C10 := Texels[Pos + 1];
+    C01 := Texels[Pos + W];
+    C11 := Texels[Pos + W + 1];
+  end
+  else
+  begin
+    var XA := WrapCoord(X0, W, ClampU, FlipU);
+    var XB := WrapCoord(X0 + 1, W, ClampU, FlipU);
+    var YA := WrapCoord(Y0, H, ClampV, FlipV) * W;
+    var YB := WrapCoord(Y0 + 1, H, ClampV, FlipV) * W;
+    C00 := Texels[YA + XA];
+    C10 := Texels[YA + XB];
+    C01 := Texels[YB + XA];
+    C11 := Texels[YB + XB];
+  end;
+  if ((C00 xor C10) or (C00 xor C01) or (C00 xor C11)) = 0 then
+    Exit(C00);
   // Per channel (A * (256 - FY) + B * FY + 32768) shr 16 of the row blends
   // A, B = C0 * (256 - FX) + C1 * FX (at most 255 * 256): two channels at a
   // time, 16-bit lanes for the rows, 32-bit lanes for the columns.
@@ -1594,6 +2604,31 @@ begin
 end;
 
 function TDCRenderer.ShadePixel(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal; out Alpha: Integer): Cardinal;
+{$IFDEF PVR_NEON}
+begin
+  var Q: PFilteredPixel := @FTris[Tri].Filter;
+  if not Modified and (Q.Texels <> nil) then
+  begin
+    var C := FFilter(Q, 0, 0, PX, PY);
+    if C >= 0 then
+    begin
+      Result := Cardinal(C);
+      if (Q.FogTSP and $C00000) <> $800000 then
+      begin
+        // The high word is the same single-precision depth passed by
+        // ShadeGeneric. Apply exactly the same table or vertex fog.
+        var Depth := Cardinal(C shr 32);
+        Result := Fog(Result, Q.FogTSP, PSingle(@Depth)^, FContext.Vertices[FTris[Tri].V2]);
+      end;
+      Alpha := Result shr 24;
+      Exit;
+    end;
+  end;
+  Result := ShadeGeneric(Tri, PX, PY, Modified, Dest, Alpha);
+end;
+
+function TDCRenderer.ShadeGeneric(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal; out Alpha: Integer): Cardinal;
+{$ENDIF}
 begin
   var T: PRenderTri := @FTris[Tri];
   var P: PPVRPoly := @FContext.Polys[T.Poly];
@@ -1619,6 +2654,35 @@ begin
     P0 := W0;
     P1 := W1;
     P2 := W2;
+  end;
+  // With non-negative normalized weights the interpolation error for
+  // a constant channel is below 255*0.001 plus single rounding error,
+  // safely short of the half-unit rounding threshold.
+  var Sum := P0 + P1 + P2;
+  var Normalized := (P0 >= 0) and (P1 >= 0) and (P2 >= 0) and (Sum > 0.999) and (Sum < 1.001);
+  if T.SimpleModulate and not Modified and Normalized then
+  begin
+    var U: Single := VA.U * P0 + VB.U * P1 + VC.U * P2;
+    var V: Single := VA.V * P0 + VB.V * P1 + VC.V * P2;
+    if (U >= 0) and (U < 1) and (V >= 0) and (V < 1) then
+    begin
+      var Image := RP.Texture;
+      var C: Cardinal;
+      if (P.TSP and $6000) = 0 then
+        C := Image.Texels[(FloorInt(V * Image.Height) shl Image.LevelShift[0]) + FloorInt(U * Image.Width)]
+      else
+        C := SampleTexture(Image, U, V, P.TSP, 0);
+      var M := T.ModulateColor;
+      if (M = $FFFFFFFF) or (C = 0) then
+        Result := C
+      else
+        Result := Cardinal(Div255((M and 255) * (C and 255) + 127)) or
+          (Cardinal(Div255(((M shr 8) and 255) * ((C shr 8) and 255) + 127)) shl 8) or
+          (Cardinal(Div255(((M shr 16) and 255) * ((C shr 16) and 255) + 127)) shl 16) or
+          (Cardinal(Div255((M shr 24) * (C shr 24) + 127)) shl 24);
+      Alpha := Result shr 24;
+      Exit;
+    end;
   end;
   // Second parameter set inside a modifier volume (two-volume polygons).
   var UseSecond := Modified and RP.Shadow and P.TwoVolume;
@@ -1657,8 +2721,18 @@ begin
     var CA: PVertexChannels := @FChannels[T.V0];
     var CB: PVertexChannels := @FChannels[T.V1];
     var CC: PVertexChannels := @FChannels[T.V2];
-    Base := GouraudColor(CA.Base, CB.Base, CC.Base, P0, P1, P2);
-    Offset := GouraudColor(CA.Offset, CB.Offset, CC.Offset, P0, P1, P2);
+    if T.UniformBase and Normalized then
+      Base := VC.Base
+    else
+      Base := GouraudColor(CA.Base, CB.Base, CC.Base, P0, P1, P2);
+    Offset := 0;
+    if (Texture <> nil) and (((P.ISP and $01000000) <> 0) or (((P.TCW shr 27) and 7) = TexBump)) then
+    begin
+      if T.UniformOffset and Normalized then
+        Offset := VC.Offset
+      else
+        Offset := GouraudColor(CA.Offset, CB.Offset, CC.Offset, P0, P1, P2);
+    end;
   end
   else
   begin
@@ -1686,7 +2760,13 @@ begin
     var Level: Integer := T.Level;
     if UseSecond then
       Level := T.Level1;
-    var Tex := SampleTexture(Texture, U, V, TSP, Level);
+    var Tex: Cardinal;
+    // On the base level, in-range coordinates need neither wrapping nor
+    // clamping. Scaling a normalized single by a power of two is exact.
+    if (Level = 0) and ((TSP and $6000) = 0) and (U >= 0) and (U < 1) and (V >= 0) and (V < 1) then
+      Tex := Texture.Texels[(FloorInt(V * Texture.Height) shl Texture.LevelShift[0]) + FloorInt(U * Texture.Width)]
+    else
+      Tex := SampleTexture(Texture, U, V, TSP, Level);
     // Bump maps: texels hold an elevation S (high byte, 0..pi/2) and a
     // rotation R (low byte, 0..2pi) of the surface normal; the offset colour
     // gives K1 (alpha), K2 (red), K3 (green) and the light rotation Q (blue).
@@ -1706,52 +2786,59 @@ begin
     end
     else if (TSP and $80000) <> 0 then
       Tex := Tex or $FF000000;
-    var TA_ := Integer(Tex shr 24);
-    var TR := Integer((Tex shr 16) and $FF);
-    var TG := Integer((Tex shr 8) and $FF);
-    var TB := Integer(Tex and $FF);
-    var CA := Integer(Base shr 24);
-    var CR := Integer((Base shr 16) and $FF);
-    var CG := Integer((Base shr 8) and $FF);
-    var CB := Integer(Base and $FF);
-    var A, R, G, B: Integer;
-    case (TSP shr 6) and 3 of
-      0:
-        begin
-          R := TR;
-          G := TG;
-          B := TB;
-          A := TA_;
-        end;
-      1:
+    // With no offset, decal and white modulation both copy the texel.
+    if (((P.ISP and $01000000) = 0) or (Offset = 0)) and (((TSP and $C0) = 0) or
+      ((Base = $FFFFFFFF) and ((TSP and $40) <> 0))) then
+      Color := Tex
+    else
+    begin
+      var TA_ := Integer(Tex shr 24);
+      var TR := Integer((Tex shr 16) and $FF);
+      var TG := Integer((Tex shr 8) and $FF);
+      var TB := Integer(Tex and $FF);
+      var CA := Integer(Base shr 24);
+      var CR := Integer((Base shr 16) and $FF);
+      var CG := Integer((Base shr 8) and $FF);
+      var CB := Integer(Base and $FF);
+      var A, R, G, B: Integer;
+      case (TSP shr 6) and 3 of
+        0:
+          begin
+            R := TR;
+            G := TG;
+            B := TB;
+            A := TA_;
+          end;
+        1:
+          begin
+            R := Div255(CR * TR + 127);
+            G := Div255(CG * TG + 127);
+            B := Div255(CB * TB + 127);
+            A := TA_;
+          end;
+        2:
+          begin
+            R := Div255(TR * TA_ + CR * (255 - TA_) + 127);
+            G := Div255(TG * TA_ + CG * (255 - TA_) + 127);
+            B := Div255(TB * TA_ + CB * (255 - TA_) + 127);
+            A := CA;
+          end;
+      else
         begin
           R := Div255(CR * TR + 127);
           G := Div255(CG * TG + 127);
           B := Div255(CB * TB + 127);
-          A := TA_;
+          A := Div255(CA * TA_ + 127);
         end;
-      2:
-        begin
-          R := Div255(TR * TA_ + CR * (255 - TA_) + 127);
-          G := Div255(TG * TA_ + CG * (255 - TA_) + 127);
-          B := Div255(TB * TA_ + CB * (255 - TA_) + 127);
-          A := CA;
-        end;
-    else
-      begin
-        R := Div255(CR * TR + 127);
-        G := Div255(CG * TG + 127);
-        B := Div255(CB * TB + 127);
-        A := Div255(CA * TA_ + 127);
       end;
+      if ((P.ISP and $01000000) <> 0) and not Bump then
+      begin
+        R := Clamp255(R + Integer((Offset shr 16) and $FF));
+        G := Clamp255(G + Integer((Offset shr 8) and $FF));
+        B := Clamp255(B + Integer(Offset and $FF));
+      end;
+      Color := ARGB(A, R, G, B);
     end;
-    if ((P.ISP and $01000000) <> 0) and not Bump then
-    begin
-      R := Clamp255(R + Integer((Offset shr 16) and $FF));
-      G := Clamp255(G + Integer((Offset shr 8) and $FF));
-      B := Clamp255(B + Integer(Offset and $FF));
-    end;
-    Color := ARGB(A, R, G, B);
   end;
   // Cheap shadow: polygons with the shadow bit are darkened inside volumes.
   if Modified and RP.Shadow and not P.TwoVolume then
@@ -1764,12 +2851,17 @@ begin
         (Color and $FF) * F div 256);
     end;
   end;
-  Color := Fog(Color, TSP, Z, VC^);
+  if ((TSP and $C00000) <> $800000) and (((TSP and $C00000) <> 0) or (FConstantFog <> 0)) then
+    Color := Fog(Color, TSP, Z, VC^);
   Alpha := Integer(Color shr 24);
   Result := Color;
 end;
 
 procedure TDCRenderer.RasterOpaque(B: PTileBuffers; TileX, TileY, List, Pass, Sample: Integer);
+{$IFDEF PVR_NEON}
+const
+  LaneX: array[0..3] of Single = (0, 1, 2, 3);
+{$ENDIF}
 begin
   var Bin := (TileY * FTilesX + TileX) * 5 + List;
   var PTRef := Integer(FPTAlphaRef and $FF);
@@ -1797,37 +2889,65 @@ begin
       Y0 := SY;
       Y1 := SY;
     end;
-    for var Y := Y0 to Y1 do
+    var Full := FFastRaster and (Y1 - Y0 >= 7) and
+      CoversRectangle(T^, TileX * TileSize, TileY * TileSize, X0, X1, Y0, Y1);
+    if Y1 < Y0 then
+      Continue;
+    for var GridY := ((Y0 + FSampleMask) shr FSampleShift) to (Y1 shr FSampleShift) do
     begin
+      var Y := GridY shl FSampleShift;
       var PY: Single := TileY * TileSize + Y + 0.5;
       var SX0 := X0;
       var SX1 := X1;
-      if not RowSpan(T^, PY, TileX * TileSize, SX0, SX1) then
-        Continue;
-      var Row := CoverRow(T^, PY);
-      for var X := SX0 to SX1 do
+      var ZY: Single;
+      if Full then
+        ZY := T.ZB * (PY - T.Y0)
+      else if FSampleShift <> 0 then
       begin
-        var PX: Single := TileX * TileSize + X + 0.5;
-        var Z: Single := 0;
-        if not CoversRow(T^, Row, PX, Z) then
+        if not SampleSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
           Continue;
+      end
+      else if not CoveredSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
+        Continue;
+      {$IFDEF PVR_NEON}
+      if (SX1 - SX0 >= 3) and (List = TAListOpaque) and ZWrite and
+        (Mode in [4, 6]) and FFastRaster and Assigned(FDepthSpan) then
+      begin
+        var First := Y * TileSize + SX0;
+        FDepthSpan(@T.ZA, @B.Depth[First], @B.Tag[First], @B.Fresh[First],
+          Index, SX1 - SX0 + 1, Mode, @LaneX[0], TileX * TileSize + SX0 + 0.5, ZY);
+        Continue;
+      end;
+      {$ENDIF}
+      if SX1 < SX0 then
+        Continue;
+      for var GridX := ((SX0 + FXMask) shr FXShift) to (SX1 shr FXShift) do
+      begin
+        var X := GridX shl FXShift;
+        var PX: Single := TileX * TileSize + X + 0.5;
+        var Z := SpanDepth(T^, PX, ZY);
         var I := Y * TileSize + X;
         if B.Tag[I] = ISPFinished then
           Continue;
         // Depth equal to the background plane passes greater-than tests.
         if not DepthPass(Mode, Z, B.Depth[I]) and not ((B.Tag[I] < 0) and (Mode in [4, 6]) and (Z = B.Depth[I])) then
           Continue;
-        if List = TAListPunchThrough then
+        if (List = TAListPunchThrough) and (PTRef <> 0) then
         begin
           var Alpha: Integer;
-          ShadePixel(Index, PX, PY, False, 0, Alpha);
+          var Color := ShadePixel(Index, PX, PY, False, 0, Alpha);
           if Alpha < PTRef then
             Continue;
-        end;
+          // ShadePixel does not depend on the destination. Only shadow
+          // receivers may need re-shading after the modifier pass.
+          B.Color[I] := Color;
+          B.Fresh[I] := Ord(FPolys[T.Poly].Shadow);
+        end
+        else
+          B.Fresh[I] := 1;
         if ZWrite then
           B.Depth[I] := Z;
         B.Tag[I] := Index;
-        B.Fresh[I] := 1;
       end;
     end;
   end;
@@ -1876,18 +2996,34 @@ begin
     var X1 := Min(T.MaxX - TileX * TileSize, TileSize - 1);
     var Y0 := Max(T.MinY - TileY * TileSize, 0);
     var Y1 := Min(T.MaxY - TileY * TileSize, TileSize - 1);
-    for var Y := Y0 to Y1 do
+    var Full := FFastRaster and (Y1 - Y0 >= 7) and
+      CoversRectangle(T^, TileX * TileSize, TileY * TileSize, X0, X1, Y0, Y1);
+    if Y1 < Y0 then
+      Continue;
+    for var GridY := ((Y0 + FSampleMask) shr FSampleShift) to (Y1 shr FSampleShift) do
     begin
+      var Y := GridY shl FSampleShift;
+      var PY: Single := TileY * TileSize + Y + 0.5;
       var SX0 := X0;
       var SX1 := X1;
-      if not RowSpan(T^, TileY * TileSize + Y + 0.5, TileX * TileSize, SX0, SX1) then
-        Continue;
-      var Row := CoverRow(T^, TileY * TileSize + Y + 0.5);
-      for var X := SX0 to SX1 do
+      var ZY: Single;
+      if Full then
+        ZY := T.ZB * (PY - T.Y0)
+      else if FSampleShift <> 0 then
       begin
-        var Z: Single := 0;
+        if not SampleSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
+          Continue;
+      end
+      else if not CoveredSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
+        Continue;
+      if SX1 < SX0 then
+        Continue;
+      for var GridX := ((SX0 + FXMask) shr FXShift) to (SX1 shr FXShift) do
+      begin
+        var X := GridX shl FXShift;
+        var Z := SpanDepth(T^, TileX * TileSize + X + 0.5, ZY);
         var I := Y * TileSize + X;
-        if CoversRow(T^, Row, TileX * TileSize + X + 0.5, Z) and (Z > B.Depth[I]) then
+        if Z > B.Depth[I] then
           B.Stencil[I] := B.Stencil[I] xor 1;
       end;
     end;
@@ -1896,9 +3032,12 @@ end;
 
 procedure TDCRenderer.ShadeOpaque(B: PTileBuffers; TileX, TileY: Integer);
 begin
-  for var Y := 0 to TileSize - 1 do
-    for var X := 0 to TileSize - 1 do
+  var Shift := FSampleShift;
+  for var Row := 0 to (TileSize shr Shift) - 1 do
+    for var Col := 0 to (TileSize shr FXShift) - 1 do
     begin
+      var Y := Row shl Shift;
+      var X := Col shl FXShift;
       var I := Y * TileSize + X;
       if B.Fresh[I] = 0 then
         Continue;
@@ -1946,6 +3085,21 @@ end;
 
 function Blend(Src, Dst, TSP: Cardinal): Cardinal;
 begin
+  if TSP shr 26 = 37 then
+  begin
+    // SrcAlpha / (1 - SrcAlpha). Each 16-bit lane fits 255*255+127.
+    var A := Src shr 24;
+    if A = 0 then
+      Exit(Dst);
+    if A = 255 then
+      Exit(Src);
+    var B := 255 - A;
+    var RB := (Src and $00FF00FF) * A + (Dst and $00FF00FF) * B + $007F007F;
+    var AG := ((Src shr 8) and $00FF00FF) * A + ((Dst shr 8) and $00FF00FF) * B + $007F007F;
+    RB := RB + $00010001 + ((RB shr 8) and $00FF00FF);
+    AG := AG + $00010001 + ((AG shr 8) and $00FF00FF);
+    Exit(((RB shr 8) and $00FF00FF) or (AG and $FF00FF00));
+  end;
   var SrcInstr := TSP shr 29;
   var DstInstr := (TSP shr 26) and 7;
   // The source factor's "other" colour is the destination and vice versa;
@@ -1968,16 +3122,70 @@ begin
     BlendChannel(Src, Dst, 16, FS, FD) or BlendChannel(Src, Dst, 24, FS, FD);
 end;
 
+function TDCRenderer.CompositeSlow(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal): Cardinal;
+begin
+  var TSP := FContext.Polys[FTris[Tri].Poly].TSP;
+  var Alpha: Integer;
+  {$IFDEF PVR_NEON}
+  if not Modified and FTris[Tri].Solid then
+    Exit(Blend(FTris[Tri].ModulateColor, Dest, FContext.Polys[FTris[Tri].Poly].TSP));
+  if not Modified and (FTris[Tri].Filter.CompositeMode <> 0) then
+    Exit(Blend(ShadeGeneric(Tri, PX, PY, False, Dest, Alpha), Dest, TSP));
+  {$ENDIF}
+  Result := Blend(ShadePixel(Tri, PX, PY, Modified, Dest, Alpha), Dest, TSP);
+end;
+
+function TDCRenderer.Composite(Tri: Integer; PX, PY: Single; Modified: Boolean; Dest: Cardinal): Cardinal;
+begin
+  {$IFDEF PVR_NEON}
+  var Q := @FTris[Tri].Filter;
+  if not Modified and (Q.CompositeMode <> 0) then
+  begin
+    var C := FFilter(Q, Dest, Q.CompositeMode, PX, PY);
+    if C >= 0 then
+      Exit(Cardinal(C));
+  end;
+  {$ENDIF}
+  Result := CompositeSlow(Tri, PX, PY, Modified, Dest);
+end;
+
 procedure TDCRenderer.RasterTranslucent(B: PTileBuffers; F: PFragmentBuffer; TileX, TileY, Pass: Integer; Presort: Boolean);
 begin
   var Bin := (TileY * FTilesX + TileX) * 5 + TAListTranslucent;
   if FBinCount[Bin] = 0 then
     Exit;
-  if Presort then
-  begin
-    for var K := FBinStart[Bin] to FBinStart[Bin] + FBinCount[Bin] - 1 do
+  // For a stack of flat sprites the stable order is the same at every
+  // sample. Only bypass the fragment lists when their 256-layer limit
+  // cannot discard anything and every depth plane is constant.
+  var Order: array[0..255] of Integer;
+  var CountInBin := FBinCount[Bin];
+  var Flat := not Presort and (CountInBin <= Length(Order));
+  if Flat then
+    for var K := 0 to CountInBin - 1 do
     begin
-      var Index := FBinItems[K];
+      var Index := FBinItems[FBinStart[Bin] + K];
+      var T: PRenderTri := @FTris[Index];
+      if (T.ZA <> 0) or (T.ZB <> 0) or IsNaNSingle(T.ZC) or
+        not ((T.X0 >= -1E30) and (T.X0 <= 1E30) and (T.Y0 >= -1E30) and (T.Y0 <= 1E30)) then
+      begin
+        Flat := False;
+        Break;
+      end;
+      var J := K;
+      while (J > 0) and (FTris[Order[J - 1]].ZC > T.ZC) do
+      begin
+        Order[J] := Order[J - 1];
+        Dec(J);
+      end;
+      Order[J] := Index;
+    end;
+  if Presort or Flat then
+  begin
+    for var K := 0 to CountInBin - 1 do
+    begin
+      var Index := FBinItems[FBinStart[Bin] + K];
+      if Flat then
+        Index := Order[K];
       var T: PRenderTri := @FTris[Index];
       var P: PPVRPoly := @FContext.Polys[T.Poly];
       if P.Pass <> Pass then
@@ -1988,30 +3196,49 @@ begin
       var X1 := Min(T.MaxX - TileX * TileSize, TileSize - 1);
       var Y0 := Max(T.MinY - TileY * TileSize, 0);
       var Y1 := Min(T.MaxY - TileY * TileSize, TileSize - 1);
-      for var Y := Y0 to Y1 do
+      var Full := FFastRaster and (Y1 - Y0 >= 7) and
+        CoversRectangle(T^, TileX * TileSize, TileY * TileSize, X0, X1, Y0, Y1);
+      if Y1 < Y0 then
+        Continue;
+      for var GridY := ((Y0 + FSampleMask) shr FSampleShift) to (Y1 shr FSampleShift) do
       begin
+        var Y := GridY shl FSampleShift;
+        var PY: Single := TileY * TileSize + Y + 0.5;
         var SX0 := X0;
         var SX1 := X1;
-        if not RowSpan(T^, TileY * TileSize + Y + 0.5, TileX * TileSize, SX0, SX1) then
-          Continue;
-        var PY: Single := TileY * TileSize + Y + 0.5;
-        var Row := CoverRow(T^, PY);
-        for var X := SX0 to SX1 do
+        var ZY: Single;
+        if Full then
+          ZY := T.ZB * (PY - T.Y0)
+        else if FSampleShift <> 0 then
         begin
-          var PX: Single := TileX * TileSize + X + 0.5;
-          var Z: Single := 0;
-          if not CoversRow(T^, Row, PX, Z) then
+          if not SampleSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
             Continue;
+        end
+        else if not CoveredSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
+          Continue;
+        if SX1 < SX0 then
+          Continue;
+        for var GridX := ((SX0 + FXMask) shr FXShift) to (SX1 shr FXShift) do
+        begin
+          var X := GridX shl FXShift;
+          var PX: Single := TileX * TileSize + X + 0.5;
+          var Z := SpanDepth(T^, PX, ZY);
           var I := Y * TileSize + X;
           if B.Tag[I] = ISPFinished then
             Continue;
-          if not DepthPass(Mode, Z, B.Depth[I]) then
-            Continue;
-          if ZWrite then
-            B.Depth[I] := Z;
-          var Alpha: Integer;
-          var Src := ShadePixel(Index, PX, PY, B.Modified[I] <> 0, B.Color[I], Alpha);
-          B.Color[I] := Blend(Src, B.Color[I], P.TSP);
+          if Flat then
+          begin
+            if (Z < B.Depth[I]) or (Z < -1E30) or IsNaNSingle(Z) then
+              Continue;
+          end
+          else
+          begin
+            if not DepthPass(Mode, Z, B.Depth[I]) then
+              Continue;
+            if ZWrite then
+              B.Depth[I] := Z;
+          end;
+          B.Color[I] := Composite(Index, PX, PY, B.Modified[I] <> 0, B.Color[I]);
         end;
       end;
     end;
@@ -2020,12 +3247,9 @@ begin
   // Autosort: per pixel, the fragments behind the opaque surface blend from
   // the farthest (smaller 1/w) to the nearest; ties follow submission order.
   // At most 256 layers, as the hardware's sorting depth.
-  for var I := 0 to TileSize * TileSize - 1 do
-  begin
-    F.Head[I] := -1;
-    F.Tail[I] := -1;
-  end;
-  F.Count := 0;
+  FillChar(F.Head, SizeOf(F.Head), $FF);
+  var Used := 0;
+  var Capacity := Length(F.Items);
   for var K := FBinStart[Bin] to FBinStart[Bin] + FBinCount[Bin] - 1 do
   begin
     var Index := FBinItems[K];
@@ -2036,83 +3260,115 @@ begin
     var X1 := Min(T.MaxX - TileX * TileSize, TileSize - 1);
     var Y0 := Max(T.MinY - TileY * TileSize, 0);
     var Y1 := Min(T.MaxY - TileY * TileSize, TileSize - 1);
-    for var Y := Y0 to Y1 do
+    var Full := FFastRaster and (Y1 - Y0 >= 7) and
+      CoversRectangle(T^, TileX * TileSize, TileY * TileSize, X0, X1, Y0, Y1);
+    if Y1 < Y0 then
+      Continue;
+    for var GridY := ((Y0 + FSampleMask) shr FSampleShift) to (Y1 shr FSampleShift) do
     begin
+      var Y := GridY shl FSampleShift;
+      var PY: Single := TileY * TileSize + Y + 0.5;
       var SX0 := X0;
       var SX1 := X1;
-      if not RowSpan(T^, TileY * TileSize + Y + 0.5, TileX * TileSize, SX0, SX1) then
-        Continue;
-      var Row := CoverRow(T^, TileY * TileSize + Y + 0.5);
-      for var X := SX0 to SX1 do
+      var ZY: Single;
+      if Full then
+        ZY := T.ZB * (PY - T.Y0)
+      else if FSampleShift <> 0 then
       begin
-        var Z: Single := 0;
-        if not CoversRow(T^, Row, TileX * TileSize + X + 0.5, Z) then
+        if not SampleSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
           Continue;
+      end
+      else if not CoveredSpan(T^, PY, TileX * TileSize, SX0, SX1, ZY) then
+        Continue;
+      if SX1 < SX0 then
+        Continue;
+      for var GridX := ((SX0 + FXMask) shr FXShift) to (SX1 shr FXShift) do
+      begin
+        var X := GridX shl FXShift;
+        var Z := SpanDepth(T^, TileX * TileSize + X + 0.5, ZY);
         var I := Y * TileSize + X;
         if B.Tag[I] = ISPFinished then
           Continue;
         // In front of the opaque surface.
         if (Z < B.Depth[I]) or (Z < -1E30) or IsNaNSingle(Z) then
           Continue;
-        var N := F.Count;
-        if N >= Length(F.Z) then
+        if Used >= Capacity then
         begin
-          var Size := Max(4096, N * 2);
-          SetLength(F.Z, Size);
-          SetLength(F.Tag, Size);
-          SetLength(F.Next, Size);
+          Capacity := Max(4096, Capacity * 2);
+          SetLength(F.Items, Capacity);
         end;
-        F.Z[N] := Z;
-        F.Tag[N] := Index;
-        F.Next[N] := -1;
-        if F.Tail[I] < 0 then
-          F.Head[I] := N
-        else
-          F.Next[F.Tail[I]] := N;
-        F.Tail[I] := N;
-        F.Count := N + 1;
+        var Frag := @F.Items[Used];
+        Frag.Z := Z;
+        Frag.Tag := Index;
+        Frag.Prev := F.Head[I];
+        F.Head[I] := Used;
+        Inc(Used);
       end;
     end;
   end;
-  if F.Count = 0 then
+  if Used = 0 then
     Exit;
+  var Left := TileX * TileSize;
+  var Top := TileY * TileSize;
   for var I := 0 to TileSize * TileSize - 1 do
   begin
     var Link := F.Head[I];
     if Link < 0 then
       Continue;
-    // Stable insertion by depth over fragments in submission order.
+    var PX: Single := Left + (I mod TileSize) + 0.5;
+    var PY: Single := Top + (I div TileSize) + 0.5;
+    var Modified := B.Modified[I] <> 0;
+    var Color := B.Color[I];
+    var Latest := @F.Items[Link];
+    var Next := Latest.Prev;
+    if Next < 0 then
+    begin
+      B.Color[I] := Composite(Latest.Tag, PX, PY, Modified, Color);
+      Continue;
+    end;
+    var Earlier := @F.Items[Next];
+    if Earlier.Prev < 0 then
+    begin
+      var Back := Earlier.Tag;
+      var Front := Latest.Tag;
+      if Earlier.Z > Latest.Z then
+      begin
+        Back := Latest.Tag;
+        Front := Earlier.Tag;
+      end;
+      Color := Composite(Back, PX, PY, Modified, Color);
+      B.Color[I] := Composite(Front, PX, PY, Modified, Color);
+      Continue;
+    end;
+    // Reverse traversal inserts before equal depths, preserving the
+    // original submission order. Only the lowest 256 depths contribute.
     var Count := 0;
     while Link >= 0 do
     begin
-      if Count >= Length(F.SortZ) then
-      begin
-        SetLength(F.SortZ, Max(64, Count * 2));
-        SetLength(F.SortTag, Length(F.SortZ));
-      end;
-      var Z := F.Z[Link];
-      var Tag := F.Tag[Link];
+      var Frag := @F.Items[Link];
+      Link := Frag.Prev;
+      var Z := Frag.Z;
       var J := Count;
-      while (J > 0) and (F.SortZ[J - 1] > Z) do
+      if Count < Length(F.SortZ) then
+        Inc(Count)
+      else
+      begin
+        Dec(J);
+        if Z > F.SortZ[J] then
+          Continue;
+      end;
+      while (J > 0) and (F.SortZ[J - 1] >= Z) do
       begin
         F.SortZ[J] := F.SortZ[J - 1];
         F.SortTag[J] := F.SortTag[J - 1];
         Dec(J);
       end;
       F.SortZ[J] := Z;
-      F.SortTag[J] := Tag;
-      Inc(Count);
-      Link := F.Next[Link];
+      F.SortTag[J] := Frag.Tag;
     end;
-    var PX := TileX * TileSize + (I mod TileSize) + 0.5;
-    var PY := TileY * TileSize + (I div TileSize) + 0.5;
-    for var L := 0 to Min(Count, 256) - 1 do
-    begin
-      var Tag := F.SortTag[L];
-      var Alpha: Integer;
-      var Src := ShadePixel(Tag, PX, PY, B.Modified[I] <> 0, B.Color[I], Alpha);
-      B.Color[I] := Blend(Src, B.Color[I], FContext.Polys[FTris[Tag].Poly].TSP);
-    end;
+    for var L := 0 to Count - 1 do
+      Color := Composite(F.SortTag[L], PX, PY, Modified, Color);
+    B.Color[I] := Color;
   end;
 end;
 
@@ -2205,6 +3461,68 @@ begin
       if (Y = TileSize - 1) and (TileBelow <> nil) then
         Below := @TileBelow^[0];
     end;
+    // Full, unscaled RGB565 rows can be packed straight into linear
+    // VRAM. Leave clipped, filtered and wrapping rows to the general path.
+    var Left := TileX * Width;
+    if (Pack = 1) and (FFieldY < 0) and (FScaleX = 1) and
+      (Left >= MinX) and (Left + TileSize - 1 <= MaxX) then
+    begin
+      var Addr := (Base + Cardinal(SY) * Stride + Cardinal(Left * 2)) and FMemory.VRAMMask and not Cardinal(1);
+      if (Addr + TileSize * 2 <= FMemory.VRAMMask + 1) and
+        (not ToTexture or (FFastRaster and ((Base and 7) = 0) and
+        ((Addr and $1FFF) <= $2000 - TileSize * 2))) then
+      begin
+        var PackedRow: array[0..TileSize div 2 - 1] of Cardinal;
+        var Dest := PWord(FMemory.VRAM + Addr);
+        if ToTexture then
+          Dest := PWord(@PackedRow[0]);
+        {$IFDEF PVR_NEON}
+        if FFastRaster and Assigned(FPack565) then
+        begin
+          var Noise: Cardinal := 0;
+          if Dither then
+            Noise := PCardinal(@DitherMatrix[(SY and 3) * 4])^;
+          FPack565(Row, Dest, Noise);
+        end
+        else
+        {$ENDIF}
+          if Dither then
+          for var X := 0 to TileSize - 1 do
+          begin
+            var C := Row[X];
+            var D := DitherMatrix[(SY and 3) * 4 + (X and 3)];
+            var R := Min(255, Integer((C shr 16) and 255) + D);
+            var G := Min(255, Integer((C shr 8) and 255) + (D shr 1));
+            var B := Min(255, Integer(C and 255) + D);
+            Dest[X] := Word(((R shr 3) shl 11) or ((G shr 2) shl 5) or (B shr 3));
+          end
+        else
+          for var X := 0 to TileSize - 1 do
+          begin
+            var C := Row[X];
+            Dest[X] := Word(((C shr 8) and $F800) or ((C shr 5) and $7E0) or ((C shr 3) and $1F));
+          end;
+        if ToTexture then
+        begin
+          // The same 32 RGB565 pixels, interleaved by 32-bit words.
+          // Count all writes once per bank instead of once per pixel.
+          var Linear := FMemory.VRAM64(Addr);
+          var First := PCardinal(FMemory.VRAM + Linear);
+          var Second := PCardinal(FMemory.VRAM + Linear + $400000);
+          for var K := 0 to TileSize div 4 - 1 do
+          begin
+            First[K] := PackedRow[K * 2];
+            Second[K] := PackedRow[K * 2 + 1];
+          end;
+          if not FBusy then
+          begin
+            TInterlocked.Add(PInteger(@FMemory.VRAMGens[Linear shr 12])^, TileSize div 2);
+            TInterlocked.Add(PInteger(@FMemory.VRAMGens[(Linear shr 12) + 1024])^, TileSize div 2);
+          end;
+        end;
+        Continue;
+      end;
+    end;
     for var X := 0 to Width - 1 do
     begin
       var SX := TileX * Width + X;
@@ -2249,7 +3567,14 @@ begin
       if ToTexture then
       begin
         if Bytes = 2 then
-          FMemory.VRAMWrite64Path(Offset and FMemory.VRAMMask, V, 2)
+        begin
+          // The renderer owns the pending destination. Do not enter
+          // the CPU-side barrier for a row spanning a generation page.
+          var Linear := FMemory.VRAM64(Offset and FMemory.VRAMMask);
+          PWord(FMemory.VRAM + Linear)^ := Word(V);
+          if not FBusy then
+            TInterlocked.Increment(PInteger(@FMemory.VRAMGens[Linear shr 12])^);
+        end
         else
           FMemory.VRAMWrite64Path(Offset and FMemory.VRAMMask, V, 4);
         Continue;
@@ -2420,6 +3745,30 @@ begin
   // no_writeout (bit 28) keeps the tile for a following pass.
   if (E.Control and $10000000) = 0 then
   begin
+    if FSampleShift = 2 then
+      for var Row := 0 to TileSize div 4 - 1 do
+      begin
+        var Base := Row * 4 * TileSize;
+        for var Col := 0 to TileSize div 4 - 1 do
+        begin
+          var Index := Base + 4 * Col;
+          var C := B.Color[Index];
+          B.Color[Index + 1] := C;
+          B.Color[Index + 2] := C;
+          B.Color[Index + 3] := C;
+        end;
+        Move(B.Color[Base], B.Color[Base + TileSize], TileSize * SizeOf(Cardinal));
+        Move(B.Color[Base], B.Color[Base + 2 * TileSize], 2 * TileSize * SizeOf(Cardinal));
+      end
+    else if FSampleShift = 1 then
+      for var Row := 0 to TileSize div 2 - 1 do
+      begin
+        var Base := Row * 2 * TileSize;
+        if FXShift <> 0 then
+          for var Col := 0 to TileSize div 2 - 1 do
+            B.Color[Base + 2 * Col + 1] := B.Color[Base + 2 * Col];
+        Move(B.Color[Base], B.Color[Base + TileSize], TileSize * SizeOf(Cardinal));
+      end;
     if FFieldY >= 0 then
     begin
       var Tile := FEntryTile[N];

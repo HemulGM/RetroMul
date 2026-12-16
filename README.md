@@ -39,6 +39,7 @@ The table lists registered systems. Supported files and ROM sets can also be loa
 | SEGA System 16A / 16B | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
 | SEGA System 18 | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
 | SEGA System 32 (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` |
+| Sammy Atomiswave | Complete MAME cartridge sets in `.zip`, `.7z`, `.rar` |
 | SEGA SG-1000 | `.sg` (`.sms`) |
 | SEGA SC-3000 | `.sc` |
 | SEGA SF-7000 | `.sf7`, `.sf`, `.dsk` |

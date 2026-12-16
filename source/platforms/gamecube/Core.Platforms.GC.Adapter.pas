@@ -624,33 +624,39 @@ begin
   var Owner := FOwner;
   if Owner.FDisplay <> nil then
   begin
+    // VI writes the back buffer. Keep the published surface available
+    // while resolving XFB rows, waiting on producer fences and converting.
+    var Layout: TGameCubeScanout;
+    var Scanout := Default(TGXScanoutFrame);
+    if Machine.Video.DescribeScanout(GC_MEM1_SIZE, Layout) then
+      Scanout := Machine.BuildDisplayFrame(Layout, True);
+    var Available := (Scanout.Surface <> nil) or (Scanout.Pixels <> nil);
+    if Available then
+    begin
+      Frame := Default(TEmulatorFrame);
+      Frame.Width := Layout.Width;
+      Frame.Height := Layout.Height;
+      Frame.FrameNumber := Machine.Video.FrameNumber;
+      Frame.Pixels := Scanout.Pixels;
+      Frame.FramesPerSecond := FOutputRate.Update(Frame, Scanout.PackedXFB,
+        TStopwatch.GetTimeStamp, TStopwatch.Frequency);
+    end;
+
+    // Acquiring the gate also retires any consumer of the previous slot
+    // before the next field can reuse it. Never publish an old snapshot ID.
     Owner.FDisplay.Enter;
     try
-      Owner.FDirectSurface := nil;
-      var Layout: TGameCubeScanout;
-      if Machine.Video.DescribeScanout(GC_MEM1_SIZE, Layout) then
+      Owner.FDirectSurface := Scanout.Surface;
+      if Available then
       begin
-        var Scanout := Machine.BuildDisplayFrame(Layout, True);
-        if (Scanout.Surface <> nil) or (Scanout.Pixels <> nil) then
+        var DirectId: UInt64 := 0;
+        if Scanout.Surface <> nil then
         begin
-          Frame := Default(TEmulatorFrame);
-          Frame.Width := Layout.Width;
-          Frame.Height := Layout.Height;
-          Frame.FrameNumber := Machine.Video.FrameNumber;
-          Frame.Pixels := Scanout.Pixels;
-          Frame.FramesPerSecond := FOutputRate.Update(Frame, Scanout.PackedXFB,
-            TStopwatch.GetTimeStamp, TStopwatch.Frequency);
-          Owner.FDirectSurface := Scanout.Surface;
-          // A reset or snapshot can reuse the same emulated field number.
-          var DirectId: UInt64 := 0;
-          if Scanout.Surface <> nil then
-          begin
-            Inc(Owner.FDirectId);
-            DirectId := Owner.FDirectId;
-          end;
-          PublishFrame(Frame, Scanout.PackedXFB, DirectId);
-          Exit;
+          Inc(Owner.FDirectId);
+          DirectId := Owner.FDirectId;
         end;
+        PublishFrame(Frame, Scanout.PackedXFB, DirectId);
+        Exit;
       end;
     finally
       Owner.FDisplay.Leave;
@@ -821,7 +827,9 @@ begin
     if Length(Owner.FDSPROM) <> 0 then
       Candidate.DSP.InstallLLE(Owner.FDSPROM, Owner.FDSPCoef, Owner.FSettings.FDSPRecompiler, Owner.FSettings.FDSPThread);
     {$IFDEF VULKAN_PRESENT}
-    Candidate.ConfigureDisplay(Owner.FDisplay);
+    // Build the replacement machine's pipelines while the snapshot is
+    // being read. The old display and machine remain valid on failure.
+    Candidate.ConfigureDisplay(Owner.FDisplay, True);
     {$ENDIF}
     var Progress: TBytes;
     LoadCoreSnapshotHash(Path, GCCoreId, Owner.FImageHash,

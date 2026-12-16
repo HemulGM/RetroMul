@@ -463,8 +463,8 @@ begin
   for var Index := 0 to LastStage do
   begin
     var UV := Integer2(0);
-    if Draws[0].IndirectMode = 1 then
-      UV := ReadPointUV(Draws[0].Stages[Index], X, Y, Triangle);
+    if Draws[PointDrawIndex()].IndirectMode = 1 then
+      UV := ReadPointUV(Draws[PointDrawIndex()].Stages[Index], X, Y, Triangle);
     var Bump: Cardinal := 0;
     Result := IndirectUV(Index, UV, Result, Samples, Bump);
   end;

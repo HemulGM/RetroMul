@@ -47,6 +47,7 @@ type
     FMIProtection, FMIMask, FMICause: Word;
     FMIAddress: Cardinal;
     procedure AccessRAM(Address, Count: Cardinal); inline;
+    procedure ReadAudioRAM(Address, Count: Cardinal);
     procedure AccessExternalRAM(Address, Count: Cardinal);
     function IsLockedCache(Address, Count: Cardinal): Boolean;
     procedure CheckRAMProtection(Offset, Count: Cardinal; Writing: Boolean);
@@ -85,7 +86,8 @@ type
     procedure AdvanceDisc(Clock: UInt64);
     procedure SampleInterrupts;
     procedure ScheduleGX;
-    procedure GatherBurstPublished;
+    procedure GatherBurstPublished(Clock: UInt64);
+    function TryTimedGather(Clock: UInt64): Boolean;
     procedure WriteGather(Value: Cardinal; Size: Integer);
     function RunTimed(MaxInstructions: Integer; Deadline: UInt64; StopAtVideoField: Boolean): Integer;
   public
@@ -93,7 +95,7 @@ type
     constructor Create(Image: TStream; VulkanTextures: Boolean = False; NativeCPU: Boolean = False; const ShaderStorage: IStorage = nil; CachedCPU: Boolean = False);
     destructor Destroy; override;
     {$IFDEF VULKAN_PRESENT}
-    procedure ConfigureDisplay(const Display: IGXDisplayDevice);
+    procedure ConfigureDisplay(const Display: IGXDisplayDevice; Restoring: Boolean = False);
     {$ENDIF}
     function BuildDisplayFrame(const Layout: TGameCubeScanout; Direct: Boolean): TGXScanoutFrame;
     function VulkanTextureDecodes: UInt64;
@@ -233,18 +235,25 @@ begin
   begin
     FCPU.SetNativeRAMBarrier(@FPendingMemoryCopy, FGX.PendingCopyTouches);
     FCPU.SetNativeRAMVersions(@FRAMVersions.Pages[0], True);
+    if FGX.ParallelFifo then
+    begin
+      FCPU.SetBufferedRAM(FGX.BufferedLine, FGX.BufferWrite, TryTimedGather);
+      FDSP.BeforeAudioRead := ReadAudioRAM;
+    end;
     FGX.ConfigureDisplay(nil, @FPendingMemoryCopy, @FRAMVersions);
   end;
   {$ENDIF}
 end;
 
 {$IFDEF VULKAN_PRESENT}
-procedure TGameCubeMachine.ConfigureDisplay(const Display: IGXDisplayDevice);
+procedure TGameCubeMachine.ConfigureDisplay(const Display: IGXDisplayDevice; Restoring: Boolean);
 begin
   if FRAMVersions.Pages <> nil then
     FGX.ConfigureDisplay(Display, @FPendingMemoryCopy, @FRAMVersions)
   else
     FGX.ConfigureDisplay(Display, @FPendingMemoryCopy);
+  if Restoring and (Display <> nil) then
+    FGX.PrepareShaders;
 end;
 {$ENDIF}
 
@@ -398,9 +407,19 @@ end;
 procedure TGameCubeMachine.AccessRAM(Address, Count: Cardinal);
 begin
   {$IFDEF VULKAN_PRESENT}
-  if FPendingMemoryCopy.Intersects(Address, Count) then
+  // Synchronized reads already checked the worker's frozen EFB range.
+  // Its current range can shrink while a delayed copy is being resolved.
+  if (FGX <> nil) and not FGX.ResolvingCopies and FPendingMemoryCopy.Intersects(Address, Count) then
     FGX.AccessRAM(Address, Count);
   {$ENDIF}
+end;
+
+procedure TGameCubeMachine.ReadAudioRAM(Address, Count: Cardinal);
+begin
+  // AI DMA only reads. Disjoint transfers neither invalidate texture
+  // versions nor need exclusive access to the whole memory bus.
+  FGX.SynchronizeFifoRead(Address, Count);
+  AccessRAM(Address, Count);
 end;
 
 procedure TGameCubeMachine.AccessExternalRAM(Address, Count: Cardinal);
@@ -525,20 +544,36 @@ begin
   Result := True;
 end;
 
+function TGameCubeMachine.TryTimedGather(Clock: UInt64): Boolean;
+begin
+  // Only an already scheduled, timed FIFO can publish without scheduling
+  // its first slice or decoding commands inside the CPU's native block.
+  Result := FTimingActive and FGX.TimedFifo and FTiming.IsScheduled(EventGX);
+  if Result then
+  begin
+    FGX.CommitGatherPipe(Clock);
+    GatherBurstPublished(Clock);
+  end;
+end;
+
 procedure TGameCubeMachine.CommitNativeGatherPipe;
 begin
   FGX.CommitGatherPipe(FCPU.Ticks);
-  GatherBurstPublished;
+  ScheduleGX;
+  GatherBurstPublished(FCPU.Ticks);
 end;
 
 procedure TGameCubeMachine.TransferLockedCache(MemoryAddress, CacheAddress, Count: Cardinal; Load: Boolean);
 begin
-  FGX.SynchronizeFifo;
   if not IsLockedCache(CacheAddress, Count) then
     Exit;
   var Ram := RamOffset(MemoryAddress, Count);
-  AccessRAM(Ram, Count);
   var Cache := CacheAddress - LockedCacheBase;
+  if Load and FGX.ResolvingCopies then
+    FGX.SynchronizeFifoRead(Ram, Count)
+  else
+    FGX.SynchronizeFifo;
+  AccessRAM(Ram, Count);
   if Load then
     Move(FMemory.Data[Ram], FLockedCache[Cache], Count)
   else
@@ -553,11 +588,22 @@ end;
 
 function TGameCubeMachine.IsStableRAMWord(Address: Cardinal): Boolean;
 begin
-  FGX.SynchronizeFifo;
   Result := (Address and 3 = 0) and (Address and $7FFFFFFF <= GC_MEM1_SIZE - 4) and
     (FMIProtection = $FF);
+  if not Result then
+    Exit;
+  // The idle-loop poll only depends on this word. If GX is still busy,
+  // the range check has already excluded its frozen EFB destinations.
+  if FGX.ResolvingCopies then
+    FGX.SynchronizeFifoRead(Address and $7FFFFFFF, 4)
+  else
+    FGX.SynchronizeFifo;
   {$IFDEF VULKAN_PRESENT}
-  Result := Result and not FPendingMemoryCopy.Intersects(Address and $7FFFFFFF, 4);
+  // The bounding range can contain gaps between texture destinations.
+  // Inspect the exact rows only after SynchronizeFifoRead leaves GX idle.
+  var Offset := Address and $7FFFFFFF;
+  Result := FGX.ResolvingCopies or not FPendingMemoryCopy.Intersects(Offset, 4) or
+    not FGX.PendingCopyTouches(Offset, 4);
   {$ENDIF}
 end;
 
@@ -573,9 +619,8 @@ end;
 
 function TGameCubeMachine.GetExecutionRAM(out Size: Cardinal; out Direct: Boolean): PByte;
 begin
-  // The host pointer is stable while GX consumes FIFO. Native code may use
-  // registers and resident CPU cache lines during that interval. Direct MEM1
-  // accesses still require ownership and otherwise use the synchronized bus.
+  // While GX owns MEM1 the JIT can still refill and evict cache lines
+  // through the forwarding callbacks. Uncached access uses the bus.
   Direct := FGX.TrySynchronizeFifo(True);
   Size := GC_MEM1_SIZE;
   Result := FRAMBase;
@@ -584,9 +629,16 @@ end;
 procedure TGameCubeMachine.ReadCacheLine(Address: Cardinal; out Data: TGekkoBusCacheLine);
 begin
   var Offset := Address and $7FFFFFFF;
-  if (Offset > GC_MEM1_SIZE - SizeOf(Data)) or (Address and 31 <> 0) or (FMIProtection <> $FF) then
+  if (Offset > GC_MEM1_SIZE - SizeOf(Data)) or (Address and 31 <> 0) or
+    (FMIPageAccess[Offset shr GameCubeMIPageShift] and GameCubeRAMRead = 0) then
   begin
     inherited ReadCacheLine(Address, Data);
+    Exit;
+  end;
+  var Line := FGX.BufferedLine(Offset);
+  if Line <> nil then
+  begin
+    Move(Line^, Data, SizeOf(Data));
     Exit;
   end;
   FGX.SynchronizeFifoRead(Offset, SizeOf(Data));
@@ -597,11 +649,14 @@ end;
 procedure TGameCubeMachine.WriteCacheLine(Address: Cardinal; const Data: TGekkoBusCacheLine);
 begin
   var Offset := Address and $7FFFFFFF;
-  if (Offset > GC_MEM1_SIZE - SizeOf(Data)) or (Address and 31 <> 0) or (FMIProtection <> $FF) then
+  if (Offset > GC_MEM1_SIZE - SizeOf(Data)) or (Address and 31 <> 0) or
+    (FMIPageAccess[Offset shr GameCubeMIPageShift] and GameCubeRAMWrite = 0) then
   begin
     inherited WriteCacheLine(Address, Data);
     Exit;
   end;
+  if FGX.BufferWrite(Offset, @Data) then
+    Exit;
   FGX.SynchronizeFifoWrite;
   AccessRAM(Offset, SizeOf(Data));
   {$IFDEF VULKAN_PRESENT}
@@ -778,6 +833,8 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset < GC_MEM1_SIZE) and (FMIProtection = $FF) then
   begin
+    if FGX.ResolvingCopies and FGX.BufferStore(FastOffset, Value, 1) then
+      Exit;
     FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 1);
     {$IFDEF VULKAN_PRESENT}
@@ -799,6 +856,9 @@ begin
     Exit;
   end;
   var Offset := CPURamOffset(Address, 1, True);
+  if FGX.ResolvingCopies and (FMIPageAccess[Offset shr GameCubeMIPageShift] and GameCubeRAMWrite <> 0) and
+    FGX.BufferStore(Offset, Value, 1) then
+    Exit;
   CheckRAMProtection(Offset, 1, True);
   {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
@@ -812,6 +872,8 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset <= GC_MEM1_SIZE - 2) and (FMIProtection = $FF) and (Address and 1 = 0) then
   begin
+    if FGX.ResolvingCopies and FGX.BufferStore(FastOffset, Swap(Value), 2) then
+      Exit;
     FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 2);
     {$IFDEF VULKAN_PRESENT}
@@ -884,6 +946,9 @@ begin
     Exit;
   end;
   var Offset := CPURamOffset(Address, 2, True);
+  if FGX.ResolvingCopies and (FMIPageAccess[Offset shr GameCubeMIPageShift] and GameCubeRAMWrite <> 0) and
+    FGX.BufferStore(Offset, Swap(Value), 2) then
+    Exit;
   CheckRAMProtection(Offset, 2, True);
   {$IFDEF VULKAN_PRESENT}
   if FRAMVersions.Pages <> nil then
@@ -898,6 +963,8 @@ begin
   var FastOffset := Address and $7FFFFFFF;
   if (FastOffset <= GC_MEM1_SIZE - 4) and (FMIProtection = $FF) and (Address and 3 = 0) then
   begin
+    if FGX.ResolvingCopies and FGX.BufferStore(FastOffset, SwapWordBytes(Value), 4) then
+      Exit;
     FGX.SynchronizeFifoWrite;
     AccessRAM(FastOffset, 4);
     {$IFDEF VULKAN_PRESENT}
@@ -1000,6 +1067,9 @@ begin
         Exit;
       end;
       var Offset := CPURamOffset(Address, 4, True);
+      if FGX.ResolvingCopies and (FMIPageAccess[Offset shr GameCubeMIPageShift] and GameCubeRAMWrite <> 0) and
+        FGX.BufferStore(Offset, SwapWordBytes(Value), 4) then
+        Exit;
       CheckRAMProtection(Offset, 4, True);
       {$IFDEF VULKAN_PRESENT}
       if FRAMVersions.Pages <> nil then
@@ -1193,23 +1263,25 @@ begin
   Schedule(EventGX, FCPU.Ticks + GXFifoTimeSlot, GXFifoTimeSlot);
 end;
 
-procedure TGameCubeMachine.GatherBurstPublished;
+procedure TGameCubeMachine.GatherBurstPublished(Clock: UInt64);
 begin
-  ScheduleGX;
   var CommandIRQ := FGX.PublishedCommandInterrupt;
   if FGXInterrupts and $800 <> CommandIRQ then
   begin
     FGXInterrupts := (FGXInterrupts and not Cardinal($800)) or CommandIRQ;
     SampleInterrupts;
     if FTimingActive and FCPU.ExternalInterrupt then
-      FCPU.LimitRun(FCPU.Ticks);
+      FCPU.LimitRun(Clock);
   end;
 end;
 
 procedure TGameCubeMachine.WriteGather(Value: Cardinal; Size: Integer);
 begin
   if FGX.WritePipe(Value, Size, FCPU.Ticks) then
-    GatherBurstPublished;
+  begin
+    ScheduleGX;
+    GatherBurstPublished(FCPU.Ticks);
+  end;
 end;
 
 procedure TGameCubeMachine.AdvanceVideo(Clock: UInt64);

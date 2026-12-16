@@ -77,6 +77,8 @@ type
 
   PSH4PhysicalGens = ^TSH4PhysicalGens;
 
+  TSH4StableRead = function(Physical: Cardinal): Boolean;
+
   TSH4Bus = record
     User: Pointer;
     Read: TSH4BusRead;
@@ -141,6 +143,11 @@ type
 
   PSH4Inst = ^TSH4Inst;
 
+  TSH4Search = record
+    Tag, Generation, PhysicalBase: Cardinal;
+    Entry: Integer;
+  end;
+
   PSH4Block = ^TSH4Block;
 
   TSH4Block = record
@@ -160,6 +167,7 @@ type
     // Recently followed successors (validated by PC, mode and code).
     Link: array[0..1] of PSH4Block;
     Idle, Translated: Boolean;
+    NestedHits: Cardinal;
     // Recompiler: the block's generated code (nil: none) and its entries
     // from RunBlocks before it is made.
     Runs: Integer;
@@ -220,11 +228,6 @@ type
     FStepUser: Pointer;
     FIllegalHook: TSH4IllegalHook;
     FIllegalUser: Pointer;
-    // Virtual 64 KiB pages for direct access (nil: slow path).
-    FReadMap: array[0..65535] of PByte;
-    FWriteMap: array[0..65535] of PByte;
-    FGenMap: array[0..65535] of PCardinal;
-    FZeroGens, FSinkGens: array[0..15] of Cardinal;
     // Pending interrupt from INTC (0: none).
     FIRQLevel: Integer;
     FIRQCode: Cardinal;
@@ -235,7 +238,6 @@ type
     FHostRoundSaved: TRoundingMode;
     FHostMaskSaved: TArithmeticExceptionMask;
     // Blocks.
-    FBlockHead: array[0..BlockBuckets - 1] of PSH4Block;
     FBlockChunks: TArray<TArray<TSH4Block>>;
     FInstChunks: TArray<TArray<TSH4Inst>>;
     FCodeChunks: TArray<TArray<Word>>;
@@ -252,7 +254,6 @@ type
     // event (until rejected).
     FIdleSkipped: Cardinal;
     FIdleHits, FIdlePhase: Integer;
-    FIdleStart: TSH4State;
     FIdleNow0, FIdleCycles: Int64;
     FIdleSide0, FIdleEpoch: Cardinal;
     FIdleCounter: Cardinal;
@@ -272,6 +273,7 @@ type
       Phys: Cardinal;
     end;
     FJournalCount: Integer;
+    FIdleReadOnly: Boolean;
     FSideEffects: Cardinal;
     // Block execution state shared with the operation handlers.
     FJumped, FExcepted: Boolean;
@@ -280,6 +282,11 @@ type
     FBlocksEnabled: Boolean;
     FLenient: Boolean;
     FScratch: array[0..1] of TSH4Inst;
+  public
+    // Keep registers and byte flags in range of single ARM64 loads/stores
+    // from Self. The large maps and probe snapshot follow the hot fields.
+    S: TSH4State;
+  private
     // Address translation (MMUCR.AT): translated 4 KiB pages of P0 and P3
     // in chunks of 16 MiB allocated when first used, the indexes filled
     // since the last flush, the UTLB entry Translate last matched and a
@@ -297,9 +304,11 @@ type
     // address, larger pages in FUTLBLarge.
     FUTLBKey, FUTLBMask: array[0..63] of Cardinal;
     FUTLBSets: array[0..63] of UInt64;
+    // Successful associative searches, keyed at the smallest UTLB
+    // granularity. Permissions and the replacement counter are live.
+    FSearchGeneration: Cardinal;
+    FSQGeneration, FSQTag, FSQBase: Cardinal;
     FUTLBLarge: UInt64;
-    // Physical 64 KiB pages marked by SetVolatile.
-    FVolatile: array[0..8191] of Boolean;
     // Readable and writable pages of P0 as TLBPage found them, per processor
     // mode (user, privileged) and only for the current address space, so
     // translated accesses take one look-up; FFastRead and FFastWrite are the
@@ -316,13 +325,18 @@ type
     // generator), the code generator, whether its shared code is written and
     // where, the context of a run, entries before a block's code is made and
     // the handlers the code calls (SH4Ops by Kind).
-    FUseJit, FJitUnavailable, FJitShared: Boolean;
+    FUseJit, FJitUnavailable, FJitShared, FFastArcadeJIT: Boolean;
     FJit: TJitAsm;
-    FJitEnter, FJitReturn, FJitChain: NativeInt;
+    FTransformBounds, FDotBounds: Pointer;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    FVectorJit: TJitAsm;
+    {$ENDIF}
+    FJitEnter, FJitReturn, FJitChain, FJitDirect: NativeInt;
     FJitCtx: TSH4JitCtx;
     FJitHot: Integer;
     FJitOps: array[Byte] of Pointer;
     FJitCompiled, FJitRuns: Int64;
+    FTrigPairs: TArray<UInt64>;
     FJitExits: array[0..15] of Int64;
     // The block being written: the accesses its code makes itself that take
     // the handler where they cannot (out of line: where, back to, which).
@@ -330,6 +344,7 @@ type
     FJitSlowStep: array[0..MaxBlockInsts + 1] of Integer;
     FJitSlowCount: Integer;
     function JitEmitOwn(B: PSH4Block; K: Integer): Boolean;
+    procedure SetFastArcadeJIT(Value: Boolean);
     procedure SetRecompiler(Value: Boolean);
     function JitReady(B: PSH4Block): Boolean;
     procedure JitCompile(B: PSH4Block);
@@ -339,6 +354,8 @@ type
     function JitRun(var B: PSH4Block; out Next: Cardinal): Integer;
     function JitStopped(B: PSH4Block; Done: Integer; out Next: Cardinal): Integer;
     procedure JitRTE;
+    procedure JitCopyLoop(B: PSH4Block);
+    procedure JitScanTable(B, Jump, Tail: PSH4Block);
     procedure FastFill(Address: Cardinal; Host: PByte; Page: PSH4TLBPage);
     procedure FastSelect; inline;
     procedure FastClear;
@@ -612,13 +629,16 @@ type
     procedure Write32(A, V: Cardinal); inline;
     procedure Write64(A: Cardinal; V: UInt64); inline;
   public
-    S: TSH4State;
     // Advanced by executed instructions; the run loop stops at Deadline^.
     Now, Deadline: PInt64;
     InstructionsExecuted: Int64;
     // Wait loops run ahead to the next event (on by default; the result is
     // the same either way).
     IdleSkipping: Boolean;
+    FastVectors: Boolean;
+    // Optional bus contract: a side-effect-free aligned 32-bit read
+    // whose value cannot change until the next scheduler event or write.
+    StableRead: TSH4StableRead;
     // Diagnostics: clocks of wait-loop iterations accounted without running them.
     IdleCyclesSkipped: Int64;
     // Diagnostics (not serialized): exceptions taken and the first one.
@@ -679,6 +699,7 @@ type
     // Blocks as generated code where HW.JIT has a code generator (else always
     // interpreted). Either way the same execution, bit for bit, so it may
     // change at any time; off by default.
+    property FastArcadeJIT: Boolean read FFastArcadeJIT write SetFastArcadeJIT;
     property Recompiler: Boolean read FUseJit write SetRecompiler;
     // Diagnostics: blocks given code, runs of code from RunBlocks.
     property JitCompiled: Int64 read FJitCompiled;
@@ -688,6 +709,17 @@ type
     // exceptions. Never set for emulation.
     property Lenient: Boolean read FLenient write FLenient;
     property IRQLevel: Integer read FIRQLevel;
+  private
+    // Virtual 64 KiB pages for direct access (nil: slow path).
+    FReadMap: array[0..65535] of PByte;
+    FWriteMap: array[0..65535] of PByte;
+    FGenMap: array[0..65535] of PCardinal;
+    FZeroGens, FSinkGens: array[0..15] of Cardinal;
+    FBlockHead: array[0..BlockBuckets - 1] of PSH4Block;
+    FIdleStart: TSH4State;
+    FSearch: array[0..255] of TSH4Search;
+    // Physical 64 KiB pages marked by SetVolatile.
+    FVolatile: array[0..8191] of Boolean;
   end;
 
 implementation
@@ -763,6 +795,11 @@ type
   TSH4OpHandler = function(CPU: TSH4; I: PSH4Inst): Boolean;
 
 const
+  // A short polling loop may branch around a large body of work.
+  // Limit the extended search to read-only loops. As for nearby
+  // branches, two full iterations have to match before advancing.
+  IdleNear = 256;
+  IdleReach = 4096;
   StopNone = 0;
   StopLeave = 1; // the instruction completed and the block ends
   StopTrap = 2;  // TRAPA completed; the exception entry set PC
@@ -965,38 +1002,56 @@ begin
   S.MMUCR := (S.MMUCR and not Cardinal($FC00)) or (URC shl 10);
   var ASID := S.PTEH and $FF;
   var Shared := (S.MMUCR and $100) <> 0; // SV: single virtual memory
-  var Found := -1;
-  // Only the entries in the address's set and the large pages can match.
-  var Candidates := FUTLBSets[(Address shr 12) and 63] or FUTLBLarge;
-  while Candidates <> 0 do
+  var Tag := (Address and $FFFFFC00) or ASID;
+  if Shared and ((S.SR and SRMD) <> 0) then
+    Tag := Tag or $100;
+  var Slot: ^TSH4Search;
+  Slot := @FSearch[((Address shr 10) xor (Address shr 18)) and 255];
+  var Found: Integer;
+  if (Slot.Generation = FSearchGeneration) and (FSearchGeneration <> 0) and (Slot.Tag = Tag) then
   begin
-    var I := LowestSetBit(Candidates);
-    Candidates := Candidates and (Candidates - 1);
-    if (Address and FUTLBMask[I]) <> FUTLBKey[I] then
-      Continue;
-    var E := S.UTLB[I];
-    var Mask := FUTLBMask[I];
-    if ((E.Flags and 2) = 0) and not (Shared and ((S.SR and SRMD) <> 0)) and (E.ASID <> ASID) then
-      Continue;
-    if Found >= 0 then
+    Found := Slot.Entry;
+    Physical := Slot.PhysicalBase or (Address and $3FF);
+  end
+  else
+  begin
+    Found := -1;
+    // Only the entries in the address's set and the large pages can match.
+    var Candidates := FUTLBSets[(Address shr 12) and 63] or FUTLBLarge;
+    while Candidates <> 0 do
     begin
-      // Multiple hit: treated as a miss (the hardware raises a reset).
-      Found := -1;
-      Break;
+      var I := LowestSetBit(Candidates);
+      Candidates := Candidates and (Candidates - 1);
+      if (Address and FUTLBMask[I]) <> FUTLBKey[I] then
+        Continue;
+      var E := S.UTLB[I];
+      var Mask := FUTLBMask[I];
+      if ((E.Flags and 2) = 0) and not (Shared and ((S.SR and SRMD) <> 0)) and (E.ASID <> ASID) then
+        Continue;
+      if Found >= 0 then
+      begin
+        // Multiple hit: treated as a miss (the hardware raises a reset).
+        Found := -1;
+        Break;
+      end;
+      Found := I;
+      Physical := (E.PPN and Mask) or (Address and not Mask);
     end;
-    Found := I;
-    Physical := (E.PPN and Mask) or (Address and not Mask);
-  end;
-  if Found < 0 then
-  begin
-    S.TEA := Address;
-    S.PTEH := (S.PTEH and $FF) or (Address and $FFFFFC00);
-    FFault := True;
-    if Writing then
-      S.EXPEVT := SH4ExcTLBMissWrite
-    else
-      S.EXPEVT := SH4ExcTLBMissRead;
-    Exit(False);
+    if Found < 0 then
+    begin
+      S.TEA := Address;
+      S.PTEH := (S.PTEH and $FF) or (Address and $FFFFFC00);
+      FFault := True;
+      if Writing then
+        S.EXPEVT := SH4ExcTLBMissWrite
+      else
+        S.EXPEVT := SH4ExcTLBMissRead;
+      Exit(False);
+    end;
+    Slot.Tag := Tag;
+    Slot.Generation := FSearchGeneration;
+    Slot.Entry := Found;
+    Slot.PhysicalBase := Physical and $FFFFFC00;
   end;
   var E := S.UTLB[Found];
   var PR := (E.Flags shr 5) and 3;
@@ -1026,6 +1081,15 @@ end;
 
 procedure TSH4.UpdateUTLBKey(Index: Integer);
 begin
+  // Even an unrelated insert could create a multiple hit. Invalidate
+  // all retained searches on any array edit, including state restores.
+  if FSearchGeneration = High(Cardinal) then
+  begin
+    FillChar(FSearch, SizeOf(FSearch), 0);
+    FSQGeneration := 0;
+    FSearchGeneration := 0;
+  end;
+  Inc(FSearchGeneration);
   var Bit := UInt64(1) shl Index;
   var OldSet := (FUTLBKey[Index] shr 12) and 63;
   FUTLBSets[OldSet] := FUTLBSets[OldSet] and not Bit;
@@ -1554,6 +1618,14 @@ begin
     end;
     Exit;
   end;
+  if FJournalOn and (Size = 4) and Assigned(StableRead) and
+    ((S.MMUCR and 1 = 0) or ((Address >= $80000000) and (Address < $C0000000))) and StableRead(Physical) then
+  begin
+    // Cancel only this access's increment. A write anywhere in this
+    // iteration prevents skipping, even if it restores the old value.
+    Dec(FSideEffects);
+    FIdleReadOnly := True;
+  end;
   Result := FBus.Read(FBus.User, Physical, Size);
 end;
 
@@ -1679,9 +1751,30 @@ begin
   var Target: Cardinal;
   if (S.MMUCR and 1) <> 0 then
   begin
-    if not Translate(Address, True, Target) then
-      Exit;
-    Target := Target and $1FFFFFE0;
+    // A vertex stream usually flushes consecutive lines of one
+    // translated page. Cache only successful writes at minimum page
+    // granularity. ASID, protection mode and UTLB changes force a miss.
+    var Tag := (Address and $FFFFFC00) or (S.PTEH and $FF) or
+      (S.MMUCR and $100) or ((S.SR and SRMD) shr 21);
+    if FFastArcadeJIT and (FSQGeneration <> 0) and
+      (FSQGeneration = FSearchGeneration) and (FSQTag = Tag) then
+    begin
+      var URC := ((S.MMUCR shr 10) and 63) + 1;
+      var URB := (S.MMUCR shr 18) and 63;
+      if (URC = 64) or (URC = URB) then
+        URC := 0;
+      S.MMUCR := (S.MMUCR and not Cardinal($FC00)) or (URC shl 10);
+      Target := FSQBase or (Address and $3E0);
+    end
+    else
+    begin
+      if not Translate(Address, True, Target) then
+        Exit;
+      Target := Target and $1FFFFFE0;
+      FSQBase := Target and $FFFFFC00;
+      FSQTag := Tag;
+      FSQGeneration := FSearchGeneration;
+    end;
   end
   else
   begin
@@ -3126,6 +3219,29 @@ procedure TSH4.RotateDivide(const I: TSH4Inst);
 begin
   var Pairs := Integer(I.Imm and $FFFF);
   var Ra := Integer(I.Imm shr 16);
+  // A full unsigned non-restoring division. At the end of 32 pairs
+  // the last quotient bit is still in T. A zero bit means that the
+  // partial remainder has not been restored by adding the divisor.
+  // Leave partial sequences and register aliases to the individual steps.
+  if (Pairs = 32) and (TOp(I.Kind) = oROTDIV) and (Ra <> I.N) and
+    (Ra <> I.M) and (I.N <> I.M) and ((S.SR and (SRQ or SRM)) = 0) and
+    (S.R[I.N] = 0) and (S.R[I.M] <> 0) then
+  begin
+    var D := S.R[I.M];
+    var Dividend := S.R[Ra];
+    var Quotient := Dividend div D;
+    var Rest := Dividend - Quotient * D;
+    S.R[Ra] := (S.T shl 31) or (Quotient shr 1);
+    S.T := Quotient and 1;
+    if S.T = 0 then
+    begin
+      S.SR := S.SR or SRQ;
+      Rest := Rest - D;
+    end;
+    S.R[I.N] := Rest;
+    Inc(FFusedExtra, 63);
+    Exit;
+  end;
   for var K := 1 to Pairs do
   begin
     if TOp(I.Kind) = oDIVROT then
@@ -5669,7 +5785,10 @@ end;
 // at n + 2).
 function TSH4.OpFIPR(I: PSH4Inst): Boolean;
 begin
-  Result := SH4FIPRBanks(PSH4Vector(@S.FR.U[I.M])^, PSH4Vector(@S.FR.U[I.N])^, S.FPSCR, S.FR.U[I.N + 2]);
+  var Bounds := FDotBounds;
+  if not FastVectors then
+    Bounds := nil;
+  Result := SH4FIPRBanks(PSH4Vector(@S.FR.U[I.M])^, PSH4Vector(@S.FR.U[I.N])^, S.FPSCR, S.FR.U[I.N + 2], Bounds);
   if Result then
   begin
     S.EXPEVT := SH4ExcFPU;
@@ -5679,7 +5798,10 @@ end;
 
 function TSH4.OpFTRV(I: PSH4Inst): Boolean;
 begin
-  Result := SH4FTRVBanks(PSH4Matrix(@S.XF.U[0])^, PSH4Vector(@S.FR.U[I.N])^, S.FPSCR);
+  var Bounds := FTransformBounds;
+  if not FastVectors then
+    Bounds := nil;
+  Result := SH4FTRVBanks(PSH4Matrix(@S.XF.U[0])^, PSH4Vector(@S.FR.U[I.N])^, S.FPSCR, Bounds);
   if Result then
   begin
     S.EXPEVT := SH4ExcFPU;
@@ -5689,6 +5811,24 @@ end;
 
 function TSH4.OpFSCA(I: PSH4Inst): Boolean;
 begin
+  // Cache the hardware result by the phase and the rounding mode.
+  // A sine/cosine pair can never be all zero.
+  if FFastArcadeJIT and ((S.FPSCR and (FPSCRPR or $F80)) = 0) then
+  begin
+    if FTrigPairs = nil then
+      SetLength(FTrigPairs, $20000);
+    var Key := (S.FPUL and $FFFF) or (Cardinal(Ord((S.FPSCR and 3) = 1)) shl 16);
+    var Pair := FTrigPairs[Key];
+    if Pair <> 0 then
+    begin
+      S.FR.Q[I.N shr 1] := Pair;
+      S.FPSCR := (S.FPSCR and not Cardinal($3F000)) or $1004;
+      Exit(False);
+    end;
+    Result := SH4FSCA(S.FPUL, S.FPSCR, S.FR.U[I.N + 1], S.FR.U[I.N]);
+    FTrigPairs[Key] := S.FR.Q[I.N shr 1];
+    Exit;
+  end;
   Result := SH4FSCA(S.FPUL, S.FPSCR, S.FR.U[I.N + 1], S.FR.U[I.N]);
   if Result then
   begin
@@ -5974,28 +6114,32 @@ function TSH4.BlockValid(B: PSH4Block): Boolean;
 begin
   if (B.GenPtr^ = B.Gen) and (B.GenPtr2^ = B.Gen2) then
     Exit(True);
-  var Code := B.Code;
+  // Compare contiguous instruction bytes in bulk. A translated block
+  // stays within its physical 4 KiB page. A direct block may straddle
+  // two independently mapped 64 KiB regions.
+  var Bytes := Integer(B.Words) * 2;
   if B.Translated then
   begin
-    // Within one physical 4 KiB page.
     var P := FBus.ReadPages[B.Phys shr 16];
-    if P = nil then
+    if (P = nil) or not CompareMem(P + (B.Phys and $FFFF), B.Code, Bytes) then
       Exit(False);
-    P := P + (B.Phys and $FFFF);
-    for var I := 0 to B.Words - 1 do
-      if PWord(P + I * 2)^ <> Code[I] then
-        Exit(False);
   end
   else
   begin
     var Address := B.PC;
-    for var I := 0 to B.Words - 1 do
+    var Code := PByte(B.Code);
+    while Bytes > 0 do
     begin
       var P := FReadMap[Address shr 16];
-      if (P = nil) or (PWord(P + (Address and $FFFF))^ <> Code^) then
+      var Size := $10000 - Integer(Address and $FFFF);
+      if Size > Bytes then
+        Size := Bytes;
+      if (P = nil) or not CompareMem(P + (Address and $FFFF), Code, Size) then
         Exit(False);
-      Inc(Code);
-      Inc(Address, 2);
+      Inc(Code, Size);
+      Dec(Bytes, Size);
+      if Bytes > 0 then
+        Inc(Address, Cardinal(Size));
     end;
   end;
   B.Gen := B.GenPtr^;
@@ -6193,6 +6337,7 @@ begin
   B.Gen := B.GenPtr^;
   B.Gen2 := B.GenPtr2^;
   B.Idle := False;
+  B.NestedHits := 0;
   B.Link[0] := nil;
   B.Link[1] := nil;
   B.Runs := 0;
@@ -6219,6 +6364,7 @@ begin
   Deadline := DeadlineCounter;
   FBlocksEnabled := True;
   IdleSkipping := True;
+  FastVectors := True;
   FJitHot := JitHot;
   if FJitHot <= 0 then
     FJitHot := 16;
@@ -6227,6 +6373,9 @@ end;
 
 destructor TSH4.Destroy;
 begin
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  FVectorJit.Free;
+  {$ENDIF}
   FJit.Free;
   inherited;
 end;
@@ -6373,6 +6522,8 @@ begin
   Counter := 0;
   Delta := 0;
   var Cycles := Now^ - FIdleNow0;
+  if FIdleReadOnly and (FJournalCount <> 0) then
+    Exit;
   if (FSideEffects <> FIdleSide0) or FJournalFull or (Cycles <= 0) or (Cycles > 512) or S.DelaySlot then
     Exit;
   var OldValue, NewValue: Cardinal;
@@ -6509,7 +6660,7 @@ begin
   FJournalOn := False;
   while Now^ < Deadline^ do
   begin
-    if (FIdlePhase <> 0) and (S.PC = FIdleHead) then
+    if (FIdlePhase <> 0) and ((S.PC = FIdleHead) or (Now^ - FIdleNow0 > 512)) then
       IdleCheck;
     if (FIRQLevel > Integer((S.SR shr 4) and 15)) and ((S.SR and SRBL) = 0) and not S.DelaySlot then
     begin
@@ -6584,7 +6735,7 @@ begin
       // A short backward branch closes a loop; one entered often enough is
       // probed as a possible wait loop.
       var Last := B.PC + Cardinal(B.Words) * 2;
-      if (Next < Last) and (Last - Next <= 256) and (FIdlePhase = 0) then
+      if (Next < Last) and (Last - Next <= IdleReach) and (FIdlePhase = 0) then
       begin
         if Next <> FIdleHead then
         begin
@@ -6598,6 +6749,7 @@ begin
             not S.DelaySlot then
           begin
             FIdlePhase := 1;
+            FIdleReadOnly := Last - Next > IdleNear;
             KeepIdleStart;
             FIdleNow0 := Now^;
             FIdleSide0 := FSideEffects;
@@ -6809,6 +6961,16 @@ begin
   JitOff := O;
 end;
 
+procedure TSH4.SetFastArcadeJIT(Value: Boolean);
+begin
+  if FFastArcadeJIT = Value then
+    Exit;
+  // Called between frames. Blocks and their entry stub share a register
+  // convention and arithmetic policy, so both must change together.
+  JitDrop;
+  FFastArcadeJIT := Value;
+end;
+
 procedure TSH4.SetRecompiler(Value: Boolean);
 begin
   FUseJit := Value and not FJitUnavailable;
@@ -6844,6 +7006,17 @@ begin
       FUseJit := False;
       Exit;
     end;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if not JitModel then
+    begin
+      FVectorJit := CreateJitLeafAsm(4096);
+      if FVectorJit <> nil then
+      begin
+        FTransformBounds := SH4EmitTransformBounds(FVectorJit);
+        FDotBounds := SH4EmitTransformBounds(FVectorJit, True);
+      end;
+    end;
+    {$ENDIF}
     JitWorkOutOffsets;
     // (The fields the code uses most: the run's and the state's.)
     FJit.AddWindow(JitOff.Jumped);
@@ -6875,6 +7048,11 @@ begin
   FJit.Reset;
   FJitShared := False;
 end;
+
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+type
+  TSH4A64Emitter = class(TJitAsm);
+{$ENDIF}
 
 procedure TSH4.JitEmitShared;
 var
@@ -6964,7 +7142,19 @@ begin
   J.ForgetLabels;
   J.Align(16);
   FJitEnter := J.Offset;
-  J.EnterJump;
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  if FFastArcadeJIT and J.HasNormalSingle then
+  begin
+    // EnterJump ABI, reserving callee-saved S4 (x26) for the page
+    // table across linked blocks and calls into Pascal handlers.
+    J.Enter;
+    J.Move(jw64, JS4, JAddr(jrSelf, O.ReadMap));
+    TSH4A64Emitter(J).D($AA0303E9); // mov x9,x3
+    TSH4A64Emitter(J).D($D61F0040); // br x2
+  end
+  else
+  {$ENDIF}
+    J.EnterJump;
   J.Align(16);
   FJitReturn := J.Offset;
   J.Move(jw32, JT0, JT1);
@@ -6983,6 +7173,44 @@ begin
   // whose translation changed (where BlockMapped would not find it as before
   // in the cached pages), or that has no code.
   J.Align(16);
+  // Inline operations and the pure vector handlers cannot install a
+  // hook, sleep or change SR. FSCHG and any call of a slow handler take
+  // the full path. T0 still holds the PC, T2 the updated scheduler time.
+  // Leave interrupts, probes and translation to the regular chain.
+  FJitDirect := J.Offset;
+  var Full := J.NewLabel;
+  J.BranchTest(jcNe, jw8, JMem(jrSelf, O.ExitRequest), JImm($FF), No(0));
+  J.Move(jw64, JT1, JMem(jrSelf, O.DeadlinePtr));
+  J.Branch(jcGe, jw64, JT2, JMem(jrT1, 0), No(1));
+  J.BranchTest(jcNe, jw32, JMem(jrSelf, O.IdlePhase), JImm(-1), Full);
+  J.BranchTest(jcNe, jw32, JMem(jrSelf, O.IRQLevel), JImm(-1), Full);
+  J.BranchTest(jcNe, jw8, JMem(jrSelf, O.DelaySlot), JImm($FF), Full);
+  var Alternate := J.NewLabel;
+  var CheckMode := J.NewLabel;
+  J.Move(jw64, JT1, JMem(jrS0, O.BLink0));
+  J.BranchTest(jcEq, jw64, JT1, JT1, Alternate);
+  J.Branch(jcEq, jw32, JT0, JMem(jrT1, O.BPC), CheckMode);
+  J.Bind(Alternate);
+  J.Move(jw64, JT1, JMem(jrS0, O.BLink1));
+  J.BranchTest(jcEq, jw64, JT1, JT1, Full);
+  J.Branch(jcNe, jw32, JT0, JMem(jrT1, O.BPC), Full);
+  J.Bind(CheckMode);
+  J.Branch(jcNe, jw32, JT3, JMem(jrT1, O.BMode), Full);
+  var Mapped := J.NewLabel;
+  J.BranchTest(jcEq, jw8, JMem(jrT1, O.BTranslated), JImm($FF), Mapped);
+  J.Move(jw32, JT4, JMem(jrSelf, O.TLBEpoch));
+  J.Branch(jcNe, jw32, JT4, JMem(jrT1, O.BEpoch), Full);
+  J.Bind(Mapped);
+  J.Move(jw64, JT4, JMem(jrT1, O.BGenPtr));
+  J.Move(jw64, JT5, JMem(jrT1, O.BGenPtr2));
+  J.Move(jw64, JT6, JMem(jrT1, O.BNative));
+  J.Move(jw32, JT4, JMem(jrT4, 0));
+  J.Move(jw32, JT5, JMem(jrT5, 0));
+  J.Branch(jcNe, jw32, JT4, JMem(jrT1, O.BGen), Full);
+  J.Branch(jcNe, jw32, JT5, JMem(jrT1, O.BGen2), Full);
+  J.BranchTest(jcEq, jw64, JT6, JT6, No(7));
+  J.JumpIndirect(JT6);
+  J.Bind(Full);
   FJitChain := J.Offset;
   var Back := J.NewLabel;
   J.BranchTest(jcNe, jw8, JMem(jrSelf, O.ExitRequest), JImm($FF), No(0));
@@ -6993,8 +7221,12 @@ begin
   // T0: the PC.
   J.Move(jw32, JT0, JMem(jrSelf, O.PC));
   var NoProbe := J.NewLabel;
-  J.Branch(jcEq, jw32, JMem(jrSelf, O.IdlePhase), JImm(0), NoProbe);
+  J.BranchTest(jcEq, jw32, JMem(jrSelf, O.IdlePhase), JImm(-1), NoProbe);
   J.Branch(jcEq, jw32, JT0, JMem(jrSelf, O.IdleHead), No(2));
+  J.Move(jw64, JT1, JMem(jrSelf, O.NowPtr));
+  J.Move(jw64, JT1, JMem(jrT1, 0));
+  J.Alu(jaSub, jw64, JT1, JMem(jrSelf, NativeInt(@TSH4(nil).FIdleNow0)));
+  J.Branch(jcGt, jw64, JT1, JImm(512), No(2));
   J.Bind(NoProbe);
   // T2: SR.
   J.Move(jw32, JT2, JMem(jrSelf, O.SR));
@@ -7008,8 +7240,8 @@ begin
   J.BranchTest(jcNe, jw8, JMem(jrSelf, O.Sleeping), JImm($FF), No(4));
   J.BranchTest(jcNe, jw8, JMem(jrSelf, O.DelaySlot), JImm($FF), No(4));
   J.BranchTest(jcEq, jw8, JMem(jrSelf, O.BlocksEnabled), JImm($FF), No(4));
-  J.Branch(jcNe, jw64, JMem(jrSelf, O.Fetch), JImm(0), No(4));
-  J.Branch(jcNe, jw64, JMem(jrSelf, O.StepHook), JImm(0), No(4));
+  J.BranchTest(jcNe, jw64, JMem(jrSelf, O.Fetch), JImm(-1), No(4));
+  J.BranchTest(jcNe, jw64, JMem(jrSelf, O.StepHook), JImm(-1), No(4));
   // T3: Mode.
   J.Move(jw32, JT3, JT2);
   J.Shift(jsShr, jw32, jrT3, 30);
@@ -7036,15 +7268,18 @@ begin
   J.Branch(jcNe, jw32, JT0, JMem(jrT1, O.BPC), Find);
   J.Branch(jcNe, jw32, JT3, JMem(jrT1, O.BMode), Find);
   J.Bind(Linked);
+  var Revalidate := J.NewLabel;
+  var Verified := J.NewLabel;
   // Its code unwritten (BlockValid), then its translation (BlockMapped:
   // where the cached page of its PC still has the physical address it was
   // read from, its epoch the current one).
   J.Move(jw64, JT4, JMem(jrT1, O.BGenPtr));
   J.Move(jw32, JT4, JMem(jrT4, 0));
-  J.Branch(jcNe, jw32, JT4, JMem(jrT1, O.BGen), No(5));
+  J.Branch(jcNe, jw32, JT4, JMem(jrT1, O.BGen), Revalidate);
   J.Move(jw64, JT4, JMem(jrT1, O.BGenPtr2));
   J.Move(jw32, JT4, JMem(jrT4, 0));
-  J.Branch(jcNe, jw32, JT4, JMem(jrT1, O.BGen2), No(5));
+  J.Branch(jcNe, jw32, JT4, JMem(jrT1, O.BGen2), Revalidate);
+  J.Bind(Verified);
   var Current := J.NewLabel;
   J.BranchTest(jcEq, jw8, JMem(jrT1, O.BTranslated), JImm($FF), Current);
   J.Move(jw32, JT4, JMem(jrSelf, O.TLBEpoch));
@@ -7054,6 +7289,18 @@ begin
   J.Move(jw64, JT4, JMem(jrT1, O.BNative));
   J.BranchTest(jcEq, jw64, JT4, JT4, No(7));
   J.JumpIndirect(JT4);
+
+  // Data and instructions often share a page. On generation changes
+  // compare the actual bytes as in RunBlocks. Keep the old block in S0
+  // until the successor is known to be both valid and mapped.
+  J.Bind(Revalidate);
+  J.Move(jw64, JS1, JT1);
+  J.Call(@TSH4.BlockValid, [JSelf, JS1]);
+  J.BranchTest(jcEq, jw8, JT0, JT0, No(5));
+  J.Move(jw64, JT1, JS1);
+  J.Move(jw32, JT0, JMem(jrSelf, O.PC));
+  J.Move(jw32, JT2, JMem(jrSelf, O.SR));
+  J.Jump(Verified);
 
   // No link: FindBlock's block (the first of this PC and mode in its
   // bucket) where it is current with no more checks (its translation's
@@ -7111,6 +7358,305 @@ begin
   FJitShared := True;
 end;
 
+function IsCopyLoop(B: PSH4Block): Boolean;
+begin
+  Result := False;
+  if (B.Words <> B.Count) or not (B.Count in [5, 6]) then
+    Exit;
+  var I := B.Insts;
+  var Src := I[0].M;
+  var Tmp := I[0].N;
+  var Dst, Count: Integer;
+  if B.Count = 5 then
+  begin
+    // MOV.L @src+,tmp / DT count / MOV.L tmp,@dst / BF/S / ADD #4,dst
+    Dst := I[2].N;
+    Count := I[1].N;
+    if (TOp(I[0].Kind) <> oMOVLP) or (TOp(I[1].Kind) <> oDT) or
+      (TOp(I[2].Kind) <> oMOVLS) or (I[2].M <> Tmp) or
+      (TOp(I[3].Kind) <> oBFS) or (I[3].Imm <> B.PC) or
+      (TOp(I[4].Kind) <> oADDI) or (I[4].N <> Dst) or (I[4].Imm <> 4) then
+      Exit;
+  end
+  else
+  begin
+    Dst := I[1].N;
+    Count := I[3].N;
+    if (I[1].M <> Tmp) or (TOp(I[2].Kind) <> oADDI) or (I[2].N <> Dst) then
+      Exit;
+    if TOp(I[0].Kind) = oMOVBP then
+    begin
+      // MOV.B @src+,tmp / MOV.B tmp,@dst / ADD #1,dst /
+      // TST count,count / BF/S / ADD #-1,count
+      if (TOp(I[1].Kind) <> oMOVBS) or (I[2].Imm <> 1) or
+        (TOp(I[3].Kind) <> oTST) or (I[3].M <> Count) or
+        (TOp(I[4].Kind) <> oBFS) or (I[4].Imm <> B.PC) or
+        (TOp(I[5].Kind) <> oADDI) or (I[5].N <> Count) or (I[5].Imm <> $FFFFFFFF) then
+        Exit;
+    end
+    else
+      // MOV.L @src+,tmp / MOV.L tmp,@dst / ADD #4,dst /
+      // ADD #-1,count / CMP/PL count / BT
+      if (TOp(I[0].Kind) <> oMOVLP) or (TOp(I[1].Kind) <> oMOVLS) or (I[2].Imm <> 4) or
+      (TOp(I[3].Kind) <> oADDI) or (I[3].Imm <> $FFFFFFFF) or
+      (TOp(I[4].Kind) <> oCMPPL) or (I[4].N <> Count) or
+      (TOp(I[5].Kind) <> oBT) or (I[5].Imm <> B.PC) then
+      Exit;
+  end;
+  Result := (Src <> Tmp) and (Dst <> Tmp) and (Count <> Tmp) and
+    (Src <> Dst) and (Count <> Src) and (Count <> Dst);
+end;
+
+procedure TSH4.JitCopyLoop(B: PSH4Block);
+begin
+  // Leave the next iteration (including a possible probe or exception)
+  // to the original block. Only taken back edges can be coalesced.
+  if FJournalOn or (FIdlePhase <> 0) or (FIdleSkipped = B.PC) or FExitRequest or FFault or S.RTEPending then
+    Exit;
+  var I := B.Insts;
+  var Step := B.Words;
+  var Bytes := TOp(I[0].Kind) = oMOVBP;
+  var Counter := I[3].N;
+  var Target := I[1].N;
+  if Step = 5 then
+  begin
+    Counter := I[1].N;
+    Target := I[2].N;
+  end;
+  var Count := Integer(S.R[Counter]);
+  if Count < 2 then
+    Exit;
+  var Hits := -1;
+  if FIdleHead = B.PC then
+    Hits := FIdleHits;
+  if Hits >= 15 then
+    Exit;
+  var N := Min(Count - 1, 15 - Hits);
+  var Available := Deadline^ - Now^ - 1;
+  if Available < N * Step then
+  begin
+    if Available < Step then
+      Exit;
+    N := Integer(Available div Step);
+  end;
+  var Src := S.R[I[0].M];
+  var Dst := S.R[Target];
+  var Size := N;
+  if not Bytes then
+  begin
+    if ((Src or Dst) and 3) <> 0 then
+      Exit;
+    Size := N * 4;
+  end;
+  if ((Src and $FFF) + Cardinal(Size) > $1000) or ((Dst and $FFF) + Cardinal(Size) > $1000) then
+    Exit;
+  var ReadPage := FReadMap[Src shr 16];
+  if ReadPage = nil then
+    Exit;
+  var FromPtr := ReadPage + (Src and $FFFF);
+  var WritePage := FWriteMap[Dst shr 16];
+  if WritePage = nil then
+  begin
+    // Sequential MOV.L stores fill the two queues. Keep the 64-byte
+    // wrap and side-effect count of WriteMiss. PREF still runs separately.
+    if Bytes or FLenient or ((Dst and $FC000000) <> $E0000000) then
+      Exit;
+    for var K := 0 to N - 1 do
+    begin
+      var A := Dst + Cardinal(K * 4);
+      S.SQ[(A shr 5) and 1, (A shr 2) and 7] := PCardinal(FromPtr)[K];
+    end;
+    Inc(FSideEffects, N);
+  end
+  else
+  begin
+    var Gen: PCardinal := @FGenMap[Dst shr 16][(Dst shr 12) and 15];
+    if (Gen = B.GenPtr) or (Gen = B.GenPtr2) then
+      Exit;
+    // Forward order matters for overlaps and mirrored RAM.
+    var ToPtr := WritePage + (Dst and $FFFF);
+    if Bytes then
+      for var K := 0 to N - 1 do
+        ToPtr[K] := FromPtr[K]
+    else
+      for var K := 0 to N - 1 do
+        PCardinal(ToPtr)[K] := PCardinal(FromPtr)[K];
+    Inc(Gen^, N);
+  end;
+  // tmp is overwritten by the first instruction of the next iteration.
+  // Read the copied value from the destination for overlapping ranges.
+  if Bytes then
+    S.R[I[0].N] := Cardinal(Integer(ShortInt((WritePage + (Dst and $FFFF) + N - 1)^)))
+  else if WritePage <> nil then
+    S.R[I[0].N] := PCardinal(WritePage + (Dst and $FFFF))[N - 1]
+  else
+    S.R[I[0].N] := PCardinal(FromPtr)[N - 1];
+  Inc(S.R[I[0].M], Size);
+  Inc(S.R[Target], Size);
+  Dec(S.R[Counter], N);
+  if Bytes or (Step = 5) then
+  begin
+    S.T := 0;
+    S.DelayTarget := B.PC;
+  end
+  else
+  begin
+    S.T := 1;
+    FJumpTarget := B.PC;
+  end;
+  FIdleHead := B.PC;
+  FIdleHits := Hits + N;
+  Inc(Now^, N * Step);
+  Inc(InstructionsExecuted, N * Step);
+end;
+
+function IsTableScan(B: PSH4Block; out Jump, Tail: PSH4Block): Boolean;
+begin
+  // Counted search of a table of 8-byte records. The straight path
+  // tests the first word for zero, skips the handler (BRA/NOP), then
+  // increments a memory index and compares it with a signed limit.
+  // Match the decoded data flow, not guest addresses or ROM contents.
+  Result := False;
+  if (B.Count <> 9) or (B.Words <> 9) or B.Translated then
+    Exit;
+  var I := B.Insts;
+  var Base := I[0].M;
+  var Index := I[0].N;
+  var Table := I[3].N;
+  var Value := I[6].N;
+  if (Base = Index) or (Base = Table) or (Base = Value) or (Index = Table) or
+    (Index = Value) or (Table = Value) or (TOp(I[0].Kind) <> oMOVLL4) or
+    (TOp(I[1].Kind) <> oSHLL2) or (I[1].N <> Index) or
+    (TOp(I[2].Kind) <> oSHLL) or (I[2].N <> Index) or
+    (TOp(I[3].Kind) <> oMOVLPC) or (TOp(I[4].Kind) <> oADD) or
+    (I[4].N <> Index) or (I[4].M <> Table) or
+    (TOp(I[5].Kind) <> oMOVLS4) or (I[5].N <> Base) or (I[5].M <> Index) or
+    (I[5].Imm = I[0].Imm) or (TOp(I[6].Kind) <> oMOVLL) or (I[6].M <> Index) or
+    (TOp(I[7].Kind) <> oTST) or (I[7].N <> Value) or (I[7].M <> Value) or
+    (TOp(I[8].Kind) <> oBF) then
+    Exit;
+  Jump := B.Link[0];
+  if (Jump = nil) or (Jump.PC <> B.PC + 18) then
+    Jump := B.Link[1];
+  if (Jump = nil) or (Jump.PC <> B.PC + 18) or Jump.Translated or
+    (Jump.Count <> 2) or (Jump.Words <> 2) or (TOp(Jump.Insts[0].Kind) <> oBRA) or
+    (TOp(Jump.Insts[1].Kind) <> oNOP) then
+    Exit;
+  Tail := Jump.Link[0];
+  if (Tail = nil) or Tail.Translated or (Tail.PC <> Jump.Insts[0].Imm) or
+    (Tail.PC < Jump.PC + 4) or (Tail.PC - B.PC > IdleReach - 14) or
+    (Tail.Count <> 7) or (Tail.Words <> 7) then
+    Exit;
+  var T := Tail.Insts;
+  Result := (TOp(T[0].Kind) = oMOVLL4) and (T[0].N = Value) and (T[0].M = Base) and
+    (T[0].Imm = I[0].Imm) and (TOp(T[1].Kind) = oADDI) and (T[1].N = Value) and (T[1].Imm = 1) and
+    (TOp(T[2].Kind) = oMOVLS4) and (T[2].M = Value) and (T[2].N = Base) and (T[2].Imm = I[0].Imm) and
+    (TOp(T[3].Kind) = oMOVI) and (T[3].N = Table) and (Integer(T[3].Imm) > 0) and
+    (TOp(T[4].Kind) = oMOVLL4) and (T[4].N = Index) and (T[4].M = Base) and (T[4].Imm = I[0].Imm) and
+    (TOp(T[5].Kind) = oCMPGE) and (T[5].N = Index) and (T[5].M = Table) and
+    (TOp(T[6].Kind) = oBF) and (T[6].Imm = B.PC);
+end;
+
+procedure TSH4.JitScanTable(B, Jump, Tail: PSH4Block);
+begin
+  // As in JitCopyLoop, leave at least one iteration to the normal path.
+  // The other blocks' pointers live exactly as long as B's native code.
+  if FJournalOn or (FIdlePhase <> 0) or (FIdleSkipped = B.PC) or FExitRequest or FFault or
+    S.RTEPending or (Jump.Mode <> B.Mode) or (Tail.Mode <> B.Mode) then
+    Exit;
+  var Hits := -1;
+  if FIdleHead = B.PC then
+    Hits := FIdleHits;
+  if Hits >= 15 then
+    Exit;
+  var I := B.Insts;
+  var A := S.R[I[0].M] + I[0].Imm;
+  var D := S.R[I[0].M] + I[5].Imm;
+  var L := I[3].Imm;
+  if (((A or D or L) and 3) <> 0) or ((A xor D) >= $1000) then
+    Exit;
+  var Stack := FWriteMap[A shr 16];
+  var Literal := FReadMap[L shr 16];
+  if (Stack = nil) or (Stack <> FReadMap[A shr 16]) or (Literal = nil) then
+    Exit;
+  var Gen: PCardinal := @FGenMap[A shr 16][(A shr 12) and 15];
+  if (Gen = B.GenPtr) or (Gen = B.GenPtr2) or (Gen = Jump.GenPtr) or
+    (Gen = Jump.GenPtr2) or (Gen = Tail.GenPtr) or (Gen = Tail.GenPtr2) or
+    (Gen = @FGenMap[L shr 16][(L shr 12) and 15]) then
+    Exit;
+  var Counter := PCardinal(Stack + (A and $FFFF));
+  var Start := Counter^;
+  var Limit := Tail.Insts[3].Imm;
+  if Start >= Limit - 1 then
+    Exit;
+  var N := Min(15 - Hits, Integer(Limit - Start - 1));
+  var Available := Deadline^ - Now^ - 1;
+  if Available < N * 18 then
+  begin
+    if Available < 18 then
+      Exit;
+    N := Integer(Available div 18);
+  end;
+  var Address := PCardinal(Literal + (L and $FFFF))^ + Start * 8;
+  if FFastArcadeJIT then
+    N := Min(N, Integer(($1000 - (Address and $FFF)) div 8));
+  if (N = 0) or ((Address and 3) <> 0) or ((Address and $FFF) + Cardinal(N * 8) > $1000) then
+    Exit;
+  var Page := FReadMap[Address shr 16];
+  if Page = nil then
+    Exit;
+  // Some stacks share the table's physical page. Include mirrored
+  // mappings and prove both stores disjoint from all table reads.
+  if Gen = @FGenMap[Address shr 16][(Address shr 12) and 15] then
+  begin
+    var First := Address and $FFF;
+    var After := First + Cardinal(N * 8);
+    if (((A and $FFF) >= First) and ((A and $FFF) < After)) or
+      (((D and $FFF) >= First) and ((D and $FFF) < After)) then
+      Exit;
+  end;
+  if not BlockValid(Jump) or not BlockValid(Tail) then
+    Exit;
+  var Entries := PCardinal(Page + (Address and $FFFF));
+  var K := 0;
+  while (K < N) and (Entries[K * 2] = 0) do
+    Inc(K);
+  if K = 0 then
+    Exit;
+  // Some arcade schedulers continuously poll a 16-slot callback
+  // table. In Fast mode charge an extra polling interval if all slots
+  // are empty. Inspect only direct memory within the same 64 KiB map,
+  // even when a 4 KiB page boundary split the scan. No callbacks are
+  // bypassed and the unbatched last iteration still executes.
+  if FFastArcadeJIT and (Start = 0) and (Limit = 16) and ((Address and $FFFF) <= $FF80) then
+  begin
+    var Empty := K;
+    while (Empty < 16) and (Entries[Empty * 2] = 0) do
+      Inc(Empty);
+    if Empty = 16 then
+    begin
+      var Wait := Min(Available - K * 18, Int64(4096));
+      Inc(Now^, Wait);
+      Inc(IdleCyclesSkipped, Wait);
+    end;
+  end;
+  // No stack aliases with code, literal or table. Commit the last
+  // values and account for every store, including overwritten words.
+  PCardinal(Stack + (D and $FFFF))^ := Address + Cardinal((K - 1) * 8);
+  Counter^ := Start + Cardinal(K);
+  Inc(Gen^, K * 2);
+  S.R[I[0].N] := Counter^;
+  S.R[I[6].N] := Counter^;
+  S.R[I[3].N] := Limit;
+  S.T := 0;
+  S.DelayTarget := Tail.PC;
+  FJumpTarget := B.PC;
+  FIdleHead := B.PC;
+  FIdleHits := Hits + K;
+  Inc(Now^, K * 18);
+  Inc(InstructionsExecuted, K * 18);
+end;
+
 procedure TSH4.JitEmitBlock(B: PSH4Block);
 var
   J: TJitAsm;
@@ -7118,26 +7664,208 @@ var
   // Where the code leaves after a handler's stop before each instruction,
   // and after all of them (a fault or exception noted).
   Stop: array[0..MaxBlockInsts + 1] of TJitLabel;
+
+  // Consecutive postincrement loads or predecrement stores share a
+  // direct-page lookup. A boundary, misalignment, journal or missing
+  // mapping takes the original sequence with per-instruction faults.
+
+  function EmitTransferGroup(Start: Integer; out Done: TJitLabel): Integer;
+  var
+    Fields: array[0..MaxBlockInsts - 1] of Integer;
+  begin
+    Result := 0;
+    var First := B.Insts + Start;
+    var Push := TOp(First.Kind) in [oMOVLM, oFMOVSTM, oSTCMBANK];
+    if not Push and not (TOp(First.Kind) in [oMOVLP, oFMOVLDP, oLDCMBANK]) then
+      Exit;
+    var Base := First.N;
+    if TOp(First.Kind) in [oMOVLP, oFMOVLDP] then
+      Base := First.M;
+    var Count := 0;
+    for var K := Start to B.Count - 1 do
+    begin
+      var I := B.Insts + K;
+      var Disp: Integer;
+      case TOp(I.Kind) of
+        oMOVLM:
+          begin
+            if not Push or (I.N <> Base) or (I.M = Base) then
+              Break;
+            Disp := O.R + Integer(I.M) * 4;
+          end;
+        oMOVLP:
+          begin
+            if Push or (I.M <> Base) or (I.N = Base) then
+              Break;
+            Disp := O.R + Integer(I.N) * 4;
+          end;
+        oFMOVSTM:
+          begin
+            if not Push or (I.N <> Base) then
+              Break;
+            Disp := O.FR + Integer(I.M) * 4;
+          end;
+        oFMOVLDP:
+          begin
+            if Push or (I.M <> Base) then
+              Break;
+            Disp := O.FR + Integer(I.N) * 4;
+          end;
+        oSTCMBANK, oLDCMBANK:
+          begin
+            if (Push <> (TOp(I.Kind) = oSTCMBANK)) or (I.N <> Base) then
+              Break;
+            Disp := NativeInt(@TSH4(nil).S.RBank[I.M]);
+          end;
+      else
+        Break;
+      end;
+      Fields[Count] := Disp;
+      Inc(Count);
+    end;
+    if Count < 3 then
+      Exit;
+    var Slow := J.NewLabel;
+    Done := J.NewLabel;
+    var Addr := JMem(jrSelf, O.R + Integer(Base) * 4);
+    J.Move(jw32, JT0, Addr);
+    J.BranchTest(jcNe, jw32, JT0, JImm(3), Slow);
+    if Push then
+    begin
+      J.BranchTest(jcNe, jw8, JMem(jrSelf, O.JournalOn), JImm($FF), Slow);
+      J.Alu(jaSub, jw32, JT0, JImm(Count * 4));
+      // Reversed runs of FMOV.S stores often build an entire vertex in
+      // the store queues. A single 64-byte window is contiguous in S.SQ.
+      // Keep wraparound, journalled and lenient accesses on the old path.
+      if FFastArcadeJIT and (Count <= 16) then
+      begin
+        var Normal := J.NewLabel;
+        J.Move(jw32, JT1, JT0);
+        J.Shift(jsShr, jw32, jrT1, 26);
+        J.Branch(jcNe, jw32, JT1, JImm($38), Normal);
+        J.BranchTest(jcNe, jw8, JMem(jrSelf, O.Lenient), JImm($FF), Slow);
+        J.Move(jw32, JT3, JT0);
+        J.Alu(jaAnd, jw32, JT3, JImm($3C));
+        J.Branch(jcAbove, jw32, JT3, JImm(64 - Count * 4), Slow);
+        J.Alu(jaAdd, jw64, JT3, JSelf);
+        for var K := 0 to Count - 1 do
+        begin
+          J.Move(jw32, JT4, JMem(jrSelf, Fields[K]));
+          J.Move(jw32, JMem(jrT3, O.SQ + (Count - 1 - K) * 4), JT4);
+        end;
+        J.Alu(jaAdd, jw32, JMem(jrSelf, O.SideEffects), JImm(Count));
+        J.Move(jw32, Addr, JT0);
+        J.Jump(Done);
+        J.Bind(Normal);
+      end;
+    end;
+    J.Move(jw32, JT1, JT0);
+    J.Alu(jaAnd, jw32, JT1, JImm($FFF));
+    J.Branch(jcAbove, jw32, JT1, JImm(4096 - Count * 4), Slow);
+    J.Move(jw32, JT2, JT0);
+    J.Shift(jsShr, jw32, jrT2, 16);
+    J.Shift(jsShl, jw64, jrT2, 3);
+    J.Alu(jaAdd, jw64, JT2, JSelf);
+    if Push then
+      J.Move(jw64, JT3, JMem(jrT2, O.WriteMap))
+    else
+      J.Move(jw64, JT3, JMem(jrT2, O.ReadMap));
+    J.BranchTest(jcEq, jw64, JT3, JT3, Slow);
+    J.Move(jw32, JT1, JT0);
+    J.Alu(jaAnd, jw32, JT1, JImm($FFFF));
+    J.Alu(jaAdd, jw64, JT3, JT1);
+    for var K := 0 to Count - 1 do
+      if Push then
+      begin
+        J.Move(jw32, JT4, JMem(jrSelf, Fields[K]));
+        J.Move(jw32, JMem(jrT3, (Count - 1 - K) * 4), JT4);
+      end
+      else
+      begin
+        J.Move(jw32, JT4, JMem(jrT3, K * 4));
+        J.Move(jw32, JMem(jrSelf, Fields[K]), JT4);
+      end;
+    if Push then
+    begin
+      J.Move(jw64, JT3, JMem(jrT2, O.GenMap));
+      J.Shift(jsShr, jw32, jrT1, 12);
+      J.Shift(jsShl, jw64, jrT1, 2);
+      J.Alu(jaAdd, jw64, JT3, JT1);
+      J.Alu(jaAdd, jw32, JMem(jrT3, 0), JImm(Count));
+    end
+    else
+      J.Alu(jaAdd, jw32, JT0, JImm(Count * 4));
+    J.Move(jw32, Addr, JT0);
+    J.Jump(Done);
+    J.Bind(Slow);
+    Result := Count;
+  end;
+
 begin
   J := FJit;
   O := JitOff;
   J.ForgetLabels;
   J.Align(16);
   var Code := J.Here;
+  var Direct := not JitCallsOnly;
+  var ExitMode := B.Mode;
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  var TailInst := B.Insts + (B.Count - 1);
+  var SelectPC := FFastArcadeJIT and J.HasNormalSingle and Direct and
+    ((TailInst.Flags and IFSlot) = 0) and
+    (((TOp(TailInst.Kind) = oBT) and (FJitOps[Ord(oBT)] = @TSH4.OpBT)) or
+    ((TOp(TailInst.Kind) = oBF) and (FJitOps[Ord(oBF)] = @TSH4.OpBF)));
+  {$ENDIF}
+  J.Move(jw32, JS3, JImm(0));
   J.Move(jw64, JS0, JT1);
   J.Move(jw64, JS2, JMem(jrS0, O.BInsts));
   J.Move(jw8, JMem(jrSelf, O.Jumped), JImm(0));
   J.Move(jw8, JMem(jrSelf, O.Excepted), JImm(0));
+  if not JitCallsOnly then
+  begin
+    var Jump, ScanTail: PSH4Block;
+    if IsCopyLoop(B) then
+      J.Call(@TSH4.JitCopyLoop, [JSelf, JS0])
+    else if IsTableScan(B, Jump, ScanTail) then
+      J.Call(@TSH4.JitScanTable, [JSelf, JS0, JImm(NativeInt(Jump)), JImm(NativeInt(ScanTail))]);
+  end;
   FJitSlowCount := 0;
+  var GroupEnd := -1;
+  var GroupDone: TJitLabel := -1;
   for var K := 0 to B.Count - 1 do
   begin
+    if not JitCallsOnly and (K >= GroupEnd) and (K + 2 < B.Count) then
+      GroupEnd := K + EmitTransferGroup(K, GroupDone);
     Stop[K] := J.NewLabel;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if SelectPC and (K = B.Count - 1) then
+      Continue; // the terminal BT/BF is emitted at the PC selection below
+    {$ENDIF}
+    if TOp(B.Insts[K].Kind) = oFSCHG then
+    begin
+      if FFastArcadeJIT then
+        ExitMode := ExitMode xor ModeSZ
+      else
+        Direct := False;
+    end;
     if not JitEmitOwn(B, K) then
     begin
+      // FIPR/FTRV can only update FP registers and FPSCR status
+      // bits. Traps still leave via Stop[K] before following any link.
+      case TOp(B.Insts[K].Kind) of
+        oFIPR:
+          Direct := Direct and (FJitOps[Ord(oFIPR)] = @TSH4.OpFIPR);
+        oFTRV:
+          Direct := Direct and (FJitOps[Ord(oFTRV)] = @TSH4.OpFTRV);
+      else
+        Direct := False;
+      end;
       J.CallAt(JMem(jrSelf, O.Ops + Integer(B.Insts[K].Kind) * SizeOf(Pointer)),
         [JSelf, JAddr(jrS2, K * SizeOf(TSH4Inst))]);
       J.BranchTest(jcNe, jw8, JT0, JT0, Stop[K]);
     end;
+    if K + 1 = GroupEnd then
+      J.Bind(GroupDone);
   end;
   Stop[B.Count] := J.NewLabel;
   J.Move(jw8, JT0, JMem(jrSelf, O.Fault));
@@ -7149,6 +7877,20 @@ begin
   var Last: PSH4Inst := B.Insts + (B.Count - 1);
   var Jumped := J.NewLabel;
   var HaveNext := J.NewLabel;
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  if SelectPC then
+  begin
+    J.Move(jw32, JT0, JImm(Int64(Last.Imm)));
+    J.Move(jw32, JT1, JImm(Int64(Cardinal(Last.Addr + 2))));
+    J.Move(jw32, JT2, JMem(jrSelf, O.T));
+    TSH4A64Emitter(J).D($7100015F); // cmp w10,#0
+    if TOp(Last.Kind) = oBT then
+      TSH4A64Emitter(J).D($1A891000) // csel w0,w0,w9,ne
+    else
+      TSH4A64Emitter(J).D($1A890000); // csel w0,w0,w9,eq
+    J.Jump(HaveNext);
+  end;
+  {$ENDIF}
   J.BranchTest(jcNe, jw8, JMem(jrSelf, O.Jumped), JImm($FF), Jumped);
   if (Last.Flags and IFDelayed) <> 0 then
     J.Move(jw32, JT0, JImm(Int64(Cardinal(Last.Addr + 2))))
@@ -7166,6 +7908,7 @@ begin
     var NoRTE := J.NewLabel;
     J.BranchTest(jcEq, jw8, JMem(jrSelf, O.RTEPending), JImm($FF), NoRTE);
     J.Call(@TSH4.JitRTE, [JSelf]);
+    J.Move(jw32, JS3, JImm(1));
     J.Bind(NoRTE);
     J.Move(jw32, JT0, JMem(jrSelf, O.DelayTarget));
   end;
@@ -7182,11 +7925,45 @@ begin
   J.Branch(jcAboveEq, jw32, JT0, JImm(Int64(Tail)), Writes);
   J.Move(jw32, JT1, JImm(Int64(Tail)));
   J.Alu(jaSub, jw32, JT1, JT0);
-  J.Branch(jcAbove, jw32, JT1, JImm(256), Writes);
-  J.Branch(jcNe, jw32, JMem(jrSelf, O.IdlePhase), JImm(0), Writes);
+  J.Branch(jcAbove, jw32, JT1, JImm(IdleReach), Writes);
+  J.BranchTest(jcNe, jw32, JMem(jrSelf, O.IdlePhase), JImm(-1), Writes);
   var SameHead := J.NewLabel;
   J.Branch(jcEq, jw32, JT0, JMem(jrSelf, O.IdleHead), SameHead);
   J.Move(jw32, JMem(jrSelf, O.IdleHead), JT0);
+  // A polling loop that calls a subroutine may have several backward
+  // branches per iteration. A different head resets the usual hit count.
+  // Occasionally nominate the outer conditional branch as well. This only
+  // requests a probe; RunBlocks still verifies both complete iterations.
+  var Branch := Last;
+  if (B.Count > 1) and (TOp(B.Insts[B.Count - 2].Kind) in [oBFS, oBTS]) then
+    Branch := B.Insts + (B.Count - 2);
+  var Calls := False;
+  if TOp(Branch.Kind) in [oBF, oBT, oBFS, oBTS] then
+    for var I := 0 to 1 do
+    begin
+      var Target := B.Link[I];
+      if (Target <> nil) and (Target.PC = Branch.Imm) and
+        (TOp(Target.Insts[0].Kind) in [oJSR, oBSR, oBSRF]) then
+        Calls := True;
+    end;
+  if Calls then
+  begin
+    var Reset := J.NewLabel;
+    var Probe := J.NewLabel;
+    J.BranchTest(jcEq, jw8, JMem(jrSelf, O.IdleSkipping), JImm($FF), Reset);
+    J.Branch(jcEq, jw32, JT0, JMem(jrSelf, O.IdleRejected), Reset);
+    var Hits := JMem(jrS0, NativeInt(@PSH4Block(nil).NestedHits));
+    J.Alu(jaAdd, jw32, Hits, JImm(1));
+    J.BranchTest(jcNe, jw32, Hits, JImm(7), Reset);
+    J.Branch(jcEq, jw32, JT0, JMem(jrSelf, O.IdleSkipped), Probe);
+    J.BranchTest(jcNe, jw32, Hits, JImm(127), Reset);
+    J.Bind(Probe);
+    J.Move(jw32, JMem(jrSelf, O.IdleHits), JImm(16));
+    J.Move(jw32, JMem(jrCtx, O.CtxNext), JT0);
+    J.Move(jw32, JT1, JImm(JitStatusEnded));
+    J.JumpTo(FJitReturn);
+    J.Bind(Reset);
+  end;
   J.Move(jw32, JMem(jrSelf, O.IdleHits), JImm(0));
   J.Jump(Writes);
   J.Bind(SameHead);
@@ -7209,9 +7986,19 @@ begin
   J.Move(jw32, JMem(jrSelf, O.PC), JT0);
   J.Alu(jaAdd, jw64, JMem(jrSelf, O.Instructions), JImm(B.Words));
   J.Move(jw64, JT1, JMem(jrSelf, O.NowPtr));
-  J.Alu(jaAdd, jw64, JMem(jrT1, 0), JImm(B.Words));
+  J.Move(jw64, JT2, JMem(jrT1, 0));
+  J.Alu(jaAdd, jw64, JT2, JImm(B.Words));
+  J.Move(jw64, JMem(jrT1, 0), JT2);
   if B.Words <> B.Count then
     J.Move(jw32, JMem(jrSelf, O.FusedExtra), JImm(0));
+  if Direct then
+  begin
+    var Full := J.NewLabel;
+    J.BranchTest(jcNe, jw32, JS3, JS3, Full);
+    J.Move(jw32, JT3, JImm(ExitMode));
+    J.JumpTo(FJitDirect);
+    J.Bind(Full);
+  end;
   J.JumpTo(FJitChain);
 
   // The accesses the code did not make itself: by the handler, as any.
@@ -7219,6 +8006,19 @@ begin
   begin
     var K := FJitSlowStep[X];
     J.Bind(FJitSlowLabel[X]);
+    // The PREF inline check has already identified a store queue.
+    // A flush cannot change the CPU mode. Keep the fault exit at
+    // this instruction, and the normal link/IRQ checks at block end.
+    if FFastArcadeJIT and (TOp(B.Insts[K].Kind) = oPREF) and
+      (FJitOps[Ord(oPREF)] = @TSH4.OpPREF) then
+    begin
+      J.Call(@TSH4.StoreQueueFlush, [JSelf, JMem(jrSelf, O.R + Integer(B.Insts[K].N) * 4)]);
+      J.BranchTest(jcNe, jw8, JMem(jrSelf, O.Fault), JImm($FF), Stop[K]);
+      J.Jump(FJitSlowBack[X]);
+      Continue;
+    end;
+    if Direct then
+      J.Move(jw32, JS3, JImm(1));
     J.CallAt(JMem(jrSelf, O.Ops + Integer(B.Insts[K].Kind) * SizeOf(Pointer)),
       [JSelf, JAddr(jrS2, K * SizeOf(TSH4Inst))]);
     J.BranchTest(jcNe, jw8, JT0, JT0, Stop[K]);
@@ -7236,6 +8036,89 @@ begin
   B.Native := Code;
   Inc(FJitCompiled);
 end;
+
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+
+// Fast arcade mode. The normal single-precision bank has its register
+// pairs reversed. Keep that layout throughout the matrix multiply.
+// x0 points to FR, with XF immediately following the 16 singles.
+procedure EmitArcadeFloat(J: TJitAsm; Op: TOp; N, M: Cardinal);
+begin
+  var A := TSH4A64Emitter(J);
+  case Op of
+    oFRCHG:
+      begin
+        A.D($AD400400); // ldp q0,q1,[x0]
+        A.D($AD410C02); // ldp q2,q3,[x0,#32]
+        A.D($AD421404); // ldp q4,q5,[x0,#64]
+        A.D($AD431C06); // ldp q6,q7,[x0,#96]
+        A.D($AD001404); // stp q4,q5,[x0]
+        A.D($AD011C06); // stp q6,q7,[x0,#32]
+        A.D($AD020400); // stp q0,q1,[x0,#64]
+        A.D($AD030C02); // stp q2,q3,[x0,#96]
+      end;
+    oFLOAT:
+      begin
+        A.D($1E220120); // scvtf s0,w9 (JT1)
+        A.D($BD000000 or (N shl 10));
+      end;
+    oFTRC:
+      begin
+        A.D($BD400000 or (N shl 10));
+        A.D($1E380000); // fcvtzs w0,s0
+      end;
+    oFTRV:
+      begin
+        A.D($3DC00000 or (N shl 8)); // ldr q0,[x0,#4*N]
+        A.D($AD420801); // ldp q1,q2,[x0,#64]
+        A.D($AD431003); // ldp q3,q4,[x0,#96]
+        A.D($4FA09025); // fmul v5.4s,v1.4s,v0.s[1]
+        A.D($4F809046); // fmul v6.4s,v2.4s,v0.s[0]
+        A.D($4FA01865); // fmla v5.4s,v3.4s,v0.s[3]
+        A.D($4F801886); // fmla v6.4s,v4.4s,v0.s[2]
+        A.D($4E26D4A0); // fadd v0.4s,v5.4s,v6.4s
+        A.D($3D800000 or (N shl 8)); // str q0,[x0,#4*N]
+      end;
+    oFIPR:
+      begin
+        A.D($3DC00000 or (N shl 8)); // ldr q0,[x0,#4*N]
+        A.D($3DC00001 or (M shl 8)); // ldr q1,[x0,#4*M]
+        A.D($6E21DC00); // fmul v0.4s,v0.4s,v1.4s
+        A.D($6E20D400); // faddp v0.4s,v0.4s,v0.4s
+        A.D($7E30D800); // faddp s0,v0.2s
+        A.D($BD000800 or (N shl 10)); // str s0,[x0,#4*(N+2)]
+      end;
+  else
+    A.D($BD400000 or (N shl 10)); // ldr s0,[x0,#4*N]
+    A.D($BD400001 or (M shl 10)); // ldr s1,[x0,#4*M]
+    case Op of
+      oFCMPEQ, oFCMPGT:
+        begin
+          A.D($1E212000); // fcmp s0,s1
+          if Op = oFCMPEQ then
+            A.D($1A9F17E0) // cset w0,eq
+          else
+            A.D($1A9FD7E0); // cset w0,gt
+          Exit;
+        end;
+      oFADD:
+        A.D($1E212800); // fadd s0,s0,s1
+        oFSUB:
+        A.D($1E213800); // fsub s0,s0,s1
+        oFMUL:
+        A.D($1E210800); // fmul s0,s0,s1
+        oFDIV:
+        A.D($1E211800); // fdiv s0,s0,s1
+        oFMAC:
+        begin
+          A.D($BD400402); // ldr s2,[x0,#4]
+          A.D($1F020020); // fmadd s0,s1,s2,s0
+        end;
+    end;
+    A.D($BD000000 or (N shl 10)); // str s0,[x0,#4*N]
+  end;
+end;
+{$ENDIF}
 
 function TSH4.JitEmitOwn(B: PSH4Block; K: Integer): Boolean;
 var
@@ -7289,6 +8172,16 @@ var
   // Register X's 64 bits with their halves swapped (SwapHalves).
   procedure SwapHalves(X: TJitReg);
   begin
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if FFastArcadeJIT and J.HasNormalSingle and (X in [jrT2, jrT4]) then
+    begin
+      if X = jrT2 then
+        TSH4A64Emitter(J).D($93CA814A) // ror x10,x10,#32
+      else
+        TSH4A64Emitter(J).D($93CC818C); // ror x12,x12,#32
+      Exit;
+    end;
+    {$ENDIF}
     J.Move(jw64, JT1, JReg(X));
     J.Shift(jsShl, jw64, X, 32);
     J.Shift(jsShr, jw64, jrT1, 32);
@@ -7324,6 +8217,17 @@ var
   // T := Ord((A and Y) = 0).
   procedure SetTZero(const A, Y: TJitOp);
   begin
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if FFastArcadeJIT and J.HasNormalSingle then
+    begin
+      J.Move(jw32, JT1, Y);
+      J.Move(jw32, JT0, A);
+      TSH4A64Emitter(J).D($6A09001F); // tst w0,w9
+      TSH4A64Emitter(J).D($1A9F17E0); // cset w0,eq
+      J.Move(jw32, Field(O.T), JT0);
+      Exit;
+    end;
+    {$ENDIF}
     var L := J.NewLabel;
     J.Move(jw32, JT2, JImm(1));
     J.BranchTest(jcEq, jw32, A, Y, L);
@@ -7343,12 +8247,35 @@ var
     Inc(FJitSlowCount);
   end;
 
-  // T2 := the Size bytes at address T0 (zero-extended) where Read8,
-  // Read32 or Read64 reads them from host memory without more (FReadMap, else
+  // T2 := the Size bytes at T0 (MOV.W sign-extends into 32 bits).
+  // Only for direct host memory accesses (FReadMap, else
   // TranslatedRead's page of FFastRead); else the handler.
   procedure Load(Size: Integer);
   begin
     UseSlow;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if FFastArcadeJIT and J.HasNormalSingle then
+    begin
+      var A := TSH4A64Emitter(J);
+      A.D($53107C09); // lsr w9,w0,#16
+      A.D($F8697B49); // ldr x9,[x26,x9,lsl #3]
+      A.D($12003C0A); // and w10,w0,#65535
+      J.BranchTest(jcEq, jw64, JT1, JT1, SlowL);
+      if Size > 1 then
+        J.BranchTest(jcNe, jw32, JT0, JImm(Size - 1), SlowL);
+      case Size of
+        1:
+          A.D($386A692A); // ldrb w10,[x9,x10]
+          2:
+          A.D($78EA692A); // ldrsh w10,[x9,x10]
+          4:
+          A.D($B86A692A); // ldr w10,[x9,x10]
+          8:
+          A.D($F86A692A); // ldr x10,[x9,x10]
+      end;
+      Exit;
+    end;
+    {$ENDIF}
     var Translated := J.NewLabel;
     var Have := J.NewLabel;
     J.Move(jw32, JT1, JT0);
@@ -7362,10 +8289,13 @@ var
     J.Move(jw32, JT2, JT0);
     J.Alu(jaAnd, jw32, JT2, JImm($FFFF));
     J.Alu(jaAdd, jw64, JT2, JT1);
-    J.Move(Width(Size), JT2, JMem(jrT2, 0));
+    if Size = 2 then
+      J.LoadSigned16(jrT2, JMem(jrT2, 0))
+    else
+      J.Move(Width(Size), JT2, JMem(jrT2, 0));
     J.Jump(Have);
     J.Bind(Translated);
-    J.Branch(jcEq, jw64, Field(O.TLBChunks), JImm(0), SlowL);
+    J.BranchTest(jcEq, jw64, Field(O.TLBChunks), JImm(-1), SlowL);
     J.Branch(jcAboveEq, jw32, JT0, Imm($80000000), SlowL);
     J.Move(jw64, JT1, Field(O.FastRead));
     J.BranchTest(jcEq, jw64, JT1, JT1, SlowL);
@@ -7380,11 +8310,14 @@ var
     J.Move(jw32, JT2, JT0);
     J.Alu(jaAnd, jw32, JT2, JImm($FFF));
     J.Alu(jaAdd, jw64, JT2, JT1);
-    J.Move(Width(Size), JT2, JMem(jrT2, 0));
+    if Size = 2 then
+      J.LoadSigned16(jrT2, JMem(jrT2, 0))
+    else
+      J.Move(Width(Size), JT2, JMem(jrT2, 0));
     J.Bind(Have);
   end;
 
-  // The Size bytes of T4 to address T0 where Write8, Write32 or Write64
+  // The Size bytes of T4 to address T0 where Write8, Write16, Write32 or Write64
   // writes them
   // to host memory without more (no probe's journal; FWriteMap, else
   // TranslatedWrite's page of FFastWrite), with its write generation, or
@@ -7395,6 +8328,59 @@ var
     var Translated := J.NewLabel;
     var Done := J.NewLabel;
     J.BranchTest(jcNe, jw8, Field(O.JournalOn), JImm($FF), SlowL);
+    // P4 is never in the direct page map (PhysicalPage). Test the
+    // store queues before the lookup, keeping journal and fault guards.
+    if Size >= 4 then
+    begin
+      // The word of the queue at bit 5, index at bits 4..2: S.SQ's byte
+      // offset is the address's bits 5..2.
+      var NotQueue := J.NewLabel;
+      J.Move(jw32, JT3, JT0);
+      J.Shift(jsShr, jw32, jrT3, 26);
+      J.Branch(jcNe, jw32, JT3, Imm($38), NotQueue);
+      J.BranchTest(jcNe, jw8, Field(O.Lenient), JImm($FF), SlowL);
+      J.BranchTest(jcNe, jw32, JT0, JImm(Size - 1), SlowL);
+      J.Move(jw32, JT3, JT0);
+      J.Alu(jaAnd, jw32, JT3, JImm($3C));
+      J.Alu(jaAdd, jw64, JT3, JSelf);
+      J.Move(Width(Size), JMem(jrT3, O.SQ), JT4);
+      J.Alu(jaAdd, jw32, Field(O.SideEffects), JImm(1));
+      J.Jump(Done);
+      J.Bind(NotQueue);
+    end;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if FFastArcadeJIT and J.HasNormalSingle and (O.WriteMap = O.ReadMap + $80000) and
+      (O.GenMap = O.ReadMap + $100000) then
+    begin
+      var A := TSH4A64Emitter(J);
+      A.D($53107C09); // lsr w9,w0,#16
+      A.D($8B090F49); // add x9,x26,x9,lsl #3
+      A.D($9142012A); // add x10,x9,#128,lsl #12
+      A.D($F940014A); // ldr x10,[x10]
+      A.D($12003C0B); // and w11,w0,#65535
+      J.BranchTest(jcEq, jw64, JT2, JT2, SlowL);
+      if Size > 1 then
+        J.BranchTest(jcNe, jw32, JT0, JImm(Size - 1), SlowL);
+      case Size of
+        1:
+          A.D($382B694C); // strb w12,[x10,x11]
+          2:
+          A.D($782B694C); // strh w12,[x10,x11]
+          4:
+          A.D($B82B694C); // str w12,[x10,x11]
+          8:
+          A.D($F82B694C); // str x12,[x10,x11]
+      end;
+      A.D($9144012A); // add x10,x9,#256,lsl #12
+      A.D($F940014A); // ldr x10,[x10]
+      A.D($530C3C0B); // ubfx w11,w0,#12,#4
+      A.D($B86B7949); // ldr w9,[x10,x11,lsl #2]
+      A.D($11000529); // add w9,w9,#1
+      A.D($B82B7949); // str w9,[x10,x11,lsl #2]
+      J.Bind(Done);
+      Exit;
+    end;
+    {$ENDIF}
     J.Move(jw32, JT1, JT0);
     J.Shift(jsShr, jw32, jrT1, 16);
     J.Shift(jsShl, jw64, jrT1, 3);
@@ -7406,7 +8392,10 @@ var
     J.Move(jw32, JT3, JT0);
     J.Alu(jaAnd, jw32, JT3, JImm($FFFF));
     J.Alu(jaAdd, jw64, JT3, JT2);
-    J.Move(Width(Size), JMem(jrT3, 0), JT4);
+    if Size = 2 then
+      J.StoreNative16(JMem(jrT3, 0), jrT4)
+    else
+      J.Move(Width(Size), JMem(jrT3, 0), JT4);
     J.Move(jw64, JT2, JMem(jrT1, O.GenMap));
     J.Move(jw32, JT3, JT0);
     J.Shift(jsShr, jw32, jrT3, 12);
@@ -7416,25 +8405,7 @@ var
     J.Alu(jaAdd, jw32, JMem(jrT3, 0), JImm(1));
     J.Jump(Done);
     J.Bind(Translated);
-    if Size >= 4 then
-    begin
-      // The word of the queue at bit 5, index at bits 4..2: S.SQ's byte
-      // offset is the address's bits 5..2.
-      var NotQueue := J.NewLabel;
-      J.Move(jw32, JT3, JT0);
-      J.Alu(jaAnd, jw32, JT3, Imm($FC000000));
-      J.Branch(jcNe, jw32, JT3, Imm($E0000000), NotQueue);
-      J.BranchTest(jcNe, jw8, Field(O.Lenient), JImm($FF), SlowL);
-      J.BranchTest(jcNe, jw32, JT0, JImm(Size - 1), SlowL);
-      J.Move(jw32, JT3, JT0);
-      J.Alu(jaAnd, jw32, JT3, JImm($3C));
-      J.Alu(jaAdd, jw64, JT3, JSelf);
-      J.Move(Width(Size), JMem(jrT3, O.SQ), JT4);
-      J.Alu(jaAdd, jw32, Field(O.SideEffects), JImm(1));
-      J.Jump(Done);
-      J.Bind(NotQueue);
-    end;
-    J.Branch(jcEq, jw64, Field(O.TLBChunks), JImm(0), SlowL);
+    J.BranchTest(jcEq, jw64, Field(O.TLBChunks), JImm(-1), SlowL);
     J.Branch(jcAboveEq, jw32, JT0, Imm($80000000), SlowL);
     J.Move(jw64, JT1, Field(O.FastWrite));
     J.BranchTest(jcEq, jw64, JT1, JT1, SlowL);
@@ -7451,7 +8422,10 @@ var
     J.Move(jw32, JT3, JT0);
     J.Alu(jaAnd, jw32, JT3, JImm($FFF));
     J.Alu(jaAdd, jw64, JT3, JT2);
-    J.Move(Width(Size), JMem(jrT3, 0), JT4);
+    if Size = 2 then
+      J.StoreNative16(JMem(jrT3, 0), jrT4)
+    else
+      J.Move(Width(Size), JMem(jrT3, 0), JT4);
     J.Move(jw64, JT2, JMem(jrT1, O.PGen));
     J.Alu(jaAdd, jw32, JMem(jrT2, 0), JImm(1));
     J.Bind(Done);
@@ -7487,7 +8461,7 @@ begin
   M := I.M;
   var Expected: Pointer := nil;
   case TOp(I.Kind) of
-    oNOP:
+    oNOP, oOCB:
       Expected := @TSH4.OpNOP;
     oMOV:
       Expected := @TSH4.OpMOV;
@@ -7525,7 +8499,15 @@ begin
       Expected := @TSH4.OpEXTSB;
     oEXTSW:
       Expected := @TSH4.OpEXTSW;
-    oSHLL2:
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+      oSHAD:
+      if FFastArcadeJIT and J.HasNormalSingle then
+        Expected := @TSH4.OpSHAD;
+    oSHLD:
+      if FFastArcadeJIT and J.HasNormalSingle then
+        Expected := @TSH4.OpSHLD;
+    {$ENDIF}
+        oSHLL2:
       Expected := @TSH4.OpSHLL2;
     oSHLL8:
       Expected := @TSH4.OpSHLL8;
@@ -7635,6 +8617,28 @@ begin
       Expected := @TSH4.OpFLDI1;
     oFMOV:
       Expected := @TSH4.OpFMOV;
+    oMOVWL:
+      Expected := @TSH4.OpMOVWL;
+    oMOVWL4:
+      Expected := @TSH4.OpMOVWL4;
+    oMOVWL0:
+      Expected := @TSH4.OpMOVWL0;
+    oMOVWLG:
+      Expected := @TSH4.OpMOVWLG;
+    oMOVWPC:
+      Expected := @TSH4.OpMOVWPC;
+    oMOVWP:
+      Expected := @TSH4.OpMOVWP;
+    oMOVWS:
+      Expected := @TSH4.OpMOVWS;
+    oMOVWS4:
+      Expected := @TSH4.OpMOVWS4;
+    oMOVWS0:
+      Expected := @TSH4.OpMOVWS0;
+    oMOVWSG:
+      Expected := @TSH4.OpMOVWSG;
+    oMOVWM:
+      Expected := @TSH4.OpMOVWM;
     oMOVLL:
       Expected := @TSH4.OpMOVLL;
     oMOVLL4:
@@ -7689,6 +8693,14 @@ begin
       Expected := @TSH4.OpMOVBSG;
     oMOVBM:
       Expected := @TSH4.OpMOVBM;
+    oMOVCAL:
+      Expected := @TSH4.OpMOVCAL;
+    oFNEG:
+      if FFastArcadeJIT then
+        Expected := @TSH4.OpFNEG;
+    oFABS:
+      if FFastArcadeJIT then
+        Expected := @TSH4.OpFABS;
     oPREF:
       Expected := @TSH4.OpPREF;
     oFSCHG:
@@ -7699,9 +8711,42 @@ begin
       Expected := @TSH4.OpFMOVDLD;
     oFMOVDST, oFMOVDST0, oFMOVDSTM:
       Expected := @TSH4.OpFMOVDST;
-    oSTSMPR, oSTSMMACL, oSTSMMACH, oSTCMGBR, oSTSMFPUL:
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+      oFRCHG:
+      if FFastArcadeJIT and J.HasNormalSingle and (O.XF = O.FR + 64) then
+        Expected := @TSH4.OpFRCHG;
+    oFTRV, oFIPR:
+      if FFastArcadeJIT and J.HasNormalSingle and (O.XF = O.FR + 64) and ((B.Mode and ModePR) = 0) then
+        if TOp(I.Kind) = oFTRV then
+          Expected := @TSH4.OpFTRV
+        else
+          Expected := @TSH4.OpFIPR;
+    oFADD, oFSUB, oFMUL, oFDIV, oFMAC, oFCMPEQ, oFCMPGT, oFLOAT, oFTRC:
+      if J.HasNormalSingle then
+        case TOp(I.Kind) of
+          oFCMPEQ:
+            Expected := @TSH4.OpFCMPEQChecked;
+          oFCMPGT:
+            Expected := @TSH4.OpFCMPGTChecked;
+          oFMAC:
+            Expected := @TSH4.OpFMACChecked;
+          oFADD:
+            Expected := @TSH4.OpFADDChecked;
+          oFSUB:
+            Expected := @TSH4.OpFSUBChecked;
+          oFMUL:
+            Expected := @TSH4.OpFMULChecked;
+          oFDIV:
+            Expected := @TSH4.OpFDIVChecked;
+          oFLOAT:
+            Expected := @TSH4.OpFLOATChecked;
+          oFTRC:
+            Expected := @TSH4.OpFTRCChecked;
+        end;
+    {$ENDIF}
+        oSTSMPR, oSTSMMACL, oSTSMMACH, oSTCMGBR, oSTSMFPUL, oSTCMBANK, oSTCMSSR, oSTCMSPC:
       Expected := @TSH4.OpSTCMSR;
-    oLDSMPR, oLDSMMACL, oLDSMMACH, oLDCMGBR, oLDSMFPUL:
+    oLDSMPR, oLDSMMACL, oLDSMMACH, oLDCMGBR, oLDSMFPUL, oLDCMBANK, oLDCMSSR, oLDCMSPC:
       Expected := @TSH4.OpLDCMSR;
   end;
   if (Expected = nil) or (FJitOps[I.Kind] <> Expected) or JitCallsOnly then
@@ -7710,7 +8755,7 @@ begin
   Back := J.NewLabel;
   SlowL := -1;
   case TOp(I.Kind) of
-    oNOP:
+    oNOP, oOCB:
       ;
     oMOV:
       Copy(R(N), R(M));
@@ -7767,7 +8812,32 @@ begin
         J.Shift(jsSar, jw32, jrT0, Bits);
         J.Move(jw32, R(N), JT0);
       end;
-    oSHLL2, oSHLL8, oSHLL16, oSHLR2, oSHLR8, oSHLR16:
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+      oSHAD, oSHLD:
+      begin
+        // Negative counts shift right by 1..32. Split off the final
+        // bit so a multiple of 32 never wraps to a zero-bit shift.
+        var A := TSH4A64Emitter(J);
+        J.Move(jw32, JT0, R(N));
+        J.Move(jw32, JT1, R(M));
+        A.D($1AC9200A); // lslv w10,w0,w9
+        A.D($7100013F); // cmp w9,#0
+        A.D($2A2903E9); // mvn w9,w9
+        if TOp(I.Kind) = oSHAD then
+        begin
+          A.D($1AC92800); // asrv w0,w0,w9
+          A.D($13017C00); // asr w0,w0,#1
+        end
+        else
+        begin
+          A.D($1AC92400); // lsrv w0,w0,w9
+          A.D($53017C00); // lsr w0,w0,#1
+        end;
+        A.D($1A80A140); // csel w0,w10,w0,ge
+        J.Move(jw32, R(N), JT0);
+      end;
+    {$ENDIF}
+      oSHLL2, oSHLL8, oSHLL16, oSHLR2, oSHLR8, oSHLR16:
       begin
         J.Move(jw32, JT0, R(N));
         case TOp(I.Kind) of
@@ -7977,7 +9047,91 @@ begin
       Copy(Field(O.FPUL), R(N));
     oSTSFPUL:
       Copy(R(N), Field(O.FPUL));
-    oFLDS:
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+      oFRCHG:
+      begin
+        J.Move(jw64, JT0, JAddr(jrSelf, O.FR));
+        EmitArcadeFloat(J, oFRCHG, 0, 0);
+        J.Alu(jaXor, jw32, Field(O.FPSCR), JImm(FPSCRFR));
+      end;
+    oFIPR, oFTRV, oFADD, oFSUB, oFMUL, oFDIV, oFMAC, oFCMPEQ, oFCMPGT, oFLOAT, oFTRC:
+      begin
+        UseSlow;
+        var Status := Field(NativeInt(@TSH4(nil).S.FPSCR));
+        J.Move(jw32, JT2, Status);
+        J.BranchTest(jcNe, jw32, JT2, JImm($F80), SlowL);
+        if FFastArcadeJIT then
+        begin
+          // Keep the full handler when exceptions are enabled. Otherwise
+          // use host rounding and omit scalar FPSCR cause/flag updates.
+          J.Move(jw64, JT0, JAddr(jrSelf, O.FR));
+          if TOp(I.Kind) = oFLOAT then
+            J.Move(jw32, JT1, Field(O.FPUL));
+          EmitArcadeFloat(J, TOp(I.Kind), N, M);
+          case TOp(I.Kind) of
+            oFCMPEQ, oFCMPGT:
+              J.Move(jw32, Field(O.T), JT0);
+            oFTRC:
+              J.Move(jw32, Field(O.FPUL), JT0);
+          end;
+          if TOp(I.Kind) in [oFTRV, oFIPR] then
+          begin
+            J.Alu(jaAnd, jw32, JT2, Imm($FFFC0FFF));
+            J.Alu(jaOr, jw32, JT2, Imm($1004));
+            J.Move(jw32, Status, JT2);
+          end;
+          J.Bind(Back);
+          Exit(True);
+        end;
+        if TOp(I.Kind) in [oFLOAT, oFTRC] then
+        begin
+          if TOp(I.Kind) = oFLOAT then
+            J.Move(jw32, JT0, Field(O.FPUL))
+          else
+            J.Move(jw32, JT0, FR(N));
+          J.ConvertSingle32(TOp(I.Kind) = oFLOAT, SlowL);
+        end
+        else
+        begin
+          J.Move(jw32, JT0, FR(N));
+          J.Move(jw32, JT1, FR(M));
+          case TOp(I.Kind) of
+            oFCMPEQ, oFCMPGT:
+              J.CompareSingle(TOp(I.Kind) = oFCMPGT, SlowL);
+            oFMAC:
+              begin
+                J.Move(jw32, JT3, FR(1));
+                J.AccumulateSingle(SlowL);
+              end;
+            oFADD:
+              J.NormalSingle(jdAdd, SlowL);
+            oFSUB:
+              J.NormalSingle(jdSub, SlowL);
+            oFMUL:
+              J.NormalSingle(jdMul, SlowL);
+            oFDIV:
+              J.NormalSingle(jdDiv, SlowL);
+          end;
+        end;
+        // As in FinishChecked, replace Cause and accumulate Flag.
+        if TOp(I.Kind) in [oFCMPEQ, oFCMPGT] then
+        begin
+          J.Move(jw32, Field(O.T), JT0);
+          J.Move(jw32, JT1, JImm(0));
+        end
+        else if TOp(I.Kind) = oFTRC then
+          J.Move(jw32, Field(O.FPUL), JT0)
+        else
+          J.Move(jw32, FR(N), JT0);
+        J.Alu(jaAnd, jw32, JT2, Imm($FFFC0FFF));
+        J.Shift(jsShl, jw32, jrT1, 2);
+        J.Alu(jaOr, jw32, JT2, JT1);
+        J.Shift(jsShl, jw32, jrT1, 10);
+        J.Alu(jaOr, jw32, JT2, JT1);
+        J.Move(jw32, Status, JT2);
+      end;
+    {$ENDIF}
+      oFLDS:
       Copy(Field(O.FPUL), FR(N));
     oFSTS:
       Copy(FR(N), Field(O.FPUL));
@@ -8022,47 +9176,66 @@ begin
           J.Move(jw32, R(N), JT2);
         end;
       end;
-    oMOVBL, oMOVBL4, oMOVBL0, oMOVBLG, oMOVBP:
+    oMOVBL, oMOVBL4, oMOVBL0, oMOVBLG, oMOVBP, oMOVWL, oMOVWL4, oMOVWL0, oMOVWLG, oMOVWP, oMOVWPC:
       begin
         case TOp(I.Kind) of
-          oMOVBL4:
+          oMOVWPC:
+            J.Move(jw32, JT0, Imm(I.Imm));
+          oMOVBL4, oMOVWL4:
             Address(R(M), Imm(I.Imm));
-          oMOVBL0:
+          oMOVBL0, oMOVWL0:
             Address(R(M), R(0));
-          oMOVBLG:
+          oMOVBLG, oMOVWLG:
             Address(Field(O.GBR), Imm(I.Imm));
         else
           J.Move(jw32, JT0, R(M));
         end;
-        Load(1);
-        if (TOp(I.Kind) = oMOVBP) and (N <> M) then
-          J.Alu(jaAdd, jw32, R(M), JImm(1));
-        SignExtend8;
-        if TOp(I.Kind) in [oMOVBL4, oMOVBLG] then
+        if TOp(I.Kind) in [oMOVWL, oMOVWL4, oMOVWL0, oMOVWLG, oMOVWP, oMOVWPC] then
+        begin
+          Load(2);
+          if (TOp(I.Kind) = oMOVWP) and (N <> M) then
+            J.Alu(jaAdd, jw32, R(M), JImm(2));
+        end
+        else
+        begin
+          Load(1);
+          if (TOp(I.Kind) = oMOVBP) and (N <> M) then
+            J.Alu(jaAdd, jw32, R(M), JImm(1));
+          SignExtend8;
+        end;
+        if TOp(I.Kind) in [oMOVBL4, oMOVBLG, oMOVWL4, oMOVWLG] then
           J.Move(jw32, R(0), JT2)
         else
           J.Move(jw32, R(N), JT2);
       end;
-    oMOVLS, oMOVLS4, oMOVLS0, oMOVLSG, oMOVLM, oFMOVST, oFMOVST0, oFMOVSTM, oMOVBS, oMOVBS4, oMOVBS0, oMOVBSG, oMOVBM:
+    oMOVCAL:
+      begin
+        J.Move(jw32, JT0, R(N));
+        J.Move(jw32, JT4, R(0));
+        Store(4);
+      end;
+    oMOVLS, oMOVLS4, oMOVLS0, oMOVLSG, oMOVLM, oFMOVST, oFMOVST0, oFMOVSTM, oMOVWS, oMOVWS4, oMOVWS0, oMOVWSG, oMOVWM, oMOVBS, oMOVBS4, oMOVBS0, oMOVBSG, oMOVBM:
       begin
         case TOp(I.Kind) of
           oMOVLS4:
             Address(R(N), Imm(I.Imm));
-          oMOVLS0, oFMOVST0, oMOVBS0:
+          oMOVLS0, oFMOVST0, oMOVBS0, oMOVWS0:
             Address(R(N), R(0));
-          oMOVLSG, oMOVBSG:
+          oMOVLSG, oMOVBSG, oMOVWSG:
             Address(Field(O.GBR), Imm(I.Imm));
           oMOVLM, oFMOVSTM:
             Address(R(N), JImm(-4));
+          oMOVWM:
+            Address(R(N), JImm(-2));
           oMOVBM:
             Address(R(N), JImm(-1));
-          oMOVBS4:
+          oMOVBS4, oMOVWS4:
             Address(R(M), Imm(I.Imm));
         else
           J.Move(jw32, JT0, R(N));
         end;
         case TOp(I.Kind) of
-          oMOVLSG, oMOVBSG, oMOVBS4:
+          oMOVLSG, oMOVBSG, oMOVWSG, oMOVBS4, oMOVWS4:
             J.Move(jw32, JT4, R(0));
           oFMOVST, oFMOVST0, oFMOVSTM:
             J.Move(jw32, JT4, FR(M));
@@ -8071,9 +9244,11 @@ begin
         end;
         if TOp(I.Kind) in [oMOVBS, oMOVBS4, oMOVBS0, oMOVBSG, oMOVBM] then
           Store(1)
+        else if TOp(I.Kind) in [oMOVWS, oMOVWS4, oMOVWS0, oMOVWSG, oMOVWM] then
+          Store(2)
         else
           Store(4);
-        if TOp(I.Kind) in [oMOVLM, oFMOVSTM, oMOVBM] then
+        if TOp(I.Kind) in [oMOVLM, oFMOVSTM, oMOVBM, oMOVWM] then
           J.Move(jw32, R(N), JT0);
       end;
     oPREF:
@@ -8084,6 +9259,10 @@ begin
         J.Alu(jaAnd, jw32, JT0, Imm($FC000000));
         J.Branch(jcEq, jw32, JT0, Imm($E0000000), SlowL);
       end;
+    oFNEG:
+      J.Alu(jaXor, jw32, FR(N), Imm($80000000));
+    oFABS:
+      J.Alu(jaAnd, jw32, FR(N), Imm($7FFFFFFF));
     oFSCHG:
       J.Alu(jaXor, jw32, Field(O.FPSCR), JImm(FPSCRSZ));
     oFMOVD:
@@ -8119,7 +9298,7 @@ begin
         if TOp(I.Kind) = oFMOVDSTM then
           J.Move(jw32, R(N), JT0);
       end;
-    oSTSMPR, oSTSMMACL, oSTSMMACH, oSTCMGBR, oSTSMFPUL:
+    oSTSMPR, oSTSMMACL, oSTSMMACH, oSTCMGBR, oSTSMFPUL, oSTCMBANK, oSTCMSSR, oSTCMSPC:
       begin
         case TOp(I.Kind) of
           oSTSMPR:
@@ -8128,6 +9307,12 @@ begin
             J.Move(jw32, JT4, Field(O.MACL));
           oSTSMMACH:
             J.Move(jw32, JT4, Field(O.MACH));
+          oSTCMBANK:
+            J.Move(jw32, JT4, Field(NativeInt(@TSH4(nil).S.RBank[M])));
+          oSTCMSSR:
+            J.Move(jw32, JT4, Field(NativeInt(@TSH4(nil).S.SSR)));
+          oSTCMSPC:
+            J.Move(jw32, JT4, Field(NativeInt(@TSH4(nil).S.SPC)));
           oSTCMGBR:
             J.Move(jw32, JT4, Field(O.GBR));
         else
@@ -8137,7 +9322,7 @@ begin
         Store(4);
         J.Move(jw32, R(N), JT0);
       end;
-    oLDSMPR, oLDSMMACL, oLDSMMACH, oLDCMGBR, oLDSMFPUL:
+    oLDSMPR, oLDSMMACL, oLDSMMACH, oLDCMGBR, oLDSMFPUL, oLDCMBANK, oLDCMSSR, oLDCMSPC:
       begin
         J.Move(jw32, JT0, R(N));
         Load(4);
@@ -8149,6 +9334,12 @@ begin
             J.Move(jw32, Field(O.MACL), JT2);
           oLDSMMACH:
             J.Move(jw32, Field(O.MACH), JT2);
+          oLDCMBANK:
+            J.Move(jw32, Field(NativeInt(@TSH4(nil).S.RBank[M])), JT2);
+          oLDCMSSR:
+            J.Move(jw32, Field(NativeInt(@TSH4(nil).S.SSR)), JT2);
+          oLDCMSPC:
+            J.Move(jw32, Field(NativeInt(@TSH4(nil).S.SPC)), JT2);
           oLDCMGBR:
             J.Move(jw32, Field(O.GBR), JT2);
         else

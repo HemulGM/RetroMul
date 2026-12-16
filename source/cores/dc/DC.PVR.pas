@@ -8,7 +8,14 @@
 
 interface
 
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+{$DEFINE PVR_NEON}
+{$ENDIF}
+
 uses
+  {$IFDEF PVR_NEON}
+  HW.JIT,
+  {$ENDIF}
   System.SysUtils, System.Classes, System.Math, Core.Snapshots, DC.Types,
   DC.Memory, DC.Scheduler, DC.Interrupts, Core.Emulation.Types;
 
@@ -87,8 +94,16 @@ type
     procedure SerializeState(Archive: TStateArchive); virtual; abstract;
   end;
 
+  {$IFDEF PVR_NEON}
+  TScan16 = procedure(Src: PWord; Dest: PCardinal; Width, Depth, Concat: Cardinal); cdecl;
+  {$ENDIF}
+
   TDCPVR = class
   private
+    {$IFDEF PVR_NEON}
+    FScanCode: TJitAsm;
+    FScan16: TScan16;
+    {$ENDIF}
     FMemory: TDCMemory;
     FScheduler: TDCScheduler;
     FInterrupts: TDCInterrupts;
@@ -120,6 +135,9 @@ type
     TA: TDCTAInput;
     OnStartRender: TDCPVRStartRender;
     constructor Create(Memory: TDCMemory; Scheduler: TDCScheduler; Interrupts: TDCInterrupts);
+    {$IFDEF PVR_NEON}
+    destructor Destroy; override;
+    {$ENDIF}
     procedure Reset(PAL: Boolean);
     function ReadRegister(Offset: Cardinal): Cardinal;
     procedure WriteRegister(Offset, Value: Cardinal);
@@ -130,6 +148,7 @@ type
     // TA FIFO bus (00000000..007FFFFF within area 4 polygon path).
     procedure WriteFIFO(Value: Cardinal);
     procedure WriteFIFOBurst(Data: PCardinal; Count: Integer);
+    property FIFOCount: Integer read FFIFOCount;
     procedure WriteYUV(Data: PCardinal; Count: Integer);
     // The most recent scanned-out field: true once per completed field.
     function TakeFrame(out Pixels: TArray<Cardinal>; out Width, Height: Integer): Boolean;
@@ -149,12 +168,69 @@ uses
 const
   PVRPTAlphaRefReset = $FF;
 
+{$IFDEF PVR_NEON}
+type
+  TScanEmitter = class(TJitAsm);
+
+// Expand whole groups of eight 16-bit pixels. Use the register's
+// concat bits in each channel, including the two low bits of green.
+function EmitScan16(Code: TJitAsm): TScan16;
+begin
+  var A := TScanEmitter(Code);
+  Result := TScan16(Pointer(A.Here));
+  // 555 and 565 use the same shifts except for one additional bit of green.
+  A.D($528000C5); // mov w5,#6
+  A.D($4B0300A5); // sub w5,w5,w3
+  A.D($52800026); // mov w6,#1
+  A.D($4B0300C6); // sub w6,w6,w3
+  A.D($1AC32487); // lsr w7,w4,w3
+  A.D($52801F08); // mov w8,#248
+  A.D($0B030908); // add w8,w8,w3,lsl #2
+  A.D($4E020CB0); // dup v16.8h,w5
+  A.D($4E020CD1); // dup v17.8h,w6
+  A.D($0E010C92); // dup v18.8b,w4
+  A.D($0E010CF3); // dup v19.8b,w7
+  A.D($0E010D14); // dup v20.8b,w8
+  A.D($0F07E715); // movi v21.8b,#248
+  A.D($0F07E7E3); // movi v3.8b,#255
+  // scan8:
+  A.D($3CC10404); // ldr q4,[x0],#16
+  A.D($4F1B5485); // shl v5.8h,v4.8h,#11
+  A.D($6E704486); // ushl v6.8h,v4.8h,v16.8h
+  A.D($6E714487); // ushl v7.8h,v4.8h,v17.8h
+  A.D($0F0884A0); // shrn v0.8b,v5.8h,#8
+  A.D($0F0884C1); // shrn v1.8b,v6.8h,#8
+  A.D($0F0884E2); // shrn v2.8b,v7.8h,#8
+  A.D($0E341C21); // and v1.8b,v1.8b,v20.8b
+  A.D($0E351C42); // and v2.8b,v2.8b,v21.8b
+  A.D($0EB21C00); // orr v0.8b,v0.8b,v18.8b
+  A.D($0EB31C21); // orr v1.8b,v1.8b,v19.8b
+  A.D($0EB21C42); // orr v2.8b,v2.8b,v18.8b
+  A.D($0C9F0020); // st4 {v0.8b,v1.8b,v2.8b,v3.8b},[x1],#32
+  A.D($71002042); // subs w2,w2,#8
+  A.D($54FFFE41); // b.ne scan8
+  A.D($D65F03C0); // ret
+  A.Flush;
+end;
+
+destructor TDCPVR.Destroy;
+begin
+  FScanCode.Free;
+  inherited;
+end;
+{$ENDIF}
+
 constructor TDCPVR.Create(Memory: TDCMemory; Scheduler: TDCScheduler; Interrupts: TDCInterrupts);
 begin
   inherited Create;
   FMemory := Memory;
   FScheduler := Scheduler;
   FInterrupts := Interrupts;
+  {$IFDEF PVR_NEON}
+  FScanCode := CreateJitLeafAsm(4096);
+  if FScanCode <> nil then
+    FScan16 := EmitScan16(FScanCode);
+  {$ENDIF}
   Reset(False);
 end;
 
@@ -486,8 +562,13 @@ begin
           begin
             // The line does not wrap around VRAM.
             var Src: PWord := PWord(VRAM + First);
-            for var X := 0 to Width - 1 do
-              Line[X] := Table[Src[X]];
+            {$IFDEF PVR_NEON}
+            if ((Width and 7) = 0) and Assigned(FScan16) then
+              FScan16(Src, Line, Width, Depth, Concat)
+            else
+            {$ENDIF}
+              for var X := 0 to Width - 1 do
+                Line[X] := Table[Src[X]];
           end
           else
             for var X := 0 to Width - 1 do

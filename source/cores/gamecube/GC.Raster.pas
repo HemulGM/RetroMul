@@ -246,6 +246,7 @@ type
     FCMPRPalettes: array[0..255] of TGXCMPRPalette;
     FCMPRBlocks: array[0..511] of TGXCMPRBlock;
     FDevice: TGXDevice;
+    FDeferWarmup: Boolean;
     FPrimitive: UInt64;
     {$IFDEF VULKAN_PRESENT}
     FPendingMemoryCopy: PGameCubeRAMRange;
@@ -320,8 +321,10 @@ type
     class function Create(const RAM: TGameCubeRAM; VulkanTextures: Boolean = False; const ShaderStorage: IStorage = nil; const ShaderTitle: string = ''; Device: TGXDevice = nil): TGXRaster; reintroduce; static;
     destructor Destroy; override;
     procedure ConfigureDisplay(const Display: IGXDisplayDevice; PendingMemoryCopy: PGameCubeRAMRange = nil; RAMVersions: PGameCubeRAMVersions = nil); override;
+    procedure PrepareShaders; override;
     procedure ResolveMemoryCopy; override;
     procedure AccessRAM(Address, Count: Cardinal); override;
+    function PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer; override;
     function PendingCopyTouches(Address, Count: Cardinal): Boolean; override;
     procedure NoteRAMWrite(Address, Count: Cardinal); override;
     function Statistics: TGXBackendStatistics; override;
@@ -389,6 +392,8 @@ type
 function CreateGXBackend(const RAM: TGameCubeRAM; Vulkan: Boolean; const ShaderStorage: IStorage; const ShaderTitle: string): TGXBackend;
 
 function GXTriangleCount(Primitive, VertexCount: Integer): Integer;
+
+function GXTextureCopyLayout(Format: Integer; out BlockW, BlockH, BlockSize: Integer): Boolean;
 
 implementation
 
@@ -590,6 +595,8 @@ begin
     FRAMVersions := RAMVersions;
     {$ENDIF}
     FDevice.ConfigureDisplay(Display, PendingMemoryCopy, RAMVersions);
+    // A snapshot can replace the boot machine before its first VI.
+    FDeferWarmup := Display <> nil;
   end;
 end;
 
@@ -621,6 +628,13 @@ end;
 
 {$ENDIF}
 
+procedure TGXRaster.PrepareShaders;
+begin
+  FDeferWarmup := False;
+  if FDevice <> nil then
+    FDevice.PrepareDynamicMip;
+end;
+
 procedure TGXRaster.ResolveMemoryCopy;
 begin
   {$IFDEF VULKAN_PRESENT}
@@ -632,6 +646,8 @@ end;
 function TGXVulkanBackend.BuildDisplayFrame(const Layout: TGameCubeScanout; Direct: Boolean): TGXScanoutFrame;
 begin
   var ScanoutDevice: TGXDevice := nil;
+  if FDeferWarmup then
+    PrepareShaders;
   if Direct then
     ScanoutDevice := FDevice;
   {$IFDEF VULKAN_PRESENT}
@@ -639,6 +655,13 @@ begin
   {$ELSE}
   Result := BuildGXScanout(FRAM, Layout, ScanoutDevice);
   {$ENDIF}
+end;
+
+function TGXRaster.PendingCopyRanges(var Ranges: array of TGameCubeRAMRange): Integer;
+begin
+  if FDevice = nil then
+    Exit(-1);
+  Result := FDevice.PendingCopyRanges(Ranges);
 end;
 
 function TGXRaster.PendingCopyTouches(Address, Count: Cardinal): Boolean;
@@ -969,7 +992,7 @@ begin
   if FDevice <> nil then
   begin
     FDevice.DiscardBoundingBox;
-    if WarmShaders then
+    if WarmShaders and not FDeferWarmup then
       FDevice.PrepareDynamicMip;
   end;
 end;
@@ -1204,6 +1227,39 @@ begin
     Integer((PCardinal(PByte(Data) + SizeOf(Cardinal))^ shr 16) and $FF);
 end;
 
+function GXTextureCopyLayout(Format: Integer; out BlockW, BlockH, BlockSize: Integer): Boolean;
+begin
+  case Format of
+    0:
+      begin
+        BlockW := 8;
+        BlockH := 8;
+        BlockSize := 32;
+      end;
+    1, 2, 7, 8, 9, 10:
+      begin
+        BlockW := 8;
+        BlockH := 4;
+        BlockSize := 32;
+      end;
+    3, 4, 5, 11, 12:
+      begin
+        BlockW := 4;
+        BlockH := 4;
+        BlockSize := 32;
+      end;
+    6:
+      begin
+        BlockW := 4;
+        BlockH := 4;
+        BlockSize := 64;
+      end;
+  else
+    Exit(False);
+  end;
+  Result := True;
+end;
+
 procedure TGXRaster.CopyTexture(X, Y, Width, Height: Integer; Destination, Stride, Flags: Cardinal; const BP: array of Cardinal);
 var
   Step, Top, Bottom: Integer;
@@ -1242,34 +1298,8 @@ begin
   if Flags and 2 <> 0 then
     Bottom := Y + Height - 1;
   var BlockW, BlockH, BlockSize: Integer;
-  case Format of
-    0:
-      begin
-        BlockW := 8;
-        BlockH := 8;
-        BlockSize := 32;
-      end;
-    1, 2, 7, 8, 9, 10:
-      begin
-        BlockW := 8;
-        BlockH := 4;
-        BlockSize := 32;
-      end;
-    3, 4, 5, 11, 12:
-      begin
-        BlockW := 4;
-        BlockH := 4;
-        BlockSize := 32;
-      end;
-    6:
-      begin
-        BlockW := 4;
-        BlockH := 4;
-        BlockSize := 64;
-      end;
-  else
+  if not GXTextureCopyLayout(Format, BlockW, BlockH, BlockSize) then
     raise EGameCubeGX.CreateFmt('Unsupported GameCube EFB texture copy format %d', [Format]);
-  end;
   var TilesX := (Width + BlockW * Step - 1) div (BlockW * Step);
   var TilesY := (Height + BlockH * Step - 1) div (BlockH * Step);
   if UInt64(Destination) + UInt64(TilesY - 1) * Stride + Cardinal(TilesX * BlockSize) > UInt64(FRAM.Size) then
@@ -1285,7 +1315,11 @@ begin
     SampleBottom := EnsureRange(SampleBottom + Step - 1 + Ord(Filter), Top, Bottom);
   end;
   var Tiles := EFBTileRect(X, SampleTop, Min(SampleRight, EFBWidth - 1), Min(SampleBottom, EFBHeight - 1));
-  if not CopyDepth and (TilesX * TilesY * BlockW * BlockH >= 4096) and MostlyDeviceEFB(Tiles, EFBColorPlane) then
+  var SourcePlane := EFBColorPlane shl Ord(CopyDepth);
+  // Z16 at native resolution uses the upper two depth bytes. Keep padded
+  // columns outside the EFB and downsampled formats on the CPU.
+  var DeviceFormat := not CopyDepth or ((SampleRight < EFBWidth) and (Format = 11) and (Step = 1));
+  if DeviceFormat and (TilesX * TilesY * BlockW * BlockH >= 4096) and MostlyDeviceEFB(Tiles, SourcePlane) then
   begin
     var Blit := Default(TGXEFBBlit);
     Blit.Mode := 2;
@@ -1296,21 +1330,31 @@ begin
     Blit.PixelFormat := PixelFormat;
     Blit.TextureFormat := Format;
     Blit.TextureStep := Step;
-    Blit.TextureLuma := Ord(Flags and $8000 <> 0);
+    if CopyDepth then
+    begin
+      Blit.ClampTop := Top;
+      Blit.ClampBottom := Bottom;
+      Blit.Filter := Ord(Filter);
+      Blit.UpperWeight := UpperWeight;
+      Blit.CenterWeight := CenterWeight;
+      Blit.LowerWeight := LowerWeight;
+    end
+    else
+      Blit.TextureLuma := Ord(Flags and $8000 <> 0);
     Blit.BlockWidth := BlockW;
     Blit.BlockHeight := BlockH;
     Blit.BlockWords := BlockSize div SizeOf(Cardinal);
-    var Transfer := PrepareEFBTransfer(Tiles, EFBColorPlane);
+    var Transfer := PrepareEFBTransfer(Tiles, SourcePlane);
     if FDevice.CopyTexture(Blit, Transfer, FRAM, Destination, Stride) then
     begin
-      MarkEFBTiles(Tiles, EFBColorPlane, 0);
+      MarkEFBTiles(Tiles, SourcePlane, 0);
       Exit;
     end;
   end;
   var RAMBytes := Cardinal(TilesY - 1) * Stride + Cardinal(TilesX * BlockSize);
   AccessRAM(Destination, RAMBytes);
   NoteRAMWrite(Destination, RAMBytes);
-  ResolveEFB(Tiles, EFBColorPlane shl Ord(CopyDepth));
+  ResolveEFB(Tiles, SourcePlane);
   // SampleRight already includes the second column of the last pair.
   // Padded blocks extending beyond the EFB use the generic edge rules below.
   if CopyDepth and (Format in [1, 8]) and (Step = 2) and (SampleRight < EFBWidth) then
@@ -4319,7 +4363,9 @@ begin
   var Lit := (Channels <> 0) and (UsesLights(Registers[$100E]) or UsesLights(Registers[$1010]) or
     ((Channels > 1) and (UsesLights(Registers[$100F]) or UsesLights(Registers[$1011]))));
   var Generators := Registers[$103F] and 15;
-  Result := ((VertexCount >= 24) and Lit) or
+  // A list of eight independent triangles already needs 24 transforms.
+  // This includes expanded runs of small display-list fans and strips.
+  Result := ((VertexCount >= 24) and (Lit or (Primitive = $90))) or
     ((VertexCount >= 48) and (Generators >= 2)) or ((Stages >= 4) and (VertexCount >= 64));
   {$ENDIF}
 end;
@@ -4833,8 +4879,13 @@ begin
   PrepareWrite(ColorMask, DepthMode, EFBWrite, Tiles);
   WritePacketHeader;
   {$IFNDEF GC_DISABLE_HARDWARE_RASTER}
-  if ((FStageCount >= 8) or ((FStageCount >= 5) and (PixelWork >= 12 * 1024))) and
-    FDevice.AcceptsRaster then
+  // Prepared triangles can share the indexed arena with XF draws.
+  // Leave unsupported pipeline states to the ordered tile path below.
+  var Attachments := FDevice.AcceptsAttachmentEFB;
+  var NativeSmall := FBatchSmallDraws and Attachments and
+    (GXNativeAttachmentDepthRule(EFBWrite) >= 0);
+  var PreferRaster := (FStageCount >= 8) or ((FStageCount >= 5) and (PixelWork >= 12 * 1024)) or NativeSmall;
+  if (PreferRaster or (Attachments and not FTrackBounds and not FMeasurePixels)) and FDevice.AcceptsRaster then
   begin
     FGeometryPacket[0] := TriangleWords;
     var Vertices := (TriangleEnd - TriangleStart) div TriangleWords * 3;
@@ -4848,7 +4899,22 @@ begin
     Batch.Fog := FFog.Mode <> 0;
     if FDevice.SubmitGeometry(FRAM, HardwareDraw, Bounds, Batch, FGeometryPacket, FPointPixels, @EFBWrite, FTLUT, FPrimitive) then
     begin
-      MarkEFBTiles(Tiles, ReadPlanes, WritePlanes shl EFBDevicePlaneShift);
+      if not PreferRaster and FBatchSmallDraws and (WritePlanes <> 0) then
+      begin
+        // Preserve sparse EFB ownership without building per-tile lists.
+        MarkEFBTiles(Tiles, ReadPlanes, 0);
+        FSmallBatchEFB := True;
+        var Offset := TriangleStart;
+        while Offset < TriangleEnd do
+        begin
+          var Packet: ^TPacketTriangle := @FGeometryPacket[Offset];
+          MarkEFBTiles(EFBTileRect(Packet.Left, Packet.Top, Packet.Right, Packet.Bottom),
+            0, WritePlanes shl EFBDevicePlaneShift);
+          Inc(Offset, TriangleWords);
+        end;
+      end
+      else
+        MarkEFBTiles(Tiles, ReadPlanes, WritePlanes shl EFBDevicePlaneShift);
       Exit(True);
     end;
   end;
@@ -6440,8 +6506,8 @@ begin
     FMeasurePixels := FDevice = nil;
     FillChar(FPixelMetrics, SizeOf(FPixelMetrics), 0);
   end;
-  if State.Loading and (FDevice <> nil) then
-    FDevice.PrepareDynamicMip;
+  if State.Loading then
+    PrepareShaders;
 end;
 
 end.

@@ -19,9 +19,10 @@ type
   TGekkoDataCache = class
   private
     type
-      TLine = packed record
-        Tag: Cardinal;
+      // Native code uses the line pointer as the data base. Keep Data first.
+      TLine = record
         Data: TGekkoBusCacheLine;
+        Tag: Cardinal;
         Dirty: Byte;
       end;
 
@@ -34,6 +35,11 @@ type
     FBus: TGekkoBus;
     FLines: array[0..GekkoCacheSets - 1] of TCacheSet;
     FLRU: array[0..GekkoCacheSets - 1] of Byte;
+    // Speculative only. Aliases, eviction and invalidation are handled by
+    // verifying the full tag before using the suggested way.
+    FNativeWayHint: array[0..16383] of Byte;
+    // True only after a search proved the set has no free way.
+    FSetFull: array[0..GekkoCacheSets - 1] of Boolean;
     FMissingLine: TLine;
     FRecentLine: array[0..GekkoCacheSets - 1] of PLine;
     procedure ResetRecent;
@@ -49,11 +55,11 @@ type
     procedure Write(Address, Value, Count: Cardinal; Locked, FlushAssist: Boolean);
     procedure Zero(Address: Cardinal; FlushAssist: Boolean);
     procedure Maintain(Address: Cardinal; Command: TGekkoDataCacheCommand);
-    function TryMaintainNative(Address: Cardinal; Command: TGekkoDataCacheCommand; Target: PByte; out Wrote: Boolean): Boolean;
+    function TryMaintainNative(Address: Cardinal; Command: TGekkoDataCacheCommand; Target: PByte; out Wrote: Boolean; Writeback: TGekkoNativeWriteback = nil; Context: Pointer = nil): Boolean;
     function FindNativeLine(Address: Cardinal; Writing: Boolean): PByte;
-    function RefillNativeLine(Address: Cardinal; Writing, FlushAssist: Boolean; RAM: PByte; Writeback: TGekkoNativeWriteback; Context: Pointer): PByte;
+    function RefillNativeLine(Address: Cardinal; Writing, FlushAssist: Boolean; Source: PByte; Writeback: TGekkoNativeWriteback; Context: Pointer): PByte;
     function TransferResidentPair(Address: Cardinal; var Data: UInt64; Writing: Boolean): Boolean;
-    procedure NativeLayout(out Recent: Pointer; out DataOffset, DirtyOffset: Integer);
+    procedure NativeLayout(out Recent: Pointer; out TagOffset, DirtyOffset: Integer);
     procedure SerializeState(State: TStateArchive);
   end;
 
@@ -68,20 +74,36 @@ implementation
 uses
   System.Classes;
 
-function GekkoCacheVictim(State: Byte): Integer;
+var
+  VictimWay: array[0..127] of Byte;
+
+procedure InitVictims;
 begin
-  var Node := 1;
-  while Node < GekkoCacheWays do
-    Node := 2 * Node + Integer(State shr (Node - 1) and 1);
-  Result := Node - GekkoCacheWays;
+  for var State := 0 to High(VictimWay) do
+  begin
+    var Node := 1;
+    while Node < GekkoCacheWays do
+      Node := 2 * Node + ((State shr (Node - 1)) and 1);
+    VictimWay[State] := Node - GekkoCacheWays;
+  end;
 end;
 
-function GekkoCacheTouch(State: Byte; Way: Integer): Byte;
+function GekkoCacheVictim(State: Byte): Integer;
+begin
+  Result := VictimWay[State and $7F];
+end;
+
+function TouchWay(State: Byte; Way: Integer): Byte; inline;
 const
   PathMask: array[0..7] of Byte = (11, 11, 19, 19, 37, 37, 69, 69);
   OtherPath: array[0..7] of Byte = (11, 3, 17, 1, 36, 4, 64, 0);
 begin
   Result := (State and not PathMask[Way]) or OtherPath[Way];
+end;
+
+function GekkoCacheTouch(State: Byte; Way: Integer): Byte;
+begin
+  Result := TouchWay(State, Way);
 end;
 
 function TGekkoDataCache.FindResident(Tag: Cardinal): PLine;
@@ -93,15 +115,15 @@ begin
   var Way := FindWay(CacheSet, Tag);
   if Way < 0 then
     Exit(nil);
-  FLRU[CacheSet] := GekkoCacheTouch(FLRU[CacheSet], Way);
+  FLRU[CacheSet] := TouchWay(FLRU[CacheSet], Way);
   Result := @FLines[CacheSet, Way];
   FRecentLine[CacheSet] := Result;
 end;
 
-procedure TGekkoDataCache.NativeLayout(out Recent: Pointer; out DataOffset, DirtyOffset: Integer);
+procedure TGekkoDataCache.NativeLayout(out Recent: Pointer; out TagOffset, DirtyOffset: Integer);
 begin
   Recent := @FRecentLine[0];
-  DataOffset := NativeInt(@FLines[0, 0].Data) - NativeInt(@FLines[0, 0]);
+  TagOffset := NativeInt(@FLines[0, 0].Tag) - NativeInt(@FLines[0, 0]);
   DirtyOffset := NativeInt(@FLines[0, 0].Dirty) - NativeInt(@FLines[0, 0]);
 end;
 
@@ -110,18 +132,25 @@ begin
   // The generated access already checked the most recently touched line.
   var Tag := Address and not Cardinal(GekkoCacheLineSize - 1);
   var CacheSet := (Tag div GekkoCacheLineSize) and (GekkoCacheSets - 1);
-  var Way := FindWay(CacheSet, Tag);
-  if Way < 0 then
-    Exit(nil);
-  FLRU[CacheSet] := GekkoCacheTouch(FLRU[CacheSet], Way);
+  var Slot := (Tag div GekkoCacheLineSize) and High(FNativeWayHint);
+  var Way := Integer(FNativeWayHint[Slot]);
   var Line: PLine := @FLines[CacheSet, Way];
+  if Line^.Tag <> Tag then
+  begin
+    Way := FindWay(CacheSet, Tag);
+    if Way < 0 then
+      Exit(nil);
+    FNativeWayHint[Slot] := Way;
+    Line := @FLines[CacheSet, Way];
+  end;
+  FLRU[CacheSet] := TouchWay(FLRU[CacheSet], Way);
   FRecentLine[CacheSet] := Line;
   if Writing then
     Line^.Dirty := 1;
   Result := PByte(@Line^.Data) + (Address - Tag);
 end;
 
-function TGekkoDataCache.RefillNativeLine(Address: Cardinal; Writing, FlushAssist: Boolean; RAM: PByte; Writeback: TGekkoNativeWriteback; Context: Pointer): PByte;
+function TGekkoDataCache.RefillNativeLine(Address: Cardinal; Writing, FlushAssist: Boolean; Source: PByte; Writeback: TGekkoNativeWriteback; Context: Pointer): PByte;
 begin
   var Tag := Address and not Cardinal(GekkoCacheLineSize - 1);
   var CacheSet := (Tag div GekkoCacheLineSize) and (GekkoCacheSets - 1);
@@ -132,14 +161,20 @@ begin
   begin
     if not Assigned(Writeback) or not Writeback(Context, Line^.Tag, Line^.Data) then
       Exit(nil);
-    Line^.Dirty := 0;
   end;
-  Move(RAM[Tag], Line^.Data, SizeOf(Line^.Data));
+  // Fixed 32-byte transfer in guest byte order.
+  // Source is an aligned line, either in MEM1 or in a pending GX batch.
+  var Src := Source;
+  var Dst := PByte(@Line^.Data);
+  PUInt64(Dst)^ := PUInt64(Src)^;
+  PUInt64(Dst + 8)^ := PUInt64(Src + 8)^;
+  PUInt64(Dst + 16)^ := PUInt64(Src + 16)^;
+  PUInt64(Dst + 24)^ := PUInt64(Src + 24)^;
   Line^.Tag := Tag;
-  FLRU[CacheSet] := GekkoCacheTouch(FLRU[CacheSet], Way);
+  FNativeWayHint[(Tag div GekkoCacheLineSize) and High(FNativeWayHint)] := Way;
+  FLRU[CacheSet] := TouchWay(FLRU[CacheSet], Way);
   FRecentLine[CacheSet] := Line;
-  if Writing then
-    Line^.Dirty := 1;
+  Line^.Dirty := Ord(Writing);
   Result := PByte(@Line^.Data) + (Address - Tag);
 end;
 
@@ -164,7 +199,7 @@ begin
   Result := True;
 end;
 
-function TGekkoDataCache.TryMaintainNative(Address: Cardinal; Command: TGekkoDataCacheCommand; Target: PByte; out Wrote: Boolean): Boolean;
+function TGekkoDataCache.TryMaintainNative(Address: Cardinal; Command: TGekkoDataCacheCommand; Target: PByte; out Wrote: Boolean; Writeback: TGekkoNativeWriteback; Context: Pointer): Boolean;
 begin
   Wrote := False;
   var Line := FindResident(Address);
@@ -172,14 +207,18 @@ begin
     Exit(True);
   if (Line^.Dirty <> 0) and (Command <> dccInvalidate) then
   begin
-    if Target = nil then
+    if Target <> nil then
+    begin
+      Move(Line^.Data, Target^, SizeOf(Line^.Data));
+      Wrote := True;
+    end
+    else if not Assigned(Writeback) or not Writeback(Context, Address, Line^.Data) then
       Exit(False);
-    Move(Line^.Data, Target^, SizeOf(Line^.Data));
     Line^.Dirty := 0;
-    Wrote := True;
   end;
   if Command <> dccStore then
   begin
+    FSetFull[(Line^.Tag div GekkoCacheLineSize) and (GekkoCacheSets - 1)] := False;
     Line^.Tag := GekkoInvalidCacheTag;
     Line^.Dirty := 0;
   end;
@@ -242,6 +281,7 @@ end;
 
 procedure TGekkoDataCache.ResetRecent;
 begin
+  FillChar(FSetFull, SizeOf(FSetFull), 0);
   // A line address is always aligned, so the invalid tag cannot match.
   FMissingLine.Tag := GekkoInvalidCacheTag;
   for var Index := 0 to High(FRecentLine) do
@@ -290,11 +330,12 @@ end;
 
 function TGekkoDataCache.ReplacementWay(CacheSet: Integer; FlushAssist: Boolean): Integer;
 begin
-  if not FlushAssist then
+  if not FlushAssist and not FSetFull[CacheSet] then
   begin
     Result := FindWay(CacheSet, GekkoInvalidCacheTag);
     if Result >= 0 then
       Exit;
+    FSetFull[CacheSet] := True;
   end;
   Result := GekkoCacheVictim(FLRU[CacheSet]);
 end;
@@ -316,7 +357,7 @@ begin
     FillChar(Data, SizeOf(Data), 0);
   Result^.Data := Data;
   Result^.Tag := Tag;
-  FLRU[CacheSet] := GekkoCacheTouch(FLRU[CacheSet], Way);
+  FLRU[CacheSet] := TouchWay(FLRU[CacheSet], Way);
   FRecentLine[CacheSet] := Result;
 end;
 
@@ -418,25 +459,33 @@ begin
   if Way < 0 then
     Exit;
   var Line: PLine := @FLines[CacheSet, Way];
-  FLRU[CacheSet] := GekkoCacheTouch(FLRU[CacheSet], Way);
+  FLRU[CacheSet] := TouchWay(FLRU[CacheSet], Way);
   FRecentLine[CacheSet] := Line;
   if Command <> dccInvalidate then
     Writeback(Line^);
   if Command <> dccStore then
   begin
+    FSetFull[CacheSet] := False;
     Line^.Tag := GekkoInvalidCacheTag;
     Line^.Dirty := 0;
   end;
 end;
 
 procedure TGekkoDataCache.SerializeState(State: TStateArchive);
+type
+  // Preserve the packed, tag-first snapshot layout independently of TLine.
+  TStoredLine = packed record
+    Tag: Cardinal;
+    Data: TGekkoBusCacheLine;
+    Dirty: Byte;
+  end;
 var
-  StoredLines: array[0..GekkoCacheSets - 1, 0..GekkoCacheWays - 1] of TLine;
+  StoredLines: array[0..GekkoCacheSets - 1, 0..GekkoCacheWays - 1] of TStoredLine;
 
-  procedure SwapWords(var Line: TLine);
+  procedure CopyWords(const Source: TGekkoBusCacheLine; out Data: TGekkoBusCacheLine);
   begin
-    for var WordIndex := 0 to High(Line.Data) do
-      Line.Data[WordIndex] := SwapGekkoWord(Line.Data[WordIndex]);
+    for var WordIndex := 0 to High(Data) do
+      Data[WordIndex] := SwapGekkoWord(Source[WordIndex]);
   end;
 
 begin
@@ -444,16 +493,24 @@ begin
   // so generated loads and stores can use the same representation as MEM1.
   if not State.Loading then
   begin
-    Move(FLines, StoredLines, SizeOf(StoredLines));
     for var CacheSet := 0 to GekkoCacheSets - 1 do
       for var Way := 0 to GekkoCacheWays - 1 do
-        SwapWords(StoredLines[CacheSet, Way]);
+      begin
+        StoredLines[CacheSet, Way].Tag := FLines[CacheSet, Way].Tag;
+        StoredLines[CacheSet, Way].Dirty := FLines[CacheSet, Way].Dirty;
+        CopyWords(FLines[CacheSet, Way].Data, StoredLines[CacheSet, Way].Data);
+      end;
   end;
   State.Field(StoredLines, SizeOf(StoredLines));
   State.Field(FLRU, SizeOf(FLRU));
   if not State.Loading then
     Exit;
-  Move(StoredLines, FLines, SizeOf(FLines));
+  for var CacheSet := 0 to GekkoCacheSets - 1 do
+    for var Way := 0 to GekkoCacheWays - 1 do
+    begin
+      FLines[CacheSet, Way].Tag := StoredLines[CacheSet, Way].Tag;
+      FLines[CacheSet, Way].Dirty := StoredLines[CacheSet, Way].Dirty;
+    end;
   ResetRecent;
   var Limit := FBus.PhysicalRAMSize;
   for var CacheSet := 0 to GekkoCacheSets - 1 do
@@ -470,10 +527,13 @@ begin
         (Integer(Line^.Tag div GekkoCacheLineSize and (GekkoCacheSets - 1)) <> CacheSet) or
         (FindWay(CacheSet, Line^.Tag) <> Way) then
         raise EReadError.Create('Invalid Gekko data cache line');
-      SwapWords(Line^);
+      CopyWords(StoredLines[CacheSet, Way].Data, Line^.Data);
     end;
   end;
 end;
+
+initialization
+  InitVictims;
 
 end.
 

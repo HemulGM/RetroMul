@@ -29,8 +29,11 @@ type
     // A render in flight writes linear VRAM PendingFirst..PendingLast-1;
     // device accesses that may observe that range call Barrier first.
     PendingFirst, PendingLast: Cardinal;
+    // A render to texture writes the corresponding rows in both banks.
+    PendingBanks: Boolean;
+    PendingTail: Cardinal;
     Barrier: TDCVRAMBarrier;
-    constructor Create(Arcade: Boolean = False);
+    constructor Create(Arcade: Boolean = False; Atomiswave: Boolean = False);
     destructor Destroy; override;
     procedure BuildPages;
     procedure Observe(Offset, Size: Cardinal); inline;
@@ -50,7 +53,7 @@ type
 
 implementation
 
-constructor TDCMemory.Create(Arcade: Boolean);
+constructor TDCMemory.Create(Arcade, Atomiswave: Boolean);
 begin
   inherited Create;
   FArcade := Arcade;
@@ -59,8 +62,11 @@ begin
   ARAMMask := DCARAMSize - 1;
   if Arcade then
   begin
-    RAMMask := 32 * 1024 * 1024 - 1;
-    VRAMMask := 16 * 1024 * 1024 - 1;
+    if not Atomiswave then
+    begin
+      RAMMask := 32 * 1024 * 1024 - 1;
+      VRAMMask := 16 * 1024 * 1024 - 1;
+    end;
     ARAMMask := 8 * 1024 * 1024 - 1;
   end;
   SetLength(RAMGens, (RAMMask + 1) shr 12);
@@ -125,7 +131,12 @@ end;
 
 procedure TDCMemory.Observe(Offset, Size: Cardinal);
 begin
-  if Assigned(Barrier) and (Offset < PendingLast) and (Offset + Size > PendingFirst) then
+  if Assigned(Barrier) and
+    (((Offset < PendingLast) and (Offset + Size > PendingFirst)) or
+    (PendingBanks and (Offset < PendingLast + $400000) and (Offset + Size > PendingFirst + $400000)) or
+    ((PendingTail <> 0) and
+    (((Offset < $800000 + PendingTail) and (Offset + Size > $800000)) or
+    ((Offset < $C00000 + PendingTail) and (Offset + Size > $C00000))))) then
     Barrier;
 end;
 

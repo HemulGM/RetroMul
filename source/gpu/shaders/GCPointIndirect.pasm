@@ -1,11 +1,11 @@
-procedure ReadIndirectSamples(X, Y, Fragment: Integer; var Samples: TIndirectSamples);
+﻿procedure ReadIndirectSamples(X, Y, Fragment: Integer; var Samples: TIndirectSamples);
 begin
   for var I := 0 to 3 do
-    if Draws[0].IndirectReadMask and (Cardinal(1) shl I) <> 0 then
+    if Draws[PointDrawIndex()].IndirectReadMask and (Cardinal(1) shl I) <> 0 then
     begin
-      var Stage := Draws[0].Stages[16 + I];
+      var Stage := Draws[PointDrawIndex()].Stages[16 + I];
       var UV := Integer2(0);
-      if Draws[0].IndirectMode = 1 then
+      if Draws[PointDrawIndex()].IndirectMode = 1 then
         UV := ReadPointUV(Stage, X, Y, Fragment);
       if ComputeGeometry then
       begin
@@ -50,9 +50,9 @@ function IndirectUV(Index: Integer; Incoming, Previous: Integer2; const Samples:
 begin
   Incoming := Integer2(IndirectSigned(Incoming.X), IndirectSigned(Incoming.Y));
   var Offset := Integer2(0);
-  var Command := Draws[0].IndirectCommands[Index];
+  var Command := Draws[PointDrawIndex()].IndirectCommands[Index];
   var IndirectMap := Integer(Command and 3);
-  if Draws[0].IndirectReadMask and (Cardinal(1) shl IndirectMap) <> 0 then
+  if Draws[PointDrawIndex()].IndirectReadMask and (Cardinal(1) shl IndirectMap) <> 0 then
   begin
     var Format := Integer(Command shr 2 and 3);
     var Texel := Samples[IndirectMap];
@@ -83,7 +83,7 @@ begin
         Components.Y := Components.Y + Bias;
       if Command and $40 <> 0 then
         Components.Z := Components.Z + Bias;
-      var Matrix := Draws[0].IndirectMatrices[MatrixIndex - 1];
+      var Matrix := Draws[PointDrawIndex()].IndirectMatrices[MatrixIndex - 1];
       if MatrixType = 0 then
       begin
         Offset.X := ArithmeticShiftRight(Matrix.S[0] * Components.X + Matrix.S[1] * Components.Y + Matrix.S[2] * Components.Z, 3);

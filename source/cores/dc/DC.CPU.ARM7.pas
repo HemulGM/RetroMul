@@ -1,6 +1,6 @@
 ﻿unit DC.CPU.ARM7;
 
-// ARM7DI (ARMv3) interpreter. Bus accesses use integer addresses, never pointers.
+// ARM7DI (ARMv3) interpreter. The optional fetch window aliases wave RAM.
 
 interface
 
@@ -14,11 +14,13 @@ type
 
   TARM7 = class
   private
+    FCodeRAM: PByte;
+    FCodeMask: Cardinal;
     FRead: TARMRead;
     FWrite: TARMWrite;
     FBanked: array[0..5, 0..6] of Cardinal;
     FSaved: array[0..5] of Cardinal;
-    function Reg(Index: Integer): Cardinal;
+    function Reg(Index: Integer): Cardinal; inline;
     function Condition(Code: Integer): Boolean;
     procedure SetPSR(Value: Cardinal);
     procedure NZ(Value: Cardinal);
@@ -31,6 +33,7 @@ type
     R: array[0..15] of Cardinal;
     PSR, SPSR: Cardinal;
     constructor Create(Read: TARMRead; Write: TARMWrite);
+    procedure SetCodeRAM(Data: PByte; Mask: Cardinal);
     procedure Reset;
     function Step(FIQ: Boolean): Integer;
     // Banked registers and saved PSRs; R, PSR and SPSR are public fields.
@@ -221,6 +224,12 @@ begin
     PSR := PSR or $40;
 end;
 
+procedure TARM7.SetCodeRAM(Data: PByte; Mask: Cardinal);
+begin
+  FCodeRAM := Data;
+  FCodeMask := Mask;
+end;
+
 function TARM7.Step(FIQ: Boolean): Integer;
 begin
   Result := 2;
@@ -231,8 +240,14 @@ begin
   end;
 
   var PC := R[15];
-  var Op := FRead(PC, 4);
-  if not Condition(Op shr 28) then
+  var Op: Cardinal;
+  // Same aligned, little-endian fetch as TDCAICA.ARMRead. Self-modifying
+  // code is visible immediately. Register and rotated reads use the bus.
+  if (FCodeRAM <> nil) and ((PC and $800003) = 0) then
+    Op := PCardinal(FCodeRAM + (PC and FCodeMask))^
+  else
+    Op := FRead(PC, 4);
+  if (Op shr 28 <> 14) and not Condition(Op shr 28) then
   begin
     R[15] := ARMAdd(PC, 4);
     Exit;

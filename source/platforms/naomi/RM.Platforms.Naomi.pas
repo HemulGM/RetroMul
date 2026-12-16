@@ -3,7 +3,7 @@
 interface
 
 uses
-  FMXInput, Core.EmulatorRegistry, RM.Input;
+  Core.EmulatorRegistry;
 
 type
   TNaomiPlatform = class
@@ -12,8 +12,6 @@ type
       FRegistered: Boolean;
     class function RecognizeImage(Context: TCoreLoadContext): TCoreMatch; static;
     class function Recognize(Context: TCoreLoadContext): TCoreMatch; static;
-    class procedure LoadLegacyKeys(var Keys: TPlatformInputKeyMap); static;
-    class procedure LoadGamepadPreset(Input: TInputManager; Port: Integer); static;
   public
     class procedure RegisterPlatform; static;
   end;
@@ -24,11 +22,8 @@ uses
   Core.PlatformServices, DC.Disc, Naomi.DIMM, Naomi.Layout, RA.Console,
   System.Classes, Core.Emulation, Core.Platforms, Core.Snapshots, Naomi.Media,
   System.SysUtils, FMX.Types, HW.JIT, Core.Platforms.Naomi.Adapter,
-  RM.Gamepad.Factory, RM.Input.Gamepads, RM.Input.Runtime,
-  RM.Platforms.Presentation, RM.Platforms.System32.Gamepads, RM.Settings.Catalog,
-  RM.Settings.Platform, RM.Session.Runtime, RM.Window.Layout,
-  RM.Settings.Runtime, RM.ControlsHelp.Content, RM.Settings.Callouts,
-  RM.Settings.Devices, RM.Settings.Builder;
+  RM.Platforms.Presentation, RM.Settings.Catalog, RM.Settings.Platform,
+  RM.Settings.Builder, RM.Platforms.DC.Arcade;
 
 const
   PlatformIcon =
@@ -53,6 +48,7 @@ type
 procedure TNaomiSettings.Configuration(Context: TSettingsPageBuilder);
 begin
   Context.Heading('GroupNaomi', 'Sega NAOMI');
+  AddDCArcadeMode(Context, 'RowNaomiCoreMode');
   var Bios := Context.AddPath('RowNaomiBios', 'NAOMI BIOS archive',
     'Leave empty to use naomi.zip beside the game. The Japanese BIOS epr-21576h.ic27 is required.',
     'Naomi', 'BiosPath', '', False);
@@ -123,32 +119,6 @@ begin
   Result.AchievementSetName := Game.Name;
 end;
 
-class procedure TNaomiPlatform.LoadLegacyKeys(var Keys: TPlatformInputKeyMap);
-var
-  Config: IEmulatorConfig;
-begin
-  var C := TNaomiConfig.Create('', nil);
-  Config := C;
-  for var B := Low(TEmulatorButton) to High(TEmulatorButton) do
-    for var P := 0 to 3 do
-      Keys[P, B] := C.Keys[P, B];
-end;
-
-class procedure TNaomiPlatform.LoadGamepadPreset(Input: TInputManager; Port: Integer);
-begin
-  for var B := TEmulatorButton.Up to TEmulatorButton.Right do
-    AddStandardDirection(Input, Port, PadAction(Port, B), Ord(B), True);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.A), TGamepadButton.West);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.B), TGamepadButton.South);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.C), TGamepadButton.East);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.X), TGamepadButton.North);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Y), TGamepadButton.LeftShoulder);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Z), TGamepadButton.RightShoulder);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Select), TGamepadButton.Select);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Start), TGamepadButton.Start);
-  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Mode), TGamepadButton.RightStick);
-end;
-
 class procedure TNaomiPlatform.RegisterPlatform;
 begin
   if FRegistered then
@@ -165,37 +135,7 @@ begin
   RegisterSnapshotPolicy('naomi', TSnapshotPolicy.Create(1));
   RegisterSettingsPlatform('naomi', TNaomiSettings,
     'Open a flat NAOMI image (DAT, BIN, ROM, RAW or DIMM), an LST with its parts, or a cartridge archive (ZIP, 7z or RAR). For loose chips open the program ROM. For GD-ROM keep the CHD or GDI with its tracks beside the game archive or PIC, or in a subfolder named after the set. Insert a coin and press Start.');
-  RegisterPlatformSettingsDevices('naomi', TPlatformSettingsDevices);
-  RegisterPlatformDeviceCallouts('naomi', TPlatformDeviceCallouts);
-  RegisterPlatformControlsHelp('naomi', TPlatformControlsHelp);
-  RegisterPlatformSettingsHandler('naomi', TPlatformSettingsHandler);
-  RegisterPlatformWindowLayout('naomi', TPlatformWindowLayout);
-  RegisterPlatformSessionHandler('naomi', TPlatformSessionHandler);
-  RegisterPlatformInputHandler('naomi', TPlatformInputHandler);
-  var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
-      TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
-      TEmulatorButton.C, TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode]);
-  Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
-    TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
-    TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C, TEmulatorButton.X,
-    TEmulatorButton.Y, TEmulatorButton.Z, TEmulatorButton.Select, TEmulatorButton.Start,
-    TEmulatorButton.Mode);
-  Definition.ButtonNames[TEmulatorButton.A] := '1';
-  Definition.ButtonNames[TEmulatorButton.B] := '2';
-  Definition.ButtonNames[TEmulatorButton.C] := '3';
-  Definition.ButtonNames[TEmulatorButton.X] := '4';
-  Definition.ButtonNames[TEmulatorButton.Y] := '5';
-  Definition.ButtonNames[TEmulatorButton.Z] := '6';
-  Definition.ButtonNames[TEmulatorButton.Select] := 'Coin';
-  Definition.ButtonNames[TEmulatorButton.Mode] := 'Service';
-  Definition.LegacyPorts := 2;
-  Definition.LegacySection := 'Keys';
-  Definition.AfterLegacyBindings := LoadSharedLegacyBindings;
-  Definition.UseSharedBindingRules := True;
-  Definition.LoadLegacyKeys := LoadLegacyKeys;
-  Definition.LoadGamepadPreset := LoadGamepadPreset;
-  RegisterPlatformInput('naomi', Definition);
-  RegisterPlatformGamepads('naomi', TGamepadSystem32, []);
+  RegisterDCArcadeControls('naomi', 2);
   RegisterPlatformPresentation('naomi', 'naomi', PlatformIcon);
   RegisterPlatformAchievementMedia('naomi', RAConsoleArcade, ['.zip', '.7z', '.rar', '.chd', '.gdi', '.pic', '.data', '.dat', '.bin', '.rom', '.raw', '.dimm', '.lst', '.ic22', '.ic11', '.2f']);
   FRegistered := True;

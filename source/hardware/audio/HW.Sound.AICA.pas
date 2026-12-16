@@ -36,6 +36,10 @@ type
       FLevels: array[0..255] of Extended;
   private
     FRead: TAICARead;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    FWave: PByte;
+    FWaveMask: Cardinal;
+    {$ENDIF}
     FDSP: TAICADSP;
     FRegisters: array[0..$7FFF] of Byte;
     FVoices: array[0..63] of TAICAVoice;
@@ -57,6 +61,9 @@ type
     class function GainOf(Level, Pan, Side: Integer): Double; static;
     procedure Timers;
   public
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    procedure SetDSPRAM(Data: PByte; Mask: Cardinal);
+    {$ENDIF}
     class constructor Create;
     constructor Create(Read: TAICARead; Write: TAICAWrite);
     destructor Destroy; override;
@@ -142,6 +149,15 @@ begin
   end;
 end;
 
+{$IF Defined(CPUARM64) and Defined(ANDROID)}
+procedure TAICA.SetDSPRAM(Data: PByte; Mask: Cardinal);
+begin
+  FWave := Data;
+  FWaveMask := Mask;
+  FDSP.SetDirectRAM(Data, Mask);
+end;
+{$ENDIF}
+
 constructor TAICA.Create(Read: TAICARead; Write: TAICAWrite);
 begin
   inherited Create;
@@ -183,7 +199,11 @@ end;
 function TAICA.WordAt(Address: Integer): Integer;
 begin
   Address := Address and $7FFE;
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  Result := PWord(@FRegisters[Address])^;
+  {$ELSE}
   Result := Integer(FRegisters[Address]) + Integer(FRegisters[Address + 1]) * 256;
+  {$ENDIF}
 end;
 
 procedure TAICA.PutWord(Address, Value: Integer);
@@ -345,6 +365,13 @@ begin
     if (V.EGState = 3) and (V.EGVolume = 0) then
       StopVoice(Channel, V^);
   end;
+  var Target := WordAt(Base + $30 + V.FilterState * 4) and $1FFF;
+  if V.FilterVolume = Target then
+  begin
+    if V.FilterState < 3 then
+      Inc(V.FilterState);
+    Exit;
+  end;
   var FRate: Integer;
   var E := WordAt(Base + $40);
   var E2 := WordAt(Base + $44);
@@ -358,14 +385,11 @@ begin
   else
     FRate := E2 and 31;
   end;
-  var Target := WordAt(Base + $30 + V.FilterState * 4) and $1FFF;
-  var Delta := Max(0, FDecay[Min(63, FRate * 2)] shr 16);
+  var Delta := FDecay[FRate * 2] shr 16;
   if V.FilterVolume < Target then
     V.FilterVolume := Min(Target, V.FilterVolume + Delta)
-  else if V.FilterVolume > Target then
-    V.FilterVolume := Max(Target, V.FilterVolume - Delta)
-  else if V.FilterState < 3 then
-    Inc(V.FilterState);
+  else
+    V.FilterVolume := Max(Target, V.FilterVolume - Delta);
 end;
 
 function TAICA.PCM(Address, Kind, Position: Integer): Integer;
@@ -373,12 +397,20 @@ begin
   if Kind = 0 then
   begin
     var Offset := (Address + Position * 2) and $7FFFFF;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if (FWave <> nil) and ((Offset and FWaveMask) <> FWaveMask) then
+      Exit(PSmallInt(FWave + (Offset and FWaveMask))^);
+    {$ENDIF}
     Result := Integer(FRead(Offset)) + Integer(FRead((Offset + 1) and $7FFFFF)) * 256;
     if Result >= 32768 then
       Dec(Result, 65536);
   end
   else
   begin
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if FWave <> nil then
+      Exit(Integer(PShortInt(FWave + (Cardinal(Address + Position) and FWaveMask))^) * 256);
+    {$ENDIF}
     Result := FRead((Address + Position) and $7FFFFF);
     if Result >= 128 then
       Dec(Result, 256);
@@ -395,7 +427,15 @@ begin
   while V.ADPosition < Position do
   begin
     var Index := V.ADPosition;
-    var N := (FRead((Start + Index div 2) and $7FFFFF) shr ((Index and 1) * 4)) and 15;
+    var Offset := (Start + Index div 2) and $7FFFFF;
+    var Data: Byte;
+    {$IF Defined(CPUARM64) and Defined(ANDROID)}
+    if FWave <> nil then
+      Data := (FWave + (Offset and FWaveMask))^
+    else
+    {$ENDIF}
+      Data := FRead(Offset);
+    var N := (Data shr ((Index and 1) * 4)) and 15;
     V.ADCurrent := V.ADSignal;
     var Diff := Min(32767, V.ADStep * ((N and 7) * 2 + 1) div 8);
     if N and 8 <> 0 then
@@ -441,20 +481,34 @@ begin
   var LF: Double := V.LFOPhase;
   var Wave: array[0..3] of Double;
   FNoise := Cardinal((UInt64(FNoise) * 1664525 + 1013904223) and $FFFFFFFF);
-  Wave[0] := LF * 2 - 1;
-  Wave[1] := 1;
-  if LF >= 0.5 then
-    Wave[1] := -1;
-  Wave[2] := 1 - 4 * Abs(LF - 0.5);
-  Wave[3] := (FNoise shr 16) / 32767.5 - 1;
-  V.LFOPhase := Frac(LF + LFOFrequency[(LFO shr 10) and 31] / 44100);
+  // Keep the PRNG and phase advancing even without modulation.
+  if (LFO and $E7) <> 0 then
+  begin
+    Wave[0] := LF * 2 - 1;
+    Wave[1] := 1;
+    if LF >= 0.5 then
+      Wave[1] := -1;
+    Wave[2] := 1 - 4 * Abs(LF - 0.5);
+    Wave[3] := (FNoise shr 16) / 32767.5 - 1;
+  end;
+  // The maximum phase increment is 172.3/44100, so there is at most
+  // one wrap per sample. Avoid an RTL float-to-integer conversion.
+  V.LFOPhase := LF + LFOFrequency[(LFO shr 10) and 31] / 44100;
+  if V.LFOPhase >= 1 then
+    V.LFOPhase := V.LFOPhase - 1;
   var Pitch := WordAt(Base + $18);
   var Oct := ((Pitch shr 11) and 15) xor 8;
   Dec(Oct, 8);
-  var Step: Double := (1024 + (Pitch and 1023)) * 4 * FOctaves[Oct];
-  if (LFO shr 5) and 7 <> 0 then
+  var PitchBase := (1024 + (Pitch and 1023)) * 4;
+  if (LFO and $E0) = 0 then
+    // Integer part of PitchBase * 2^Oct for Oct in [-8, 7].
+    V.Phase := V.Phase + ((PitchBase shl (Oct + 8)) shr 8)
+  else
+  begin
+    var Step: Double := PitchBase * FOctaves[Oct];
     Step := Step * Power(2, Wave[(LFO shr 8) and 3] * PitchDepth[(LFO shr 5) and 7] / 1200);
-  V.Phase := V.Phase + Max(0, Trunc(Step));
+    V.Phase := V.Phase + Max(0, Trunc(Step));
+  end;
   if (V.Phase shr 12 >= LS) and (WordAt(Base + $14) and $4000 <> 0) and (V.EGState = 0) then
     V.EGState := 1;
   if V.Phase shr 12 >= LE then
@@ -585,12 +639,30 @@ begin
   Timers;
   var L := 0.0;
   var R := 0.0;
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  var Nearest := GetRoundMode = rmNearest;
+  {$ENDIF}
   for var C := 0 to 63 do
     if FVoices[C].Active then
     begin
       var V := Voice(C);
       var Send := WordAt(C * 128 + $20);
-      FDSP.Mix(Send and 15, Clamp(Round(V * Gain((Send shr 4) and 15, 0, 0) * 4), -$80000, $7FFFF));
+      if (Send and $F0) <> 0 then
+      begin
+        var Input := V * Gain((Send shr 4) and 15, 0, 0) * 4;
+        var MixValue: Int64;
+        {$IF Defined(CPUARM64) and Defined(ANDROID)}
+        // The spacing of doubles around 1.5 * 2^52 is exactly one.
+        if Nearest and (Input >= -$80000) and (Input <= $7FFFF) then
+        begin
+          var Rounded: Double := Input + 6755399441055744.0;
+          MixValue := PInt64(@Rounded)^ - Int64($4338000000000000);
+        end
+        else
+        {$ENDIF}
+          MixValue := Clamp(Round(Input), -$80000, $7FFFF);
+        FDSP.Mix(Send and 15, MixValue);
+      end;
       var Pan := WordAt(C * 128 + $24);
       var Level := (Pan shr 8) and 15;
       var Position := Pan and 31;
@@ -603,6 +675,8 @@ begin
   for var E := 0 to 15 do
   begin
     var Pan := WordAt($2000 + E * 4);
+    if (Pan and $F00) = 0 then
+      Continue;
     L := L + FDSP.Effect(E) * Gain((Pan shr 8) and 15, Pan and 31, 0);
     R := R + FDSP.Effect(E) * Gain((Pan shr 8) and 15, Pan and 31, 1);
   end;

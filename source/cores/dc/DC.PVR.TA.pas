@@ -76,6 +76,8 @@ type
     function AddPoly: PPVRPoly; inline;
   end;
 
+  TPVRFaceColor = array[0..3] of Single;
+
   TDCTA = class(TDCTAInput)
   private
     FMemory: TDCMemory;
@@ -91,9 +93,12 @@ type
     FVertexType: Integer;    // -1 none
     FPending: array[0..15] of Cardinal; // first half of a 64-byte parameter
     FPendingKind: Integer;   // 0 none, 1 global, 2 vertex
-    FFaceColor, FFaceOffset, FFaceColor1, FFaceOffset1: array[0..3] of Single;
+    FFaceColor, FFaceOffset, FFaceColor1, FFaceOffset1: TPVRFaceColor;
     FSpriteBase, FSpriteOffset: Cardinal;
     FStripOpen: Boolean;
+    FIntensityValid: Boolean;
+    FLastIntensity, FLastOffset: Cardinal;
+    FIntensityBase, FIntensityOffset: Cardinal;
     FStripPoly: Integer;
     FModVolumeStart: Integer;
     FPass: Integer;
@@ -106,8 +111,9 @@ type
     function ContextFor(Base: Cardinal): TPVRContext;
     procedure GlobalParameter(P: PCardinal);
     procedure VertexParameter(P: PCardinal);
+    procedure IntensityVertex(P: PCardinal); inline;
     function GlobalSize(PCW: Cardinal): Integer;
-    function VertexSize: Integer;
+    function VertexSize: Integer; inline;
     procedure EndList;
     procedure NewPoly(Kind: Byte);
     procedure YUVMacroblock;
@@ -146,11 +152,25 @@ begin
   else if V >= 1 then
     Result := 255
   else
-    Result := Cardinal(Trunc(V * 255 + 0.5));
+  {$IF Defined(CPUARM64) and Defined(ANDROID)}
+  begin
+    // Positive normal in [0.5, 256). Discard the fraction without
+    // changing FPCR for the RTL conversion on every channel.
+    var C: Single := V * 255 + 0.5;
+    var Bits := PCardinal(@C)^;
+    Result := ((Bits and $7FFFFF) or $800000) shr (150 - (Bits shr 23));
+  end;
+  {$ELSE}
+  Result := Cardinal(Trunc(V * 255 + 0.5));
+  {$ENDIF}
 end;
 
 function FloatColor(A, R, G, B: Single): Cardinal;
 begin
+  // Grayscale vertex intensities and black offsets are frequent.
+  // Clamping identical components once preserves the channel rounding.
+  if (R = G) and (G = B) then
+    Exit((Clamp255(A) shl 24) or (Clamp255(R) * $010101));
   Result := (Clamp255(A) shl 24) or (Clamp255(R) shl 16) or (Clamp255(G) shl 8) or Clamp255(B);
 end;
 
@@ -394,6 +414,7 @@ end;
 
 procedure TDCTA.GlobalParameter(P: PCardinal);
 begin
+  FIntensityValid := False;
   var PCW := P[0];
   if FList < 0 then
   begin
@@ -522,9 +543,55 @@ begin
   end;
 end;
 
-function Intensity(const Face: array of Single; I: Single): Cardinal;
+function Intensity(const Face: TPVRFaceColor; I: Single): Cardinal; inline;
 begin
   Result := FloatColor(Face[0], Face[1] * I, Face[2] * I, Face[3] * I);
+end;
+
+// Single-volume intensity strips arrive in one packet. Build them
+// directly, without the 64-byte parameter path or a second dispatch.
+procedure TDCTA.IntensityVertex(P: PCardinal);
+begin
+  if not FStripOpen then
+  begin
+    NewPoly(PolyStrip);
+    FStripOpen := True;
+  end;
+  var V := FCurrent.AddVertex;
+  V.X := AsSingle(P[1]);
+  V.Y := AsSingle(P[2]);
+  V.Z := AsSingle(P[3]);
+  V.U1 := 0;
+  V.V1 := 0;
+  V.Base1 := 0;
+  V.Offset1 := 0;
+  if FVertexType = 7 then
+  begin
+    V.U := AsSingle(P[4]);
+    V.V := AsSingle(P[5]);
+  end
+  else
+  begin
+    V.U := UV16(P[4], True);
+    V.V := UV16(P[4], False);
+  end;
+  // The offset can stay constant while the base intensity
+  // changes. Each cache is valid only for this global parameter.
+  if not FIntensityValid or (P[6] <> FLastIntensity) then
+  begin
+    FIntensityBase := Intensity(FFaceColor, AsSingle(P[6]));
+    FLastIntensity := P[6];
+  end;
+  if not FIntensityValid or (P[7] <> FLastOffset) then
+  begin
+    FIntensityOffset := Intensity(FFaceOffset, AsSingle(P[7]));
+    FLastOffset := P[7];
+  end;
+  FIntensityValid := True;
+  V.Base := FIntensityBase;
+  V.Offset := FIntensityOffset;
+  Inc(FCurrent.Polys[FStripPoly].Count);
+  FStripOpen := (P[0] and $10000000) = 0;
 end;
 
 procedure TDCTA.VertexParameter(P: PCardinal);
@@ -610,10 +677,19 @@ begin
         FStripOpen := True;
       end;
       var V := FCurrent.AddVertex;
-      V^ := Default(TPVRVertex);
+      // Initialise only the optional fields. Position is always supplied
+      // by the first three words following the parameter control word.
       V.X := AsSingle(P[1]);
       V.Y := AsSingle(P[2]);
       V.Z := AsSingle(P[3]);
+      V.U := 0;
+      V.V := 0;
+      V.Base := 0;
+      V.Offset := 0;
+      V.U1 := 0;
+      V.V1 := 0;
+      V.Base1 := 0;
+      V.Offset1 := 0;
       case FVertexType of
         0:
           V.Base := P[6];
@@ -649,21 +725,6 @@ begin
             end;
             V.Base := FloatColor(AsSingle(P[8]), AsSingle(P[9]), AsSingle(P[10]), AsSingle(P[11]));
             V.Offset := FloatColor(AsSingle(P[12]), AsSingle(P[13]), AsSingle(P[14]), AsSingle(P[15]));
-          end;
-        7, 8:
-          begin
-            if FVertexType = 7 then
-            begin
-              V.U := AsSingle(P[4]);
-              V.V := AsSingle(P[5]);
-            end
-            else
-            begin
-              V.U := UV16(P[4], True);
-              V.V := UV16(P[4], False);
-            end;
-            V.Base := Intensity(FFaceColor, AsSingle(P[6]));
-            V.Offset := Intensity(FFaceOffset, AsSingle(P[7]));
           end;
         9:
           begin
@@ -785,7 +846,9 @@ begin
           GlobalParameter(Data);
       end;
     7:
-      if VertexSize = 64 then
+      if (FVertexType = 7) or (FVertexType = 8) then
+        IntensityVertex(Data)
+      else if VertexSize = 64 then
       begin
         Move(Data^, FPending[0], 32);
         FPendingKind := 2;
@@ -942,6 +1005,8 @@ begin
   Archive.Field(FVertexType, SizeOf(FVertexType));
   Archive.Field(FPending, SizeOf(FPending));
   Archive.Field(FPendingKind, SizeOf(FPendingKind));
+  if Archive.Loading then
+    FIntensityValid := False;
   Archive.Field(FFaceColor, SizeOf(FFaceColor));
   Archive.Field(FFaceOffset, SizeOf(FFaceOffset));
   Archive.Field(FFaceColor1, SizeOf(FFaceColor1));

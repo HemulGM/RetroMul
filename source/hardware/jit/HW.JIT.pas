@@ -95,10 +95,22 @@ type
     // Labels: where each is (-1: not yet), and the jumps to ones not yet
     // bound (their fields). Kept from function to function, so that writing
     // code calls no memory manager once they are long enough.
-    FLabelAt: TArray<NativeInt>;
-    FFixLabel: TArray<TJitLabel>;
-    FFixField: TArray<NativeInt>;
-    FLabelCount, FFixCount: Integer;
+    // Each unresolved label owns a chain of forward references. Binding
+    // walks just that chain, recycling slots for later forward branches.
+    type
+      TLabelInfo = record
+        Target: NativeInt;
+        FirstFix: Integer;
+      end;
+
+      TJumpFix = record
+        Field: NativeInt;
+        Next: Integer;
+      end;
+    var
+      FLabels: TArray<TLabelInfo>;
+      FFixes: TArray<TJumpFix>;
+      FLabelCount, FFixCount, FFreeFix: Integer;
     procedure RequireWritable; inline;
     procedure RequirePublishedEntry(Code: Pointer); inline;
     procedure Fix(Field: NativeInt; L: TJitLabel);
@@ -152,6 +164,19 @@ type
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); virtual; abstract;
     // Dst := Dst op Src for two memory operands containing IEEE doubles.
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); virtual;
+    // Normal single add/sub/mul/div. T0,T1 are the input bits. Returns
+    // result bits in T0, inexact (0/1) in T1, preserving T2. Slow for
+    // non-normal operands (except additive zero) or a result exponent
+    // outside 2..253.
+    function HasNormalSingle: Boolean; virtual;
+    procedure NormalSingle(Op: TJitDoubleAlu; Slow: TJitLabel); virtual;
+    // Compare T0 and T1 into T0, or compute T0 + T1 * T3 with a
+    // double intermediate. Both preserve T2. MAC returns inexact in T1.
+    procedure CompareSingle(Greater: Boolean; Slow: TJitLabel); virtual;
+    procedure AccumulateSingle(Slow: TJitLabel); virtual;
+    // T0 between signed 32-bit and single. T1 receives inexact on
+    // conversion to single, zero on truncation. Preserve T2.
+    procedure ConvertSingle32(ToSingle: Boolean; Slow: TJitLabel); virtual;
     function HasFusedDouble: Boolean; virtual;
     procedure FusedDouble(const Dst, A, B, C: TJitOp); virtual;
     procedure SqrtDouble(const Value: TJitOp); virtual;
@@ -162,6 +187,7 @@ type
     procedure WidenSingleToDouble(const Value: TJitOp); virtual;
     procedure Signed32ToDouble(const Dest: TJitOp; Src: TJitReg); virtual;
     procedure DoubleToInt32(Dest: TJitReg; const Src: TJitOp; Nearest: Boolean = False); virtual;
+    procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); virtual;
     procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); virtual;
     procedure ByteSwap32(Reg: TJitReg); virtual;
     procedure ByteSwap64(Reg: TJitReg); virtual;
@@ -242,6 +268,9 @@ type
     // A jump to code written before that can be pointed elsewhere later
     // (Redirect): its site.
     function JumpSite(Target: NativeInt): NativeInt;
+    // A redirectable jump to the next instruction in unpublished code.
+    // The enclosing block's Flush covers its initial target.
+    function FallthroughSite: NativeInt;
     function SiteTarget(Site: NativeInt): NativeInt;
     procedure Redirect(Site, Target: NativeInt);
     // The code written since the last Flush made ready to run.
@@ -364,6 +393,7 @@ begin
   FAuxUsed := FAuxStart;
   FLabelCount := 0;
   FFixCount := 0;
+  FFreeFix := -1;
 end;
 
 procedure TJitAsm.EmitJumpIfTo(Cond: TJitCond; Target: NativeInt);
@@ -554,14 +584,36 @@ end;
 procedure TJitAsm.Align(N: Integer);
 begin
   // (Filled with a breakpoint, never run.)
-  while (FUsed and (N - 1)) <> 0 do
-    Emit([$CC]);
+  // Alignment is a power of two. Keep the original mask semantics for
+  // other arguments to this shared assembler.
+  if (N <= 0) or (N and (N - 1) <> 0) then
+  begin
+    while (FUsed and (N - 1)) <> 0 do
+      Emit([$CC]);
+    Exit;
+  end;
+  var Padding := (-FUsed) and NativeInt(N - 1);
+  if Padding <> 0 then
+  begin
+    Need(Padding);
+    FillChar(FBase[FUsed], Padding, $CC);
+    Inc(FUsed, Padding);
+  end;
 end;
 
 procedure TJitAsm.Emit(const Bytes: array of Byte);
 begin
   Need(Length(Bytes));
-  System.Move(Bytes[0], FBase[FUsed], Length(Bytes));
+  case Length(Bytes) of
+    0:
+      Exit;
+    1:
+      FBase[FUsed] := Bytes[0];
+    2:
+      PWord(@FBase[FUsed])^ := PWord(@Bytes[0])^;
+  else
+    System.Move(Bytes[0], FBase[FUsed], Length(Bytes));
+  end;
   Inc(FUsed, Length(Bytes));
 end;
 
@@ -581,45 +633,52 @@ end;
 
 function TJitAsm.NewLabel: TJitLabel;
 begin
-  if FLabelCount = Length(FLabelAt) then
-    SetLength(FLabelAt, FLabelCount * 2 + 64);
-  FLabelAt[FLabelCount] := -1;
+  if FLabelCount = Length(FLabels) then
+    SetLength(FLabels, FLabelCount * 2 + 64);
+  FLabels[FLabelCount].Target := -1;
+  FLabels[FLabelCount].FirstFix := -1;
   Result := FLabelCount;
   Inc(FLabelCount);
 end;
 
 procedure TJitAsm.Fix(Field: NativeInt; L: TJitLabel);
 begin
-  if FLabelAt[L] >= 0 then
+  if FLabels[L].Target >= 0 then
   begin
-    PatchJump(Field, FLabelAt[L]);
+    PatchJump(Field, FLabels[L].Target);
     Exit;
   end;
-  if FFixCount = Length(FFixField) then
+  var Slot := FFreeFix;
+  if Slot >= 0 then
+    FFreeFix := FFixes[Slot].Next
+  else
   begin
-    SetLength(FFixField, FFixCount * 2 + 64);
-    SetLength(FFixLabel, FFixCount * 2 + 64);
+    // With no holes, live references occupy the entire prefix.
+    Slot := FFixCount;
+    if Slot = Length(FFixes) then
+      SetLength(FFixes, Slot * 2 + 64);
   end;
-  FFixField[FFixCount] := Field;
-  FFixLabel[FFixCount] := L;
+  FFixes[Slot].Field := Field;
+  FFixes[Slot].Next := FLabels[L].FirstFix;
+  FLabels[L].FirstFix := Slot;
   Inc(FFixCount);
 end;
 
 procedure TJitAsm.Bind(L: TJitLabel);
 begin
   RequireWritable;
-  FLabelAt[L] := FUsed;
-  var K := 0;
-  while K < FFixCount do
-    if FFixLabel[K] = L then
-    begin
-      PatchJump(FFixField[K], FUsed);
-      Dec(FFixCount);
-      FFixField[K] := FFixField[FFixCount];
-      FFixLabel[K] := FFixLabel[FFixCount];
-    end
-    else
-      Inc(K);
+  FLabels[L].Target := FUsed;
+  var Slot := FLabels[L].FirstFix;
+  while Slot >= 0 do
+  begin
+    PatchJump(FFixes[Slot].Field, FUsed);
+    var Next := FFixes[Slot].Next;
+    FLabels[L].FirstFix := Next;
+    FFixes[Slot].Next := FFreeFix;
+    FFreeFix := Slot;
+    Dec(FFixCount);
+    Slot := Next;
+  end;
 end;
 
 procedure TJitAsm.ForgetLabels;
@@ -662,6 +721,12 @@ begin
   PatchJump(Result, Target);
 end;
 
+function TJitAsm.FallthroughSite: NativeInt;
+begin
+  Result := EmitJump;
+  PatchJump(Result, FUsed);
+end;
+
 function TJitAsm.SiteTarget(Site: NativeInt): NativeInt;
 begin
   Result := JumpTargetOf(Site);
@@ -685,6 +750,31 @@ end;
 procedure TJitAsm.AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp);
 begin
   raise EInvalidOpException.Create('JIT: double arithmetic is unsupported on this backend');
+end;
+
+function TJitAsm.HasNormalSingle: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TJitAsm.NormalSingle(Op: TJitDoubleAlu; Slow: TJitLabel);
+begin
+  raise EInvalidOpException.Create('Normal single arithmetic unavailable');
+end;
+
+procedure TJitAsm.CompareSingle(Greater: Boolean; Slow: TJitLabel);
+begin
+  raise EInvalidOpException.Create('Single comparison unavailable');
+end;
+
+procedure TJitAsm.AccumulateSingle(Slow: TJitLabel);
+begin
+  raise EInvalidOpException.Create('Single multiply-accumulate unavailable');
+end;
+
+procedure TJitAsm.ConvertSingle32(ToSingle: Boolean; Slow: TJitLabel);
+begin
+  raise EInvalidOpException.Create('Single conversion unavailable');
 end;
 
 function TJitAsm.HasFusedDouble: Boolean;
@@ -735,6 +825,11 @@ end;
 procedure TJitAsm.DoubleToInt32(Dest: TJitReg; const Src: TJitOp; Nearest: Boolean);
 begin
   raise EInvalidOpException.Create('JIT: double-to-integer conversion is unavailable on this backend');
+end;
+
+procedure TJitAsm.LoadSigned16(Dst: TJitReg; const Src: TJitOp);
+begin
+  raise EInvalidOpException.Create('JIT: signed native word load is unavailable on this backend');
 end;
 
 procedure TJitAsm.StoreNative16(const Dest: TJitOp; Src: TJitReg);
@@ -897,6 +992,7 @@ type
     procedure WidenSingleToDouble(const Value: TJitOp); override;
     procedure Signed32ToDouble(const Dest: TJitOp; Src: TJitReg); override;
     procedure DoubleToInt32(Dest: TJitReg; const Src: TJitOp; Nearest: Boolean = False); override;
+    procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); override;
     procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); override;
     procedure ByteSwap32(Reg: TJitReg); override;
     procedure ByteSwap64(Reg: TJitReg); override;
@@ -964,30 +1060,59 @@ begin
   if RM.Reg >= 8 then
     Rex := Rex or 1;
   var Plain := (ByteReg and (RegField in [4..7])) or (ByteRM and (RM.Kind = okReg) and (RM.Reg in [4..7]));
-  if (Rex <> $40) or Plain then
-    Emit([Rex]);
-  Emit(Opcode);
+  var Prefix := (Rex <> $40) or Plain;
+  var BaseReg := RM.Reg and 7;
+  var SIB := (RM.Kind <> okReg) and (BaseReg = rSP);
+  var Mode: Byte;
+  var DispBytes := 0;
   if RM.Kind = okReg then
-    Emit([$C0 or ((RegField and 7) shl 3) or (RM.Reg and 7)])
+    Mode := $C0
+  else if (RM.Disp = 0) and (BaseReg <> rBP) then
+    Mode := 0
+  else if (RM.Disp >= -128) and (RM.Disp <= 127) then
+  begin
+    Mode := $40;
+    DispBytes := 1;
+  end
   else
   begin
-    var Mode: Byte;
-    if (RM.Disp = 0) and ((RM.Reg and 7) <> rBP) then
-      Mode := 0
-    else if (RM.Disp >= -128) and (RM.Disp <= 127) then
-      Mode := $40
-    else
-      Mode := $80;
-    Emit([Mode or ((RegField and 7) shl 3) or (RM.Reg and 7)]);
-    if (RM.Reg and 7) = rSP then
-      Emit([$24]);
-    case Mode of
-      $40:
-        Emit([Byte(RM.Disp)]);
-      $80:
-        D(Cardinal(RM.Disp));
-    end;
+    Mode := $80;
+    DispBytes := 4;
   end;
+
+  // Reserve exactly the bytes to be written, including the optional
+  // prefix, SIB and displacement. No padding or speculative wide stores.
+  var Size := Length(Opcode) + 1 + Ord(Prefix) + Ord(SIB) + DispBytes;
+  Need(Size);
+  var P := FBase + FUsed;
+  if Prefix then
+  begin
+    P^ := Rex;
+    Inc(P);
+  end;
+  case Length(Opcode) of
+    1:
+      P^ := Opcode[0];
+    2:
+      PWord(P)^ := PWord(@Opcode[0])^;
+  else
+    System.Move(Opcode[0], P^, Length(Opcode));
+  end;
+  Inc(P, Length(Opcode));
+  P^ := Mode or ((RegField and 7) shl 3) or BaseReg;
+  Inc(P);
+  if SIB then
+  begin
+    P^ := $24;
+    Inc(P);
+  end;
+  case DispBytes of
+    1:
+      P^ := Byte(RM.Disp);
+    4:
+      PInteger(P)^ := RM.Disp;
+  end;
+  Inc(FUsed, Size);
 end;
 
 procedure TJitAsmX64.LoadImm(W: TJitWidth; Reg: Integer; Value: Int64);
@@ -1383,6 +1508,11 @@ begin
   ModRM(False, [$0F, Byte($2C + Ord(Nearest))], FPhys[Dest], False, X(Src), False);
 end;
 
+procedure TJitAsmX64.LoadSigned16(Dst: TJitReg; const Src: TJitOp);
+begin
+  ModRM(False, [$0F, $BF], FPhys[Dst], False, X(Src), False); // movsx r32, m16
+end;
+
 procedure TJitAsmX64.StoreNative16(const Dest: TJitOp; Src: TJitReg);
 begin
   Emit([$66]);
@@ -1684,6 +1814,11 @@ type
     procedure Move(W: TJitWidth; const Dst, Src: TJitOp); override;
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); override;
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); override;
+    function HasNormalSingle: Boolean; override;
+    procedure NormalSingle(Op: TJitDoubleAlu; Slow: TJitLabel); override;
+    procedure CompareSingle(Greater: Boolean; Slow: TJitLabel); override;
+    procedure AccumulateSingle(Slow: TJitLabel); override;
+    procedure ConvertSingle32(ToSingle: Boolean; Slow: TJitLabel); override;
     function HasFusedDouble: Boolean; override;
     procedure FusedDouble(const Dst, A, B, C: TJitOp); override;
     procedure SqrtDouble(const Value: TJitOp); override;
@@ -1691,6 +1826,7 @@ type
     procedure WidenSingleToDouble(const Value: TJitOp); override;
     procedure Signed32ToDouble(const Dest: TJitOp; Src: TJitReg); override;
     procedure DoubleToInt32(Dest: TJitReg; const Src: TJitOp; Nearest: Boolean = False); override;
+    procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); override;
     procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); override;
     procedure ByteSwap32(Reg: TJitReg); override;
     procedure ByteSwap64(Reg: TJitReg); override;
@@ -2083,6 +2219,150 @@ begin
   LoadStore(True, 8, aTmp, FPhys[Dst.Reg], Dst.Disp);
 end;
 
+function TJitAsmA64.HasNormalSingle: Boolean;
+begin
+  Result := (FPhys[jrT0] = 0) and (FPhys[jrT1] = 9) and (FPhys[jrT3] = 11) and
+    (FPhys[jrT4] = 12) and (FPhys[jrT5] = 13);
+end;
+
+procedure TJitAsmA64.NormalSingle(Op: TJitDoubleAlu; Slow: TJitLabel);
+const
+  SingleOp: array[TJitDoubleAlu] of Cardinal = ($1E212802, $1E213802, $1E210802, $1E211802);
+  DoubleOp: array[jdAdd..jdMul] of Cardinal = ($1E612803, $1E613803, $1E610803);
+begin
+  if not HasNormalSingle then
+    raise EInvalidOpException.Create('Unsupported normal single operation');
+  // Validate both exponents before any floating point arithmetic.
+  I($5317780B); // ubfx w11,w0,#23,#8
+  I($5317792C); // ubfx w12,w9,#23,#8
+  I($1E270000); // fmov s0,w0
+  I($1E270121); // fmov s1,w9
+  if Op in [jdAdd, jdSub] then
+  begin
+    // A signed zero leaves the other magnitude unchanged. Borrow
+    // its exponent for validation and for the inexact gap test.
+    I($7200781F); // tst w0,#0x7fffffff
+    I($1A8C116B); // csel w11,w11,w12,ne
+    I($7200793F); // tst w9,#0x7fffffff
+    I($1A8B118C); // csel w12,w12,w11,ne
+  end;
+  I($5100056B); // sub w11,w11,#1
+  I($5100058C); // sub w12,w12,#1
+  Branch(jcAboveEq, jw32, JT3, JImm(254), Slow);
+  Branch(jcAboveEq, jw32, JT4, JImm(254), Slow);
+  I(SingleOp[Op]); // s2 := s0 op s1
+  I($1E22C000); // fcvt d0,s0
+  I($1E22C021); // fcvt d1,s1
+  I($1E260040); // fmov w0,s2
+  I($1E22C042); // fcvt d2,s2
+  if Op = jdDiv then
+    I($1E610843) // fmul d3,d2,d1: exact product of two single values
+  else
+    I(DoubleOp[Op]); // d3 := d0 op d1
+  I($5317780D); // ubfx w13,w0,#23,#8
+  I($510009AD); // sub w13,w13,#2
+  if Op = jdDiv then
+    I($1E602060) // fcmp d3,d0
+  else
+    I($1E632040); // fcmp d2,d3
+  I($1A9F07E9); // cset w9,ne
+  if Op in [jdAdd, jdSub] then
+  begin
+    // A product has at most 48 significant bits. A sum is exact in
+    // double for a gap <= 28, otherwise it is always inexact in single.
+    I($4B0C016B); // sub w11,w11,w12
+    I($1100716B); // add w11,w11,#28
+    I($7100E17F); // cmp w11,#56
+    I($1A9F9529); // csinc w9,w9,wzr,ls
+  end;
+  Branch(jcAboveEq, jw32, JT5, JImm(252), Slow);
+end;
+
+procedure TJitAsmA64.CompareSingle(Greater: Boolean; Slow: TJitLabel);
+begin
+  if not HasNormalSingle then
+    raise EInvalidOpException.Create('Unexpected A64 register map');
+  I($5317780B); // ubfx w11,w0,#23,#8
+  I($5317792C); // ubfx w12,w9,#23,#8
+  I($1E270000); // fmov s0,w0
+  I($1E270121); // fmov s1,w9
+  // Exponent zero is valid only for signed zeros.
+  I($7200781F); // tst w0,#0x7fffffff
+  I($1A9F156B); // csinc w11,w11,wzr,ne
+  I($7200793F); // tst w9,#0x7fffffff
+  I($1A9F158C); // csinc w12,w12,wzr,ne
+  I($5100056B); // sub w11,w11,#1
+  I($5100058C); // sub w12,w12,#1
+  Branch(jcAboveEq, jw32, JT3, JImm(254), Slow);
+  Branch(jcAboveEq, jw32, JT4, JImm(254), Slow);
+  I($1E212000); // fcmp s0,s1
+  if Greater then
+    I($1A9FD7E0) // cset w0,gt
+  else
+    I($1A9F17E0); // cset w0,eq
+end;
+
+procedure TJitAsmA64.AccumulateSingle(Slow: TJitLabel);
+begin
+  if not HasNormalSingle then
+    raise EInvalidOpException.Create('Unexpected A64 register map');
+  I($1E270162); // fmov s2,w11
+  I($5317796D); // ubfx w13,w11,#23,#8
+  I($5317780B); // ubfx w11,w0,#23,#8
+  I($5317792C); // ubfx w12,w9,#23,#8
+  I($1E270000); // fmov s0,w0
+  I($1E270121); // fmov s1,w9
+  I($510005AD); // sub w13,w13,#1
+  I($5100056B); // sub w11,w11,#1
+  I($5100058C); // sub w12,w12,#1
+  Branch(jcAboveEq, jw32, JT5, JImm(254), Slow);
+  Branch(jcAboveEq, jw32, JT3, JImm(254), Slow);
+  Branch(jcAboveEq, jw32, JT4, JImm(254), Slow);
+  // Match OpFMACChecked, including both exactness checks. The
+  // product fits in binary64 and the sum rounds before conversion.
+  I($1E22C000); // fcvt d0,s0
+  I($1E22C021); // fcvt d1,s1
+  I($1E22C042); // fcvt d2,s2
+  I($1E610843); // fmul d3,d2,d1
+  I($1E602864); // fadd d4,d3,d0
+  I($1E624085); // fcvt s5,d4
+  I($1E633886); // fsub d6,d4,d3
+  I($1E603887); // fsub d7,d4,d0
+  I($1E22C0A2); // fcvt d2,s5
+  I($1E2600A0); // fmov w0,s5
+  I($1E6020C0); // fcmp d6,d0
+  I($1E6304E0); // fccmp d7,d3,#0,eq
+  I($1E640440); // fccmp d2,d4,#0,eq
+  I($1A9F07E9); // cset w9,ne
+  I($5317780D); // ubfx w13,w0,#23,#8
+  I($510009AD); // sub w13,w13,#2
+  Branch(jcAboveEq, jw32, JT5, JImm(252), Slow);
+end;
+
+procedure TJitAsmA64.ConvertSingle32(ToSingle: Boolean; Slow: TJitLabel);
+begin
+  if not HasNormalSingle then
+    raise EInvalidOpException.Create('Unexpected A64 register map');
+  if ToSingle then
+  begin
+    I($1E220000); // scvtf s0,w0
+    I($1E620001); // scvtf d1,w0
+    I($1E22C002); // fcvt d2,s0
+    I($1E612040); // fcmp d2,d1
+    I($1A9F07E9); // cset w9,ne
+    I($1E260000); // fmov w0,s0
+  end
+  else
+  begin
+    // |x| < 2^31. The negative endpoint is handled by the caller.
+    I($1200780B); // and w11,w0,#0x7fffffff
+    Branch(jcAboveEq, jw32, JT3, JImm($4F000000), Slow);
+    I($1E270000); // fmov s0,w0
+    I($1E380000); // fcvtzs w0,s0
+    Move(jw32, JT1, JImm(0));
+  end;
+end;
+
 function TJitAsmA64.HasFusedDouble: Boolean;
 begin
   Result := True;
@@ -2150,6 +2430,13 @@ begin
     I($1E600080 or Cardinal(FPhys[Dest])) // fcvtns wDest,d4
   else
     I($1E780080 or Cardinal(FPhys[Dest])); // fcvtzs wDest,d4
+end;
+
+procedure TJitAsmA64.LoadSigned16(Dst: TJitReg; const Src: TJitOp);
+begin
+  var R := Cardinal(FPhys[Dst]);
+  LoadStore(False, 2, R, FPhys[Src.Reg], Src.Disp);
+  I($13003C00 or (R shl 5) or R); // sxth wD, wD
 end;
 
 procedure TJitAsmA64.StoreNative16(const Dest: TJitOp; Src: TJitReg);
@@ -2401,12 +2688,20 @@ end;
 
 function TJitAsmA64.EmitTestJump(Cond: TJitCond; W: TJitWidth; const A, B: TJitOp): NativeInt;
 begin
-  // A register tested against itself for none or some bits (32 or 64): cbz,
-  // cbnz.
-  if (Cond in [jcEq, jcNe]) and (W <> jw8) and (A.Kind = okReg) and (B.Kind = okReg) and (A.Reg = B.Reg) then
+  // LDRB zero-extends the byte, so testing a complete memory operand
+  // needs no additional TST. A byte held in a register still needs it.
+  if Cond in [jcEq, jcNe] then
   begin
+    var Reg: Integer;
+    if (W <> jw8) and (A.Kind = okReg) and (B.Kind = okReg) and (A.Reg = B.Reg) then
+      Reg := FPhys[A.Reg]
+    else if (A.Kind = okMem) and (B.Kind = okImm) and
+      ((B.Imm = -1) or ((W = jw8) and (B.Imm = $FF))) then
+      Reg := Fetch(W, A, aIP1)
+    else
+      Exit(inherited EmitTestJump(Cond, W, A, B));
     Result := Offset;
-    I((Cardinal(Ord(W = jw64)) shl 31) or $34000000 or (Cardinal(Ord(Cond = jcNe)) shl 24) or FPhys[A.Reg]);
+    I((Cardinal(Ord(W = jw64)) shl 31) or $34000000 or (Cardinal(Ord(Cond = jcNe)) shl 24) or Cardinal(Reg));
     Exit;
   end;
   Result := inherited EmitTestJump(Cond, W, A, B);
@@ -2717,14 +3012,8 @@ end;
 procedure TJitAsmWin64.Leave(const Value: TJitOp);
 begin
   MoveX(jw64, X64Reg(rAX), X(Value));
-  Emit([$48, $83, $C4, 40]);  // add rsp, 40
-  Emit([$5F]);                // pop rdi
-  Emit([$41, $5E]);           // pop r14
-  Emit([$41, $5D]);           // pop r13
-  Emit([$41, $5C]);           // pop r12
-  Emit([$5E]);                // pop rsi
-  Emit([$5B]);                // pop rbx
-  Emit([$C3]);                // ret
+  // add rsp, 40; pop rdi, r14, r13, r12, rsi, rbx; ret
+  Emit([$48, $83, $C4, 40, $5F, $41, $5E, $41, $5D, $41, $5C, $5E, $5B, $C3]);
 end;
 
 function TJitAsmWin64.HasVectors: Boolean;
@@ -3100,7 +3389,7 @@ type
   TModelCode = (mcMove = 1, mcAlu, mcShift, mcSignExtend, mcCompare, mcTest, mcJumpIf, mcJump, mcCall, mcCallAt,
     mcEnter, mcLeave, mcEnterJump, mcJumpIndirect, mcVectorLoad, mcVectorStore,
     mcVectorBroadcast, mcVectorShuffle, mcVectorAlu, mcVectorMask, mcVectorCall,
-    mcByteSwap32, mcLoadBE16, mcMultiply32, mcStoreFixed32);
+    mcByteSwap32, mcLoadBE16, mcLoadSigned16, mcStoreNative16, mcMultiply32, mcStoreFixed32);
 
   // One operation: its width, its TJitAlu, TJitShift or TJitCond (Sub), a
   // shift's count or a call's arguments (Count), a jump's target (Target,
@@ -3150,6 +3439,8 @@ type
     procedure VectorCallAt(const NativeRoutine: TJitOp; ModelRoutine: Pointer; const Context: TJitOp); override;
     procedure Move(W: TJitWidth; const Dst, Src: TJitOp); override;
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); override;
+    procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); override;
+    procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); override;
     procedure ByteSwap32(Reg: TJitReg); override;
     procedure LoadBE16(Dst: TJitReg; const Src: TJitOp; Signed: Boolean); override;
     procedure Multiply32(Dst, Src: TJitReg); override;
@@ -3354,6 +3645,20 @@ procedure TJitAsmModel.ByteSwap32(Reg: TJitReg);
 begin
   var P := Put(mcByteSwap32, jw32);
   P.A := ModelOperand(JReg(Reg));
+end;
+
+procedure TJitAsmModel.LoadSigned16(Dst: TJitReg; const Src: TJitOp);
+begin
+  var P := Put(mcLoadSigned16, jw32);
+  P.A := ModelOperand(JReg(Dst));
+  P.B := ModelOperand(Src);
+end;
+
+procedure TJitAsmModel.StoreNative16(const Dest: TJitOp; Src: TJitReg);
+begin
+  var P := Put(mcStoreNative16, jw32);
+  P.A := ModelOperand(Dest);
+  P.B := ModelOperand(JReg(Src));
 end;
 
 procedure TJitAsmModel.LoadBE16(Dst: TJitReg; const Src: TJitOp; Signed: Boolean);
@@ -3645,6 +3950,10 @@ begin
           var V := Cardinal(Value(P.A, jw32));
           R[TJitReg(P.A.Reg)] := (V shl 24) or (V shr 24) or ((V shl 8) and $FF0000) or ((V shr 8) and $FF00);
         end;
+      mcLoadSigned16:
+        R[TJitReg(P.A.Reg)] := Cardinal(PSmallInt(Address(P.B))^);
+      mcStoreNative16:
+        PWord(Address(P.A))^ := Word(Value(P.B, jw32));
       mcLoadBE16:
         begin
           var Ptr := PByte(Address(P.B));

@@ -120,6 +120,15 @@ type
 
   PPS2HLEVertex = ^TPS2HLEVertex;
 
+  TPS2HLEPoint = record
+    X, Y: Integer;
+  end;
+
+  TPS2HLETriangle = record
+    P: array[0..2] of TPS2HLEPoint;
+    Left, Top, Right, Bottom: Integer;
+  end;
+
   // As shaders/PS2.GS.HLEPush.glsl declares it.
   TPS2HLEPush = packed record
     NdcX, NdcY: Single;
@@ -250,6 +259,8 @@ type
     // What it binds: one or two passes, the texture, the scissor.
     FPasses: array[0..1] of TPS2HLEPass;
     FPassCount: Integer;
+    FAlphaTriangles: array[0..15] of TPS2HLETriangle;
+    FAlphaCount: Integer;
     FTexSet: VkDescriptorSet;
     FSampledImage: VkImage;
     FScissor: VkRect2D;
@@ -460,6 +471,7 @@ type
     procedure BindPass(const Pass: TPS2HLEPass);
     procedure BindResources(T: TPS2HLETarget; Blended: Boolean; Texture: VkDescriptorSet; const Scissor: VkRect2D);
     procedure BatchBounds(X1, Y1, X2, Y2: Integer); inline;
+    procedure BatchAlpha(T: TPS2HLETarget; V: PPS2HLEVertex; Count: Integer);
     procedure FinishBatch;
     procedure DrainBlends;
     procedure Emit(const D: TPS2GSDraw; V: PPS2HLEVertex; Count: Integer; X1, Y1, X2, Y2: Integer);
@@ -6593,6 +6605,116 @@ begin
   end;
 end;
 
+function EdgeSide(const A, B, P: TPS2HLEPoint): Integer; inline;
+begin
+  Result := (B.X - A.X) * (P.Y - A.Y) - (B.Y - A.Y) * (P.X - A.X);
+end;
+
+// Positions already include the sample bias. Keep the 1/16-pixel grid and
+// stay inside the clip volume so the rasterizer sees the same three vertices.
+function AlphaTriangle(T: TPS2HLETarget; V: PPS2HLEVertex; out Tri: TPS2HLETriangle): Boolean;
+begin
+  for var I := 0 to 2 do
+  begin
+    if (V[I].X < 1) or (V[I].X >= T.Width) or (V[I].Y < 1) or (V[I].Y >= T.Height)
+      or (V[I].Z < 0) or (V[I].Z > 1) then
+      Exit(False);
+    Tri.P[I].X := Trunc(V[I].X * 16);
+    Tri.P[I].Y := Trunc(V[I].Y * 16);
+  end;
+  Tri.Left := Min(Tri.P[0].X, Min(Tri.P[1].X, Tri.P[2].X));
+  Tri.Top := Min(Tri.P[0].Y, Min(Tri.P[1].Y, Tri.P[2].Y));
+  Tri.Right := Max(Tri.P[0].X, Max(Tri.P[1].X, Tri.P[2].X));
+  Tri.Bottom := Max(Tri.P[0].Y, Max(Tri.P[1].Y, Tri.P[2].Y));
+  var Area := EdgeSide(Tri.P[0], Tri.P[1], Tri.P[2]);
+  if Abs(Area) <= Tri.Right - Tri.Left + Tri.Bottom - Tri.Top + 1 then
+    Exit(False);
+  // Orient the private copy only. The vertex buffer keeps the GS order.
+  if Area < 0 then
+  begin
+    var Temp := Tri.P[0];
+    Tri.P[0] := Tri.P[1];
+    Tri.P[1] := Temp;
+  end;
+  Result := True;
+end;
+
+function SeparatingEdge(const A, B: TPS2HLETriangle; Margin, Scale: Integer): Boolean;
+begin
+  var K := 2;
+  for var I := 0 to 2 do
+  begin
+    var Start := A.P[K];
+    var Stop := A.P[I];
+    K := I;
+    var Shared := 0;
+    var OnSample := False;
+    var Outside := True;
+    for var J := 0 to 2 do
+    begin
+      var P := B.P[J];
+      if EdgeSide(Start, Stop, P) < -Margin then
+        Continue;
+      if ((P.X = Start.X) and (P.Y = Start.Y)) or ((P.X = Stop.X) and (P.Y = Stop.Y)) then
+      begin
+        Inc(Shared);
+        OnSample := OnSample or (((P.X * Scale) and 15) = 8) and (((P.Y * Scale) and 15) = 8);
+      end
+      else
+      begin
+        Outside := False;
+        Break;
+      end;
+    end;
+    // Vulkan assigns a sample on a common edge to just one triangle.
+    if Outside and ((Shared = 2) or not OnSample) then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+function DisjointTriangles(const A, B: TPS2HLETriangle; Scale: Integer): Boolean;
+begin
+  if (A.Right < B.Left) or (B.Right < A.Left) or (A.Bottom < B.Top) or (B.Bottom < A.Top) then
+    Exit(True);
+  // Allow 1/64 pixel per coordinate for viewport rounding and subpixel snap.
+  // Each difference in the cross product can move by half a grid unit.
+  var Margin := Max(A.Right, B.Right) - Min(A.Left, B.Left) + Max(A.Bottom, B.Bottom) - Min(A.Top, B.Top) + 1;
+  Result := SeparatingEdge(A, B, Margin, Scale) or SeparatingEdge(B, A, Margin, Scale);
+end;
+
+// Only disjoint triangles can move ahead of an earlier alpha-fail pass.
+procedure TPS2GSVulkanHLE.BatchAlpha(T: TPS2HLETarget; V: PPS2HLEVertex; Count: Integer);
+begin
+  var Tri: TPS2HLETriangle;
+  // Limit coordinates to 15 bits so the signed edge products fit in Integer.
+  if (Count <> 3) or FFeedback or FRecheckOwnRead or not FNextLocal or (FScale > 2)
+    or (T.Width > 2048) or (T.Height > 2048) or (FCompute.Properties.limits.subPixelPrecisionBits < 8)
+    or not AlphaTriangle(T, V, Tri) then
+  begin
+    if FDrawCount <> 0 then
+      FlushDraw;
+    FAlphaCount := 0;
+    Exit;
+  end;
+  if FDrawCount <> 0 then
+  begin
+    if (FAlphaCount = 0) or (FAlphaCount = Length(FAlphaTriangles)) then
+      FlushDraw
+    else
+      for var I := FAlphaCount - 1 downto 0 do
+        if not DisjointTriangles(FAlphaTriangles[I], Tri, FScale) then
+        begin
+          FlushDraw;
+          Break;
+        end;
+  end;
+  if FDrawCount = 0 then
+    FAlphaCount := 0;
+  FAlphaTriangles[FAlphaCount] := Tri;
+  Inc(FAlphaCount);
+end;
+
 // A single-sample color/depth pair, no feedback, no other storage
 // writes. Preserve the order of every potentially overlapping draw.
 // Leave a full native pixel on both sides for subpixel rasterization.
@@ -6814,9 +6936,8 @@ begin
     FCopyX2 := Max(FCopyX2, X2);
     FCopyY2 := Max(FCopyY2, Y2);
   end;
-  // Complete the earlier primitive's alpha-fail pass before this primitive.
-  if (FPassCount > 1) and (FDrawCount <> 0) then
-    FlushDraw;
+  if FPassCount > 1 then
+    BatchAlpha(T, V, Count);
   if FDelayBlend or (FBlendCount <> 0) then
     if Count = 3 then
       BatchBounds(X1, Y1, X2, Y2)

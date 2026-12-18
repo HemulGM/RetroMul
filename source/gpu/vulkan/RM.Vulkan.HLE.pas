@@ -1087,7 +1087,7 @@ var
   Attachments: array[0..1] of VkAttachmentDescription;
   ColorRef, DepthRef: VkAttachmentReference;
   Subpass: VkSubpassDescription;
-  Deps: array[0..1] of VkSubpassDependency;
+  Deps: array[0..2] of VkSubpassDependency;
   Info: VkRenderPassCreateInfo;
 begin
   Attachments[0] := Default(VkAttachmentDescription);
@@ -1131,7 +1131,14 @@ begin
   Info.pAttachments := @Attachments[0];
   Info.subpassCount := 1;
   Info.pSubpasses := @Subpass;
-  Info.dependencyCount := 2;
+  // Allow a local depth dependency between the GS alpha-test passes.
+  Deps[2] := Default(VkSubpassDependency);
+  Deps[2].srcStageMask := VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  Deps[2].dstStageMask := VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+  Deps[2].srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  Deps[2].dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+  Deps[2].dependencyFlags := VK_DEPENDENCY_BY_REGION_BIT;
+  Info.dependencyCount := 3;
   Info.pDependencies := @Deps[0];
   CheckVulkan(FAPI.vkCreateRenderPass(FDevice, @Info, nil, @FRenderPass), 'vkCreateRenderPass');
 end;

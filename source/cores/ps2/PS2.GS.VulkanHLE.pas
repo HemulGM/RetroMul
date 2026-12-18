@@ -6772,6 +6772,16 @@ begin
       BindPass(FPasses[P]);
       FBoundPass := P;
     end;
+    // The alpha-fail pass can test depth before the first pass retires its late writes.
+    if (P = 1) and FDepthWrites then
+    begin
+      var Dep := Default(VkMemoryBarrier);
+      Dep.sType := VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+      Dep.srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      Dep.dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+      FAPI.vkCmdPipelineBarrier(Cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, @Dep, 0, nil, 0, nil);
+    end;
     FAPI.vkCmdDraw(Cmd, FDrawCount, 1, FDrawFirst, 0);
     Inc(FStats.Draws);
   end;

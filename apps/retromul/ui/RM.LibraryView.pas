@@ -629,6 +629,14 @@ const
   ScraperUpdateInterval = 12000;
   SidebarPlatformHeadingHeight: Single = 46;
 
+function LibraryFileTitle(const SystemId, FileName: string): string;
+begin
+  Result := TPath.GetFileNameWithoutExtension(FileName);
+  var Resolve := PlatformServices(SystemId).SetTitle;
+  if Assigned(Resolve) then
+    Result := Resolve(Result);
+end;
+
 {$IFDEF ISMOBILE}
 type
   TLibraryScrollBox = class(TVertScrollBox)
@@ -1214,7 +1222,7 @@ begin
           Item.FileInfo := FileInfo;
           Item.InLibrary := True;
           Item.SystemId := platform.Id;
-          Item.Title := TPath.GetFileNameWithoutExtension(FileInfo.Name);
+          Item.Title := LibraryFileTitle(Item.SystemId, FileInfo.Name);
           var Entry: TGame := nil;
           var Key: string;
           if DocumentFolder then
@@ -1803,7 +1811,7 @@ begin
       Game.FileInfo.Name := FState.ReadString('RecentNames', Key, TPath.GetFileName(Location));
       Game.InLibrary := False;
       Game.SystemId := platform.Id;
-      Game.Title := TPath.GetFileNameWithoutExtension(Game.FileInfo.Name);
+      Game.Title := LibraryFileTitle(Game.SystemId, Game.FileInfo.Name);
       Game.LastPlayed := FState.ReadFloat('Recent', Game.Key, 0);
       Game.Favorite := FState.ReadBool('Favorites', Game.Key, False);
     end;
@@ -1901,7 +1909,7 @@ begin
         Game.FileInfo.Name := TPath.GetFileName(FileName);
     Game.InLibrary := False;
     Game.SystemId := platform.Id;
-    Game.Title := TPath.GetFileNameWithoutExtension(Game.FileInfo.Name);
+    Game.Title := LibraryFileTitle(Game.SystemId, Game.FileInfo.Name);
     if not Optical then
       Game.Favorite := FState.ReadBool('Favorites', Game.Key, False);
   end;

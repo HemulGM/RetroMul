@@ -12,6 +12,10 @@ type
 
   TSaturnInstructionObserver = reference to procedure(CPU: Integer; const State: TSH2State);
 
+  TSaturnExpansionRead = function(Address: Cardinal): Byte of object;
+
+  TSaturnExpansionWrite = procedure(Address: Cardinal; Value: Byte) of object;
+
   TSaturnConsole = class
   private
     type
@@ -98,9 +102,12 @@ type
     function ReserveSCUDMA(At: Int64; Address: Cardinal; Size: Integer; Writing: Boolean): Int64;
     function DMAReady(Address: Cardinal; Size: Integer; Writing: Boolean): Boolean;
   public
+    ExpansionRead: TSaturnExpansionRead;
+    ExpansionWrite: TSaturnExpansionWrite;
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
     constructor Create(const BIOS: TBytes; Region: Byte = 4; PAL: Boolean = False; Disc: TCDDisc = nil; RAMCart: Integer = 0; const CartROM: TBytes = nil);
     destructor Destroy; override;
+    procedure SetSoundReset(Asserted: Boolean);
     procedure Reset;
     function ReadBus(Address: Cardinal; Size: Integer): Cardinal;
     procedure WriteBus(Address, Value: Cardinal; Size: Integer);
@@ -450,7 +457,6 @@ begin
   FFrames := 0;
   FSlaveOn := False;
   FSoundOn := False;
-  FResetPending := False;
   FCPUTime[0] := 0;
   FCPUTime[1] := 0;
   FLine := 0;
@@ -461,7 +467,8 @@ begin
   FIRQLevel := 0;
   FIRQVector := 0;
   FSCU.Reset;
-  FSMPC.Reset;
+  FSMPC.Reset(FResetPending);
+  FResetPending := False;
   FSMPC.SetClock(FClock);
   FVDP1.Reset;
   FVDP2.Reset;
@@ -740,6 +747,12 @@ begin
   end;
 end;
 
+procedure TSaturnConsole.SetSoundReset(Asserted: Boolean);
+begin
+  if Asserted = FSoundOn then
+    SMPCCommand($06 + Ord(Asserted));
+end;
+
 function TSaturnConsole.ReadByte(Address: Cardinal): Byte;
 begin
   Result := $FF;
@@ -747,14 +760,23 @@ begin
     $00000000..$000FFFFF:
       Result := FBIOS[Address and $7FFFF];
     $00100000..$0017FFFF:
-      Result := FSMPC.Read(Address);
+      if Assigned(ExpansionRead) and ((Address and $7F) in [$75, $77]) then
+        Result := ExpansionRead(Address and $7F)
+      else
+        Result := FSMPC.Read(Address);
+    $00400000..$0040003F:
+      if Assigned(ExpansionRead) then
+        Result := ExpansionRead(Address);
     $00180000..$001FFFFF:
       if Odd(Address) then
         Result := FBackup[(Address shr 1) and $7FFF];
     $00200000..$002FFFFF:
       Result := FWorkLow[Address and $FFFFF];
     $02000000..$04FFFFFF:
-      Result := FCartridge.Read(Address);
+      if Assigned(ExpansionRead) then
+        Result := ExpansionRead(Address)
+      else
+        Result := FCartridge.Read(Address);
     $05A00000..$05AFFFFF:
       Result := FSound[Address and $7FFFF];
     $05B00000..$05BFFFFF:
@@ -772,7 +794,14 @@ procedure TSaturnConsole.WriteByte(Address: Cardinal; Value: Byte);
 begin
   case Address of
     $00100000..$0017FFFF:
-      FSMPC.Write(Address, Value);
+      begin
+        FSMPC.Write(Address, Value);
+        if Assigned(ExpansionWrite) and ((Address and $7F) in [$75, $77]) then
+          ExpansionWrite(Address and $7F, Value);
+      end;
+    $00400000..$0040003F:
+      if Assigned(ExpansionWrite) then
+        ExpansionWrite(Address, Value);
     $00180000..$001FFFFF:
       if Odd(Address) then
       begin

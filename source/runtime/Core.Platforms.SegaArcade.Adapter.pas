@@ -19,6 +19,8 @@ type
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
   public
     DIPs: TSegaArcadeDIPs;
+    FastMultiplier: Integer;
+    KeepHistory: Boolean;
     DIPSection: string;
     Keys: array[0..3] of TSegaArcadeKeys;
     constructor Create(const FileName: string; const Storage: IStorage; const Section: string);
@@ -41,26 +43,36 @@ type
     FStorage: IStorage;
     FIdentity: TBytes;
     FSavePath, FSnapshotDirectory, FCoreId: string;
-    FConsoleClass: TSegaArcadeConsoleClass;
+    FConsoleClass: TSegaArcadeMachineClass;
     FSnapshots: TSnapshotQueue;
     FAudioEnabled: Boolean;
     FVolume: Single;
     FAudioError: string;
     FLock: TCriticalSection;
     FWake: TEvent;
-    FInput: TEmulatorInput;
+    FInput, FEdges: TEmulatorInput;
     FCoins: array[0..1] of Boolean;
     FPointerX, FPointerY: Integer;
-    FPause, FReset, FAvailable: Boolean;
+    FPause, FReset, FAvailable, FRewinding, FFast: Boolean;
+    FHistory: TArray<TMemoryStream>;
+    FHistoryBytes: Int64;
     FFrame: TEmulatorFrame;
     FOutputRate: TEmulationFrameRate;
     FError: string;
+    procedure ClearHistory;
+    procedure Capture(Console: TSegaArcadeMachine);
+    procedure Restore(Console: TSegaArcadeMachine);
     procedure OrientFrame(var Frame: TEmulatorFrame);
   protected
     procedure Execute; override;
   public
     DIPOverride: TSegaArcadeDIPs;
-    constructor Create(Cart: TSegaArcadeCartridge; const Storage: IStorage; const Identity: TBytes; const SavePath, SnapshotDirectory, CoreId: string; ConsoleClass: TSegaArcadeConsoleClass);
+    TimeControls: Boolean;
+    FastMultiplier: Integer;
+    KeepHistory: Boolean;
+    procedure ClearEdges;
+    procedure SetTimeKey(Code: UInt32; Pressed: Boolean);
+    constructor Create(Cart: TSegaArcadeCartridge; const Storage: IStorage; const Identity: TBytes; const SavePath, SnapshotDirectory, CoreId: string; ConsoleClass: TSegaArcadeMachineClass);
     destructor Destroy; override;
     procedure Configure(const Input: TEmulatorInput; Paused, Reset, AudioEnabled: Boolean; Volume: Single);
     procedure InsertCoin(Player: Integer);
@@ -77,7 +89,7 @@ type
     FStorage: IStorage;
     FIdentity: TBytes;
     FSavePath, FSnapshotDirectory: string;
-    FConsoleClass: TSegaArcadeConsoleClass;
+    FConsoleClass: TSegaArcadeMachineClass;
     FSystemId, FName: string;
     FWorker: TSegaArcadeWorker;
     FConfig: IEmulatorConfig;
@@ -89,10 +101,12 @@ type
     procedure Configure;
   protected
     FCart: TSegaArcadeCartridge;
+    FExtraButtons: TEmulatorButtons;
+    FTimeControls: Boolean;
     procedure UpdateInput;
     function InputPortEnabled(Port: Integer): Boolean;
     procedure AddPointerMotion(DX, DY: Integer);
-    procedure InitializeCore(Cart: TSegaArcadeCartridge; ConsoleClass: TSegaArcadeConsoleClass; const Storage: IStorage; const RomName, SystemId, PlatformName, DIPSection: string);
+    procedure InitializeCore(Cart: TSegaArcadeCartridge; ConsoleClass: TSegaArcadeMachineClass; const Storage: IStorage; const RomName, SystemId, PlatformName, DIPSection: string);
   public
     procedure ApplyLiveSettings;
     destructor Destroy; override;
@@ -130,7 +144,7 @@ implementation
 
 uses
   System.UITypes, System.Diagnostics, System.Math, HW.SegaArcade.Video,
-  Core.SavePaths, System.IOUtils;
+  Core.SavePaths, Core.PerformanceHints, System.IOUtils;
 
 const
   KeyNames: array[TEmulatorButton] of string = ('Up', 'Down', 'Left', 'Right', 'A', 'B', 'Select', 'Start', 'C', 'X', 'Y', 'Z', 'Mode');
@@ -153,7 +167,7 @@ end;
 
 procedure TSegaArcadeAudioBuffer.Submit(Audio: TPCMAudio; const Samples: TArray<SmallInt>; const Format: TPCMAudioFormat);
 begin
-  // Keep complete blocks and prime 46 ms before starting playback. Re-prime
+  // Prime complete blocks before starting playback. Re-prime
   // after an underrun, pause, reset or state load instead of playing fragments.
   if FPrimed and (Audio.QueueState.QueuedBlocks = 0) then
   begin
@@ -166,7 +180,14 @@ begin
     Move(Samples[0], FPending[FCount], Length(Samples) * SizeOf(SmallInt));
   Inc(FCount, Length(Samples));
   var BlockSamples := Format.BlockFrames * Format.Channels;
-  if not FPrimed and (FCount < BlockSamples * 2) then
+  // AudioTrack can advance its reported playback head by 40 ms at once.
+  // Leave one additional block in reserve for the next update.
+  {$IFDEF ANDROID}
+  var PrimeBlocks := Min(3, Format.BlockCount);
+  {$ELSE}
+  const PrimeBlocks = 2;
+  {$ENDIF}
+  if not FPrimed and (FCount < BlockSamples * PrimeBlocks) then
     Exit;
   var Used := 0;
   while (FCount - Used >= BlockSamples) and
@@ -220,6 +241,8 @@ const
 begin
   inherited Create(FileName, Storage);
   DIPSection := Section;
+  FastMultiplier := 4;
+  KeepHistory := True;
   Keys[0] := P1;
   Keys[1] := P2;
   for var i := 0 to 1 do
@@ -228,6 +251,8 @@ end;
 
 procedure TSegaArcadeConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  KeepHistory := Ini.ReadBool('Media', 'Rewind', True);
+  FastMultiplier := EnsureRange(Ini.ReadInteger('Media', 'FastForwardSpeed', 4), 1, 8);
   for var i := 0 to 1 do
   begin
     DIPs[i] := Ini.ReadInteger(DIPSection, 'DIP' + Chr(Ord('A') + i), DIPs[i]);
@@ -258,7 +283,7 @@ begin
   end;
 end;
 
-constructor TSegaArcadeWorker.Create(Cart: TSegaArcadeCartridge; const Storage: IStorage; const Identity: TBytes; const SavePath, SnapshotDirectory, CoreId: string; ConsoleClass: TSegaArcadeConsoleClass);
+constructor TSegaArcadeWorker.Create(Cart: TSegaArcadeCartridge; const Storage: IStorage; const Identity: TBytes; const SavePath, SnapshotDirectory, CoreId: string; ConsoleClass: TSegaArcadeMachineClass);
 begin
   inherited Create(True);
   FreeOnTerminate := False;
@@ -296,6 +321,19 @@ procedure TSegaArcadeWorker.Configure(const Input: TEmulatorInput; Paused, Reset
 begin
   FLock.Acquire;
   try
+    // A down/up pair can be delivered by FMX between two frame samples.
+    // Preserve new presses for one sample, including the aim at contact.
+    if Reset or Paused or FRewinding then
+      FEdges := Default(TEmulatorInput)
+    else
+    begin
+      if (TEmulatorButton.A in Input.Buttons - FInput.Buttons) and Input.Analog[0].Valid then
+        FEdges.Analog[0] := Input.Analog[0];
+      FEdges.Buttons := FEdges.Buttons + (Input.Buttons - FInput.Buttons);
+      FEdges.Buttons2 := FEdges.Buttons2 + (Input.Buttons2 - FInput.Buttons2);
+      FEdges.Buttons3 := FEdges.Buttons3 + (Input.Buttons3 - FInput.Buttons3);
+      FEdges.Buttons4 := FEdges.Buttons4 + (Input.Buttons4 - FInput.Buttons4);
+    end;
     FInput := Input;
     FPause := Paused;
     FReset := FReset or Reset;
@@ -305,6 +343,16 @@ begin
     FLock.Release;
   end;
   FWake.SetEvent;
+end;
+
+procedure TSegaArcadeWorker.ClearEdges;
+begin
+  FLock.Acquire;
+  try
+    FEdges := Default(TEmulatorInput);
+  finally
+    FLock.Release;
+  end;
 end;
 
 procedure TSegaArcadeWorker.InsertCoin(Player: Integer);
@@ -371,17 +419,142 @@ begin
   end;
 end;
 
+// Keep at most one atomic write in flight. The writer owns a detached
+// RAM image, so storage latency cannot stall video or starve the PCM queue.
+type
+  TSegaBatteryWriter = class(TThread)
+  private
+    FStorage: IStorage;
+    FPath: string;
+    FData: TBytes;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const Storage: IStorage; const Path: string; const Data: TBytes);
+  end;
+
+constructor TSegaBatteryWriter.Create(const Storage: IStorage; const Path: string; const Data: TBytes);
+begin
+  inherited Create(True);
+  FStorage := Storage;
+  FPath := Path;
+  FData := Data;
+end;
+
+procedure WriteBattery(const Storage: IStorage; const Path: string; const Data: TBytes);
+begin
+  var Stream := TBytesStream.Create(Data);
+  try
+    Storage.WriteAtomic(Path, Stream);
+  finally
+    Stream.Free;
+  end;
+end;
+
+procedure TSegaBatteryWriter.Execute;
+begin
+  WriteBattery(FStorage, FPath, FData);
+end;
+
+procedure TSegaArcadeWorker.SetTimeKey(Code: UInt32; Pressed: Boolean);
+begin
+  if not TimeControls then
+    Exit;
+  FLock.Acquire;
+  try
+    if Code = vkF7 then
+      FRewinding := Pressed and KeepHistory;
+    if Code = vkF10 then
+      FFast := Pressed;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TSegaArcadeWorker.ClearHistory;
+begin
+  for var Stream in FHistory do
+    Stream.Free;
+  FHistory := nil;
+  FHistoryBytes := 0;
+end;
+
+procedure TSegaArcadeWorker.Capture(Console: TSegaArcadeMachine);
+const
+  MaxHistory = 48 * 1024 * 1024;
+begin
+  var Stream := TMemoryStream.Create;
+  try
+    var State := TStateArchive.Create(Stream, False);
+    try
+      Console.SerializeState(State);
+      TransferAchievementProgress(State);
+    finally
+      State.Free;
+    end;
+    if Stream.Size > MaxHistory then
+      Exit;
+    while (Length(FHistory) >= 75) or (FHistoryBytes + Stream.Size > MaxHistory) do
+    begin
+      Dec(FHistoryBytes, FHistory[0].Size);
+      FHistory[0].Free;
+      Delete(FHistory, 0, 1);
+    end;
+    SetLength(FHistory, Length(FHistory) + 1);
+    FHistory[High(FHistory)] := Stream;
+    Inc(FHistoryBytes, Stream.Size);
+    Stream := nil;
+  finally
+    Stream.Free;
+  end;
+end;
+
+procedure TSegaArcadeWorker.Restore(Console: TSegaArcadeMachine);
+begin
+  if Length(FHistory) = 0 then
+    Exit;
+  var Stream := FHistory[High(FHistory)];
+  Stream.Position := 0;
+  var State := TStateArchive.Create(Stream, True);
+  try
+    Console.SerializeState(State);
+    TransferAchievementProgress(State);
+  finally
+    State.Free;
+  end;
+  Dec(FHistoryBytes, Stream.Size);
+  Stream.Free;
+  SetLength(FHistory, Length(FHistory) - 1);
+end;
+
 procedure TSegaArcadeWorker.Execute;
 var
-  Console: TSegaArcadeConsole;
+  Console: TSegaArcadeMachine;
   Audio: TPCMAudio;
   AudioBuffer: TSegaArcadeAudioBuffer;
   AudioFailed: Boolean;
   LastBattery: TBytes;
+  Writer: TSegaBatteryWriter;
+  Hints: TEmulationPerformanceHints;
   Publish: TProc<Boolean>;
 
-  procedure SaveBattery;
+  procedure SaveBattery(FinalSave: Boolean);
   begin
+    if Writer <> nil then
+    begin
+      if not FinalSave and not Writer.Finished then
+        Exit;
+      try
+        Writer.WaitFor;
+        if Writer.FatalException = nil then
+          LastBattery := Writer.FData
+        else if not FinalSave then
+          raise EInOutError.Create((Writer.FatalException as Exception).Message);
+        // On shutdown a failed write is retried with the newest RAM image.
+      finally
+        FreeAndNil(Writer);
+      end;
+    end;
     if Console = nil then
       Exit;
     var Data := Console.Battery;
@@ -389,17 +562,31 @@ var
       Exit;
     if (Length(Data) = Length(LastBattery)) and CompareMem(@Data[0], @LastBattery[0], Length(Data)) then
       Exit;
-    var Stream := TBytesStream.Create(Data);
-    try
-      FStorage.WriteAtomic(FSavePath, Stream);
-      LastBattery := Data;
-    finally
-      Stream.Free;
+    if FinalSave then
+      WriteBattery(FStorage, FSavePath, Data)
+    else
+    begin
+      Writer := TSegaBatteryWriter.Create(FStorage, FSavePath, Data);
+      Writer.Start;
     end;
+  end;
+
+  procedure AudioFailure(const MessageText: string);
+  begin
+    FLock.Acquire;
+    try
+      FAudioError := FCoreId + ' audio: ' + MessageText;
+    finally
+      FLock.Release;
+    end;
+    FreeAndNil(Audio);
+    AudioFailed := True;
   end;
 
 begin
   Console := nil;
+  Writer := nil;
+  Hints := nil;
   Audio := nil;
   AudioFailed := False;
   AudioBuffer := Default(TSegaArcadeAudioBuffer);
@@ -407,12 +594,12 @@ begin
     procedure(Running: Boolean)
     begin
       var Frame: TEmulatorFrame;
-      Frame.Width := SEGA_ARCADE_WIDTH;
-      Frame.Height := SEGA_ARCADE_HEIGHT;
+      Frame.Width := Console.ScreenWidth;
+      Frame.Height := Console.ScreenHeight;
       Frame.FramesPerSecond := 0;
       if Running then
         Frame.FramesPerSecond := FOutputRate.Sample;
-      Frame.Pixels := Copy(Console.Video.Pixels);
+      Frame.Pixels := Copy(Console.ScreenPixels);
       Frame.FrameNumber := Console.FrameNumber;
       OrientFrame(Frame);
       FLock.Acquire;
@@ -445,6 +632,14 @@ begin
       Format.Channels := 2;
       Format.BlockFrames := 1024;
       Format.BlockCount := 4;
+      Hints := TEmulationPerformanceHints.Create(Round(1.0E9 / Console.FrameRate), FCoreId);
+      {$IFDEF ANDROID}
+      var Primary: Integer;
+      var Helpers: TEmulationCpuMask;
+      if TEmulationPerformanceHints.TryGetParallelCpuAffinity(Primary, Helpers) then
+        // Use the performance cluster without monopolising the peak core.
+        TEmulationPerformanceHints.ApplyCurrentThreadMask(Helpers);
+      {$ENDIF}
       var Deadline := TStopwatch.GetTimeStamp;
       while not Terminated do
       begin
@@ -462,6 +657,7 @@ begin
             begin
               FOutputRate.Reset;
               LoadCoreSnapshot(Path, FCoreId, FIdentity, Transfer, FStorage);
+              ClearHistory;
               AudioBuffer.Clear(Audio);
               Publish(False);
             end
@@ -469,18 +665,27 @@ begin
             begin
               SaveCoreSnapshot(Path, FCoreId, FIdentity, Transfer, FStorage);
               var Preview: TEmulatorFrame;
-              Preview.Width := SEGA_ARCADE_WIDTH;
-              Preview.Height := SEGA_ARCADE_HEIGHT;
-              Preview.Pixels := Copy(Console.Video.Pixels);
+              Preview.Width := Console.ScreenWidth;
+              Preview.Height := Console.ScreenHeight;
+              Preview.Pixels := Copy(Console.ScreenPixels);
               OrientFrame(Preview);
               SaveSnapshotPreview(Path, Preview.Width, Preview.Height, Preview.Width, @Preview.Pixels[0], FStorage);
             end;
             Deadline := TStopwatch.GetTimeStamp;
           end);
         FLock.Acquire;
-        var Enabled := FAudioEnabled;
+        var Rewinding := FRewinding;
+        var Fast := FFast;
+        var Enabled := FAudioEnabled and not Fast and not Rewinding;
         var Volume := FVolume;
         var Input := FInput;
+        Input.Buttons := Input.Buttons + FEdges.Buttons;
+        Input.Buttons2 := Input.Buttons2 + FEdges.Buttons2;
+        Input.Buttons3 := Input.Buttons3 + FEdges.Buttons3;
+        Input.Buttons4 := Input.Buttons4 + FEdges.Buttons4;
+        if FEdges.Analog[0].Valid then
+          Input.Analog[0] := FEdges.Analog[0];
+        FEdges := Default(TEmulatorInput);
         var Paused := FPause;
         var Reset := FReset;
         var Coin1 := FCoins[0];
@@ -497,6 +702,7 @@ begin
         begin
           FOutputRate.Reset;
           Console.Reset;
+          ClearHistory;
           ResetAchievements;
           AudioBuffer.Clear(Audio);
         end;
@@ -507,24 +713,55 @@ begin
           Console.InsertCoin(2);
         if Paused then
         begin
+          Hints.Pause;
           FOutputRate.Reset;
           AudioBuffer.Clear(Audio);
           FWake.WaitFor(20);
           Deadline := TStopwatch.GetTimeStamp;
           Continue;
         end;
+        if Rewinding then
+        begin
+          AudioBuffer.Clear(Audio);
+          Restore(Console);
+          Publish(False);
+          FOutputRate.Reset;
+          FWake.WaitFor(50);
+          Deadline := TStopwatch.GetTimeStamp;
+          Continue;
+        end;
+        if TimeControls and KeepHistory and (Console.FrameNumber mod 12 = 0) then
+          Capture(Console);
         if (PointerX <> 0) or (PointerY <> 0) then
           Console.AddPointerMotion(PointerX, PointerY);
+        if Enabled and not AudioFailed and (Audio = nil) then
+        begin
+          try
+            Audio := CreateGameAudio(Format);
+            Audio.SetPaused(True);
+            {$IFDEF ANDROID}
+            // AudioTrack.play may block longer than a video frame on first use.
+            // Start the device here with the same reserve as a normal re-prime.
+            var Silence: TArray<SmallInt>;
+            SetLength(Silence, Format.BlockFrames * Format.Channels);
+            for var Block := 1 to Min(3, Format.BlockCount) do
+              Audio.Submit(Silence, Format.BlockFrames);
+            Audio.SetPaused(False);
+            AudioBuffer.FPrimed := True;
+            {$ENDIF}
+          except
+            on E: Exception do
+              AudioFailure(E.Message);
+          end;
+          // Opening the host device can block. Start pacing after it is ready.
+          Deadline := TStopwatch.GetTimeStamp;
+        end;
+        Hints.BeginWork;
         Console.RunFrame;
         AchievementFrame(ReadMemory);
         Publish(True);
         if Enabled and not AudioFailed then
         try
-          if Audio = nil then
-          begin
-            Audio := CreateGameAudio(Format);
-            Audio.SetPaused(True);
-          end;
           var Samples := Copy(Console.AudioSamples);
           for var I := 0 to High(Samples) do
             Samples[I] := Round(Samples[I] * Volume);
@@ -533,16 +770,7 @@ begin
             raise EInOutError.Create(Audio.Error);
         except
           on E: Exception do
-          begin
-            FLock.Acquire;
-            try
-              FAudioError := FCoreId + ' audio: ' + E.Message;
-            finally
-              FLock.Release;
-            end;
-            FreeAndNil(Audio);
-            AudioFailed := True;
-          end;
+            AudioFailure(E.Message);
         end
         else if not Enabled then
         begin
@@ -550,14 +778,18 @@ begin
           AudioFailed := False;
         end;
         if Console.FrameNumber mod 120 = 0 then
-          SaveBattery;
-        Inc(Deadline, Round(TStopwatch.Frequency / Console.FrameRate));
+          SaveBattery(False);
+        Hints.EndWork;
+        var Rate := Console.FrameRate;
+        if Fast then
+          Rate := Rate * FastMultiplier;
+        Inc(Deadline, Round(TStopwatch.Frequency / Rate));
         var Now := TStopwatch.GetTimeStamp;
         if Now - Deadline > TStopwatch.Frequency div 4 then
           Deadline := Now;
         while not Terminated and (Now < Deadline) do
         begin
-          FWake.WaitFor(Max(1, Integer((Deadline - Now) * 1000 div TStopwatch.Frequency)));
+          Hints.WaitUntil(FWake, Deadline);
           Now := TStopwatch.GetTimeStamp;
         end;
       end;
@@ -575,7 +807,7 @@ begin
   finally
     try
       try
-        SaveBattery;
+        SaveBattery(True);
       except
         on E: Exception do
         begin
@@ -588,13 +820,15 @@ begin
         end;
       end;
     finally
+      ClearHistory;
+      Hints.Free;
       Audio.Free;
       Console.Free;
     end;
   end;
 end;
 
-procedure TSegaArcadeCoreAdapter.InitializeCore(Cart: TSegaArcadeCartridge; ConsoleClass: TSegaArcadeConsoleClass; const Storage: IStorage; const RomName, SystemId, PlatformName, DIPSection: string);
+procedure TSegaArcadeCoreAdapter.InitializeCore(Cart: TSegaArcadeCartridge; ConsoleClass: TSegaArcadeMachineClass; const Storage: IStorage; const RomName, SystemId, PlatformName, DIPSection: string);
 begin
   FCart := Cart;
   FConsoleClass := ConsoleClass;
@@ -653,6 +887,9 @@ begin
   // Preserve that request; only Resume should release an existing pause.
   FWorker := TSegaArcadeWorker.Create(FCart, FStorage, FIdentity, FSavePath, FSnapshotDirectory, GetSystemId, FConsoleClass);
   FWorker.DIPOverride := FOptions.DIPs;
+  FWorker.TimeControls := FTimeControls;
+  FWorker.KeepHistory := FOptions.KeepHistory;
+  FWorker.FastMultiplier := FOptions.FastMultiplier;
   Configure;
   FWorker.Start;
 end;
@@ -712,6 +949,12 @@ end;
 
 procedure TSegaArcadeCoreAdapter.ClearInput;
 begin
+  if FWorker <> nil then
+  begin
+    FWorker.ClearEdges;
+    FWorker.SetTimeKey(vkF7, False);
+    FWorker.SetTimeKey(vkF10, False);
+  end;
   FKeyboard := Default(TEmulatorInput);
   FGamepad := Default(TEmulatorInput);
   Configure;
@@ -719,6 +962,11 @@ end;
 
 procedure TSegaArcadeCoreAdapter.SetKeyState(Code: UInt32; Pressed: Boolean);
 begin
+  if FTimeControls and (FWorker <> nil) and ((Code = vkF7) or (Code = vkF10)) then
+  begin
+    FWorker.SetTimeKey(Code, Pressed);
+    Exit;
+  end;
   for var B := Low(TEmulatorButton) to High(TEmulatorButton) do
   begin
     if (Code <> 0) and (Code = FOptions.Keys[0, B]) then
@@ -848,7 +1096,7 @@ function TSegaArcadeCoreAdapter.GetVirtualButtons: TEmulatorButtons;
 begin
   Result := [TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
       TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C,
-      TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode];
+      TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode] + FExtraButtons;
 end;
 
 procedure TSegaArcadeCoreAdapter.SaveSnapshot(const Name: string);

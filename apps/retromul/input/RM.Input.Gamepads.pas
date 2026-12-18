@@ -19,6 +19,7 @@ type
     FOwnsNative: Boolean;
     FSlots: array[0..11] of string;
     FGameplayPoll, FCaptureHeld: Boolean;
+    FKeyPresses: set of Byte;
     FLastRawValues, FLastValues: TArray<TInputValue>;
     FStartBindings: TArray<TInputBinding>;
     FBlockedDigital: TDictionary<string, Boolean>;
@@ -58,6 +59,7 @@ type
     SteeringAutoCenter: Boolean;
     constructor Create(Native: TInputBackend);
     destructor Destroy; override;
+    procedure QueueKeyPress(Hid: Integer);
     procedure PollGameplay(CaptureHeld: Boolean; const StartActions: TArray<Integer>);
     procedure SuppressCurrentInputs(const StartActions: TArray<Integer>);
     procedure ResetAnalogRamps;
@@ -588,6 +590,7 @@ end;
 
 procedure TGamepadBackend.Reset;
 begin
+  FKeyPresses := [];
   FNative.Reset;
 end;
 
@@ -712,6 +715,18 @@ begin
   // Keep raw values first so manual capture always records the native source.
   // Alias streams are values only: device pickers still list each real pad once.
   Result := FNative.Poll;
+  // A short tap can end before the next device poll. Merge only with
+  // the aggregate keyboard, never with an individually selected device.
+  if FGameplayPoll and not FCaptureHeld and (FKeyPresses <> []) then
+  begin
+    for var V in Result do
+      if (V.Kind = TInputElementKind.Key) and (V.DeviceId = SystemKeyboardId) and
+        (V.Value > 0.5) and (V.Code >= 0) and (V.Code <= 255) then
+        Exclude(FKeyPresses, Byte(V.Code));
+    for var K in FKeyPresses do
+      Result := Result + [TInputValue.Create(SystemKeyboardId, TInputElementKind.Key, K, 1)];
+  end;
+  FKeyPresses := [];
   if FGameplayPoll then
   begin
     FLastRawValues := Result;
@@ -802,6 +817,12 @@ begin
           Result := Result + [Binding];
           Break;
         end;
+end;
+
+procedure TGamepadInputManager.QueueKeyPress(Hid: Integer);
+begin
+  if (Hid > 0) and (Hid <= 255) then
+    Include(FGamepads.FKeyPresses, Byte(Hid));
 end;
 
 procedure TGamepadInputManager.PollGameplay(CaptureHeld: Boolean; const StartActions: TArray<Integer>);

@@ -73,6 +73,12 @@ begin
     Names := FBNeoCPS3
   else if SystemId = 'neogeo' then
     Names := FBNeoNeoGeo
+  else if SystemId = 'systeme' then
+    Names := FBNeoSystemE
+  else if SystemId = 'systemc' then
+    Names := FBNeoSystemC
+  else if SystemId = 'systemc2' then
+    Names := FBNeoSystemC2
   else if SystemId = 'system16' then
     Names := FBNeoSystem16
   else if SystemId = 'system18' then

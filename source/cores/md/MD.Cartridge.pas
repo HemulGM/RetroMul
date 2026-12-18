@@ -47,7 +47,7 @@ type
     F32X: Boolean;
     function HeaderText(Offset, Count: Integer): string;
   public
-    constructor Create(const Data: TBytes; const Extension: string); overload;
+    constructor Create(const Data: TBytes; const Extension: string; Arcade: Boolean = False); overload;
     constructor Create(Stream: TStream); overload;
     constructor Create(const FileName: string); overload;
     function ReadByte(Address: Cardinal): Byte; inline;
@@ -85,7 +85,7 @@ begin
   Create(MD.RomFormat.NormalizeImage(Bytes, Encoding), '');
 end;
 
-constructor TMDCartridge.Create(const Data: TBytes; const Extension: string);
+constructor TMDCartridge.Create(const Data: TBytes; const Extension: string; Arcade: Boolean);
 begin
   inherited Create;
   FHeaderOffset := MD_ROM_HEADER_OFFSET;
@@ -118,6 +118,13 @@ begin
   if (Length(FData) < MD_ROM_HEADER_OFFSET + MD_ROM_HEADER_SIZE) or
     (Length(FData) > MD_ROM_MAX_SIZE) or Odd(Length(FData)) then
     raise EMDCartridge.Create('Invalid Mega Drive ROM size');
+
+  // Arcade boards supply verified, already wired bytes without a consumer header.
+  if Arcade then
+  begin
+    FRegion := TMDRegion.Japan;
+    Exit;
+  end;
 
   if (HeaderText(MD_ROM_HEADER_OFFSET, Length(MD_ROM_SIGNATURE)) <> string(MD_ROM_SIGNATURE)) and not MD.RomFormat.CheckImage(FData) then
   begin

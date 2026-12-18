@@ -70,6 +70,12 @@ type
     function ReadDevice(Address: UInt16): UInt8;
     function ReadCroakyPanel(Address: UInt16): UInt8;
   public
+    // Cabinet wiring is supplied by the arcade board, never by an iNES file.
+    VsRAM: PByte;
+    VsPeer: TNesBus;
+    VsIRQ: Boolean;
+    VsPanel, VsDIP, VsSecurity, VsCounter: Byte;
+    VsProtection: function(Address: Word; out Value: Byte): Boolean of object;
     property HasCoinAcceptor: Boolean read GetHasCoinAcceptor;
     property MiraclePiano: TMiraclePianoDevice read FMiraclePiano write FMiraclePiano;
     property DataRecorder: TFamicomDataRecorder read FDataRecorder write FDataRecorder;
@@ -480,6 +486,15 @@ end;
 
 function TNesBus.ReadDevice(Address: UInt16): UInt8;
 begin
+  if VsRAM <> nil then
+  begin
+    if (Address and $E000) = $6000 then
+      Exit(PByte(NativeUInt(VsRAM) + (Address and $7FF))^);
+    if Assigned(VsProtection) and VsProtection(Address, Result) then
+      Exit;
+    if (Address >= $4020) and (Address < $6000) then
+      Exit(VsCounter);
+  end;
   if (FCoolGirl <> nil) and FCoolGirl.ReadResetInstruction(Result) then
     Exit;
   if (Address = $4011) and (FCartridge <> nil) and (FCartridge.Mapper <> nil) then
@@ -496,6 +511,8 @@ begin
     if (Address >= $3000) and (FOneBus <> nil) and FOneBus.HasVt369 then
       Exit(FPpu.ReadVt369NameTable(Address));
     Result := FPpu.CpuRead(Address);
+    if (VsSecurity <> 0) and ((Address and 7) = 2) then
+      Result := (Result and $C0) or VsSecurity;
     if (Address = $2002) and ((Result and $80) <> 0) and
       (FCartridge <> nil) and (FCartridge.Mapper <> nil) then
       FCartridge.Mapper.CpuIoRead(Address, Result);
@@ -540,7 +557,7 @@ begin
         // VS coin slots are independent live inputs on $4016 bits 5 and 6.
         if HasVsCoinInputs then
         begin
-          Result := Result and $1F;
+          Result := (Result and 1) or VsPanel or ((VsDIP and 3) shl 3);
           if FCoinFrames[0] > 4 then
             Result := Result or $20;
           if FCoinFrames[1] > 4 then
@@ -571,7 +588,7 @@ begin
         // Vs. hardware drives the DIP-switch lines; default switches are off.
         // NES open bus on D5-D7 must not become random Vs. DIP settings.
         if HasVsCoinInputs then
-          Exit(ReadController(1) and 1);
+          Exit((ReadController(1) and 1) or (VsDIP and $FC));
         Result := ReadController(1);
         if FFamilyTrainer <> TFamilyTrainerMode.ftDisconnected then
           Exit((Result and 1) or FController2.ReadFamilyTrainer(FFamilyTrainerRows, FFamilyTrainer) or
@@ -608,6 +625,23 @@ begin
   FCpuAddress := Address;
   FDataBus := Value;
   FInternalDataBus := Value;
+  if VsRAM <> nil then
+  begin
+    if (Address and $E000) = $6000 then
+    begin
+      PByte(NativeUInt(VsRAM) + (Address and $7FF))^ := Value;
+      Exit;
+    end;
+    if (Address >= $4020) and (Address < $6000) then
+    begin
+      VsCounter := Value;
+      Exit;
+    end;
+    if (Address = $4016) and (VsPeer <> nil) then
+      VsPeer.VsIRQ := (Value and 2) = 0;
+    if (VsSecurity <> 0) and ((Address and $E006) = $2000) then
+      Address := Address xor 1;
+  end;
   if FFcns <> nil then
     FFcns.ObserveCpuWrite(Address, Value);
   if (FCartridge <> nil) and (FCartridge.Mapper <> nil) then

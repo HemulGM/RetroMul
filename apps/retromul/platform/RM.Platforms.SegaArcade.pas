@@ -13,16 +13,28 @@ type
     procedure Video(Context: TSettingsPageBuilder); override;
   end;
 
-procedure RegisterSegaArcadeServices(const SystemId, IconData: string; SettingsClass: TSettingsPlatformClass);
+procedure RegisterSegaArcadeServices(const SystemId, IconData: string; SettingsClass: TSettingsPlatformClass; Extended: Boolean = False; TimeKeys: Boolean = False);
 
 implementation
 
 uses
-  FMXInput, Core.Emulation, Core.Platforms.SegaArcade.Adapter,
+  System.UITypes, FMXInput, Core.Emulation, Core.Platforms.SegaArcade.Adapter,
   RM.Gamepad.Factory, RM.Input, RM.Input.Gamepads, RM.Input.Runtime,
   RM.Platforms.Presentation, RM.Platforms.SegaArcade.Gamepads,
   RM.Settings.Catalog, RM.Session.Runtime, RM.Window.Layout, RM.Settings.Runtime,
   RM.ControlsHelp.Content, RM.Settings.Callouts, RM.Settings.Devices;
+
+type
+  TArcadeTimeInput = class(TPlatformInputHandler)
+  public
+    class function KeyPolicy(const Context: TInputRuntimeContext): TInputKeyPolicy; override;
+  end;
+
+class function TArcadeTimeInput.KeyPolicy(const Context: TInputRuntimeContext): TInputKeyPolicy;
+begin
+  Result := inherited KeyPolicy(Context);
+  Result.ControlKeys := [vkF7, vkF10];
+end;
 
 procedure TSegaArcadeSettings.Video(Context: TSettingsPageBuilder);
 begin
@@ -63,7 +75,15 @@ begin
   AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Mode), TGamepadButton.RightStick);
 end;
 
-procedure RegisterSegaArcadeServices(const SystemId, IconData: string; SettingsClass: TSettingsPlatformClass);
+procedure LoadExtendedGamepad(Input: TInputManager; Port: Integer);
+begin
+  LoadGamepadPreset(Input, Port);
+  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.X), TGamepadButton.LeftShoulder);
+  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Y), TGamepadButton.North);
+  AddStandardButton(Input, Port, PadAction(Port, TEmulatorButton.Z), TGamepadButton.RightShoulder);
+end;
+
+procedure RegisterSegaArcadeServices(const SystemId, IconData: string; SettingsClass: TSettingsPlatformClass; Extended, TimeKeys: Boolean);
 begin
   RegisterSettingsPlatform(SystemId, SettingsClass,
     'Use a complete, recognized arcade ROM set for the matching board. Keep the ROM archive ' +
@@ -76,25 +96,46 @@ begin
   RegisterPlatformSettingsHandler(SystemId, TPlatformSettingsHandler);
   RegisterPlatformWindowLayout(SystemId, TPlatformWindowLayout);
   RegisterPlatformSessionHandler(SystemId, TPlatformSessionHandler);
-  RegisterPlatformInputHandler(SystemId, TPlatformInputHandler);
-  var Definition := TPlatformInputDefinition.Create([TEmulatorButton.Up, TEmulatorButton.Down,
+  if TimeKeys then
+    RegisterPlatformInputHandler(SystemId, TArcadeTimeInput)
+  else
+    RegisterPlatformInputHandler(SystemId, TPlatformInputHandler);
+  var Buttons: TEmulatorButtons := [TEmulatorButton.Up, TEmulatorButton.Down,
       TEmulatorButton.Left, TEmulatorButton.Right, TEmulatorButton.A, TEmulatorButton.B,
-      TEmulatorButton.C, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode]);
+      TEmulatorButton.C, TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode];
+  if Extended then
+    Buttons := Buttons + [TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z];
+  var Definition := TPlatformInputDefinition.Create(Buttons);
   Definition.AssignmentButtonOrder := TArray<TEmulatorButton>.Create(
     TEmulatorButton.Up, TEmulatorButton.Down, TEmulatorButton.Left, TEmulatorButton.Right,
     TEmulatorButton.A, TEmulatorButton.B, TEmulatorButton.C,
     TEmulatorButton.Select, TEmulatorButton.Start, TEmulatorButton.Mode);
+  if Extended then
+    Definition.AssignmentButtonOrder := Definition.AssignmentButtonOrder +
+      TArray<TEmulatorButton>.Create(TEmulatorButton.X, TEmulatorButton.Y, TEmulatorButton.Z);
   Definition.ButtonNames[TEmulatorButton.A] := '1';
   Definition.ButtonNames[TEmulatorButton.B] := '2';
   Definition.ButtonNames[TEmulatorButton.C] := '3';
   Definition.ButtonNames[TEmulatorButton.Select] := 'Coin';
   Definition.ButtonNames[TEmulatorButton.Mode] := 'Service';
+  if (SystemId = 'playch10') or (SystemId = 'megaplay') or (SystemId = 'megatech') then
+  begin
+    Definition.ButtonNames[TEmulatorButton.X] := 'Channel select';
+    Definition.ButtonNames[TEmulatorButton.Y] := 'Enter';
+    if SystemId = 'playch10' then
+      Definition.ButtonNames[TEmulatorButton.Z] := 'Reset';
+  end;
+  if (SystemId = 'system1') or (SystemId = 'system2') then
+    Definition.ButtonNames[TEmulatorButton.X] := 'Test switch';
   Definition.LegacyPorts := 4;
   Definition.LegacySection := 'Keys';
   Definition.AfterLegacyBindings := LoadSharedLegacyBindings;
   Definition.UseSharedBindingRules := True;
   Definition.LoadLegacyKeys := LoadLegacyKeys;
-  Definition.LoadGamepadPreset := LoadGamepadPreset;
+  if Extended then
+    Definition.LoadGamepadPreset := LoadExtendedGamepad
+  else
+    Definition.LoadGamepadPreset := LoadGamepadPreset;
   RegisterPlatformInput(SystemId, Definition);
   RegisterPlatformGamepads(SystemId, TGamepadSegaArcade, []);
   RegisterPlatformPresentation(SystemId, SystemId, IconData);

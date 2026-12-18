@@ -105,6 +105,9 @@ type
     function DebugCpuRead(Address: UInt16): UInt8;
     function SenarioLcdLine(Line: Integer): string;
     procedure DebugWriteRam(Address: UInt16; Value: UInt8);
+  public
+    NMIDetected: Boolean;
+    property Bus: TNesBus read FBus;
     property Cpu: TCpu6502 read FCpu;
     property Ppu: TPpu read FPpu;
     property Apu: TApu read FApu;
@@ -926,7 +929,7 @@ begin
   FApu.ConsumeDmcAbort;
   if FMapperHasCpuClock then
     FCartridge.Mapper.ClockCpu;
-  FCpu.SetIrqLine(FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
+  FCpu.SetIrqLine(FBus.VsIRQ or FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
 
   // A newly due DMC request still arbitrates for this very CPU cycle.
   if FApu.DmcDmaRequested and not FCpu.NextCycleIsWrite then
@@ -942,9 +945,12 @@ begin
 
   FPpu.ClockFast(1);
   if FMapperIrqAfterCpuAccess then
-    FCpu.SetIrqLine(FApu.IrqPending or FCartridge.Mapper.IrqPending);
+    FCpu.SetIrqLine(FBus.VsIRQ or FApu.IrqPending or FCartridge.Mapper.IrqPending);
   if FPpu.ConsumeNmi then
+  begin
+    NMIDetected := True;
     FCpu.TriggerNmi;
+  end;
   FCpu.PollInterrupts;
   if FPpu.FrameReady then
     FBus.ClockCoinFrame;
@@ -1021,7 +1027,7 @@ begin
     FDmcDmaCycles := 0;
   if FMapperHasCpuClock then
     FCartridge.Mapper.ClockCpu;
-  FCpu.SetIrqLine(FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
+  FCpu.SetIrqLine(FBus.VsIRQ or FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
 
   var DmcHaltStarted := False;
   if (FDmcDmaCycles = 0) and FApu.DmcDmaRequested then
@@ -1083,7 +1089,7 @@ begin
   if FMapperHasCpuBus then
     FCartridge.Mapper.ClockCpuBus(FBus.CpuAddress);
   if FMapperHasCpuBus then
-    FCpu.SetIrqLine(FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
+    FCpu.SetIrqLine(FBus.VsIRQ or FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
 
   // Register access precedes interrupt sampling within phi2. Keep one PPU
   // dot between them, including when the access reads/clears PPUSTATUS.
@@ -1093,9 +1099,12 @@ begin
     else
       FPpu.Clock;
   if FMapperIrqAfterCpuAccess then
-    FCpu.SetIrqLine(FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
+    FCpu.SetIrqLine(FBus.VsIRQ or FApu.IrqPending or (FMapperHasIrq and FCartridge.Mapper.IrqPending));
   if FPpu.ConsumeNmi then
+  begin
+    NMIDetected := True;
     FCpu.TriggerNmi;
+  end;
   FCpu.PollInterrupts;
 
   if FPpu.FrameReady and not WasFrameReady then

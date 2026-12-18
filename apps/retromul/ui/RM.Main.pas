@@ -147,8 +147,9 @@ type
     FControllers: TObject;
     {$IF Defined(LINUX) and not Defined(ANDROID)}
     FFramePollEnabled: Boolean;
-    FFramePollModule: NativeUInt;
-    FFramePollSourceId: Cardinal;
+    FFramePollBusy: Boolean;
+    FFramePollService: IFMXTimerService;
+    FFramePollTimer: TFmxHandle;
     {$ENDIF}
     FAchievementNoticeRevision: UInt64;
     FAchievementNoticeQueue: TQueue<TAchievementNotice>;
@@ -160,7 +161,7 @@ type
     FHelpResumeCore: IEmulationCore;
     {$ENDIF}
     {$IF Defined(LINUX) and not Defined(ANDROID)}
-    class function GtkFramePoll(Data: Pointer): Integer; cdecl; static;
+    procedure PollVideoFrame;
     procedure AttachFramePoll;
     procedure DetachFramePoll;
     {$ENDIF}
@@ -328,7 +329,7 @@ uses
     Androidapi.JNI.Net
   {$ENDIF}
   {$IF Defined(LINUX) and not Defined(ANDROID)}
-    , Posix.Stdlib, Posix.Dlfcn, FMX.Platform.Linux
+    , Posix.Stdlib
   {$ENDIF};
 
 {$R *.fmx}
@@ -1182,95 +1183,48 @@ begin
 end;
 
 {$IF Defined(LINUX) and not Defined(ANDROID)}
-class function TFormMain.GtkFramePoll(Data: Pointer): Integer;
+procedure TFormMain.PollVideoFrame;
 begin
-  Result := 1;
-  var Form := TFormMain(Data);
+  if FFramePollBusy or not HasFramePoll or (FControllers = nil) then
+    Exit;
+  FFramePollBusy := True;
   try
-    TMainControllers(Form.FControllers).Session.FramePollTick;
-  except
-    Application.HandleException(Form);
+    try
+      TMainControllers(FControllers).Session.FramePollTick;
+    except
+      Application.HandleException(Self);
+    end;
+  finally
+    FFramePollBusy := False;
   end;
 end;
 
 procedure TFormMain.AttachFramePoll;
 const
-  G_PRIORITY_DEFAULT = 0;
-  // Milliseconds between checks of the core's frame mailbox.
-  FRAME_POLL_INTERVAL = 1;
-type
-  TGSourceFunc = function(Data: Pointer): Integer; cdecl;
-
-  TGTimeoutAddFull = function(Priority: Integer; Interval: Cardinal; Callback: TGSourceFunc; Data, Notify: Pointer): Cardinal; cdecl;
-
-  TGtkListWindows = function: Pointer; cdecl;
-
-  TGListFind = function(List, Data: Pointer): Pointer; cdecl;
-
-  TGListFree = procedure(List: Pointer); cdecl;
+  FramePollInterval = 1;
 var
-  AddTimeout: TGTimeoutAddFull;
-  ListWindows: TGtkListWindows;
-  ListFind: TGListFind;
-  ListFree: TGListFree;
+  Service: IFMXTimerService;
 begin
   if not FFramePollEnabled or HasFramePoll or not IsHandleAllocated or not Visible then
     Exit;
-  var LinuxHandle := FormToHandle(Self);
-  var Widget := LinuxHandle.NativeHandle;
-  if Widget = nil then
-    Exit;
-
-  // Resolve GTK from the running FMXLinux backend. Other FMUX backends can
-  // return a native handle with a different representation.
-  var Module := dlopen('libgtk-3.so.0', RTLD_LAZY or RTLD_NOLOAD);
-  if Module = 0 then
-    Exit;
-  try
-    @AddTimeout := dlsym(Module, 'g_timeout_add_full');
-    @ListWindows := dlsym(Module, 'gtk_window_list_toplevels');
-    @ListFind := dlsym(Module, 'g_list_find');
-    @ListFree := dlsym(Module, 'g_list_free');
-    if not Assigned(AddTimeout) or not Assigned(ListWindows) or
-      not Assigned(ListFind) or not Assigned(ListFree) or
-      (dlsym(Module, 'g_source_remove') = nil) then
-      Exit;
-
-    var Windows := ListWindows();
-    try
-      if ListFind(Windows, Widget) = nil then
-        Exit;
-    finally
-      ListFree(Windows);
-    end;
-
-    // Read ready frames independently of the GTK frame clock. Under some
-    // compositors the clock runs near 60 Hz and can miss published frames.
-    // GTK still schedules the requested repaint in its own frame cycle.
-    FFramePollSourceId := AddTimeout(G_PRIORITY_DEFAULT, FRAME_POLL_INTERVAL, GtkFramePoll, Self, nil);
-    if FFramePollSourceId <> 0 then
-    begin
-      FFramePollModule := Module;
-      Module := 0;
-    end;
-  finally
-    if Module <> 0 then
-      dlclose(Module);
+  // Drain the single-frame mailbox on the UI thread independently of the
+  // slower input/update timer. Keep that timer as the fallback.
+  if TPlatformServices.Current.SupportsPlatformService(IFMXTimerService, Service) then
+  begin
+    FFramePollTimer := Service.CreateTimer(FramePollInterval, PollVideoFrame);
+    if (FFramePollTimer <> 0) and (FFramePollTimer <> cIdNoTimer) then
+      FFramePollService := Service;
   end;
 end;
 
 procedure TFormMain.DetachFramePoll;
-var
-  RemoveSource: function(SourceId: Cardinal): Integer; cdecl;
 begin
   if not HasFramePoll then
     Exit;
-  var SourceId := FFramePollSourceId;
-  FFramePollSourceId := 0;
-  @RemoveSource := dlsym(FFramePollModule, 'g_source_remove');
-  RemoveSource(SourceId);
-  dlclose(FFramePollModule);
-  FFramePollModule := 0;
+  var Service := FFramePollService;
+  FFramePollService := nil;
+  Service.DestroyTimer(FFramePollTimer);
+  FFramePollTimer := 0;
 end;
 
 procedure TFormMain.SetFramePollEnabled(Enabled: Boolean);
@@ -1284,7 +1238,7 @@ end;
 
 function TFormMain.HasFramePoll: Boolean;
 begin
-  Result := FFramePollSourceId <> 0;
+  Result := FFramePollService <> nil;
 end;
 
 procedure TFormMain.CreateHandle;

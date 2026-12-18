@@ -3,14 +3,41 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, HW.M68k, HW.I8751,
-  HW.SegaArcade.Cartridge, HW.SegaArcade.Video, Core.Emulation.Types,
+  System.SysUtils, System.UITypes, System.Generics.Collections, HW.M68k,
+  HW.I8751, HW.SegaArcade.Cartridge, HW.SegaArcade.Video, Core.Emulation.Types,
   Core.Snapshots;
 
 type
-  TSegaArcadeConsole = class abstract
+  TSegaArcadeMachine = class abstract
   protected
     FCart: TSegaArcadeCartridge;
+    FInput: TEmulatorInput;
+    FCoins: array[0..1] of Integer;
+    FFrameNumber: Int64;
+  public
+    DIP: array[0..1] of Byte;
+    constructor Create(Cart: TSegaArcadeCartridge); virtual;
+    function ScreenPixels: TArray<TAlphaColor>; virtual; abstract;
+    function ScreenWidth: Integer; virtual;
+    function ScreenHeight: Integer; virtual;
+    procedure SetInput(const Input: TEmulatorInput);
+    procedure InsertCoin(Player: Integer);
+    procedure AddPointerMotion(DX, DY: Integer); virtual;
+    property FrameNumber: Int64 read FFrameNumber;
+    procedure Reset; virtual; abstract;
+    procedure RunFrame; virtual; abstract;
+    function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal; virtual; abstract;
+    function AudioSamples: TArray<SmallInt>; virtual; abstract;
+    function FrameRate: Double; virtual; abstract;
+    function Battery: TBytes; virtual; abstract;
+    procedure LoadBattery(const Data: TBytes); virtual; abstract;
+    procedure SerializeState(State: TStateArchive); virtual; abstract;
+  end;
+
+  TSegaArcadeMachineClass = class of TSegaArcadeMachine;
+
+  TSegaArcadeConsole = class abstract(TSegaArcadeMachine)
+  protected
     FProgram, FKey: TBytes;
     FCryptoState: Byte;
     FCryptoIRQ, FResetting: Boolean;
@@ -26,9 +53,7 @@ type
     FRAM: array[0..$1FFF] of Word;
     FMapper: array[0..$1F] of Byte;
     FPPI: array[0..3] of Byte;
-    FInput: TEmulatorInput;
-    FCoins: array[0..1] of Integer;
-    FTime, FFrameNumber: Int64;
+    FTime: Int64;
     function CreateVideo: TSegaArcadeVideo; virtual; abstract;
     procedure CreateAudio; virtual; abstract;
     procedure ResetAudio; virtual; abstract;
@@ -64,25 +89,21 @@ type
     function Pad(const Buttons: TEmulatorButtons): Byte;
   public
     Video: TSegaArcadeVideo;
-    DIP: array[0..1] of Byte; // SW1 coinage, SW2 game options.
-    constructor Create(Cart: TSegaArcadeCartridge); virtual;
+    constructor Create(Cart: TSegaArcadeCartridge); override;
+    function ScreenPixels: TArray<TAlphaColor>; override;
     destructor Destroy; override;
-    procedure Reset; virtual;
-    procedure RunFrame;
-    function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
-    function AudioSamples: TArray<SmallInt>; virtual; abstract;
-    function FrameRate: Double; virtual; abstract;
+    procedure Reset; override;
+    procedure RunFrame; override;
+    function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal; override;
+    function AudioSamples: TArray<SmallInt>; override; abstract;
+    function FrameRate: Double; override; abstract;
     function ReadWord(Address: Cardinal): Word;
     procedure WriteWord(Address: Cardinal; Value: Word; HighByte: Boolean = True; LowByte: Boolean = True);
-    procedure SetInput(const Input: TEmulatorInput);
-    procedure AddPointerMotion(DX, DY: Integer); virtual;
-    procedure InsertCoin(Player: Integer);
-    function Battery: TBytes;
-    procedure LoadBattery(const Data: TBytes);
-    procedure SerializeState(State: TStateArchive); virtual;
+    function Battery: TBytes; override;
+    procedure LoadBattery(const Data: TBytes); override;
+    procedure SerializeState(State: TStateArchive); override;
     property CPU: TM68kState read FCPU;
     property MCU: TI8751 read FMCU;
-    property FrameNumber: Int64 read FFrameNumber;
   end;
 
   TSegaArcadeConsoleClass = class of TSegaArcadeConsole;
@@ -119,10 +140,32 @@ begin
     Clown68000Interrupt(Console.FCPU, 0);
 end;
 
-constructor TSegaArcadeConsole.Create(Cart: TSegaArcadeCartridge);
+constructor TSegaArcadeMachine.Create(Cart: TSegaArcadeCartridge);
 begin
   inherited Create;
   FCart := Cart;
+  for var I := 0 to 1 do
+    DIP[I] := Cart.RomSet.DIPs[I];
+end;
+
+function TSegaArcadeMachine.ScreenWidth: Integer;
+begin
+  Result := SEGA_ARCADE_WIDTH;
+end;
+
+function TSegaArcadeMachine.ScreenHeight: Integer;
+begin
+  Result := SEGA_ARCADE_HEIGHT;
+end;
+
+function TSegaArcadeConsole.ScreenPixels: TArray<TAlphaColor>;
+begin
+  Result := Video.Pixels;
+end;
+
+constructor TSegaArcadeConsole.Create(Cart: TSegaArcadeCartridge);
+begin
+  inherited Create(Cart);
   FProgram := Cart['maincpu'];
   FKey := Cart['maincpu:key'];
   FOpcodeCache := TDictionary<UInt64, Word>.Create;
@@ -146,8 +189,6 @@ begin
     FMCU.ReadPort := MCUPortRead;
     FMCU.WritePort := MCUPortWrite;
   end;
-  for var I := 0 to 1 do
-    DIP[I] := Cart.RomSet.DIPs[I];
   Reset;
 end;
 
@@ -511,16 +552,16 @@ begin
       Dec(FCoins[I]);
 end;
 
-procedure TSegaArcadeConsole.SetInput(const Input: TEmulatorInput);
+procedure TSegaArcadeMachine.SetInput(const Input: TEmulatorInput);
 begin
   FInput := Input;
 end;
 
-procedure TSegaArcadeConsole.AddPointerMotion(DX, DY: Integer);
+procedure TSegaArcadeMachine.AddPointerMotion(DX, DY: Integer);
 begin
 end;
 
-procedure TSegaArcadeConsole.InsertCoin(Player: Integer);
+procedure TSegaArcadeMachine.InsertCoin(Player: Integer);
 begin
   if not (Player in [1, 2]) then
     raise EArgumentOutOfRangeException.Create('Arcade coin player');

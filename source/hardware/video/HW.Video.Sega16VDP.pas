@@ -164,6 +164,7 @@ type
   TBlitLookupTables = record
     Normal: TBlitLookup;
     ShadowHighlight: TBlitLookup;
+    Arcade, ArcadeShadow: TBlitLookup;
     ForcedLayer: TBlitLookup;
   end;
 
@@ -240,11 +241,11 @@ procedure RenderForegroundPlane(var Vdp: TVDP; LeftBoundary: Cardinal; RightBoun
 
 procedure RenderSpritePlane(var PlaneMetapixels: array of Byte; var SpriteMetapixels: array of Byte; const BlitLookupList: TBlitLookup; Mask: Cardinal; LeftBoundaryPixels: Cardinal; RightBoundaryPixels: Cardinal);
 
-procedure RenderForegroundAndSpritePlanes(var Vdp: TVDP; Scanline: Cardinal; var PlaneMetapixels: array of Byte; var SpriteMetapixels: array of Byte; WindowPlane: Byte; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer);
+procedure RenderForegroundAndSpritePlanes(var Vdp: TVDP; Scanline: Cardinal; var PlaneMetapixels: array of Byte; var SpriteMetapixels: array of Byte; WindowPlane: Byte; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer; ArcadePalette: Boolean = False);
 
 procedure VDPBeginScanline(var Vdp: TVDP);
 
-procedure VDPEndScanline(var Vdp: TVDP; Scanline: Cardinal; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer);
+procedure VDPEndScanline(var Vdp: TVDP; Scanline: Cardinal; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer; ArcadePalette: Boolean = False);
 
 function VDPReadData(var Vdp: TVDP): Cardinal;
 
@@ -708,6 +709,15 @@ begin
       end;
 
       BlitLookup.ShadowHighlight.Lower[NewPixel].Pixels[OldPixel] := Byte(Output);
+      // System C exposes the sprite select signal to an external palette.
+      // $C0 marks a sprite, leaving $40/$80 for shadow/highlight operators.
+      if DrawNewPixel then
+        BlitLookup.Arcade.Lower[NewPixel].Pixels[OldPixel] := Byte(NewColourIndex or $C0)
+      else
+        BlitLookup.Arcade.Lower[NewPixel].Pixels[OldPixel] := Byte(OldColourIndex);
+      if DrawNewPixel and (NewColourIndex < $3E) then
+        Output := NewColourIndex or $C0;
+      BlitLookup.ArcadeShadow.Lower[NewPixel].Pixels[OldPixel] := Byte(Output);
       BlitLookup.ForcedLayer.Lower[NewPixel].Pixels[OldPixel] := Byte(OldPixel and (NewColourIndex or not COLOUR_INDEX_MASK));
     end;
   end;
@@ -1147,7 +1157,7 @@ begin
   end;
 end;
 
-procedure RenderForegroundAndSpritePlanes(var Vdp: TVDP; Scanline: Cardinal; var PlaneMetapixels: array of Byte; var SpriteMetapixels: array of Byte; WindowPlane: Byte; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer);
+procedure RenderForegroundAndSpritePlanes(var Vdp: TVDP; Scanline: Cardinal; var PlaneMetapixels: array of Byte; var SpriteMetapixels: array of Byte; WindowPlane: Byte; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer; ArcadePalette: Boolean);
 begin
   var Temp133: Integer;
   var Temp135: Cardinal;
@@ -1202,7 +1212,14 @@ begin
     if Vdp.State.Debug.HideLayers = 0 then
     begin
       RenderForegroundPlane(Vdp, LeftBoundary, RightBoundary, Scanline, PlaneMetapixels, BlitLookup.Normal, WindowPlane);
-      if Vdp.State.ShadowHighlightEnabled <> 0 then
+      if ArcadePalette then
+      begin
+        if Vdp.State.ShadowHighlightEnabled <> 0 then
+          RenderSpritePlane(PlaneMetapixels, SpriteMetapixels, BlitLookup.ArcadeShadow, $FF, LeftBoundaryPixels, RightBoundaryPixels)
+        else
+          RenderSpritePlane(PlaneMetapixels, SpriteMetapixels, BlitLookup.Arcade, $FF, LeftBoundaryPixels, RightBoundaryPixels);
+      end
+      else if Vdp.State.ShadowHighlightEnabled <> 0 then
         RenderSpritePlane(PlaneMetapixels, SpriteMetapixels, BlitLookup.ShadowHighlight, $FF, LeftBoundaryPixels, RightBoundaryPixels)
       else
         RenderSpritePlane(PlaneMetapixels, SpriteMetapixels, BlitLookup.Normal, $3F, LeftBoundaryPixels, RightBoundaryPixels);
@@ -1240,7 +1257,7 @@ begin
   Move(Vdp.State.Vsram[0], Vdp.State.VsramCache[0], SizeOf(Vdp.State.VsramCache));
 end;
 
-procedure VDPEndScanline(var Vdp: TVDP; Scanline: Cardinal; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer);
+procedure VDPEndScanline(var Vdp: TVDP; Scanline: Cardinal; ScanlineRenderedCallback: TVDPScanlineRenderedCallback; ScanlineRenderedCallbackUserData: Pointer; ArcadePalette: Boolean);
 begin
   var PlaneMetapixelsBuffer: array[0..MAX_PLANE_PIXELS + 2 * PLANE_PADDING - 1] of Byte;
   var SpriteMetapixelsBuffer: array[0..MAX_PLANE_PIXELS + 2 * SPRITE_PADDING - 1] of Byte;
@@ -1260,8 +1277,8 @@ begin
   begin
     RenderScrollPlane(Vdp, 0, (Add32(GetVisibleTilePairs(Vdp), Mul32(Add32(Cardinal(GetWidescreenTiles(Vdp)), 2 - 1) div 2, 2))), Scanline, PlaneMetapixelsBuffer, BlitLookup.Normal, 1);
   end;
-  RenderForegroundAndSpritePlanes(Vdp, Scanline, PlaneMetapixelsBuffer, SpriteMetapixelsBuffer, 1, ScanlineRenderedCallback, ScanlineRenderedCallbackUserData);
-  RenderForegroundAndSpritePlanes(Vdp, Scanline, PlaneMetapixelsBuffer, SpriteMetapixelsBuffer, 0, ScanlineRenderedCallback, ScanlineRenderedCallbackUserData);
+  RenderForegroundAndSpritePlanes(Vdp, Scanline, PlaneMetapixelsBuffer, SpriteMetapixelsBuffer, 1, ScanlineRenderedCallback, ScanlineRenderedCallbackUserData, ArcadePalette);
+  RenderForegroundAndSpritePlanes(Vdp, Scanline, PlaneMetapixelsBuffer, SpriteMetapixelsBuffer, 0, ScanlineRenderedCallback, ScanlineRenderedCallbackUserData, ArcadePalette);
 end;
 
 function VDPReadData(var Vdp: TVDP): Cardinal;

@@ -11,6 +11,7 @@ type
   TSegaArcadeRomFile = record
     Region, Name: string;
     CRC: Cardinal;
+    PreferredCRC: Cardinal; // Optional complete chip in place of a known incomplete dump
     Offset, Size, Stride, SourceOffset, FileSize: Integer;
   end;
 
@@ -74,6 +75,8 @@ begin
     Result.Files[i].Stride := StrToInt(V[5]);
     Result.Files[i].SourceOffset := StrToInt(V[6]);
     Result.Files[i].FileSize := StrToInt(V[7]);
+    if Length(V) > 8 then
+      Result.Files[i].PreferredCRC := StrToUInt(V[8]);
   end;
 end;
 

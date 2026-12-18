@@ -710,6 +710,14 @@ begin
   begin
     if (FState.Session.Emulation <> nil) and ((FView.Focused = nil) or not (FView.Focused.GetObject is TCustomEdit)) then
     begin
+      if FState.Session.Emulation.HasCoinAcceptor and (FState.Input.Manager is TGamepadInputManager) and
+        FState.Input.Manager.Enabled and not FState.Input.Manager.Capturing and
+        not FState.Session.OpeningRom and not (ssAlt in Shift) and not (ssCtrl in Shift) then
+      begin
+        var NativeCode := HostKeyCode(Key, KeyChar);
+        if (NativeCode <= High(FState.Input.KeysDown)) and not FState.Input.KeysDown[NativeCode] then
+          TGamepadInputManager(FState.Input.Manager).QueueKeyPress(HostKeyToHid(NativeCode));
+      end;
       Key := 0;
       KeyChar := #0;
     end;

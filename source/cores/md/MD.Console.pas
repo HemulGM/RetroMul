@@ -15,6 +15,14 @@ type
 
   TMDButtons = set of TMDButton;
 
+  TMDArcadeBus = class abstract
+  public
+    SoundRAM: TBytes;
+    OnScanline: procedure(Line: Integer) of object;
+    function Read(Address: Cardinal; Time: Int64; out Data: Word): Boolean; virtual; abstract;
+    function Write(Address: Cardinal; Time: Int64; Data: Word; Hi, Lo: Boolean): Boolean; virtual; abstract;
+  end;
+
   TMDConsole = class
   private
     FCartridge: TMDCartridge;
@@ -25,6 +33,7 @@ type
     FCDAudioEnabled, F32XAudioEnabled: Boolean;
     FCDVolume, F32XVolume: Integer;
     FCPU: TM68kState;
+    FArcadeBus: TMDArcadeBus;
     FCPUCallbacks: TM68kReadWriteCallbacks;
     FZ80: TZ80State;
     FZ80Callbacks: TZ80ReadAndWriteCallbacks;
@@ -83,7 +92,10 @@ type
     function GetBatteryDirty: Boolean;
   public
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
-    constructor Create(const Data: TBytes; const Extension: string; Disc: TCDDisc = nil);
+    constructor Create(const Data: TBytes; const Extension: string; Disc: TCDDisc = nil; Arcade: TMDArcadeBus = nil);
+    procedure PulseLevel7;
+    procedure ResetMainCPU;
+    property MasterTime: Int64 read FFrameTime;
     destructor Destroy; override;
     property CramDots: Boolean read FCramDots write FCramDots;
     property CDVolume: Integer read FCDVolume write FCDVolume;
@@ -149,7 +161,9 @@ end;
 procedure CPUAck(User: Pointer);
 begin
   var C := TMDConsole(User);
-  if C.FCPU.PendingInterrupt = 6 then
+  if C.FCPU.PendingInterrupt = 7 then
+    C.FCPU.PendingInterrupt := 0
+  else if C.FCPU.PendingInterrupt = 6 then
     C.FVInt := False
   else
     C.FHInt := False;
@@ -285,7 +299,7 @@ begin
   // The frontend does not expose the cartridge debug output.
 end;
 
-constructor TMDConsole.Create(const Data: TBytes; const Extension: string; Disc: TCDDisc);
+constructor TMDConsole.Create(const Data: TBytes; const Extension: string; Disc: TCDDisc; Arcade: TMDArcadeBus);
 begin
   var StartAddress, EndAddress: Cardinal;
   inherited Create;
@@ -294,7 +308,8 @@ begin
   F32XVolume := 100;
   FCDAudioEnabled := True;
   F32XAudioEnabled := True;
-  FCartridge := TMDCartridge.Create(Data, Extension);
+  FArcadeBus := Arcade;
+  FCartridge := TMDCartridge.Create(Data, Extension, Arcade <> nil);
   FMapper := TMDMapper.Create(FCartridge);
   if FCartridge.EEPROMConfig.Mode <> TEEPROM24CxxMode.None then
     FEEPROM := TSerialEEPROM24Cxx.Create(FCartridge.EEPROMConfig);
@@ -324,7 +339,7 @@ begin
     FCD := TMDMegaCD.Create(Data, Disc, FMasterClock);
   SetLength(FFrame, 320 * 480);
   SetLength(FAudio, 2048 * 2);
-  if (FEEPROM = nil) and not FMapper.HasBattery and (FCartridge.ReadWord($1B0) = $5241) then
+  if (Arcade = nil) and (FEEPROM = nil) and not FMapper.HasBattery and (FCartridge.ReadWord($1B0) = $5241) then
   begin
     StartAddress := (Cardinal(FCartridge.ReadWord($1B4)) shl 16) or FCartridge.ReadWord($1B6);
     EndAddress := (Cardinal(FCartridge.ReadWord($1B8)) shl 16) or FCartridge.ReadWord($1BA);
@@ -433,8 +448,20 @@ begin
   Clown68000Reset(FCPU, FCPUCallbacks);
 end;
 
+procedure TMDConsole.ResetMainCPU;
+begin
+  Clown68000Reset(FCPU, FCPUCallbacks);
+end;
+
+procedure TMDConsole.PulseLevel7;
+begin
+  FCPU.PendingInterrupt := 7;
+end;
+
 procedure TMDConsole.UpdateIRQ;
 begin
+  if FCPU.PendingInterrupt = 7 then
+    Exit;
   if FVInt and (FVDP.State.VIntEnabled <> 0) then
     FCPU.PendingInterrupt := 6
   else if FHInt and (FVDP.State.HIntEnabled <> 0) then
@@ -548,6 +575,8 @@ begin
   var Index: Cardinal;
   var V: Byte;
   Address := Address and $FFFFFE;
+  if (FArcadeBus <> nil) and FArcadeBus.Read(Address, FBusTime, Result) then
+    Exit;
   if FCD <> nil then
   begin
     FCD.Advance(FBusTime);
@@ -668,6 +697,8 @@ begin
   var Index: Cardinal;
   var V: Byte;
   Address := Address and $FFFFFE;
+  if (FArcadeBus <> nil) and FArcadeBus.Write(Address, FBusTime, Value, HighByte, LowByte) then
+    Exit;
   if FCD <> nil then
   begin
     FCD.Advance(FBusTime);
@@ -837,6 +868,8 @@ end;
 
 function TMDConsole.ReadZ80(Address: Word): Byte;
 begin
+  if (FArcadeBus <> nil) and (Address and $E000 = $2000) and (FArcadeBus.SoundRAM <> nil) then
+    Exit(FArcadeBus.SoundRAM[Address and $1FFF]);
   if Address < $4000 then
     Result := FZRAM[Address and $1FFF]
   else if Address < $6000 then
@@ -861,6 +894,11 @@ end;
 
 procedure TMDConsole.WriteZ80(Address: Word; Value: Byte);
 begin
+  if (FArcadeBus <> nil) and (Address and $E000 = $2000) and (FArcadeBus.SoundRAM <> nil) then
+  begin
+    FArcadeBus.SoundRAM[Address and $1FFF] := Value;
+    Exit;
+  end;
   if Address < $4000 then
     FZRAM[Address and $1FFF] := Value
   else if Address < $6000 then
@@ -1033,6 +1071,8 @@ begin
   for var Line := 0 to FLines - 1 do
   begin
     FScanline := Line;
+    if (FArcadeBus <> nil) and Assigned(FArcadeBus.OnScanline) then
+      FArcadeBus.OnScanline(Line);
     FRasterX := 0;
     FRasterReady := False;
     if Line = 0 then

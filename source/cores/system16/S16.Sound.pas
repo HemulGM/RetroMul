@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, HW.Z80, HW.Sound.YM2151OKI, S16.UPD7751, Core.Snapshots;
+  System.SysUtils, HW.Z80, HW.Sound.YM2151OKI, S16.UPD7751, HW.Sound.UPD7759,
+  Core.Snapshots;
 
 type
   TS16Sound = class
@@ -300,23 +301,8 @@ end;
 // NEC uPD7759 slave ADPCM state machine. Step values from NEC/MAME
 // (Juergen Buchmueller and the MAME contributors, BSD-3-Clause).
 procedure TS16Sound.Decode(Nibble: Integer);
-const
-  Steps: array[0..15, 0..7] of SmallInt = (
-    (0, 0, 1, 2, 3, 5, 7, 10), (0, 1, 2, 3, 4, 6, 8, 13),
-    (0, 1, 2, 4, 5, 7, 10, 15), (0, 1, 3, 4, 6, 9, 13, 19),
-    (0, 2, 3, 5, 8, 11, 15, 23), (0, 2, 4, 7, 10, 14, 19, 29),
-    (0, 3, 5, 8, 12, 16, 22, 33), (1, 4, 7, 10, 15, 20, 29, 43),
-    (1, 4, 8, 13, 18, 25, 35, 53), (1, 6, 10, 16, 22, 31, 43, 64),
-    (2, 7, 12, 19, 27, 37, 51, 76), (2, 9, 16, 24, 34, 46, 64, 96),
-    (3, 11, 19, 29, 41, 57, 79, 117), (4, 13, 24, 36, 50, 69, 96, 143),
-    (4, 16, 29, 44, 62, 85, 118, 175), (6, 20, 36, 54, 76, 104, 144, 214));
-  Adjust: array[0..7] of ShortInt = (-1, -1, 0, 0, 1, 2, 2, 3);
 begin
-  var Delta := Integer(Steps[FUPDStep, Nibble and 7]);
-  if Nibble and 8 <> 0 then
-    Delta := -Delta;
-  FUPDSample := EnsureRange(FUPDSample + Delta, -32768, 32767);
-  FUPDStep := EnsureRange(FUPDStep + Adjust[Nibble and 7], 0, 15);
+  Decode7759(Nibble, FUPDStep, FUPDSample);
 end;
 
 procedure TS16Sound.UPDStep;

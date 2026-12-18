@@ -2,7 +2,7 @@
 
 ![RetroMul](https://github.com/HemulGM/RetroMul/blob/main/screen/screen0_en.png?raw=true)
 
-RetroMul is a multi-system retro game emulator written in Delphi with a FireMonkey interface. It runs games for NES / Famicom, Game Boy, Game Boy Color, Game Boy Advance, SEGA Mega Drive / Genesis, SEGA CD / Mega-CD, SEGA 32X, SEGA SG-1000 / SC-3000 / SF-7000, Othello Multivision, SEGA Master System / Mark III, SEGA Game Gear, Super Nintendo, Neo Geo MVS / AES, Neo Geo CD, Neo Geo Pocket / Pocket Color, Bandai WonderSwan / WonderSwan Color, Sony PlayStation, Capcom Play System I / II / III, and the PC Engine / TurboGrafx / SuperGrafx family. The repository also includes RetroTune, a companion music player, and RetromulTerm, a Windows console frontend.
+RetroMul is a multi-system retro game emulator written in Delphi with a FireMonkey interface. It supports home consoles, handhelds, arcade boards, home computers, Adobe Flash and Java ME. The repository also includes RetroTune, a companion music player.
 
 ## Supported systems and ROM formats
 
@@ -10,7 +10,10 @@ The table lists registered systems. Supported files and ROM sets can also be loa
 
 | System | Supported formats |
 | --- | --- |
+| Amstrad CPC (464 / 664 / 6128) | Disk images `.dsk`, tapes `.cdt`, snapshots `.sna`, boot files `.cpc` |
 | Atari 8-bit (400 / 800 / XL / XE / XEGS) | `.car`, `.rom`, `.bin`, `.atr`, `.xfd`, `.xex`, `.com` |
+| Atari ST / STE | Floppy disk images `.st`, `.msa`, `.ipf` |
+| Commodore 64 | Programs `.prg`, cartridges `.crt`, disks `.d64`, `.d81`, `.g64`, multipart ZipCode sets (`1!name.z64` through `4!name.z64`, optional `5!name.z64`), `.t64`, `.tap`, `.c64` |
 | Atari 2600 | `.a26`; `.bin`, `.rom` |
 | Atari 5200 | `.a52`, Atari 5200 `.car`; `.bin`, `.rom` |
 | Atari 7800 | `.a78`, `.bin`, `.rom` |
@@ -36,9 +39,14 @@ The table lists registered systems. Supported files and ROM sets can also be loa
 | SEGA Mega Drive / Genesis | `.md`, `.bin`, `.gen`, `.smd` |
 | SEGA CD / Mega-CD | `.cue`, `.iso`, `.chd`, `.mds`, `.nrg` |
 | SEGA 32X | `.32x`, `.bin`, `.gen`, `.md`, `.smd` |
+| Nintendo VS. UniSystem / DualSystem, PlayChoice-10 (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
+| SEGA SG-1000 Arcade, Mega Drive Arcade Bootlegs, Mega Play, Mega-Tech (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
+| SEGA System 1 / 2 and ST-V (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
+| SEGA System E / C / C2 | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
 | SEGA System 16A / 16B | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
 | SEGA System 18 | Catalogued MAME `.zip`, `.7z`, `.rar` sets |
 | SEGA System 32 (experimental) | Catalogued MAME `.zip`, `.7z`, `.rar` |
+| SEGA NAOMI | Cartridge sets, flat images (`.dat`, `.bin`, `.rom`, `.raw`, `.dimm`), `.lst` (`.ic22`, `.ic11`, `.2f`), `.chd` or `.gdi` + `.pic`, `.data` |
 | Sammy Atomiswave | Complete MAME cartridge sets in `.zip`, `.7z`, `.rar` |
 | SEGA SG-1000 | `.sg` (`.sms`) |
 | SEGA SC-3000 | `.sc` |
@@ -399,7 +407,6 @@ RAD Studio and MSBuild include this file automatically when it exists. The build
 | --- | --- |
 | `apps/retromul` | Emulator frontend, with `ui`, `controllers`, `settings`, `input` and `platform` modules |
 | `apps/retrotune` | Music player project and forms |
-| `apps/terminal` | Windows console frontend |
 | `source/runtime` | Shared contracts, emulator factory, timing, snapshots, configuration, storage and catalog |
 | `source/platforms/<id>` | Adapters, registration, settings, controls and all frontend integration for the matching core folder |
 | `source/cores` | System-specific emulation, cartridges, audio machines and firmware |
@@ -408,7 +415,7 @@ RAD Studio and MSBuild include this file automatically when it exists. The build
 | `source/media/audio` | Native audio codecs, file formats, trackers, synthesis, processing and export |
 | `source/ui` | Shared FMX controls, SVG rendering and shaders |
 | `apps/*/*.dproj` | Explicit relative unit search paths and module references |
-| `source/platforms/RetroMul.Platforms.pas` | Explicit platform composition and calls to platform class registration methods |
+| `apps/retromul/RetroMul.Platforms.pas` | Explicit platform composition and calls to platform class registration methods |
 | `dependencies` | Git submodules: DelphiWinUI3, FMXVibration, FMXInput and PCMAudio |
 
 Initialize dependencies with `git submodule update --init --recursive`. Their repository URLs and pinned commits are unchanged; the logical submodule names in `.gitmodules` are retained so existing Git metadata continues to work. DelphiWinUI3's nested submodules remain part of that dependency. Do not add dependency contents to the parent repository as ordinary files.

@@ -11,6 +11,7 @@ type
 
   TSMSVDP = class(TTMS9918VDP)
   private
+    FOpaque: array[0..255] of Boolean;
     FExtra: array[0..7] of Byte;
     FCRAM: array[0..31] of Byte;
     FCode, FLineCounter, FYScroll: Byte;
@@ -30,6 +31,8 @@ type
   protected
     function Color(Index: Integer): TAlphaColor; override;
   public
+    procedure SwapVRAM(var Bank: TBytes);
+    function Opaque(X: Integer): Boolean; inline;
     constructor Create(OriginalVDP: Boolean = False; GameGear: Boolean = False);
     procedure Reset; override;
     function ReadStatus: Byte; override;
@@ -63,6 +66,22 @@ begin
       Pixels[Column] := (Bits shr (7 - Column)) and 1;
     Move(Pixels, PlanePixels[Bits], SizeOf(Pixels));
   end;
+end;
+
+procedure TSMSVDP.SwapVRAM(var Bank: TBytes);
+begin
+  if Length(Bank) <> SizeOf(FVRAM) then
+    raise EArgumentException.Create('VDP VRAM bank size');
+  var Temp: array[0..$3FFF] of Byte;
+  Move(FVRAM, Temp, SizeOf(Temp));
+  Move(Bank[0], FVRAM, SizeOf(Temp));
+  Move(Temp, Bank[0], SizeOf(Temp));
+  FillChar(FTileDirty, SizeOf(FTileDirty), 1);
+end;
+
+function TSMSVDP.Opaque(X: Integer): Boolean;
+begin
+  Result := FOpaque[X];
 end;
 
 constructor TSMSVDP.Create(OriginalVDP, GameGear: Boolean);
@@ -353,6 +372,7 @@ end;
 
 procedure TSMSVDP.RenderLineContent(Y: Integer);
 begin
+  FillChar(FOpaque, SizeOf(FOpaque), 0);
   if FRegisters[0] and 4 = 0 then
   begin
     inherited RenderLine(Y);
@@ -415,6 +435,7 @@ begin
         if Attr and $200 <> 0 then
           Source := 7 - Source;
         var Pixel := Pixels[Source];
+        FOpaque[X + Offset] := Pixel <> 0;
         Priority[X + Offset] := TilePriority and (Pixel <> 0);
         FPixels[Y * 256 + X + Offset] := FPaletteColors[Pixel + PaletteBase];
       end;
@@ -490,7 +511,10 @@ begin
         if Drawn[X] and (V < 8) then
           FStatus := FStatus or $20
         else if FShowSprites and not Drawn[X] and not Priority[X] then
+        begin
+          FOpaque[X] := True;
           FPixels[Y * 256 + X] := Palette(16 + Pixel);
+        end;
         Drawn[X] := True;
       end;
     end;

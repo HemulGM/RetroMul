@@ -31,6 +31,12 @@ type
     FOptions: TSGOptions;
     FWarmBoot: Boolean;
     FCPU: TZ80State;
+    FOpcodeRead: TZ80ReadCallback;
+    FOpcodeROM: TBytes;
+    FCabinet, FSatellite: Boolean;
+    FSerialMode, FSerialCommand, FSerialPhase: Byte;
+    FOutputLatch: array[0..1] of Byte;
+    FPanel: array[0..2] of Byte;
     FCallbacks: TZ80ReadAndWriteCallbacks;
     FCartridge: TSGCartridge;
     FModel: TSGModel;
@@ -66,6 +72,8 @@ type
   public
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
     constructor Create(const Data: TBytes; SC3000: Boolean; PAL: Boolean = False);
+    constructor CreateArcade(const ROM, Opcodes: TBytes; Satellite: Boolean = False);
+    procedure SetPanel(A, B, C: Byte);
     constructor CreateSF7000(const IPL, Disk: TBytes; PAL: Boolean = False; WarmBoot: Boolean = True);
     constructor CreateModel(const Data: TBytes; Model: TSGModel; PAL: Boolean = False; MapperHint: Integer = -1);
     destructor Destroy; override;
@@ -160,6 +168,33 @@ begin
   Reset;
 end;
 
+function ReadArcadeOpcode(UserData: Pointer; Address: Cardinal): Cardinal;
+begin
+  var C := TSGConsole(UserData);
+  if Address < $8000 then
+    Exit(C.FOpcodeROM[Address]);
+  Result := C.ReadMemory(Word(Address));
+end;
+
+constructor TSGConsole.CreateArcade(const ROM, Opcodes: TBytes; Satellite: Boolean);
+begin
+  Create(Copy(ROM, 0, $C000), False);
+  FCabinet := True;
+  FSatellite := Satellite;
+  if Length(Opcodes) >= $8000 then
+  begin
+    FOpcodeROM := Opcodes;
+    FOpcodeRead := ReadArcadeOpcode;
+  end;
+end;
+
+procedure TSGConsole.SetPanel(A, B, C: Byte);
+begin
+  FPanel[0] := A;
+  FPanel[1] := B;
+  FPanel[2] := C;
+end;
+
 constructor TSGConsole.CreateSF7000(const IPL, Disk: TBytes; PAL, WarmBoot: Boolean);
 begin
   Create(IPL, True, PAL);
@@ -240,6 +275,10 @@ begin
   Z80StateInitialise(FCPU);
   FCPU.StackPointer := $FFFF;
   FillChar(FRAM, SizeOf(FRAM), 0);
+  FSerialPhase := 0;
+  FSerialMode := 0;
+  FSerialCommand := 0;
+  FillChar(FOutputLatch, SizeOf(FOutputLatch), 0);
   FCartridge.Reset;
   FVDP.Reset;
   // Legacy software may leave the PSG untouched throughout execution.
@@ -315,6 +354,10 @@ end;
 
 function TSGConsole.ReadMemory(Address: Word): Byte;
 begin
+  if FSatellite and (Address >= $C000) then
+    Exit(FRAM[Address and $7FF]);
+  if FCabinet and (Address >= $C800) then
+    Exit($FF);
   if FSF7000 <> nil then
     Exit(FSF7000.ReadMemory(Address));
 
@@ -350,6 +393,13 @@ end;
 
 procedure TSGConsole.WriteMemory(Address: Word; Value: Byte);
 begin
+  if FSatellite and (Address >= $C000) then
+  begin
+    FRAM[Address and $7FF] := Value;
+    Exit;
+  end;
+  if FCabinet and (Address >= $C800) then
+    Exit;
   if FSF7000 <> nil then
   begin
     FSF7000.WriteMemory(Address, Value);
@@ -437,6 +487,21 @@ end;
 function TSGConsole.ReadPort(Address: Word): Byte;
 begin
   var Port := Address and $FF;
+  if FSatellite and (Port >= $C0) then
+  begin
+    case Port of
+      // Disconnected 8251. Transmitter empty, no receive data or DSR.
+      $C0..$C7:
+        if Odd(Port) then
+          Exit($05)
+        else
+          Exit($FF);
+      $C8..$CF:
+        Port := $DC or (Port and 3);
+    else
+      Exit($FF);
+    end;
+  end;
   if FSMSCartridge <> nil then
   begin
     if FModel = TSGModel.GameGear then
@@ -560,6 +625,27 @@ begin
   if (Port < $DC) or (Port > $DF) then
     Exit;
 
+  if FCabinet then
+  begin
+    case Port and 3 of
+      0:
+        if FPPIControl and $10 <> 0 then
+          Exit(FPanel[0])
+        else
+          Exit(FPPI[0]);
+      1:
+        if FPPIControl and 2 <> 0 then
+          Exit(FPanel[1])
+        else
+          Exit(FPPI[1]);
+      2:
+        begin
+          var Mask := $0F * Ord(FPPIControl and 1 <> 0) or $F0 * Ord(FPPIControl and 8 <> 0);
+          Exit((FPanel[2] and Mask) or (FPPI[2] and not Mask));
+        end;
+    end;
+    Exit($FF);
+  end;
   if not FSC3000 then
   begin
     Result := JoystickPort(Port and 1);
@@ -593,6 +679,39 @@ end;
 procedure TSGConsole.WritePort(Address: Word; Value: Byte);
 begin
   var Port := Address and $FF;
+  if FSatellite and (Port >= $C0) then
+  begin
+    case Port of
+      $C0..$C7:
+        begin
+          if Odd(Port) then
+            case FSerialPhase of
+              0:
+                begin
+                  FSerialMode := Value;
+                  FSerialPhase := 1;
+                  if Value and 3 = 0 then
+                    Inc(FSerialPhase, 1 + Ord(Value and $80 = 0));
+                end;
+              1:
+                begin
+                  FSerialCommand := Value;
+                  if Value and $40 <> 0 then
+                    FSerialPhase := 0;
+                end;
+            else
+              Dec(FSerialPhase);
+            end;
+          Exit;
+        end;
+      $C8..$CF:
+        Port := $DC or (Port and 3);
+      $E8..$F7:
+        FOutputLatch[(Port - $E8) shr 3] := Value;
+    else
+      Exit;
+    end;
+  end;
   if FSMSCartridge <> nil then
   begin
     if FModel = TSGModel.GameGear then
@@ -696,7 +815,7 @@ begin
     else
       FVDP.WriteControl(Value);
   end
-  else if FSC3000 and (Port >= $DC) and (Port <= $DF) then
+  else if (FSC3000 or FCabinet) and (Port >= $DC) and (Port <= $DF) then
     case Port and 3 of
       0, 1:
         FPPI[Port and 3] := Value;
@@ -818,7 +937,7 @@ begin
   if (FSMSCartridge <> nil) and (FCPU.InterruptPending = 0) then
     IRQ := TSMSVDP(FVDP).InterruptAt(FLine, FLineCycles);
   Z80Interrupt(FCPU, Ord(IRQ));
-  Result := Z80DoInstruction(FCPU, FCallbacks);
+  Result := Z80DoInstruction(FCPU, FCallbacks, FOpcodeRead);
   Advance(Result);
 end;
 
@@ -843,6 +962,13 @@ begin
   if State.Loading and (Model <> FModel) then
     raise EReadError.Create('Snapshot machine model differs');
 
+  if FSatellite then
+  begin
+    State.Field(FSerialMode, 1);
+    State.Field(FSerialCommand, 1);
+    State.Field(FSerialPhase, 1);
+    State.Field(FOutputLatch, SizeOf(FOutputLatch));
+  end;
   State.Field(FCPU, SizeOf(FCPU));
   if FSMSCartridge <> nil then
     State.Field(FRAM, SizeOf(FRAM))
@@ -934,6 +1060,8 @@ begin
     end;
     Exit(FSMSCartridge.ReadAchievementRAM(Address - $2000, Buffer, Count));
   end;
+  if FSatellite then
+    Exit(ReadAchievementMemoryBlock(Address, Buffer, Count, @FRAM, $800));
   Result := ReadAchievementMemoryBlock(Address, Buffer, Count, @FRAM, $400);
 end;
 

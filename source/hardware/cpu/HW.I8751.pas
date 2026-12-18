@@ -44,6 +44,7 @@ type
     procedure Branch(Condition: Boolean);
     procedure Add(Value: Byte; WithCarry, Subtract: Boolean);
     procedure Tick(Cycles: Integer);
+    procedure CountTimer(N: Integer; external: Boolean);
     function Interrupt: Boolean;
   public
     ReadExternal: TMCURead;
@@ -52,6 +53,7 @@ type
     WritePort: TMCUPortWrite;
     constructor Create(const Firmware: TBytes);
     procedure Reset;
+    procedure PulseCounter(Line: Integer);
     procedure SetIRQ(Line: Integer; Asserted: Boolean);
     function Step: Integer;
     procedure SerializeState(State: TStateArchive);
@@ -248,9 +250,74 @@ begin
   FIRQ[Line] := Asserted;
 end;
 
+procedure TI8751.PulseCounter(Line: Integer);
+begin
+  if Line in [0, 1] then
+    CountTimer(Line, True);
+end;
+
+procedure TI8751.CountTimer(N: Integer; external: Boolean);
+var
+  Mode, Count, LowReg, HighReg, Flag: Integer;
+begin
+  Mode := (FData[$89] shr (N * 4)) and 15;
+  if FData[$88] and ($10 shl (N * 2)) = 0 then
+    Exit;
+  if ((Mode and 8) <> 0) and FIRQ[N] then
+    Exit;
+  if (Mode and 4 <> 0) <> external then
+    Exit;
+  LowReg := $8A + N;
+  HighReg := $8C + N;
+  Flag := $20 shl (N * 2);
+  if (N = 1) and (FData[$89] and 3 = 3) then
+    Exit;
+  case Mode and 3 of
+    0:
+      Count := (FData[HighReg] shl 5) or (FData[LowReg] and 31);
+    1:
+      Count := (FData[HighReg] shl 8) or FData[LowReg];
+  else
+    Count := FData[LowReg];
+  end;
+  Inc(Count);
+  case Mode and 3 of
+    0:
+      begin
+        if Count > $1FFF then
+          FData[$88] := FData[$88] or Flag;
+        FData[LowReg] := (FData[LowReg] and $E0) or (Count and 31);
+        FData[HighReg] := Byte((Count shr 5) and $FF);
+      end;
+    1:
+      begin
+        if Count > $FFFF then
+          FData[$88] := FData[$88] or Flag;
+        FData[LowReg] := Byte(Count and $FF);
+        FData[HighReg] := Byte((Count shr 8) and $FF);
+      end;
+    2:
+      begin
+        if Count > 255 then
+        begin
+          Count := FData[HighReg];
+          FData[$88] := FData[$88] or Flag;
+        end;
+        FData[LowReg] := Byte(Count);
+      end;
+    3:
+      if N = 0 then
+      begin
+        if Count > 255 then
+          FData[$88] := FData[$88] or Flag;
+        FData[LowReg] := Byte(Count and $FF);
+      end;
+  end;
+end;
+
 procedure TI8751.Tick(Cycles: Integer);
 var
-  Mode, N, Count, LowReg, HighReg, Flag: Integer;
+  N, Count: Integer;
 begin
   for var Cycle := 1 to Cycles do
   begin
@@ -265,59 +332,7 @@ begin
       end;
     for N := 0 to 1 do
     begin
-      Mode := (FData[$89] shr (N * 4)) and 15;
-      if FData[$88] and ($10 shl (N * 2)) = 0 then
-        Continue;
-      if ((Mode and 8) <> 0) and FIRQ[N] then
-        Continue;
-      if Mode and 4 <> 0 then
-        Continue; // T0/T1 have no external clock on these boards.
-      LowReg := $8A + N;
-      HighReg := $8C + N;
-      Flag := $20 shl (N * 2);
-      if (N = 1) and (FData[$89] and 3 = 3) then
-        Continue;
-      case Mode and 3 of
-        0:
-          Count := (FData[HighReg] shl 5) or (FData[LowReg] and 31);
-        1:
-          Count := (FData[HighReg] shl 8) or FData[LowReg];
-      else
-        Count := FData[LowReg];
-      end;
-      Inc(Count);
-      case Mode and 3 of
-        0:
-          begin
-            if Count > $1FFF then
-              FData[$88] := FData[$88] or Flag;
-            FData[LowReg] := (FData[LowReg] and $E0) or (Count and 31);
-            FData[HighReg] := Byte((Count shr 5) and $FF);
-          end;
-        1:
-          begin
-            if Count > $FFFF then
-              FData[$88] := FData[$88] or Flag;
-            FData[LowReg] := Byte(Count and $FF);
-            FData[HighReg] := Byte((Count shr 8) and $FF);
-          end;
-        2:
-          begin
-            if Count > 255 then
-            begin
-              Count := FData[HighReg];
-              FData[$88] := FData[$88] or Flag;
-            end;
-            FData[LowReg] := Byte(Count);
-          end;
-        3:
-          if N = 0 then
-          begin
-            if Count > 255 then
-              FData[$88] := FData[$88] or Flag;
-            FData[LowReg] := Byte(Count and $FF);
-          end;
-      end;
+      CountTimer(N, False);
     end;
     // Split timer zero: TH0 is controlled by TR1, with overflow on TF1.
     if (FData[$89] and 3 = 3) and (FData[$88] and $40 <> 0) then

@@ -48,7 +48,7 @@ type
     procedure TickRTC;
   public
     constructor Create(Region: Byte; Command: TSMPCCommand; IRQ: TSMPCIRQ);
-    procedure Reset;
+    procedure Reset(SystemReset: Boolean = False);
     function Read(Address: Cardinal): Byte;
     procedure Write(Address: Cardinal; Value: Byte);
     procedure Advance(Target: Int64); inline;
@@ -97,9 +97,12 @@ begin
   Reset;
 end;
 
-procedure TSaturnSMPC.Reset;
+procedure TSaturnSMPC.Reset(SystemReset: Boolean);
 begin
   FillChar(FRegisters, SizeOf(FRegisters), 0);
+  // SYSRES resets the SH-2s. OREG31 still reports the completed SMPC command.
+  if SystemReset then
+    FRegisters[$5F] := $0D;
   FillChar(FMemory, SizeOf(FMemory), 0);
   FTime := 0;
   FDeadline := -1;

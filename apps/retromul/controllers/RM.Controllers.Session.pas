@@ -1739,7 +1739,7 @@ begin
   var Video: TEmulationVideoFrame;
   var NewFrame: Boolean;
   {$IF Defined(LINUX) and not Defined(ANDROID)}
-  // The GLib source owns frame retrieval while it is active.
+  // The dedicated platform timer owns frame retrieval while it is active.
   if FView.HasFramePoll then
     NewFrame := False
   else

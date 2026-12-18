@@ -30,6 +30,7 @@ type
   TPlatformServices = record
     LibraryFeatures: TLibraryFeatures;
     CompanionArchives, FirmwareFiles: TArray<string>;
+    SetTitle: TFunc<string, string>;
     UnprefixedSaveIdentity: Boolean;
     TerminalInput: TTerminalInputProvider;
     AchievementMedia: IEmulationAchievementMedia;

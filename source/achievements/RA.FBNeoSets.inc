@@ -119,3 +119,14 @@ const
     'ga2u|holo|jleague|jleagueo|jpark|jparkj|jparkja|jparkjc|kokoroj|kokoroj2|kokoroja|' +
     'radm|radmu|radr|radrj|radru|slipstrm|slipstrmh|sonic|sonicp|spidman|spidmanj|' +
     'spidmanu|svf|svfo|svs|';
+
+  FBNeoSystemE =
+    '|hangonjr|slapshtr|transfrm|astrofl|ridleofp|opaopa|opaopan|fantzn2|tetrisse|megrescu|';
+
+  FBNeoSystemC =
+    '|bloxeedc|bloxeedu|columns|columnsu|columnsj|columns2|column2j|tantrbl2|tantrbl3|ichirjbl|';
+
+  FBNeoSystemC2 =
+    '|tfrceac|tfrceacj|tfrceacb|tfrceacjpb|borench|borencha|borenchj|ribbit|ribbitj|twinsqua|soniccar|ssonicbr|ooparts|puyo|puyobl' +
+    '|puyoj|puyoja|tantr|tantrkor|tantrbl|tantrbl4|wwanpanm|wwanpanmo|wwmarine|sonicfgt|sonicfgtj|potopoto|stkclmns|stkclmnsj|ichi' +
+    'r|ichirbl|ichirk|ichirj|puyopuy2|zunkyou|headonch|';

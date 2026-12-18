@@ -135,6 +135,7 @@ type
     // A transfer row of unpacked values. Coordinates and VRAM wrap as in
     // host-to-local transfers; each source value retains scalar write order.
     procedure WriteRow(PSM: Integer; BP, BW, X, Y: Cardinal; Values: PCardinal; Count: Integer);
+    procedure WriteRowCT16(BP, BW, X, Y: Cardinal; Values: PWord; Count: Integer);
     // The same in two steps: a pixel's address in format PSM's units (words,
     // halfwords, bytes or nibbles), then its value there.
     function Locate(PSM: Integer; BP, BW, X, Y: Cardinal): Cardinal; inline;
@@ -473,8 +474,24 @@ begin
       var Offsets := Table + (X and 63);
       case PSM of
         PSMCT32, PSMZ32:
-          for var K := 0 to N - 1 do
-            Words[(Base + Offsets[K]) and $FFFFF] := Values[K];
+          begin
+            var First := 0;
+{$IFDEF CPUX64}
+            // Four aligned pixels occupy two adjacent word pairs four
+            // words apart. An in-VRAM source still needs scalar order.
+            if ((X and 3) = 0) and ((NativeUInt(Values) >= NativeUInt(FData) + PS2GSMemorySize)
+              or (NativeUInt(Values) + NativeUInt(N) * 4 <= NativeUInt(FData))) then
+              while First + 4 <= N do
+              begin
+                var A := (Base + Offsets[First]) and $FFFFF;
+                PUInt64(@Words[A])^ := PUInt64(@Values[First])^;
+                PUInt64(@Words[A + 4])^ := PUInt64(@Values[First + 2])^;
+                Inc(First, 4);
+              end;
+{$ENDIF}
+            for var K := First to N - 1 do
+              Words[(Base + Offsets[K]) and $FFFFF] := Values[K];
+          end;
         PSMCT24, PSMZ24:
           for var K := 0 to N - 1 do
           begin
@@ -574,6 +591,50 @@ begin
   {$ENDIF}
   for var K := 0 to Count - 1 do
     WriteRaw(PSM, BP, BW, (X + Cardinal(K)) and $7FF, Y, Values[K]);
+end;
+
+// A packed CT16 transfer. Each aligned group of eight stays inside one
+// block. The second group uses the odd halfwords at the same spacing.
+procedure TPS2GSMemory.WriteRowCT16(BP, BW, X, Y: Cardinal; Values: PWord; Count: Integer);
+begin
+  if Count <= 0 then
+    Exit;
+  X := X and $7FF;
+  Y := Y and $7FF;
+  {$IFNDEF GS_RACECHECK}
+  var RowBase := (BP shl 7) + (((Y shr 6) * BW) shl 12);
+  var Halves := PWord(FData);
+  while Count > 0 do
+  begin
+    var N := Min(Count, 64 - Integer(X and 63));
+    var Base := RowBase + ((X shr 6) shl 12);
+    var Offsets: PWord := @PageOffsets16[Y and 63, X and 63];
+    var First := 0;
+    if (X and 7) = 0 then
+      while First + 8 <= N do
+      begin
+        var D := Halves + ((Base + Offsets[First]) and $1FFFFF);
+        var S := Values + First;
+        D[0] := S[0];
+        D[2] := S[1];
+        D[8] := S[2];
+        D[10] := S[3];
+        D[16] := S[4];
+        D[18] := S[5];
+        D[24] := S[6];
+        D[26] := S[7];
+        Inc(First, 8);
+      end;
+    for var K := First to N - 1 do
+      Halves[(Base + Offsets[K]) and $1FFFFF] := Values[K];
+    Inc(Values, N);
+    Dec(Count, N);
+    X := (X + Cardinal(N)) and $7FF;
+  end;
+  {$ELSE}
+  for var K := 0 to Count - 1 do
+    WriteRaw(PSMCT16, BP, BW, (X + Cardinal(K)) and $7FF, Y, Values[K]);
+  {$ENDIF}
 end;
 
 function TPS2GSMemory.ReadPixel(PSM: Integer; FBP, FBW: Cardinal; X, Y: Integer): Cardinal;

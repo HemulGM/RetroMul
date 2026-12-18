@@ -266,6 +266,7 @@ type
     XY0, XY1, XY2, ClipX, ClipY: UInt64;
     Pixels: Int64;
     X0, Y0, X1, Y1: Integer;
+    RGBX0, RGBY0, RGBX1, RGBY1: Integer;
   end;
 
   PPS2GSCoverageMemo = ^TPS2GSCoverageMemo;
@@ -407,7 +408,7 @@ type
     FMarkX0, FMarkY0, FMarkX1, FMarkY1: Integer;
     FMarkEntry: Int64;
     FCoverageMemo: TArray<TPS2GSCoverageMemo>;
-    FCoverageIndex: TArray<Integer>;
+    FCoverageIndex: TArray<UInt64>;
     FCoverageNext, FCoverageWrite, FCoverageUsed: Integer;
     // FD is not what the registers say any more (SetupDraw works it out).
     FDrawDirty: Boolean;
@@ -556,7 +557,7 @@ type
     procedure MarkAreaWritten(Buf, Pos, Reg: UInt64; var Pages: TPS2GSPages);
     procedure FlushMarks;
     procedure FlushRGB;
-    procedure MarkRGB(Kind: TPS2GSPrimitive; const V0, V1, V2: TPS2GSVertex);
+    procedure MarkRGB(AX, AY, BX, BY: Integer);
     // GS memory holds what is drawn in Pages (everything, unless the
     // accelerator takes reads by pages).
     procedure SyncPages(const Pages: TPS2GSPages);
@@ -2675,36 +2676,12 @@ begin
   end;
 end;
 
-procedure TPS2GSRaster.MarkRGB(Kind: TPS2GSPrimitive; const V0, V1, V2: TPS2GSVertex);
+procedure TPS2GSRaster.MarkRGB(AX, AY, BX, BY: Integer);
 begin
   var Color := not ((FD.FPSM in [PSMCT32, PSMCT24]) and ((FD.FBMSK and $FFFFFF) = $FFFFFF));
   var Depth := not FD.ZMSK;
   if not Color and not Depth then
     Exit;
-  var AX := V0.X;
-  var BX := AX;
-  var AY := V0.Y;
-  var BY := AY;
-  if Kind <> gpPoint then
-  begin
-    AX := Min(AX, V1.X);
-    BX := Max(BX, V1.X);
-    AY := Min(AY, V1.Y);
-    BY := Max(BY, V1.Y);
-  end;
-  if Kind = gpTriangle then
-  begin
-    AX := Min(AX, V2.X);
-    BX := Max(BX, V2.X);
-    AY := Min(AY, V2.Y);
-    BY := Max(BY, V2.Y);
-  end;
-  // Signed GS 16.4 coordinates; the margin includes high-only cells,
-  // the point/line extrusion, viewport rounding and both sprite edges.
-  AX := Max(FD.SX0, Integer(Sar(Int64(AX), 4)) - 3);
-  AY := Max(FD.SY0, Integer(Sar(Int64(AY), 4)) - 3);
-  BX := Min(FD.SX1, Integer(Sar(Int64(BX), 4)) + 3);
-  BY := Min(FD.SY1, Integer(Sar(Int64(BY), 4)) + 3);
   if (AX > BX) or (AY > BY) then
     Exit;
   if not FRGBGroup.Valid
@@ -2957,13 +2934,104 @@ begin
   AddAreaPages(FPendingWrites, Regs[0], Regs[1], Regs[2]);
 end;
 
+// Sum ceil(X / 16) along an edge, including its top row but not its
+// bottom. Opposite directions cancel the common X bias and leave exactly
+// the distance from the inclusive left end to the exclusive right end.
+function CoverageEdgeSum(XA, YA, XB, YB, First, Last: Integer): Int64;
+const
+  Scale = Int64(1) shl 32;
+begin
+  if YA = YB then
+    Exit(0);
+  var Reverse := YA > YB;
+  if Reverse then
+  begin
+    var T := XA;
+    XA := XB;
+    XB := T;
+    T := YA;
+    YA := YB;
+    YB := T;
+  end;
+  First := Max(First, Integer(Sar(YA + 15, 4)));
+  Last := Min(Last, Integer(Sar(YB - 1, 4)));
+  if First > Last then
+    Exit(0);
+
+  // Round the slope down by at most one unit in 2^32. With D < 65536
+  // the error at every sampled row is less than D / 2^32 < 1 / D,
+  // the smallest nonzero distance to a sample boundary. Exact ties
+  // still round up to the same integer. Bias X to keep the shift unsigned.
+  var D := YB - YA;
+  var Step: Int64 := (Int64(XB - XA) * Scale) div D;
+  if XB < XA then
+    Dec(Step);
+  var X: Int64 := (Int64(XA) + 65536) * Scale + (First * 16 - YA) * Step + (16 * Scale - 1);
+  Step := Step * 16;
+  Result := 0;
+  for var Y := First to Last do
+  begin
+    Inc(Result, X shr 36);
+    Inc(X, Step);
+  end;
+  if Reverse then
+    Result := -Result;
+end;
+
+// Signed GS 16.4 coordinates. The display footprint includes high-only
+// cells, extrusion, viewport rounding and both sprite edges, even when
+// the native sample rectangle is empty.
+procedure DisplayBounds(const D: TPS2GSDraw; MinX, MinY, MaxX, MaxY: Integer;
+  out X0, Y0, X1, Y1: Integer); inline;
+begin
+  X0 := Max(D.SX0, Integer(Sar(Int64(MinX), 4)) - 3);
+  Y0 := Max(D.SY0, Integer(Sar(Int64(MinY), 4)) - 3);
+  X1 := Min(D.SX1, Integer(Sar(Int64(MaxX), 4)) + 3);
+  Y1 := Min(D.SY1, Integer(Sar(Int64(MaxY), 4)) + 3);
+end;
+
+procedure ShadowCoverage(const V0, V1, V2: TPS2GSVertex; const D: TPS2GSDraw; var E: TPS2GSCoverageMemo);
+begin
+  var MinX := Min(V0.X, Min(V1.X, V2.X));
+  var MaxX := Max(V0.X, Max(V1.X, V2.X));
+  var MinY := Min(V0.Y, Min(V1.Y, V2.Y));
+  var MaxY := Max(V0.Y, Max(V1.Y, V2.Y));
+  DisplayBounds(D, MinX, MinY, MaxX, MaxY, E.RGBX0, E.RGBY0, E.RGBX1, E.RGBY1);
+  if (MinX >= -65535) and (MaxX <= 65535) and (MinY >= -65535) and (MaxY <= 65535) then
+  begin
+    var Left := Integer(Sar(MinX + 15, 4));
+    var Right := Integer(Sar(MaxX, 4));
+    E.X0 := Max(Left, D.SX0);
+    E.X1 := Min(Right, D.SX1);
+    E.Y0 := Max(Integer(Sar(MinY + 15, 4)), D.SY0);
+    E.Y1 := Min(Integer(Sar(MaxY, 4)), D.SY1);
+    E.Pixels := 0;
+    if (E.X0 > E.X1) or (E.Y0 > E.Y1) then
+      Exit;
+    // Y clipping only shortens the edge intervals. X clipping needs
+    // the original per-row span intersection.
+    if (Left >= D.SX0) and (Right <= D.SX1) and (MaxY - MinY < 65536) then
+    begin
+      E.Pixels := Abs(CoverageEdgeSum(V0.X, V0.Y, V1.X, V1.Y, E.Y0, E.Y1)
+        + CoverageEdgeSum(V1.X, V1.Y, V2.X, V2.Y, E.Y0, E.Y1)
+        + CoverageEdgeSum(V2.X, V2.Y, V0.X, V0.Y, E.Y0, E.Y1));
+      Exit;
+    end;
+  end
+  else
+    PrimRect(gpTriangle, V0, V1, V2, D.SX0, D.SY0, D.SX1, D.SY1, E.X0, E.Y0, E.X1, E.Y1);
+  E.Pixels := TriangleCoverage(V0.X, V0.Y, V1.X, V1.Y, V2.X, V2.Y, D.SX0, D.SY0, D.SX1, D.SY1);
+end;
+
 // Memoize integer geometry only. The hash locates a candidate; every hit
 // compares all vertex coordinates and both scissor ranges. A sequential hit
 // touches no index. The shadow still marks its current buffers on every draw.
 function TPS2GSRaster.ShadowTriangle(const V0, V1, V2: TPS2GSVertex): PPS2GSCoverageMemo;
 const
   Capacity = 1 shl 18;
-  IndexCount = 1 shl 16;
+  // Two 18-bit ring positions and their 14-bit tags per bucket.
+  IndexCount = 1 shl 15;
+  TagMask = not Cardinal(Capacity - 1);
 var
   K0, K1, K2, ClipX, ClipY: UInt64;
 begin
@@ -2972,11 +3040,19 @@ begin
     SetLength(FCoverageIndex, IndexCount);
     SetLength(FCoverageMemo, Capacity);
   end;
+{$IF DEFINED(CPUX64)}
+  K0 := PUInt64(@V0.X)^;
+  K1 := PUInt64(@V1.X)^;
+  K2 := PUInt64(@V2.X)^;
+  ClipX := PUInt64(@FD.SX0)^;
+  ClipY := PUInt64(@FD.SY0)^;
+{$ELSE}
   Move(V0.X, K0, SizeOf(K0));
   Move(V1.X, K1, SizeOf(K1));
   Move(V2.X, K2, SizeOf(K2));
   Move(FD.SX0, ClipX, SizeOf(ClipX));
   Move(FD.SY0, ClipY, SizeOf(ClipY));
+{$ENDIF}
   var I := FCoverageNext;
   Result := @FCoverageMemo[I];
   if (I < FCoverageUsed)
@@ -2994,20 +3070,29 @@ begin
     Cardinal(UInt64(Cardinal(V0.X)) * $7FEB352D)
     xor Cardinal(UInt64(Cardinal(V0.Y)) * $846CA68B)
     xor Cardinal(UInt64(Cardinal(V1.X)) * $9E3779B1)
+    xor Cardinal(UInt64(Cardinal(V1.Y)) * $C2B2AE3D)
+    xor Cardinal(UInt64(Cardinal(V2.X)) * $27D4EB2F)
     xor Cardinal(UInt64(Cardinal(V2.Y)) * $85EBCA77);
-  Hash := (Hash xor (Hash shr 16)) and (IndexCount - 1);
-  I := FCoverageIndex[Hash];
-  Result := @FCoverageMemo[I];
-  if (I < FCoverageUsed)
-    and ((Result.XY0 = K0)
-    and (Result.XY1 = K1)
-    and (Result.XY2 = K2)
-    and (Result.ClipX = ClipX)
-    and (Result.ClipY = ClipY)) then
+  var Tag := Hash and TagMask;
+  var Index := (Hash xor (Hash shr 16)) and (IndexCount - 1);
+  var Bucket := FCoverageIndex[Index];
+  var Entry := Cardinal(Bucket);
+  for var Way := 0 to 1 do
   begin
-    FCoverageNext := (I + 1) and (Capacity - 1);
-
-    Exit;
+    // Test the tag before fetching a cold ring row. A recycled row or
+    // a tag collision still has to match the complete geometry key.
+    if (Entry and TagMask) = Tag then
+    begin
+      I := Integer(Entry and (Capacity - 1));
+      Result := @FCoverageMemo[I];
+      if (I < FCoverageUsed) and (Result.XY0 = K0) and (Result.XY1 = K1)
+        and (Result.XY2 = K2) and (Result.ClipX = ClipX) and (Result.ClipY = ClipY) then
+      begin
+        FCoverageNext := (I + 1) and (Capacity - 1);
+        Exit;
+      end;
+    end;
+    Entry := Cardinal(Bucket shr 32);
   end;
   I := FCoverageWrite;
   Result := @FCoverageMemo[I];
@@ -3016,9 +3101,8 @@ begin
   Result.XY2 := K2;
   Result.ClipX := ClipX;
   Result.ClipY := ClipY;
-  Result.Pixels := TriangleCoverage(V0.X, V0.Y, V1.X, V1.Y, V2.X, V2.Y, FD.SX0, FD.SY0, FD.SX1, FD.SY1);
-  PrimRect(gpTriangle, V0, V1, V2, FD.SX0, FD.SY0, FD.SX1, FD.SY1, Result.X0, Result.Y0, Result.X1, Result.Y1);
-  FCoverageIndex[Hash] := I;
+  ShadowCoverage(V0, V1, V2, FD, Result^);
+  FCoverageIndex[Index] := (Bucket shl 32) or Tag or Cardinal(I);
   FCoverageWrite := (I + 1) and (Capacity - 1);
   FCoverageNext := FCoverageWrite;
   if FCoverageUsed < Capacity then
@@ -3080,14 +3164,21 @@ begin
   begin
     // The worker's raster draws it; here only its pixels, for the timing.
     var X0, Y0, X1, Y1: Integer;
-    if TrackDisplayRGB and FHLE and (FHLEResolution = 2) then
-      MarkRGB(Kind, V0, V1, V2);
+    var Track := TrackDisplayRGB and FHLE and (FHLEResolution = 2);
+    if Track and (Kind <> gpTriangle) then
+    begin
+      // Points pass the same vertex twice.
+      DisplayBounds(FD, Min(V0.X, V1.X), Min(V0.Y, V1.Y), Max(V0.X, V1.X), Max(V0.Y, V1.Y), X0, Y0, X1, Y1);
+      MarkRGB(X0, Y0, X1, Y1);
+    end;
     var HasRect: Boolean := False;
     Inc(FPrimitives);
     case Kind of
       gpTriangle:
         begin
           var E := ShadowTriangle(V0, V1, V2);
+          if Track then
+            MarkRGB(E.RGBX0, E.RGBY0, E.RGBX1, E.RGBY1);
           var Covered := E.Pixels;
           X0 := E.X0;
           Y0 := E.Y0;
@@ -6419,11 +6510,12 @@ begin
     Target := FXferMemory;
   var Total := Quads * PerQuad;
   var Pixels := PCardinal(@Values[0]);
-  if PrivateRun and (Bits = 32) and (Stride = SizeOf(TPS2Reg128)) then
-  begin
-    // This run is the consumer's private ring prefix through the row write.
-    Pixels := PCardinal(Data);
-  end
+  // Only the consumer's private ring prefix stays immutable until the
+  // last row is written. Other callers can alias the destination VRAM.
+  var Contiguous := PrivateRun and (Stride = SizeOf(TPS2Reg128));
+  var Packed16 := Contiguous and (PSM = PSMCT16);
+  if Contiguous and ((Bits = 32) or Packed16) then
+    Pixels := PCardinal(Data)
   else
     for var Q := 0 to Quads - 1 do
     begin
@@ -6453,8 +6545,12 @@ begin
   while I < Total do
   begin
     var N := Min(Total - I, Width - FXferX);
-    Target
-      .WriteRow(PSM, DBP, DBW, Cardinal((DSAX + FXferX) and $7FF), Cardinal((DSAY + FXferY) and $7FF), @Pixels[I], N);
+    var X := Cardinal((DSAX + FXferX) and $7FF);
+    var Y := Cardinal((DSAY + FXferY) and $7FF);
+    if Packed16 then
+      Target.WriteRowCT16(DBP, DBW, X, Y, System.PWord(Data) + I, N)
+    else
+      Target.WriteRow(PSM, DBP, DBW, X, Y, @Pixels[I], N);
     Inc(I, N);
     Inc(FXferX, N);
     if FXferX >= Width then

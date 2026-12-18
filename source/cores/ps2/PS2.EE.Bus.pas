@@ -103,6 +103,7 @@ type
     procedure Write128(Address: Cardinal; const Value: TPS2Reg128); override;
     function PagePointer(Page: Cardinal; Writing: Boolean): PByte; override;
     function PageGeneration(Page: Cardinal): PCardinal; override;
+    function IsEERAM(Address: PByte; Size: NativeUInt): Boolean; override;
     function CPCond0: Boolean; override;
     // INTC: devices raise a cause (sets INTC_STAT).
     procedure RaiseIRQ(Cause: Integer);
@@ -212,6 +213,15 @@ begin
     Last := High(FRAMGen);
   for var P := Address shr 12 to Last do
     Inc(FRAMGen[P]);
+end;
+
+function TPS2EEBus.IsEERAM(Address: PByte; Size: NativeUInt): Boolean;
+begin
+  Result := False;
+  if NativeUInt(Address) < NativeUInt(RAM) then
+    Exit;
+  var Offset := NativeUInt(Address) - NativeUInt(RAM);
+  Result := (Offset <= PS2RAMSize) and (Size <= PS2RAMSize - Offset);
 end;
 
 function TPS2EEBus.PagePointer(Page: Cardinal; Writing: Boolean): PByte;

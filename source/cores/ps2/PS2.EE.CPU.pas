@@ -105,6 +105,9 @@ type
     // generation counter (never nil).
     function PagePointer(Page: Cardinal; Writing: Boolean): PByte; virtual; abstract;
     function PageGeneration(Page: Cardinal): PCardinal; virtual; abstract;
+    // Ordinary RAM owned by the EE, without device callbacks or concurrent
+    // writes while a native EE block runs. Other bus implementations decline.
+    function IsEERAM(Address: PByte; Size: NativeUInt): Boolean; virtual;
     // The DMAC's CPCOND0 input for BC0F/BC0T.
     function CPCond0: Boolean; virtual;
   end;
@@ -140,6 +143,9 @@ type
     // call instead, with Target as its argument, while Running^ is False;
     // nil: none.
     function MacroRoutine(Op: Cardinal; out Target: Pointer; out Running: PBoolean): Pointer; virtual;
+    // A native arithmetic prefix, returning zero on completion or the
+    // number of operations retired when ExitRequest becomes set.
+    function MacroBatchRoutine(const Ops: array of Cardinal; out Count: Integer; out Target: Pointer; out Running: PBoolean): Pointer; virtual;
     // True while a micro program runs (the transfers' Sync and Interlock
     // then wait for it); nil: unknown (the EE's code calls the handlers).
     function RunningFlag: PBoolean; virtual;
@@ -167,6 +173,48 @@ type
 
   TEEMMIKernel = procedure(A, B, R: PPS2Reg128; Sa: NativeUInt);
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  TEEFloatWave = packed record
+    SourceA, SourceB, Subtract, ToLow, ToHigh: array[0..15] of Cardinal;
+    LowMask, HighMask, Active, Last, Multiply: Cardinal;
+  end;
+  PEEFloatWave = ^TEEFloatWave;
+  TEEFloatTerms = array of record
+    A, B, Dest, Op: Integer;
+  end;
+  TEEFloatWaves = array of TEEFloatWave;
+  TEEFloatMappedValue = record
+    Kind, Index: Integer;
+  end;
+  TEEFloatMappedSlot = record
+    Kind, Index, Slot: Integer;
+  end;
+  TEEFloatStagedSpan = record
+    Base, First, Last: Integer;
+  end;
+  TEEFloatStagedWord = record
+    Base, Offset, Value: Integer;
+  end;
+  TEEFloatStageSlot = record
+    Slot, Value: Integer;
+  end;
+  TEEFloatStage = record
+    Inputs, Outputs: TArray<TEEFloatStageSlot>;
+    Waves: TEEFloatWaves;
+  end;
+  TEEFloatMappedPlan = record
+    ReadBase, WriteBase, ReadMin, ReadMax, WriteMin, WriteMax: Integer;
+    Instructions, Terms, WaveCount: Integer;
+    Inputs, Outputs: TArray<TEEFloatMappedSlot>;
+    Waves: TEEFloatWaves;
+    StageReads, StageWrites: TArray<TEEFloatStagedSpan>;
+    StageInputs, StageStores: TArray<TEEFloatStagedWord>;
+    StageFPRs: TArray<TEEFloatStageSlot>;
+    Stages: TArray<TEEFloatStage>;
+  end;
+  PEEFloatMappedPlan = ^TEEFloatMappedPlan;
+{$ENDIF}
+
   TEEInst = record
     Handler: Pointer;
     Imm: Cardinal;
@@ -185,6 +233,21 @@ type
 
   PEEBlock = ^TEEBlock;
 
+  TEEChainTarget = record
+    Target: PEEBlock;
+    Allowed: Boolean;
+  end;
+
+  PEEChainTarget = ^TEEChainTarget;
+  TEEChainTargets = array[0..2] of TEEChainTarget;
+
+  TEEChainExit = record
+    Targets: TEEChainTargets;
+    Checked, Link, Back: Pointer;
+  end;
+
+  PEEChainExit = ^TEEChainExit;
+
   TEEBlock = record
     PC: Cardinal;
     Count: Integer;
@@ -199,13 +262,15 @@ type
     Spin: Boolean;
     // Its generated code (UseJit; nil: none yet), where blocks chained to it
     // enter that code, and how often it ran before.
-    Native, NativeInner: Pointer;
+    Native, NativeInner, NativeCarried: Pointer;
+    CarriedKey: Cardinal;
     Heat: Integer;
     // The compiled blocks its code goes on to after its last instruction:
     // where its branch went (0), past its end (1).
     Chain: array[0..1] of PEEBlock;
-    // A second destination at indirect exits (e.g. a shared return).
-    Alternate: PEEBlock;
+    // Other validated targets of each exit; a denied target returns to
+    // RunBlocks for its original polling/countdown checks.
+    ChainExits: array[0..1] of TEEChainExit;
     // Only polls (FindPoll): a conditional branch back to PC ends it, and a
     // turn computes the same from the same memory; its loads. With the block
     // before it (PollsWith): PollFirst, whether the two are such a turn
@@ -224,6 +289,10 @@ type
     CountKind, CountReg, CountReg2, CountBase, CountCmp: Byte;
     CountWide, CountAfter: Boolean;
     CountOffset: Cardinal;
+    // Counted inclusive word / exclusive halfword scans. The original
+    // taken edge retires only complete mapped turns before the deadline.
+    ScanKind, ScanSource, ScanTemp, ScanCounter, ScanDest, ScanValue, ScanPred: Byte;
+    ScanBound: SmallInt;
   end;
 
   TEEPageMap = array[0..EEPageCount - 1] of PByte;
@@ -250,6 +319,22 @@ type
     CountBase: Int64;
     PCCR, PCR0, PCR1: Cardinal;
     PerfBase: Int64;
+  end;
+
+  TEEJitRegisters = array[TPS2RegIndex] of TJitReg;
+
+  PEEJitFallback = ^TEEJitFallback;
+
+  TEEJitFallback = record
+    Inst: PEEInst;
+    Slow, Resume: TJitLabel;
+    Registers: TEEJitRegisters;
+    Dirty: Cardinal;
+  end;
+
+  TEECarriedPage = record
+    Key: Cardinal;
+    LoopWords: array[0..31] of Cardinal;
   end;
 
   TEECPU = class
@@ -321,21 +406,43 @@ type
     // after each block for the diagnostics (WatchPtr, BlockProfile).
     FJit: TJitAsm;
     FUseJit, FInJit, FJitFailed, FJitDiagnostics: Boolean;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    FJitFloatPlans: TList<TEEFloatWaves>;
+    FJitMappedPlans: TList<TArray<TEEFloatMappedPlan>>;
+{$ENDIF}
     // Multimedia operations decoded to their kernels (EEMMIKernel).
     FMMIKernels: Boolean;
     FJitBlocks, FJitCompiles, FJitResets: Int64;
     // The block whose code ran last (its predecessors' time is counted).
     FJitLast: PEEBlock;
+    FJitChainDispatch: Pointer;
+    FJitCarriedPages: TDictionary<Cardinal, TEECarriedPage>;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    function JitEmitFloatRegion(B: PEEBlock; First: Integer): Integer;
+    function JitMappedFloatPlan(B: PEEBlock; First: Integer; out Past: Integer): PEEFloatMappedPlan;
+    function MappedFloatMemoryStable(P: PByte; Size: NativeUInt): Boolean;
+    function RunMappedFloatRegion(Plan: PEEFloatMappedPlan): Boolean;
+    function RunStagedFloatRegion(Plan: PEEFloatMappedPlan): Boolean;
+{$ENDIF}
     function JitCompile(B: PEEBlock): Pointer;
-    procedure JitEmitChain(B: PEEBlock; K, Executed: Integer);
+    function JitEmitMacroBatch(B: PEEBlock; First: Integer; const Stops: TArray<TJitLabel>; out Done: TJitLabel): Integer;
+    procedure JitEmitChainDispatch;
+    procedure JitEmitChain(B: PEEBlock; K: Integer; const Registers: TEEJitRegisters; Kept: Cardinal; Skipped: TJitLabel = -1);
     function JitLink(B: PEEBlock; K: Integer): Pointer;
     function PollCode(const Blocks: array of PEEBlock; LoopPC: Cardinal; var Loads: array of TEEPollLoad; out LoadCount: Integer): Boolean;
     procedure FindPoll(B: PEEBlock);
     procedure FindCountdown(B: PEEBlock);
     procedure SkipCountdown(B: PEEBlock);
+    procedure FindPrefixScan(B: PEEBlock);
+    procedure JitPrefixScan(B: PEEBlock);
     function PollsWith(First, Second: PEEBlock): Boolean;
     function PollQuiet(B: PEEBlock): Boolean;
-    function JitEmitOwn(I: PEEInst; var Stop: TJitLabel): Boolean;
+    function JitRegisterAccess(I: PEEInst; out A, B, Dest: Integer; Extended: Boolean): Boolean;
+    function JitCarriedAccess(I: PEEInst; out A, B, Dest: Integer): Boolean;
+    function JitCarriedPageKey(PC: Cardinal): Cardinal;
+    function JitCarriedRegisters(B: PEEBlock; out Registers: TEEJitRegisters; out Kept: Cardinal): Cardinal;
+    function JitEmitOwn(I: PEEInst; var Stop: TJitLabel; const Registers: TEEJitRegisters; Dirty: Cardinal;
+      var Fallback: TEEJitFallback; FallThrough: TJitLabel = -1): Boolean;
     procedure JitStop(I: PEEInst);
     procedure MapRange(VBase, Size, Phys: Cardinal; Flags: Cardinal);
     procedure UnmapRange(VBase, Size: Cardinal);
@@ -622,6 +729,11 @@ function EEMMIKernel(Op: Cardinal): TEEMMIKernel;
 
 implementation
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+uses
+  PS2.VU.Float;
+{$ENDIF}
+
 // PS2 floats have no infinity or NaN: exponent 255 is an ordinary binade
 // (the largest value is 7FFFFFFFh) and exponent 0 is zero. A double holds
 // every such value exactly.
@@ -737,6 +849,11 @@ end;
 
 { TEEBus }
 
+function TEEBus.IsEERAM(Address: PByte; Size: NativeUInt): Boolean;
+begin
+  Result := False;
+end;
+
 procedure TEEBus.Read128(Address: Cardinal; out Value: TPS2Reg128);
 begin
   Value.Lo := Read(Address, 8);
@@ -810,6 +927,14 @@ end;
 
 procedure TEECop2.RunEnds;
 begin
+end;
+
+function TEECop2.MacroBatchRoutine(const Ops: array of Cardinal; out Count: Integer; out Target: Pointer; out Running: PBoolean): Pointer;
+begin
+  Count := 0;
+  Target := nil;
+  Running := nil;
+  Result := nil;
 end;
 
 function TEECop2.MacroRoutine(Op: Cardinal; out Target: Pointer; out Running: PBoolean): Pointer;
@@ -1364,7 +1489,12 @@ end;
 
 destructor TEECPU.Destroy;
 begin
+  FJitCarriedPages.Free;
   FJit.Free;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  FJitFloatPlans.Free;
+  FJitMappedPlans.Free;
+{$ENDIF}
   FreeMem(FScratch);
   FreeMem(FReadMap);
   FreeMem(FWriteMap);
@@ -4802,8 +4932,17 @@ begin
     else
     begin
       FJit.Reset;
+      FJitChainDispatch := nil;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+      if FJitFloatPlans <> nil then
+        FJitFloatPlans.Clear;
+      if FJitMappedPlans <> nil then
+        FJitMappedPlans.Clear;
+{$ENDIF}
       Inc(FJitResets);
     end;
+  if FJitCarriedPages <> nil then
+    FJitCarriedPages.Clear;
   FillChar(FBlockHead, SizeOf(FBlockHead), 0);
   FBlockCount := 0;
   FInstChunk := 0;
@@ -4940,12 +5079,15 @@ begin
   B.Link[1] := nil;
   B.Native := nil;
   B.NativeInner := nil;
+  B.NativeCarried := nil;
+  B.CarriedKey := 0;
   B.Chain[0] := nil;
   B.Chain[1] := nil;
-  B.Alternate := nil;
+  FillChar(B.ChainExits, SizeOf(B.ChainExits), 0);
   B.Heat := 0;
   FindPoll(B);
   FindCountdown(B);
+  FindPrefixScan(B);
   B.Spin := (Count >= 2) and (Code[Count - 1] = 0) and ((Code[Count - 2] and $FFFF0000) = $10000000) and
     (Add32(PC + Cardinal(Count - 2) * 4 + 4, SX16To32(Code[Count - 2] and $FFFF) shl 2) = PC);
   for var K := 0 to Count - 3 do
@@ -5037,7 +5179,7 @@ type
     GPR, Hi, Lo, PC, BranchTaken, BranchTarget, Stop, ReadMap, WriteMap, GenMap, FPR, FCR31: Integer;
     Now, Deadline, Executed, IntPending, ExitRequest, JitFull, JitResetPending, WatchPtr, BlockProfile, History, HistoryPos, JitLast: Integer;
     // TEEBlock's.
-    BPC, BGenPtr, BGenPtr2, BGen, BGen2, BInner: Integer;
+    BPC, BGenPtr, BGenPtr2, BGen, BGen2, BInner, BCarried, BCarriedKey: Integer;
     // IntPending, ExitRequest, JitFull and JitResetPending are four bytes in
     // a row (one look at all of them).
     Attention: Boolean;
@@ -5079,6 +5221,8 @@ begin
   O.BGen := Integer(NativeUInt(@PEEBlock(nil).Gen));
   O.BGen2 := Integer(NativeUInt(@PEEBlock(nil).Gen2));
   O.BInner := Integer(NativeUInt(@PEEBlock(nil).NativeInner));
+  O.BCarried := Integer(NativeUInt(@PEEBlock(nil).NativeCarried));
+  O.BCarriedKey := Integer(NativeUInt(@PEEBlock(nil).CarriedKey));
   O.Attention := (O.ExitRequest = O.IntPending + 1) and (O.JitFull = O.IntPending + 2) and
     (O.JitResetPending = O.IntPending + 3);
   EEJitOff := O;
@@ -5101,7 +5245,1828 @@ begin
   FStop := 0;
 end;
 
+function TEECPU.JitRegisterAccess(I: PEEInst; out A, B, Dest: Integer; Extended: Boolean): Boolean;
+begin
+  A := -1;
+  B := -1;
+  Dest := -1;
+  if (I.Flags and (IFSlot or IFBranch or IFEnd or IFLikely)) <> 0 then
+    Exit(False);
+  var H := I.Handler;
+  Result := True;
+  if H = @TEECPU.OpNOP then
+    Exit;
+  if (H = @TEECPU.OpSLL) or (H = @TEECPU.OpSRL) or (H = @TEECPU.OpSRA) or
+    (H = @TEECPU.OpDSLL) or (H = @TEECPU.OpDSRL) or (H = @TEECPU.OpDSRA) then
+  begin
+    A := I.T;
+    Dest := I.D;
+  end
+  else if (H = @TEECPU.OpADDU) or (H = @TEECPU.OpSUBU) or (H = @TEECPU.OpDADDU) or
+    (H = @TEECPU.OpDSUBU) or (H = @TEECPU.OpAND) or (H = @TEECPU.OpOR) or
+    (H = @TEECPU.OpXOR) or (H = @TEECPU.OpNOR) or (H = @TEECPU.OpSLT) or
+    (H = @TEECPU.OpSLTU) or (H = @TEECPU.OpMOVZ) or (H = @TEECPU.OpMOVN) then
+  begin
+    A := I.S;
+    B := I.T;
+    Dest := I.D;
+  end
+  else if (H = @TEECPU.OpADDIU) or (H = @TEECPU.OpDADDIU) or (H = @TEECPU.OpANDI) or
+    (H = @TEECPU.OpORI) or (H = @TEECPU.OpXORI) or (H = @TEECPU.OpSLTI) or (H = @TEECPU.OpSLTIU) or
+    (H = @TEECPU.OpLW) or (H = @TEECPU.OpLWU) or (H = @TEECPU.OpLD) or
+    (H = @TEECPU.OpLB) or (H = @TEECPU.OpLBU) or (H = @TEECPU.OpLH) or
+    (H = @TEECPU.OpLHU) or (H = @TEECPU.OpLQ) then
+  begin
+    A := I.S;
+    Dest := I.T;
+  end
+  else if H = @TEECPU.OpLUI then
+    Dest := I.T
+  else if (H = @TEECPU.OpMFHI) or (H = @TEECPU.OpMFLO) then
+    Dest := I.D
+  else if (H = @TEECPU.OpSW) or (H = @TEECPU.OpSD) or (H = @TEECPU.OpSB) or
+    (H = @TEECPU.OpSH) or (H = @TEECPU.OpSQ) then
+  begin
+    A := I.S;
+    B := I.T;
+  end
+  else if (H = @TEECPU.OpLWC1) or (H = @TEECPU.OpSWC1) then
+    A := I.S
+  else if Extended then
+  begin
+    if (H = @TEECPU.OpSLLV) or (H = @TEECPU.OpSRLV) or (H = @TEECPU.OpSRAV) or
+      (H = @TEECPU.OpDSLLV) or (H = @TEECPU.OpDSRLV) or (H = @TEECPU.OpDSRAV) or
+      (H = @TEECPU.OpADD) or (H = @TEECPU.OpSUB) then
+    begin
+      A := I.S;
+      B := I.T;
+      Dest := I.D;
+    end
+    else if H = @TEECPU.OpADDI then
+    begin
+      A := I.S;
+      Dest := I.T;
+    end
+    else if H = @TEECPU.OpMFC1 then
+      Dest := I.T
+    else if H = @TEECPU.OpMTC1 then
+      A := I.T
+    else if (H = @TEECPU.OpFMOV) or (H = @TEECPU.OpFADD) or (H = @TEECPU.OpFMUL) then
+      Exit(True)
+    else if H = @TEECPU.OpFPU then
+    begin
+      // These decoded operations touch only FPR, ACC and FCR, and cannot
+      // leave the block. Reserved operations still end a retained run.
+      var Format := (I.Op shr 21) and 31;
+      var Fn := I.Op and 63;
+      Result := ((Format = $14) and (Fn = $20)) or
+        ((Format = $10) and (Fn in [$00..$07, $16, $18..$1A, $1C..$1F, $24, $28, $29, $30, $32, $34, $36]));
+    end
+    else
+      Result := False;
+  end
+  else
+    Result := False;
+end;
+
+// A whole scalar block may keep the same low GPR halves as its neighbours.
+// Likely branches and instructions with an unsupported observation stay on
+// the ordinary entry, including their established region optimizations.
+function TEECPU.JitCarriedAccess(I: PEEInst; out A, B, Dest: Integer): Boolean;
+begin
+  A := -1;
+  B := -1;
+  Dest := -1;
+  if I.Flags = IFBranch then
+  begin
+    var H := I.Handler;
+    if (H = @TEECPU.OpBEQ) or (H = @TEECPU.OpBNE) then
+    begin
+      A := I.S;
+      B := I.T;
+    end
+    else if (H = @TEECPU.OpBLEZ) or (H = @TEECPU.OpBGTZ) or (H = @TEECPU.OpBLTZ) or (H = @TEECPU.OpBGEZ) or (H = @TEECPU.OpJR) then
+      A := I.S
+    else if H = @TEECPU.OpJALR then
+    begin
+      A := I.S;
+      Dest := I.D;
+    end
+    else if H = @TEECPU.OpJAL then
+      Dest := 31
+    else if H <> @TEECPU.OpJ then
+      Exit(False);
+    Exit(True);
+  end;
+  if (I.Flags and not IFSlot) <> 0 then
+    Exit(False);
+  if (I.Op shr 26) in [$10, $11, $12, $31, $39] then
+    Exit(False);
+  var Inst := I^;
+  Inst.Flags := 0;
+  Result := JitRegisterAccess(@Inst, A, B, Dest, True);
+end;
+
+// A page keeps a deterministic assignment of callee-saved registers until
+// the block cache is reset. Weight local loops when choosing their live GPRs.
+function TEECPU.JitCarriedPageKey(PC: Cardinal): Cardinal;
+begin
+  var Page := PC shr 12;
+  if Page = EEPageCount - 1 then
+    Exit(0);
+  if FJitCarriedPages = nil then
+    FJitCarriedPages := TDictionary<Cardinal, TEECarriedPage>.Create;
+  var Info := Default(TEECarriedPage);
+  var WordIndex := (PC and $FFF) shr 2;
+  if FJitCarriedPages.TryGetValue(Page, Info) then
+  begin
+    if (Info.LoopWords[WordIndex shr 5] and (Cardinal(1) shl (WordIndex and 31))) <> 0 then
+      Exit(Info.Key);
+    Exit(0);
+  end;
+  Result := 0;
+  var Code := FReadMap[Page];
+  if Code = nil then
+    Exit;
+  var Base := Page shl 12;
+  var LoopDelta: array[0..1024] of Integer;
+  FillChar(LoopDelta, SizeOf(LoopDelta), 0);
+  var Loops := 0;
+  var Inst: TEEInst;
+  for var K := 0 to 1022 do
+  begin
+    var Op := PCardinal(Code + K * 4)^;
+    var Major := Op shr 26;
+    if not ((Major in [2, 4..7]) or ((Major = 1) and (((Op shr 16) and 31) in [0, 1]))) then
+      Continue;
+    Decode(Op, Base + Cardinal(K) * 4, Inst);
+    if (Inst.Imm < Base) or (Inst.Imm > Inst.Addr) then
+      Continue;
+    Inc(LoopDelta[(Inst.Imm - Base) div 4]);
+    Dec(LoopDelta[K + 2]);
+    Inc(Loops);
+  end;
+  if Loops > 0 then
+  begin
+    var Counts: array[0..31] of Integer;
+    FillChar(Counts, SizeOf(Counts), 0);
+    var Weight := 0;
+    for var K := 0 to 1023 do
+    begin
+      Inc(Weight, LoopDelta[K]);
+      if Weight > 0 then
+        Info.LoopWords[K shr 5] := Info.LoopWords[K shr 5] or (Cardinal(1) shl (K and 31));
+      Decode(PCardinal(Code + K * 4)^, Base + Cardinal(K) * 4, Inst);
+      var A, B, D: Integer;
+      if not JitCarriedAccess(@Inst, A, B, D) then
+        Continue;
+      var W := 1 + Min(Weight, 4) * 4;
+      for var R in [A, B, D] do
+        if (R > 0) and (R < 32) then
+          Inc(Counts[R], W);
+    end;
+    for var K := 0 to 3 do
+    begin
+      var Best := 0;
+      for var R := 1 to 31 do
+        if Counts[R] > Counts[Best] then
+          Best := R;
+      if (Best = 0) or (Counts[Best] < 8) then
+        Break;
+      Result := Result or (Cardinal(Best) shl (K * 5));
+      Counts[Best] := 0;
+    end;
+  end;
+  Info.Key := Result;
+  FJitCarriedPages.Add(Page, Info);
+  // An isolated short block outside a local loop often pays every home
+  // transfer. Leave its established local allocation in place.
+  if (Info.LoopWords[WordIndex shr 5] and (Cardinal(1) shl (WordIndex and 31))) = 0 then
+    Result := 0;
+end;
+
+function TEECPU.JitCarriedRegisters(B: PEEBlock; out Registers: TEEJitRegisters; out Kept: Cardinal): Cardinal;
+begin
+  Result := 0;
+  Registers := Default(TEEJitRegisters);
+  Kept := 0;
+  if FJitDiagnostics or (B.Count < 2) or B.Spin or B.Poll or (B.CountKind <> 0)
+    or ((B.PC shr 12) <> (B.Insts[B.Count - 1].Addr shr 12)) then
+    Exit;
+  var Used: Cardinal := 0;
+  for var K := 0 to B.Count - 1 do
+  begin
+    var A, C, D: Integer;
+    if not JitCarriedAccess(B.Insts + K, A, C, D) then
+      Exit;
+    for var R in [A, C, D] do
+      if (R > 0) and (R < 32) then
+        Used := Used or (Cardinal(1) shl R);
+  end;
+  var Key := JitCarriedPageKey(B.PC);
+  for var Host := jrS0 to jrS3 do
+  begin
+    var Reg := Integer((Key shr ((Ord(Host) - Ord(jrS0)) * 5)) and 31);
+    if Reg = 0 then
+      Break;
+    Registers[Reg] := Host;
+    Kept := Kept or (Cardinal(1) shl Reg);
+  end;
+  if (Kept and Used) = 0 then
+  begin
+    Registers := Default(TEEJitRegisters);
+    Kept := 0;
+    Exit;
+  end;
+  Result := Key;
+end;
+
+// Only the low half is kept. The high half of each 128-bit GPR stays in its
+// original home, including both halves of quadword accesses.
+procedure EEJitTransferRegisters(J: TJitAsm; const Registers: TEEJitRegisters; Mask: Cardinal; Load: Boolean);
+begin
+  for var R := 1 to 31 do
+    if (Registers[R] <> jrSelf) and ((Mask and (Cardinal(1) shl R)) <> 0) then
+    begin
+      var Home := JMem(jrSelf, EEJitOff.GPR + R * SizeOf(TPS2Reg128));
+      if Load then
+        J.Move(jw64, JReg(Registers[R]), Home)
+      else
+        J.Move(jw64, Home, JReg(Registers[R]));
+    end;
+end;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+// A wave reads both inputs before any destination changes. Every RAW, WAR
+// and WAW relation is retained, while independent operations can share a lane.
+function MakeArchitecturalFloatWaves(const Terms: TEEFloatTerms): TEEFloatWaves;
+begin
+  Result := nil;
+  var Done: array of Boolean;
+  SetLength(Done, Length(Terms));
+  var Remaining := Length(Terms);
+  while Remaining > 0 do
+  begin
+    var Groups: array[0..1, 0..7] of Integer;
+    var Counts: array[0..1] of Integer;
+    Counts[0] := 0;
+    Counts[1] := 0;
+    for var I := 0 to High(Terms) do
+    begin
+      if Done[I] then
+        Continue;
+      var T := Terms[I];
+      var Kind := Ord(T.Op = 2);
+      if Counts[Kind] = 8 then
+        Continue;
+      var Ready := True;
+      for var K := 0 to I - 1 do
+        if not Done[K] then
+        begin
+          var P := Terms[K];
+          if (P.Dest = T.A) or (P.Dest = T.B) or (P.Dest = T.Dest)
+            or (T.Dest = P.A) or (T.Dest = P.B) then
+          begin
+            Ready := False;
+            Break;
+          end;
+        end;
+      if Ready then
+      begin
+        Groups[Kind, Counts[Kind]] := I;
+        Inc(Counts[Kind]);
+      end;
+    end;
+    var Kind := Ord(Counts[1] > Counts[0]);
+    var Wave := Default(TEEFloatWave);
+    Wave.Multiply := Kind;
+    for var L := 0 to Counts[Kind] - 1 do
+    begin
+      var I := Groups[Kind, L];
+      var T := Terms[I];
+      Done[I] := True;
+      Dec(Remaining);
+      Wave.SourceA[L] := T.A;
+      Wave.SourceB[L] := T.B;
+      if T.Op = 1 then
+        Wave.Subtract[L] := $80000000;
+      Wave.Active := Wave.Active or (Cardinal(1) shl L);
+      if I = High(Terms) then
+        Wave.Last := Cardinal(1) shl L;
+      if T.Dest < 16 then
+      begin
+        Wave.LowMask := Wave.LowMask or (Cardinal(1) shl T.Dest);
+        Wave.ToLow[T.Dest] := L;
+      end
+      else
+      begin
+        Wave.HighMask := Wave.HighMask or (Cardinal(1) shl (T.Dest - 16));
+        Wave.ToHigh[T.Dest - 16] := L;
+      end;
+    end;
+    if Wave.Active = 0 then
+      raise Exception.Create('Empty dependency wave');
+    Result := Result + [Wave];
+  end;
+end;
+
+// Assign a new value to each guest write. Only a produced value's true
+// consumers constrain its wave; the old register can have a different slot.
+// At each wave all input slots are read before any dead slot is reused.
+function MakeRenamedFloatWaves(const Terms: TEEFloatTerms): TEEFloatWaves;
+var
+  Current: array[0..31] of Integer;
+  UseCounts, Slots: TArray<Integer>;
+  Values: TEEFloatTerms;
+  Done: TArray<Boolean>;
+  Written, FreeSlots: Cardinal;
+
+  procedure Consume(Value: Integer);
+  begin
+    Dec(UseCounts[Value]);
+    if UseCounts[Value] = 0 then
+      FreeSlots := FreeSlots or (Cardinal(1) shl Slots[Value]);
+  end;
+
+  function TakeSlot(Value: Integer): Integer;
+  begin
+    for var R := 0 to 31 do
+      if (FreeSlots and (Cardinal(1) shl R)) <> 0 then
+      begin
+        FreeSlots := FreeSlots and not (Cardinal(1) shl R);
+        Slots[Value] := R;
+        Exit(R);
+      end;
+    Result := -1;
+  end;
+
+begin
+  Result := nil;
+  SetLength(Values, Length(Terms));
+  SetLength(Done, Length(Terms));
+  SetLength(UseCounts, 32 + Length(Terms));
+  SetLength(Slots, Length(UseCounts));
+  Written := 0;
+  for var R := 0 to 31 do
+  begin
+    Current[R] := R;
+    Slots[R] := R;
+  end;
+  for var I := 0 to High(Terms) do
+  begin
+    var T := Terms[I];
+    var V := T;
+    V.A := Current[T.A];
+    V.B := Current[T.B];
+    V.Dest := 32 + I;
+    Values[I] := V;
+    Inc(UseCounts[V.A]);
+    Inc(UseCounts[V.B]);
+    Current[T.Dest] := V.Dest;
+    Written := Written or (Cardinal(1) shl T.Dest);
+  end;
+  // The final values are still live after the last arithmetic wave.
+  for var R := 0 to 31 do
+    if (Written and (Cardinal(1) shl R)) <> 0 then
+      Inc(UseCounts[Current[R]]);
+  FreeSlots := 0;
+  for var R := 0 to 31 do
+    if UseCounts[R] = 0 then
+      FreeSlots := FreeSlots or (Cardinal(1) shl R);
+
+  var Remaining := Length(Values);
+  while Remaining > 0 do
+  begin
+    var Groups: array[0..1, 0..7] of Integer;
+    var Counts: array[0..1] of Integer;
+    Counts[0] := 0;
+    Counts[1] := 0;
+    for var I := 0 to High(Values) do
+    begin
+      if Done[I] then
+        Continue;
+      var V := Values[I];
+      if ((V.A >= 32) and not Done[V.A - 32]) or ((V.B >= 32) and not Done[V.B - 32]) then
+        Continue;
+      var Kind := Ord(V.Op = 2);
+      if Counts[Kind] = 8 then
+        Continue;
+      Groups[Kind, Counts[Kind]] := I;
+      Inc(Counts[Kind]);
+    end;
+    var Kind := Ord(Counts[1] > Counts[0]);
+    var Wave := Default(TEEFloatWave);
+    Wave.Multiply := Kind;
+    for var L := 0 to Counts[Kind] - 1 do
+    begin
+      var I := Groups[Kind, L];
+      var V := Values[I];
+      Wave.SourceA[L] := Slots[V.A];
+      Wave.SourceB[L] := Slots[V.B];
+      if V.Op = 1 then
+        Wave.Subtract[L] := $80000000;
+      Wave.Active := Wave.Active or (Cardinal(1) shl L);
+      if I = High(Values) then
+        Wave.Last := Cardinal(1) shl L;
+      Consume(V.A);
+      Consume(V.B);
+      Done[I] := True;
+      Dec(Remaining);
+    end;
+    if Wave.Active = 0 then
+      Exit(nil);
+    for var L := 0 to Counts[Kind] - 1 do
+    begin
+      var V := Values[Groups[Kind, L]];
+      // Keep computing overwritten values for the original sticky flags.
+      if UseCounts[V.Dest] = 0 then
+        Continue;
+      var R := TakeSlot(V.Dest);
+      if R < 0 then
+        Exit(nil);
+      if R < 16 then
+      begin
+        Wave.LowMask := Wave.LowMask or (Cardinal(1) shl R);
+        Wave.ToLow[R] := L;
+      end
+      else
+      begin
+        Wave.HighMask := Wave.HighMask or (Cardinal(1) shl (R - 16));
+        Wave.ToHigh[R - 16] := L;
+      end;
+    end;
+    Result := Result + [Wave];
+  end;
+  // A final descriptor maps only the written architectural registers back
+  // from their allocated slots. Untouched registers stay in guest memory.
+  var Output := Default(TEEFloatWave);
+  Output.Multiply := 1;
+  for var R := 0 to 31 do
+    if (Written and (Cardinal(1) shl R)) <> 0 then
+      if R < 16 then
+      begin
+        Output.SourceA[R] := Slots[Current[R]];
+        Output.LowMask := Output.LowMask or (Cardinal(1) shl R);
+      end
+      else
+      begin
+        Output.SourceB[R - 16] := Slots[Current[R]];
+        Output.HighMask := Output.HighMask or (Cardinal(1) shl (R - 16));
+      end;
+  Result := Result + [Output];
+end;
+
+function MakeFloatWaves(const Terms: TEEFloatTerms): TEEFloatWaves;
+begin
+  Result := MakeArchitecturalFloatWaves(Terms);
+  var Renamed := MakeRenamedFloatWaves(Terms);
+  // Keep the original direct commit when renaming does not remove a wave.
+  if (Renamed <> nil) and (Length(Renamed) - 1 < Length(Result)) then
+    for var Wave in Renamed do
+      if Wave.Active >= 7 then
+        Exit(Renamed);
+  Result := Result + [Default(TEEFloatWave)];
+end;
+
+type
+  TEEFloatCache = packed record
+    Input, Output: array[0..31] of Cardinal;
+    InputFCR, OutputFCR, InputMask, WrittenMask: Cardinal;
+    Booth, Valid: Byte;
+    Reserved: Word;
+    Misses, Cooldown, MissLimit, PauseLimit, HitLimit, HitPause: Cardinal;
+  end;
+  PEEFloatCache = ^TEEFloatCache;
+
+// Keep the cache in a separate record after the immutable arithmetic and
+// output descriptors. It shares their arena lifetime, never guest state.
+function PrepareFloatCache(var Waves: TEEFloatWaves; const Terms: TEEFloatTerms): Integer;
+begin
+  Result := Length(Waves) - 1;
+  if (Length(Terms) < 8) or (Result < 4) or (SizeOf(TEEFloatCache) > SizeOf(TEEFloatWave)) then
+    Exit;
+  SetLength(Waves, Result + 2);
+  Waves[Result].Subtract[2] := 1;
+  Waves[Result + 1] := Default(TEEFloatWave);
+  var Cache := PEEFloatCache(@Waves[Result + 1]);
+  Cache.MissLimit := 16;
+  Cache.PauseLimit := 256;
+  for var T in Terms do
+  begin
+    Cache.InputMask := Cache.InputMask or (((Cardinal(1) shl T.A) or (Cardinal(1) shl T.B)) and not Cache.WrittenMask);
+    Cache.WrittenMask := Cache.WrittenMask or (Cardinal(1) shl T.Dest);
+  end;
+end;
+
+const
+  WaveSign: Cardinal = $80000000;
+  WaveAbs: Cardinal = $7FFFFFFF;
+  WaveMantissa: Cardinal = $007FFFFF;
+  WaveHidden: Cardinal = $00800000;
+  Wave255: Cardinal = 255;
+  Wave127: Cardinal = 127;
+  Wave5: Cardinal = 5;
+  WaveOdd: Cardinal = $AAAA;
+  WaveAlign: Cardinal = $FFFFFFFC;
+  Wave23: UInt64 = 23;
+
+// Both arithmetic kernels use integer mantissas. The full FPR file stays in
+// zmm30/zmm31 for the complete region; no scalar operand marshal or host FP.
+procedure RunFloatWaves(FPR, FCR: PCardinal; Waves: PEEFloatWave; Count: Integer);
+asm
+        .NOFRAME
+        vmovdqu32 zmm30, [rcx]
+        vmovdqu32 zmm31, [rcx + 64]
+        mov     r10d, [rdx]
+        // The last descriptor marks whether a cache record follows it.
+        imul    eax, r9d, 340
+        lea     r11, [r8 + rax]
+        cmp     dword ptr [r11 + 136], 0
+        je      @@NoCache
+        add     r11, 340
+        cmp     dword ptr [r11 + 280], 0
+        je      @@Lookup
+        dec     dword ptr [r11 + 280]
+        jmp     @@NoCache
+@@Lookup:
+        cmp     byte ptr [r11 + 273], 0
+        je      @@Miss
+        cmp     r10d, [r11 + 256]
+        jne     @@Miss
+        mov     al, [rip + PS2MulLostBit]
+        cmp     al, [r11 + 272]
+        jne     @@Miss
+        vpcmpd  k1, zmm30, [r11], 4
+        kmovw   eax, k1
+        test    dword ptr [r11 + 264], eax
+        jnz     @@Miss
+        vpcmpd  k1, zmm31, [r11 + 64], 4
+        kmovw   eax, k1
+        shl     eax, 16
+        test    dword ptr [r11 + 264], eax
+        jnz     @@Miss
+        // Only the written architectural registers are affected by a hit.
+        // Other FPRs may differ from the previous invocation.
+        mov     dword ptr [r11 + 276], 0
+        mov     eax, [r11 + 292]
+        test    eax, eax
+        jz      @@HitReady
+        mov     [r11 + 284], eax
+        mov     eax, [r11 + 296]
+        mov     [r11 + 288], eax
+        mov     dword ptr [r11 + 292], 0
+@@HitReady:
+        vmovdqu32 zmm0, [r11 + 128]
+        kmovw   k1, [r11 + 268]
+        vpmovm2d zmm4, k1
+        vpternlogd zmm30, zmm4, zmm0, $B8
+        vmovdqu32 [rcx], zmm30
+        vmovdqu32 zmm0, [r11 + 192]
+        kmovw   k1, [r11 + 270]
+        vpmovm2d zmm4, k1
+        vpternlogd zmm31, zmm4, zmm0, $B8
+        vmovdqu32 [rcx + 64], zmm31
+        mov     eax, [r11 + 260]
+        mov     [rdx], eax
+        vzeroupper
+        ret
+@@Miss:
+        mov     byte ptr [r11 + 273], 0
+        inc     dword ptr [r11 + 276]
+        mov     eax, [r11 + 284]
+        cmp     dword ptr [r11 + 276], eax
+        jb      @@SaveKey
+        // A nonrepeating path samples again later without paying for key
+        // copies or comparisons on every call in the meantime.
+        mov     dword ptr [r11 + 276], 0
+        mov     eax, [r11 + 288]
+        mov     [r11 + 280], eax
+        jmp     @@NoCache
+@@SaveKey:
+        vmovdqu32 [r11], zmm30
+        vmovdqu32 [r11 + 64], zmm31
+        mov     [r11 + 256], r10d
+        mov     al, [rip + PS2MulLostBit]
+        mov     [r11 + 272], al
+        jmp     @@Compute
+@@NoCache:
+        xor     r11d, r11d
+@@Compute:
+        and     r10d, not (FCROverflow or FCRUnderflow)
+        vpbroadcastd zmm26, [rip + WaveSign]
+        vpbroadcastd zmm27, [rip + WaveAbs]
+        vpbroadcastd zmm28, [rip + WaveMantissa]
+        vpxord  zmm29, zmm29, zmm29
+@@Next:
+        vmovdqu32 zmm0, [r8]
+        vpermi2d zmm0, zmm30, zmm31
+        vmovdqu32 zmm1, [r8 + 64]
+        vpermi2d zmm1, zmm30, zmm31
+        cmp     dword ptr [r8 + 336], 0
+        jne     @@Multiply
+        vpxord  zmm1, zmm1, [r8 + 128]
+        // Exponent-zero inputs read as signed zero before magnitude ordering.
+        vpandd  zmm2, zmm0, zmm27
+        vpandd  zmm3, zmm1, zmm27
+        vpsrld  zmm16, zmm2, 23
+        vpsrld  zmm17, zmm3, 23
+        vpcmpd  k1, zmm16, zmm29, 0
+        vpcmpd  k2, zmm17, zmm29, 0
+        vpmovm2d zmm4, k1
+        vpternlogd zmm0, zmm4, zmm26, $B0
+        vpmovm2d zmm4, k2
+        vpternlogd zmm1, zmm4, zmm26, $B0
+        vpandd  zmm2, zmm0, zmm27
+        vpandd  zmm3, zmm1, zmm27
+        vpcmpud k1, zmm2, zmm3, 1
+        vpmovm2d zmm4, k1
+        vpxord  zmm5, zmm0, zmm1
+        vpandd  zmm5, zmm5, zmm4
+        vpxord  zmm0, zmm0, zmm5
+        vpxord  zmm1, zmm1, zmm5
+        vpandd  zmm2, zmm0, zmm27
+        vpandd  zmm3, zmm1, zmm27
+        vpsrld  zmm16, zmm2, 23
+        vpsrld  zmm17, zmm3, 23
+        vpandd  zmm21, zmm0, zmm26
+        vpandd  zmm22, zmm0, zmm1
+        vpandd  zmm22, zmm22, zmm26
+        vpxord  zmm20, zmm0, zmm1
+        vpsrad  zmm20, zmm20, 31
+        vpandd  zmm18, zmm0, zmm28
+        vpandd  zmm19, zmm1, zmm28
+        vpbroadcastd zmm25, [rip + WaveHidden]
+        vpord   zmm18, zmm18, zmm25
+        vpord   zmm19, zmm19, zmm25
+        vpcmpd  k1, zmm16, zmm29, 0
+        vpcmpd  k2, zmm17, zmm29, 0
+        vpmovm2d zmm4, k1
+        vpandnd zmm18, zmm4, zmm18
+        vpmovm2d zmm4, k2
+        vpandnd zmm19, zmm4, zmm19
+        vpslld  zmm18, zmm18, 3
+        vpslld  zmm19, zmm19, 3
+        vpsubd  zmm17, zmm16, zmm17
+        vpsrlvd zmm19, zmm19, zmm17
+        vpbroadcastd zmm25, [rip + WaveAlign]
+        vpandd  zmm19, zmm19, zmm25
+        vpxord  zmm19, zmm19, zmm20
+        vpsubd  zmm19, zmm19, zmm20
+        vpaddd  zmm23, zmm18, zmm19
+        vpcmpd  k3, zmm23, zmm29, 0
+        vplzcntd zmm24, zmm23
+        vpbroadcastd zmm25, [rip + Wave5]
+        vpaddd  zmm16, zmm16, zmm25
+        vpsubd  zmm16, zmm16, zmm24
+        vpsllvd zmm0, zmm23, zmm24
+        vpsrld  zmm0, zmm0, 8
+        kxorw   k2, k2, k2                   // no multiplier correction
+        jmp     @@Pack
+@@Multiply:
+        vpandd  zmm2, zmm0, zmm27
+        vpandd  zmm3, zmm1, zmm27
+        vpsrld  zmm16, zmm2, 23
+        vpsrld  zmm17, zmm3, 23
+        vpcmpd  k1, zmm16, zmm29, 0
+        vpcmpd  k3, zmm17, zmm29, 0
+        korw    k3, k3, k1
+        vpxord  zmm21, zmm0, zmm1
+        vpandd  zmm21, zmm21, zmm26
+        vmovdqa32 zmm22, zmm21
+        vpaddd  zmm16, zmm16, zmm17
+        vpbroadcastd zmm25, [rip + Wave127]
+        vpsubd  zmm16, zmm16, zmm25
+        vpandd  zmm18, zmm0, zmm28
+        vpandd  zmm19, zmm1, zmm28
+        kxorw   k2, k2, k2
+        cmp     byte ptr [rip + PS2MulLostBit], 0
+        je      @@Product
+        vpcmpd  k2, zmm18, zmm29, 0
+        knotw   k1, k3
+        kandw   k2, k2, k1
+        vpcmpd  k1, zmm16, zmm29, 6
+        kandw   k2, k2, k1
+        vpbroadcastd zmm25, [rip + Wave255]
+        vpcmpd  k1, zmm16, zmm25, 2
+        kandw   k2, k2, k1
+        vpslld  zmm4, zmm1, 1
+        vpandd  zmm4, zmm4, zmm1
+        vpslld  zmm4, zmm4, 1
+        vpbroadcastd zmm25, [rip + WaveOdd]
+        vpternlogd zmm4, zmm1, zmm25, $08
+        vptestmd k1, zmm4, zmm4
+        kandw   k2, k2, k1
+@@Product:
+        vpbroadcastd zmm25, [rip + WaveHidden]
+        vpord   zmm18, zmm18, zmm25
+        vpord   zmm19, zmm19, zmm25
+        vpmovzxdq zmm18, ymm18
+        vpmovzxdq zmm19, ymm19
+        vpmuludq zmm18, zmm18, zmm19
+        vpsrlq  zmm19, zmm18, 47
+        vpmovqd ymm23, zmm19
+        vpaddd  zmm16, zmm16, zmm23
+        vpbroadcastq zmm25, [rip + Wave23]
+        vpaddq  zmm19, zmm19, zmm25
+        vpsrlvq zmm18, zmm18, zmm19
+        vpmovqd ymm0, zmm18
+@@Pack:
+        // k3 = exact zero, k2 = lost-bit correction; k4/k5 are O/U.
+        vpbroadcastd zmm25, [rip + Wave255]
+        vpcmpd  k4, zmm16, zmm25, 6
+        vpcmpd  k5, zmm16, zmm29, 2
+        knotw   k1, k3
+        kandw   k4, k4, k1
+        kandw   k5, k5, k1
+        vpandd  zmm0, zmm0, zmm28
+        vpslld  zmm16, zmm16, 23
+        vpord   zmm0, zmm0, zmm16
+        vpord   zmm0, zmm0, zmm21
+        vpmovm2d zmm4, k4
+        vpord   zmm5, zmm21, zmm27
+        vpternlogd zmm0, zmm4, zmm5, $B8
+        vpmovm2d zmm4, k5
+        vpternlogd zmm0, zmm4, zmm21, $B8
+        vpmovm2d zmm4, k3
+        vpternlogd zmm0, zmm4, zmm22, $B8
+        vpmovm2d zmm4, k2
+        vpaddd  zmm0, zmm0, zmm4
+        // Each wave contributes sticky flags. Only the original last term
+        // determines current O/U, even if it was scheduled in an early wave.
+        kmovw   eax, k4
+        and     eax, [r8 + 328]
+        jz      @@Underflow
+        or      r10d, FCRStickyOverflow
+        test    dword ptr [r8 + 332], eax
+        jz      @@Underflow
+        or      r10d, FCROverflow
+@@Underflow:
+        kmovw   eax, k5
+        and     eax, [r8 + 328]
+        jz      @@Commit
+        or      r10d, FCRStickyUnderflow
+        test    dword ptr [r8 + 332], eax
+        jz      @@Commit
+        or      r10d, FCRUnderflow
+@@Commit:
+        vmovdqu32 zmm2, [r8 + 192]
+        vpermd  zmm2, zmm2, zmm0
+        kmovw   k1, [r8 + 320]
+        vpmovm2d zmm4, k1
+        vpternlogd zmm30, zmm4, zmm2, $B8
+        vmovdqu32 zmm2, [r8 + 256]
+        vpermd  zmm2, zmm2, zmm0
+        kmovw   k1, [r8 + 324]
+        vpmovm2d zmm4, k1
+        vpternlogd zmm31, zmm4, zmm2, $B8
+        add     r8, 340
+        dec     r9d
+        jnz     @@Next
+        cmp     dword ptr [r8 + 336], 0
+        je      @@DirectCommit
+        // The extra descriptor gathers final guest values from their slots.
+        vmovdqu32 zmm0, [r8]
+        vpermi2d zmm0, zmm30, zmm31
+        vmovdqu32 zmm2, [rcx]
+        kmovw   k1, [r8 + 320]
+        vpmovm2d zmm4, k1
+        vpternlogd zmm2, zmm4, zmm0, $B8
+        vmovdqu32 [rcx], zmm2
+        vmovdqu32 zmm0, [r8 + 64]
+        vpermi2d zmm0, zmm30, zmm31
+        vmovdqu32 zmm2, [rcx + 64]
+        kmovw   k1, [r8 + 324]
+        vpmovm2d zmm4, k1
+        vpternlogd zmm2, zmm4, zmm0, $B8
+        vmovdqu32 [rcx + 64], zmm2
+        jmp     @@Committed
+@@DirectCommit:
+        vmovdqu32 [rcx], zmm30
+        vmovdqu32 [rcx + 64], zmm31
+@@Committed:
+        mov     [rdx], r10d
+        // Publish a cache entry only once the original region has committed.
+        test    r11, r11
+        jz      @@Return
+        vmovdqu32 zmm0, [rcx]
+        vmovdqu32 [r11 + 128], zmm0
+        vmovdqu32 zmm0, [rcx + 64]
+        vmovdqu32 [r11 + 192], zmm0
+        mov     [r11 + 260], r10d
+        mov     byte ptr [r11 + 273], 1
+@@Return:
+        vzeroupper
+end;
+
+// A constant source word is one input value even when the guest loads it
+// repeatedly. Stores retain the value and address of that original cut.
+function BuildMappedFloatPlan(const Words: array of Cardinal; out Plan: TEEFloatMappedPlan): Boolean;
+var
+  Current: array[0..31] of Integer;
+  Values: TArray<TEEFloatMappedValue>;
+  Terms: TEEFloatTerms;
+  UseCounts, Slots, OutputSlots, WaveReads: TArray<Integer>;
+  Ready, Done: TArray<Boolean>;
+  Written, FreeSlots: Cardinal;
+  Live, StoreCount: Integer;
+
+  function AddValue(Kind, Index: Integer): Integer;
+  begin
+    Result := Length(Values);
+    SetLength(Values, Result + 1);
+    Values[Result].Kind := Kind;
+    Values[Result].Index := Index;
+  end;
+
+  procedure AddOutput(Kind, Index, Value: Integer);
+  begin
+    var Item: TEEFloatMappedSlot;
+    Item.Kind := Kind;
+    Item.Index := Index;
+    Item.Slot := Value;
+    Plan.Outputs := Plan.Outputs + [Item];
+  end;
+
+  function TakeSlot(Value: Integer): Integer;
+  begin
+    for var R := 0 to 31 do
+      if (FreeSlots and (Cardinal(1) shl R)) <> 0 then
+      begin
+        FreeSlots := FreeSlots and not (Cardinal(1) shl R);
+        Slots[Value] := R;
+        Inc(Live);
+        Exit(R);
+      end;
+    Result := -1;
+  end;
+
+  procedure Consume(Value: Integer);
+  begin
+    Dec(UseCounts[Value]);
+    if UseCounts[Value] = 0 then
+    begin
+      FreeSlots := FreeSlots or (Cardinal(1) shl Slots[Value]);
+      Dec(Live);
+    end;
+  end;
+
+begin
+  Result := False;
+  Plan := Default(TEEFloatMappedPlan);
+  Plan.ReadBase := -1;
+  Plan.WriteBase := -1;
+  Plan.ReadMin := MaxInt;
+  Plan.WriteMin := MaxInt;
+  Plan.ReadMax := -MaxInt;
+  Plan.WriteMax := -MaxInt;
+  Written := 0;
+  StoreCount := 0;
+  for var R := 0 to 31 do
+    Current[R] := AddValue(0, R);
+  for var W in Words do
+  begin
+    var Major := W shr 26;
+    var Reg := Integer((W shr 16) and 31);
+    if (Major = $31) or (Major = $39) then
+    begin
+      var Base := Integer((W shr 21) and 31);
+      var Offset := Integer(SmallInt(Word(W)));
+      if (Offset and 3) <> 0 then
+        Exit;
+      if Major = $31 then
+      begin
+        if Plan.ReadBase = -1 then
+          Plan.ReadBase := Base
+        else if Plan.ReadBase <> Base then
+          Exit;
+        Plan.ReadMin := Min(Plan.ReadMin, Offset);
+        Plan.ReadMax := Max(Plan.ReadMax, Offset);
+        var Value := -1;
+        for var I := 32 to High(Values) do
+          if (Values[I].Kind = 1) and (Values[I].Index = Offset) then
+          begin
+            Value := I;
+            Break;
+          end;
+        if Value < 0 then
+          Value := AddValue(1, Offset);
+        Current[Reg] := Value;
+        Written := Written or (Cardinal(1) shl Reg);
+      end
+      else
+      begin
+        if Plan.WriteBase = -1 then
+          Plan.WriteBase := Base
+        else if Plan.WriteBase <> Base then
+          Exit;
+        Plan.WriteMin := Min(Plan.WriteMin, Offset);
+        Plan.WriteMax := Max(Plan.WriteMax, Offset);
+        AddOutput(1, Offset, Current[Reg]);
+        Inc(StoreCount);
+      end;
+    end
+    else if ((W shr 21) = $230) and ((W and 63) <= 2) then
+    begin
+      var Dest := Integer((W shr 6) and 31);
+      var A := Integer((W shr 11) and 31);
+      SetLength(Terms, Length(Terms) + 1);
+      Terms[High(Terms)].A := Current[A];
+      Terms[High(Terms)].B := Current[Reg];
+      Terms[High(Terms)].Dest := AddValue(-1, 0);
+      Terms[High(Terms)].Op := W and 63;
+      Current[Dest] := Terms[High(Terms)].Dest;
+      Written := Written or (Cardinal(1) shl Dest);
+    end
+    else
+      Exit;
+  end;
+  if (Plan.ReadBase < 0) or (StoreCount < 2) or (Length(Terms) < 16) or (Length(Words) < 48)
+    or (Plan.ReadMax - Plan.ReadMin > 252) or (Plan.WriteMax - Plan.WriteMin > 252) then
+    Exit;
+  for var R := 0 to 31 do
+    if (Written and (Cardinal(1) shl R)) <> 0 then
+      AddOutput(0, R, Current[R]);
+
+  SetLength(UseCounts, Length(Values));
+  SetLength(Slots, Length(Values));
+  SetLength(Ready, Length(Values));
+  SetLength(OutputSlots, Length(Values));
+  SetLength(WaveReads, Length(Values));
+  SetLength(Done, Length(Terms));
+  for var T in Terms do
+  begin
+    Inc(UseCounts[T.A]);
+    Inc(UseCounts[T.B]);
+  end;
+  for var O in Plan.Outputs do
+    Inc(UseCounts[O.Slot]);
+  FreeSlots := $FFFFFFFF;
+  Live := 0;
+  for var I := 0 to High(Values) do
+  begin
+    OutputSlots[I] := -1;
+    if (Values[I].Kind >= 0) and (UseCounts[I] > 0) then
+    begin
+      var Input: TEEFloatMappedSlot;
+      Input.Kind := Values[I].Kind;
+      Input.Index := Values[I].Index;
+      Input.Slot := TakeSlot(I);
+      if Input.Slot < 0 then
+        Exit;
+      Plan.Inputs := Plan.Inputs + [Input];
+      Ready[I] := True;
+    end;
+  end;
+
+  var Remaining := Length(Terms);
+  while Remaining > 0 do
+  begin
+    var Groups: array[0..1, 0..7] of Integer;
+    var Counts: array[0..1] of Integer;
+    Counts[0] := 0;
+    Counts[1] := 0;
+    for var I := 0 to High(Terms) do
+      if not Done[I] and Ready[Terms[I].A] and Ready[Terms[I].B] then
+      begin
+        var Kind := Ord(Terms[I].Op = 2);
+        if Counts[Kind] < 8 then
+        begin
+          Groups[Kind, Counts[Kind]] := I;
+          Inc(Counts[Kind]);
+        end;
+      end;
+    // Select the widest ready wave that fits after its last-use releases.
+    // This allows long independent chains without spilling intermediates.
+    var BestKind := 0;
+    var BestCount := 0;
+    var BestGrowth := MaxInt;
+    for var Kind := 0 to 1 do
+    begin
+      FillChar(WaveReads[0], Length(WaveReads) * SizeOf(Integer), 0);
+      var Growth := 0;
+      for var L := 0 to Counts[Kind] - 1 do
+      begin
+        var T := Terms[Groups[Kind, L]];
+        Inc(WaveReads[T.A]);
+        if WaveReads[T.A] = UseCounts[T.A] then
+          Dec(Growth);
+        Inc(WaveReads[T.B]);
+        if WaveReads[T.B] = UseCounts[T.B] then
+          Dec(Growth);
+        if UseCounts[T.Dest] > 0 then
+          Inc(Growth);
+        if (Live + Growth <= 32) and ((L + 1 > BestCount)
+          or ((L + 1 = BestCount) and ((Growth < BestGrowth)
+          or ((Growth = BestGrowth) and (Groups[Kind, 0] < Groups[BestKind, 0]))))) then
+        begin
+          BestKind := Kind;
+          BestCount := L + 1;
+          BestGrowth := Growth;
+        end;
+      end;
+    end;
+    if BestCount = 0 then
+      Exit;
+    var Wave := Default(TEEFloatWave);
+    Wave.Multiply := BestKind;
+    for var L := 0 to BestCount - 1 do
+    begin
+      var I := Groups[BestKind, L];
+      var T := Terms[I];
+      Wave.SourceA[L] := Slots[T.A];
+      Wave.SourceB[L] := Slots[T.B];
+      if T.Op = 1 then
+        Wave.Subtract[L] := $80000000;
+      Wave.Active := Wave.Active or (Cardinal(1) shl L);
+      if I = High(Terms) then
+        Wave.Last := Cardinal(1) shl L;
+      Consume(T.A);
+      Consume(T.B);
+      Done[I] := True;
+      Ready[T.Dest] := True;
+      Dec(Remaining);
+    end;
+    for var L := 0 to BestCount - 1 do
+    begin
+      var T := Terms[Groups[BestKind, L]];
+      if UseCounts[T.Dest] = 0 then
+        Continue;
+      var R := TakeSlot(T.Dest);
+      if R < 0 then
+        Exit;
+      if R < 16 then
+      begin
+        Wave.LowMask := Wave.LowMask or (Cardinal(1) shl R);
+        Wave.ToLow[R] := L;
+      end
+      else
+      begin
+        Wave.HighMask := Wave.HighMask or (Cardinal(1) shl (R - 16));
+        Wave.ToHigh[R - 16] := L;
+      end;
+    end;
+    Plan.Waves := Plan.Waves + [Wave];
+  end;
+
+  var Output := Default(TEEFloatWave);
+  Output.Multiply := 1;
+  var OutputCount := 0;
+  for var I := 0 to High(Plan.Outputs) do
+  begin
+    var Value := Plan.Outputs[I].Slot;
+    if OutputSlots[Value] < 0 then
+    begin
+      if OutputCount = 32 then
+        Exit;
+      OutputSlots[Value] := OutputCount;
+      if OutputCount < 16 then
+      begin
+        Output.SourceA[OutputCount] := Slots[Value];
+        Output.LowMask := Output.LowMask or (Cardinal(1) shl OutputCount);
+      end
+      else
+      begin
+        Output.SourceB[OutputCount - 16] := Slots[Value];
+        Output.HighMask := Output.HighMask or (Cardinal(1) shl (OutputCount - 16));
+      end;
+      Inc(OutputCount);
+    end;
+    Plan.Outputs[I].Slot := OutputSlots[Value];
+  end;
+  Plan.Waves := Plan.Waves + [Output];
+  Plan.Instructions := Length(Words);
+  Plan.Terms := Length(Terms);
+  Plan.WaveCount := Length(Plan.Waves) - 1;
+  Result := True;
+end;
+
+// Plan a larger mapped region as a sequence of ordinary 32-slot numerical
+// stages. Memory values are versioned by the original base and word offset.
+function BuildStagedFloatPlan(const Words: array of Cardinal; out Plan: TEEFloatMappedPlan): Boolean;
+type
+  TGroup = record
+    Terms: array[0..7] of Integer;
+    Count: Integer;
+  end;
+var
+  Current: array[0..31] of Integer;
+  Memory: TArray<TEEFloatStagedWord>;
+  Terms: TEEFloatTerms;
+  Groups: TArray<TGroup>;
+  Ready, Done, FinalValues: TArray<Boolean>;
+  Written: Cardinal;
+  ValueCount: Integer;
+
+  function NewValue: Integer;
+  begin
+    Result := ValueCount;
+    Inc(ValueCount);
+  end;
+
+  procedure AddSpan(var Spans: TArray<TEEFloatStagedSpan>; Base, Offset: Integer);
+  begin
+    for var I := 0 to High(Spans) do
+      if Spans[I].Base = Base then
+      begin
+        Spans[I].First := Min(Spans[I].First, Offset);
+        Spans[I].Last := Max(Spans[I].Last, Offset);
+        Exit;
+      end;
+    var Span: TEEFloatStagedSpan;
+    Span.Base := Base;
+    Span.First := Offset;
+    Span.Last := Offset;
+    Spans := Spans + [Span];
+  end;
+
+  function MakeStage(First, Past: Integer; out Stage: TEEFloatStage): Boolean;
+  var
+    Defines, Needed: TArray<Boolean>;
+    UseCounts, Slots: TArray<Integer>;
+    FreeSlots: Cardinal;
+
+    function Allocate(Value: Integer): Integer;
+    begin
+      for var R := 0 to 31 do
+        if (FreeSlots and (Cardinal(1) shl R)) <> 0 then
+        begin
+          FreeSlots := FreeSlots and not (Cardinal(1) shl R);
+          Slots[Value] := R;
+          Exit(R);
+        end;
+      Result := -1;
+    end;
+
+    procedure Consume(Value: Integer);
+    begin
+      Dec(UseCounts[Value]);
+      if UseCounts[Value] = 0 then
+        FreeSlots := FreeSlots or (Cardinal(1) shl Slots[Value]);
+    end;
+
+    procedure AddSlot(var List: TArray<TEEFloatStageSlot>; Slot, Value: Integer);
+    begin
+      var Item: TEEFloatStageSlot;
+      Item.Slot := Slot;
+      Item.Value := Value;
+      List := List + [Item];
+    end;
+
+  begin
+    Result := False;
+    Stage := Default(TEEFloatStage);
+    SetLength(Defines, ValueCount);
+    Needed := Copy(FinalValues);
+    SetLength(UseCounts, ValueCount);
+    SetLength(Slots, ValueCount);
+    for var G := First to Past - 1 do
+      for var L := 0 to Groups[G].Count - 1 do
+      begin
+        var T := Terms[Groups[G].Terms[L]];
+        Defines[T.Dest] := True;
+        Inc(UseCounts[T.A]);
+        Inc(UseCounts[T.B]);
+      end;
+    for var G := Past to High(Groups) do
+      for var L := 0 to Groups[G].Count - 1 do
+      begin
+        var T := Terms[Groups[G].Terms[L]];
+        Needed[T.A] := True;
+        Needed[T.B] := True;
+      end;
+    FreeSlots := $FFFFFFFF;
+    for var V := 0 to ValueCount - 1 do
+      if Defines[V] then
+      begin
+        if Needed[V] then
+          Inc(UseCounts[V]);
+      end
+      else if UseCounts[V] > 0 then
+      begin
+        var R := Allocate(V);
+        if R < 0 then
+          Exit;
+        AddSlot(Stage.Inputs, R, V);
+      end;
+    SetLength(Stage.Waves, Past - First + 1);
+    for var G := First to Past - 1 do
+    begin
+      var Wave: PEEFloatWave := @Stage.Waves[G - First];
+      Wave.Multiply := Ord(Terms[Groups[G].Terms[0]].Op = 2);
+      for var L := 0 to Groups[G].Count - 1 do
+      begin
+        var I := Groups[G].Terms[L];
+        var T := Terms[I];
+        Wave.SourceA[L] := Slots[T.A];
+        Wave.SourceB[L] := Slots[T.B];
+        if T.Op = 1 then
+          Wave.Subtract[L] := $80000000;
+        Wave.Active := Wave.Active or (Cardinal(1) shl L);
+        if I = High(Terms) then
+          Wave.Last := Cardinal(1) shl L;
+      end;
+      // All lanes read the old slots before any result replaces one.
+      for var L := 0 to Groups[G].Count - 1 do
+      begin
+        var T := Terms[Groups[G].Terms[L]];
+        Consume(T.A);
+        Consume(T.B);
+      end;
+      for var L := 0 to Groups[G].Count - 1 do
+      begin
+        var T := Terms[Groups[G].Terms[L]];
+        if UseCounts[T.Dest] = 0 then
+          Continue;
+        var R := Allocate(T.Dest);
+        if R < 0 then
+          Exit;
+        if R < 16 then
+        begin
+          Wave.LowMask := Wave.LowMask or (Cardinal(1) shl R);
+          Wave.ToLow[R] := L;
+        end
+        else
+        begin
+          Wave.HighMask := Wave.HighMask or (Cardinal(1) shl (R - 16));
+          Wave.ToHigh[R - 16] := L;
+        end;
+      end;
+    end;
+    // The zero sentinel requests the ordinary direct physical-slot commit.
+    for var V := 0 to ValueCount - 1 do
+      if Defines[V] and Needed[V] then
+        AddSlot(Stage.Outputs, Slots[V], V);
+    Result := True;
+  end;
+
+begin
+  Result := False;
+  Plan := Default(TEEFloatMappedPlan);
+  if (Length(Words) < 96) or (Length(Words) > 256) then
+    Exit;
+  ValueCount := 32;
+  Written := 0;
+  for var R := 0 to 31 do
+    Current[R] := R;
+  for var W in Words do
+  begin
+    var Major := W shr 26;
+    var Reg := Integer((W shr 16) and 31);
+    if Major in [$31, $39] then
+    begin
+      var Base := Integer((W shr 21) and 31);
+      var Offset := Integer(SmallInt(Word(W)));
+      if (Offset and 3) <> 0 then
+        Exit;
+      var Index := -1;
+      for var I := 0 to High(Memory) do
+        if (Memory[I].Base = Base) and (Memory[I].Offset = Offset) then
+        begin
+          Index := I;
+          Break;
+        end;
+      var Item: TEEFloatStagedWord;
+      Item.Base := Base;
+      Item.Offset := Offset;
+      if Major = $31 then
+      begin
+        AddSpan(Plan.StageReads, Base, Offset);
+        if Index < 0 then
+        begin
+          Item.Value := NewValue;
+          Plan.StageInputs := Plan.StageInputs + [Item];
+          Memory := Memory + [Item];
+          Index := High(Memory);
+        end;
+        Current[Reg] := Memory[Index].Value;
+        Written := Written or (Cardinal(1) shl Reg);
+      end
+      else
+      begin
+        AddSpan(Plan.StageWrites, Base, Offset);
+        Item.Value := Current[Reg];
+        Plan.StageStores := Plan.StageStores + [Item];
+        if Index < 0 then
+          Memory := Memory + [Item]
+        else
+          Memory[Index] := Item;
+      end;
+    end
+    else if ((W shr 21) = $230) and ((W and 63) <= 2) then
+    begin
+      var Dest := Integer((W shr 6) and 31);
+      SetLength(Terms, Length(Terms) + 1);
+      Terms[High(Terms)].A := Current[(W shr 11) and 31];
+      Terms[High(Terms)].B := Current[Reg];
+      Terms[High(Terms)].Op := W and 63;
+      Terms[High(Terms)].Dest := NewValue;
+      Current[Dest] := Terms[High(Terms)].Dest;
+      Written := Written or (Cardinal(1) shl Dest);
+    end
+    else
+      Exit;
+  end;
+  if (Length(Terms) < 64) or (Length(Plan.StageInputs) = 0) or (Length(Plan.StageStores) < 2) then
+    Exit;
+  for var Span in Plan.StageReads do
+    if Span.Last - Span.First > 252 then
+      Exit;
+  for var Span in Plan.StageWrites do
+    if Span.Last - Span.First > 252 then
+      Exit;
+  SetLength(FinalValues, ValueCount);
+  for var Item in Plan.StageStores do
+    FinalValues[Item.Value] := True;
+  for var R := 0 to 31 do
+    if (Written and (Cardinal(1) shl R)) <> 0 then
+    begin
+      var Item: TEEFloatStageSlot;
+      Item.Slot := R;
+      Item.Value := Current[R];
+      Plan.StageFPRs := Plan.StageFPRs + [Item];
+      FinalValues[Item.Value] := True;
+    end;
+
+  SetLength(Ready, ValueCount);
+  SetLength(Done, Length(Terms));
+  FillChar(Ready[0], Length(Ready)*SizeOf(Boolean), 1);
+  for var T in Terms do
+    Ready[T.Dest] := False;
+  var Remaining := Length(Terms);
+  while Remaining > 0 do
+  begin
+    var Options: array[0..1] of TGroup;
+    FillChar(Options, SizeOf(Options), 0);
+    for var I := 0 to High(Terms) do
+    begin
+      // The original final arithmetic is a sink. Keeping it last also
+      // preserves the current O/U flags across stage boundaries.
+      if Done[I] or ((I = High(Terms)) and (Remaining <> 1)) then
+        Continue;
+      var T := Terms[I];
+      var Kind := Ord(T.Op = 2);
+      if Ready[T.A] and Ready[T.B] and (Options[Kind].Count < 8) then
+      begin
+        Options[Kind].Terms[Options[Kind].Count] := I;
+        Inc(Options[Kind].Count);
+      end;
+    end;
+    var Selected := Options[0];
+    if Options[1].Count > Selected.Count then
+      Selected := Options[1];
+    if Selected.Count = 0 then
+      Exit;
+    for var L := 0 to Selected.Count - 1 do
+    begin
+      var I := Selected.Terms[L];
+      Done[I] := True;
+      Ready[Terms[I].Dest] := True;
+      Dec(Remaining);
+    end;
+    Groups := Groups + [Selected];
+  end;
+
+  // Choose the fewest stages, then the fewest values crossing their
+  // boundaries. This only runs when the original single-file plan failed.
+  var BestCount, BestCopies, BestPast: TArray<Integer>;
+  var Chosen: TArray<TEEFloatStage>;
+  SetLength(BestCount, Length(Groups) + 1);
+  SetLength(BestCopies, Length(BestCount));
+  SetLength(BestPast, Length(Groups));
+  SetLength(Chosen, Length(Groups));
+  for var First := High(Groups) downto 0 do
+  begin
+    BestCount[First] := MaxInt;
+    for var Past := First + 1 to Length(Groups) do
+    begin
+      if BestCount[Past] = MaxInt then
+        Continue;
+      var Count := BestCount[Past] + 1;
+      if Count > BestCount[First] then
+        Continue;
+      var Stage: TEEFloatStage;
+      if not MakeStage(First, Past, Stage) then
+        Continue;
+      var Copies := BestCopies[Past] + Length(Stage.Inputs) + Length(Stage.Outputs);
+      if (Count < BestCount[First]) or ((Count = BestCount[First]) and (Copies < BestCopies[First])) then
+      begin
+        BestCount[First] := Count;
+        BestCopies[First] := Copies;
+        BestPast[First] := Past;
+        Chosen[First] := Stage;
+      end;
+    end;
+  end;
+  if (BestCount[0] = MaxInt) or (BestCount[0] > 8) or (Length(Groups) * 3 > Length(Terms)) then
+    Exit;
+  var First := 0;
+  while First < Length(Groups) do
+  begin
+    Plan.Stages := Plan.Stages + [Chosen[First]];
+    First := BestPast[First];
+  end;
+  Plan.Instructions := Length(Words);
+  Plan.Terms := Length(Terms);
+  Plan.WaveCount := Length(Groups);
+  Result := True;
+end;
+
+// The staged file is the complete numerical input, including each actual
+// memory word. Reuse the existing exact cache; stores and generation updates
+// still run at their original mapped-region commit.
+procedure PrepareMappedFloatCache(var Plan: TEEFloatMappedPlan);
+begin
+  if (Plan.Terms < 96) or (Plan.WaveCount < 16) then
+    Exit;
+  SetLength(Plan.Waves, Plan.WaveCount + 2);
+  Plan.Waves[Plan.WaveCount].Subtract[2] := 1;
+  Plan.Waves[Plan.WaveCount + 1] := Default(TEEFloatWave);
+  var Cache := PEEFloatCache(@Plan.Waves[Plan.WaveCount + 1]);
+  for var Item in Plan.Inputs do
+    Cache.InputMask := Cache.InputMask or (Cardinal(1) shl Item.Slot);
+  Cache.WrittenMask := Plan.Waves[Plan.WaveCount].LowMask or (Plan.Waves[Plan.WaveCount].HighMask shl 16);
+  Cache.MissLimit := 16;
+  Cache.PauseLimit := 256;
+  // A region starts with the inexpensive unproven policy. Only an actual
+  // exact hit warrants keeping its previous result through longer gaps.
+  Cache.HitLimit := 64;
+  Cache.HitPause := 32;
+end;
+
+function ResolveMappedFloatSpans(ReadAddress, WriteAddress: Cardinal; ReadMap, WriteMap: PEEPageMap;
+  GenMap: PEEGenMap; const Plan: TEEFloatMappedPlan; out Input, Output: PByte; out Gen: PCardinal): Boolean;
+
+  function Resolve(Address: Cardinal; FirstOffset, LastOffset: Integer; Map: PEEPageMap;
+    out Host: PByte; out Page: Cardinal): Boolean;
+  begin
+    var First := Cardinal(Int64(Address) + FirstOffset);
+    var Last := Cardinal(Int64(Address) + LastOffset);
+    Page := First shr 12;
+    Result := False;
+    if ((First and 3) <> 0) or (First > Last) or (Page <> Last shr 12) then
+      Exit;
+    var P := Map^[Page];
+    if P = nil then
+      Exit;
+    Host := P + (First and $FFF);
+    Result := True;
+  end;
+
+begin
+  Result := False;
+  var ReadPage, WritePage: Cardinal;
+  if not Resolve(ReadAddress, Plan.ReadMin, Plan.ReadMax, ReadMap, Input, ReadPage)
+    or not Resolve(WriteAddress, Plan.WriteMin, Plan.WriteMax, WriteMap, Output, WritePage) then
+    Exit;
+  Gen := GenMap^[WritePage];
+  if Gen = nil then
+    Exit;
+  // Compare the actual mapped host ranges, not virtual addresses. If the
+  // bounds overlap, check the individual staged words and ordered stores.
+  var Overlap: Boolean;
+  if NativeUInt(Input) <= NativeUInt(Output) then
+    Overlap := NativeUInt(Output) - NativeUInt(Input) < NativeUInt(Plan.ReadMax - Plan.ReadMin + 4)
+  else
+    Overlap := NativeUInt(Input) - NativeUInt(Output) < NativeUInt(Plan.WriteMax - Plan.WriteMin + 4);
+  if Overlap then
+    for var ReadWord in Plan.Inputs do
+    begin
+      if ReadWord.Kind <> 1 then
+        Continue;
+      var ReadAt := NativeUInt(Input + (ReadWord.Index - Plan.ReadMin));
+      for var StoreWord in Plan.Outputs do
+      begin
+        if StoreWord.Kind <> 1 then
+          Continue;
+        var WriteAt := NativeUInt(Output + (StoreWord.Index - Plan.WriteMin));
+        if ReadAt <= WriteAt then
+        begin
+          if WriteAt - ReadAt < 4 then
+            Exit;
+        end
+        else if ReadAt - WriteAt < 4 then
+          Exit;
+      end;
+    end;
+  Result := True;
+end;
+
+// The caller has validated both complete mapped physical spans. All input
+// words are immutable for this region; stage final values before any store.
+procedure RunMappedFloatPlan(FPR, FCR: PCardinal; Input, Output: PByte; Gen: PCardinal; const Plan: TEEFloatMappedPlan);
+var
+  Scratch: array[0..31] of Cardinal;
+begin
+  FillChar(Scratch, SizeOf(Scratch), 0);
+  for var Item in Plan.Inputs do
+    if Item.Kind = 0 then
+      Scratch[Item.Slot] := FPR[Item.Index]
+    else
+      Scratch[Item.Slot] := PCardinal(Input + (Item.Index - Plan.ReadMin))^;
+  var Flags := FCR^;
+  RunFloatWaves(@Scratch[0], @Flags, @Plan.Waves[0], Plan.WaveCount);
+  for var Item in Plan.Outputs do
+    if Item.Kind = 0 then
+      FPR[Item.Index] := Scratch[Item.Slot]
+    else
+    begin
+      PCardinal(Output + (Item.Index - Plan.WriteMin))^ := Scratch[Item.Slot];
+      Gen^ := Cardinal(UInt64(Gen^) + 1);
+    end;
+  FCR^ := Flags;
+end;
+
+// The whole range is certified before the first guest change. Only memory
+// owned by the EE can be staged; MMIO, other devices, aliases and page splits
+// use the existing per-instruction paths.
+function TEECPU.MappedFloatMemoryStable(P: PByte; Size: NativeUInt): Boolean;
+begin
+  if FBus.IsEERAM(P, Size) then
+    Exit(True);
+  // The scratchpad DMA channels also run on the EE side. The VU1 domain
+  // only reads it while the EE executes a native block.
+  Result := False;
+  if NativeUInt(P) < NativeUInt(FScratch) then
+    Exit;
+  var Offset := NativeUInt(P) - NativeUInt(FScratch);
+  Result := (Offset <= PS2ScratchpadSize) and (Size <= PS2ScratchpadSize - Offset);
+end;
+
+// Resolve every original memory span before changing the guest. Cross-base
+// aliasing would invalidate the static memory versions, so it uses the
+// original instructions. Same-base forwarding requires identical live maps.
+function TEECPU.RunStagedFloatRegion(Plan: PEEFloatMappedPlan): Boolean;
+var
+  ReadHost, WriteHost: array[0..31] of PByte;
+  ReadPage, WritePage: array[0..31] of Cardinal;
+  ReadMin, WriteMin: array[0..31] of Integer;
+  WriteGen: array[0..31] of PCardinal;
+  Frame: array[0..287] of Cardinal;
+  Scratch: array[0..31] of Cardinal;
+
+  function Resolve(const Span: TEEFloatStagedSpan; Map: PEEPageMap; out Host: PByte; out Page: Cardinal): Boolean;
+  begin
+    var Base: Cardinal := 0;
+    if Span.Base <> 0 then
+      Base := Cardinal(S.GPR[Span.Base].Lo);
+    var First := Cardinal(Int64(Base) + Span.First);
+    var Last := Cardinal(Int64(Base) + Span.Last);
+    Page := First shr 12;
+    Result := False;
+    if ((First and 3) <> 0) or (First > Last) or (Page <> Last shr 12) then
+      Exit;
+    var P := Map^[Page];
+    if P = nil then
+      Exit;
+    Host := P + (First and $FFF);
+    Result := MappedFloatMemoryStable(Host, NativeUInt(Last - First + 4));
+  end;
+
+begin
+  Result := False;
+  for var R in Plan.StageReads do
+  begin
+    if not Resolve(R, FReadMap, ReadHost[R.Base], ReadPage[R.Base]) then
+      Exit;
+    ReadMin[R.Base] := R.First;
+  end;
+  for var W in Plan.StageWrites do
+  begin
+    if not Resolve(W, FWriteMap, WriteHost[W.Base], WritePage[W.Base]) then
+      Exit;
+    WriteMin[W.Base] := W.First;
+    WriteGen[W.Base] := FGenMap^[WritePage[W.Base]];
+    if WriteGen[W.Base] = nil then
+      Exit;
+  end;
+  for var R in Plan.StageReads do
+    for var W in Plan.StageWrites do
+    begin
+      var A := NativeUInt(ReadHost[R.Base]);
+      var B := NativeUInt(WriteHost[W.Base]);
+      if R.Base = W.Base then
+      begin
+        if (ReadPage[R.Base] <> WritePage[W.Base])
+          or (FReadMap^[ReadPage[R.Base]] <> FWriteMap^[WritePage[W.Base]]) then
+          Exit;
+      end
+      else if ((A <= B) and (B - A < NativeUInt(R.Last - R.First + 4)))
+        or ((B < A) and (A - B < NativeUInt(W.Last - W.First + 4))) then
+        Exit;
+    end;
+
+  Move(S.FPR[0], Frame[0], SizeOf(Scratch));
+  for var Item in Plan.StageInputs do
+    Frame[Item.Value] := PCardinal(ReadHost[Item.Base] + (Item.Offset - ReadMin[Item.Base]))^;
+  var Flags := S.FCR31;
+  for var Stage in Plan.Stages do
+  begin
+    FillChar(Scratch, SizeOf(Scratch), 0);
+    for var Item in Stage.Inputs do
+      Scratch[Item.Slot] := Frame[Item.Value];
+    RunFloatWaves(@Scratch[0], @Flags, @Stage.Waves[0], High(Stage.Waves));
+    for var Item in Stage.Outputs do
+      Frame[Item.Value] := Scratch[Item.Slot];
+  end;
+  for var Item in Plan.StageStores do
+  begin
+    PCardinal(WriteHost[Item.Base] + (Item.Offset - WriteMin[Item.Base]))^ := Frame[Item.Value];
+    var Gen := WriteGen[Item.Base];
+    Gen^ := Cardinal(UInt64(Gen^) + 1);
+  end;
+  for var Item in Plan.StageFPRs do
+    S.FPR[Item.Slot] := Frame[Item.Value];
+  S.FCR31 := Flags;
+  Result := True;
+end;
+
+function TEECPU.RunMappedFloatRegion(Plan: PEEFloatMappedPlan): Boolean;
+var
+  Input, Output: PByte;
+  Gen: PCardinal;
+
+  function Address(Reg: Integer): Cardinal;
+  begin
+    if Reg = 0 then
+      Result := 0
+    else
+      Result := Cardinal(S.GPR[Reg].Lo);
+  end;
+
+
+begin
+  Result := False;
+  if not ResolveMappedFloatSpans(Address(Plan.ReadBase), Address(Plan.WriteBase), FReadMap, FWriteMap, FGenMap, Plan^, Input, Output, Gen) then
+    Exit;
+  if not MappedFloatMemoryStable(Input, NativeUInt(Plan.ReadMax - Plan.ReadMin + 4))
+    or not MappedFloatMemoryStable(Output, NativeUInt(Plan.WriteMax - Plan.WriteMin + 4)) then
+    Exit;
+  RunMappedFloatPlan(@S.FPR[0], @S.FCR31, Input, Output, Gen, Plan^);
+  Result := True;
+end;
+
+function TEECPU.JitMappedFloatPlan(B: PEEBlock; First: Integer; out Past: Integer): PEEFloatMappedPlan;
+begin
+  Result := nil;
+  Past := 0;
+  if B.Count - First < 48 then
+    Exit;
+  var LastStore := First;
+  var I := First;
+  while I < B.Count do
+  begin
+    var Inst := B.Insts + I;
+    var Op := Inst.Op;
+    var Major := Op shr 26;
+    if (Inst.Flags <> 0) or ((Major <> $31) and (Major <> $39) and (((Op shr 21) <> $230) or ((Op and 63) > 2))) then
+      Break;
+    Inc(I);
+    if Major = $39 then
+      LastStore := I;
+  end;
+  // End at an original store so no pure arithmetic fallback can cross the
+  // join of the two native paths.
+  var FirstTry := True;
+  while LastStore - First >= 48 do
+  begin
+    var Words: TArray<Cardinal>;
+    SetLength(Words, LastStore - First);
+    Move(B.Code[First], Words[0], Length(Words) * SizeOf(Cardinal));
+    var Plan: TEEFloatMappedPlan;
+    var Accepted := BuildMappedFloatPlan(Words, Plan);
+    if not Accepted and FirstTry then
+      Accepted := BuildStagedFloatPlan(Words, Plan);
+    FirstTry := False;
+    if Accepted then
+    begin
+      if Length(Plan.Stages) = 0 then
+        PrepareMappedFloatCache(Plan);
+      var Holder: TArray<TEEFloatMappedPlan>;
+      SetLength(Holder, 1);
+      Holder[0] := Plan;
+      if FJitMappedPlans = nil then
+        FJitMappedPlans := TList<TArray<TEEFloatMappedPlan>>.Create;
+      FJitMappedPlans.Add(Holder);
+      Past := LastStore;
+      Exit(@Holder[0]);
+    end;
+    Dec(LastStore);
+    while (LastStore > First) and ((B.Code[LastStore - 1] shr 26) <> $39) do
+      Dec(LastStore);
+  end;
+end;
+
+function HostWaveInstructions: Boolean;
+asm
+        .NOFRAME
+        mov     r10, rbx
+        mov     eax, 7
+        xor     ecx, ecx
+        cpuid
+        bt      ebx, 28                      // AVX512CD, VPLZCNTD
+        setc    al
+        mov     rbx, r10
+end;
+
+// The original COP1 handlers for these three operations cannot stop a
+// block. No observation, memory access or delay slot may enter this span.
+function TEECPU.JitEmitFloatRegion(B: PEEBlock; First: Integer): Integer;
+begin
+  Result := First;
+  var Past := First;
+  var Terms: TEEFloatTerms;
+  while (Past < B.Count) and (Past - First < 48) do
+  begin
+    var I := B.Insts + Past;
+    if (I.Flags <> 0) or ((I.Op shr 21) <> $230) or ((I.Op and 63) > 2) then
+      Break;
+    SetLength(Terms, Length(Terms) + 1);
+    Terms[High(Terms)].A := I.S;
+    Terms[High(Terms)].B := I.T;
+    Terms[High(Terms)].Dest := I.D;
+    Terms[High(Terms)].Op := I.Op and 63;
+    Inc(Past);
+  end;
+  if Length(Terms) < 4 then
+    Exit;
+  var Waves := MakeFloatWaves(Terms);
+  var Wide := False;
+  for var Wave in Waves do
+    Wide := Wide or (Wave.Active >= 7);
+  if not Wide then
+    Exit;
+  // The list retains the separately allocated wave data at a fixed address
+  // until the native arena is reset (including deferred resets).
+  if FJitFloatPlans = nil then
+    FJitFloatPlans := TList<TEEFloatWaves>.Create;
+  var WaveCount := PrepareFloatCache(Waves, Terms);
+  FJitFloatPlans.Add(Waves);
+  var O := EEJitOff;
+  FJit.Call(@RunFloatWaves, [JAddr(jrSelf, O.FPR), JAddr(jrSelf, O.FCR31),
+    JImm(Int64(NativeUInt(@Waves[0]))), JImm(WaveCount)]);
+  Result := Past;
+end;
+{$ENDIF}
+
+// The original macro handlers remain the fallbacks for a running VU0.
+// The batch tests the same exit flag after every retired operation.
+function TEECPU.JitEmitMacroBatch(B: PEEBlock; First: Integer; const Stops: TArray<TJitLabel>; out Done: TJitLabel): Integer;
+var
+  Ops: array[0..31] of Cardinal;
+  Count: Integer;
+  Target: Pointer;
+  Running: PBoolean;
+begin
+  Result := 0;
+  var Available := 0;
+  while (First + Available < B.Count) and (Available < Length(Ops)) do
+  begin
+    var I := B.Insts + First + Available;
+    if (I.Handler <> @TEECPU.OpCOP2) or ((I.Op and $02000000) = 0)
+      or ((I.Flags and (IFSlot or IFBranch or IFEnd or IFLikely)) <> 0) then
+      Break;
+    Ops[Available] := I.Op;
+    Inc(Available);
+  end;
+  if Available < 4 then
+    Exit;
+  var Routine := FCop2.MacroBatchRoutine(Slice(Ops, Available), Count, Target, Running);
+  if Routine = nil then
+    Exit;
+  var J := FJit;
+  var O := EEJitOff;
+  var Original := J.NewLabel;
+  Done := J.NewLabel;
+  J.Move(jw64, JT1, JImm(Int64(NativeUInt(Running))));
+  J.Branch(jcNe, jw8, JMem(jrT1, 0), JImm(0), Original);
+  J.Call(Routine, [JImm(Int64(NativeUInt(Target))), JAddr(jrSelf, O.ExitRequest)]);
+  J.BranchTest(jcEq, jw32, JT0, JT0, Done);
+  J.Move(jw8, JMem(jrSelf, O.Stop), JImm(StopLeave));
+  // A batched macro and its scalar fallback share each precise exit.
+  for var K := 0 to Count - 1 do
+    Stops[First + K] := J.NewLabel;
+  for var K := 1 to Count - 1 do
+    J.Branch(jcEq, jw32, JT0, JImm(K), Stops[First + K - 1]);
+  J.Jump(Stops[First + Count - 1]);
+  J.Bind(Original);
+  Result := First + Count;
+end;
+
 function TEECPU.JitCompile(B: PEEBlock): Pointer;
+
+  // Both branch outcomes can have their own copy of an inline slot.
+  // No handler, exception, exit or register mapping change may intervene.
+  function SimpleSlot(I: PEEInst): Boolean;
+  begin
+    var H := I.Handler;
+    Result := (I.Flags = IFSlot) and ((H = @TEECPU.OpNOP) or (H = @TEECPU.OpLUI)
+      or (H = @TEECPU.OpADDIU) or (H = @TEECPU.OpDADDIU) or (H = @TEECPU.OpADDU)
+      or (H = @TEECPU.OpDADDU) or (H = @TEECPU.OpSUBU) or (H = @TEECPU.OpDSUBU)
+      or (H = @TEECPU.OpANDI) or (H = @TEECPU.OpORI) or (H = @TEECPU.OpXORI)
+      or (H = @TEECPU.OpAND) or (H = @TEECPU.OpOR) or (H = @TEECPU.OpXOR)
+      or (H = @TEECPU.OpSLL) or (H = @TEECPU.OpSRL) or (H = @TEECPU.OpSRA));
+  end;
+
 begin
   Result := nil;
   if FJit = nil then
@@ -5109,7 +7074,7 @@ begin
     // (No backend, or no memory for one: the blocks stay interpreted.)
     if FJitFailed then
       Exit;
-    FJit := CreateJitAsm(EEJitBufferSize);
+    FJit := CreateJitAsm(EEJitBufferSize, True);
     if FJit = nil then
     begin
       FJitFailed := True;
@@ -5123,6 +7088,8 @@ begin
     FJitFull := True;
     Exit;
   end;
+  if FJitChainDispatch = nil then
+    JitEmitChainDispatch;
   var J := FJit;
   var O := EEJitOff;
   Inc(FJitCompiles);
@@ -5130,22 +7097,209 @@ begin
   J.Align(16);
   Result := J.Here;
   J.Enter;
-  // Chained blocks come in here. (BranchTaken is read in delay slots and
-  // after them only, see below: a block without one leaves it.)
-  B.NativeInner := J.Here;
-  if (B.Insts[B.Count - 1].Flags and IFSlot) <> 0 then
-    J.Move(jw8, JMem(jrSelf, O.BranchTaken), JImm(0));
+  // The clock address is fixed for the native invocation. The context
+  // role is otherwise needed only for the ordinal on the stop tail.
+  J.Move(jw64, JCtx, JImm(Int64(NativeUInt(Now))));
+  // The read table is allocated for the lifetime of this CPU. Remapping
+  // changes its entries in place, including while native blocks are linked.
+  if J.Has(jrS4) then
+    J.Move(jw64, JS4, JMem(jrSelf, O.ReadMap));
+  // A stop leaves through JitStop or the skip edge, both of which clear
+  // it. Chained entries already have a clear stop code.
   J.Move(jw8, JMem(jrSelf, O.Stop), JImm(0));
+  B.NativeInner := J.Here;
+  var Registers := Default(TEEJitRegisters);
+  var Kept: Cardinal := 0;
+  B.CarriedKey := JitCarriedRegisters(B, Registers, Kept);
+  var Carried := B.CarriedKey <> 0;
+  if Carried then
+  begin
+    EEJitTransferRegisters(J, Registers, Kept, True);
+    B.NativeCarried := J.Here;
+  end;
+  var Last := B.Insts + (B.Count - 1);
+  var Jump := False;
+  var FallThrough: TJitLabel := -1;
+  if (Last.Flags and IFSlot) <> 0 then
+  begin
+    // BranchTaken is first read in the delay slot. An ordinary integer
+    // branch always defines it, even when the branch is not taken.
+    var Defined := False;
+    if (B.Count >= 2) and (B.Insts[B.Count - 2].Flags = IFBranch) then
+    begin
+      var H := B.Insts[B.Count - 2].Handler;
+      Jump := (H = @TEECPU.OpJ) or (H = @TEECPU.OpJAL) or (H = @TEECPU.OpJR) or (H = @TEECPU.OpJALR);
+      Defined := Jump or (H = @TEECPU.OpBEQ) or (H = @TEECPU.OpBNE) or (H = @TEECPU.OpBLEZ)
+        or (H = @TEECPU.OpBGTZ) or (H = @TEECPU.OpBLTZ) or (H = @TEECPU.OpBGEZ);
+      if Defined and not Jump and SimpleSlot(Last) then
+        FallThrough := J.NewLabel;
+    end;
+    if not Defined then
+      J.Move(jw8, JMem(jrSelf, O.BranchTaken), JImm(0));
+  end;
   var Stops: TArray<TJitLabel>;
+  var Fallbacks: TArray<TEEJitFallback>;
   SetLength(Stops, B.Count);
+  SetLength(Fallbacks, B.Count);
+  for var K := 0 to B.Count - 1 do
+    Stops[K] := -1;
+  var MacroPast := 0;
+  var MacroDone: TJitLabel;
+  var RunPast := 0;
+  var Dirty: Cardinal := 0;
+  if Carried then
+  begin
+    RunPast := B.Count;
+    // A carried entry can arrive with any kept home already dirty.
+    Dirty := Kept;
+  end;
+  var ExtendedRegisterRuns := False;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  var FloatPast := 0;
+  var MappedPast := 0;
+  var MappedDone: TJitLabel;
+  var FloatEnabled := not FJitDiagnostics and (J.VectorKeepCount > 0)
+    and PS2VectorAVX512 and HostWaveInstructions;
+  ExtendedRegisterRuns := not FJitDiagnostics;
+  if FloatEnabled then
+  begin
+    // Keep the established mapped-region discovery boundaries in blocks
+    // containing a possible long mapped COP1 span.
+    var FloatSpan := 0;
+    for var K := 0 to B.Count - 1 do
+    begin
+      var Inst := B.Insts + K;
+      var Op := Inst.Op;
+      var Major := Op shr 26;
+      if (Inst.Flags = 0) and ((Major in [$31, $39]) or (((Op shr 21) = $230) and ((Op and 63) <= 2))) then
+      begin
+        Inc(FloatSpan);
+        if (Major = $39) and (FloatSpan >= 48) then
+        begin
+          ExtendedRegisterRuns := False;
+          Break;
+        end;
+      end
+      else
+        FloatSpan := 0;
+    end;
+  end;
+{$ENDIF}
   for var K := 0 to B.Count - 1 do
   begin
-    var I := B.Insts + K;
-    // Pure native instructions need neither a label nor a cold exit stub.
-    Stops[K] := -1;
-    if not JitEmitOwn(I, Stops[K]) then
+    if (MacroPast <> 0) and (K = MacroPast) then
     begin
-      Stops[K] := J.NewLabel;
+      J.Bind(MacroDone);
+      MacroPast := 0;
+    end;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    if (MappedPast <> 0) and (K = MappedPast) then
+    begin
+      // The fallback's retained GPRs are not live on the accepted edge.
+      EEJitTransferRegisters(J, Registers, Dirty, False);
+      Registers := Default(TEEJitRegisters);
+      Dirty := 0;
+      Kept := 0;
+      RunPast := K;
+      J.Bind(MappedDone);
+      MappedPast := 0;
+    end;
+    if K < FloatPast then
+      Continue;
+{$ENDIF}
+    if K = RunPast then
+    begin
+      EEJitTransferRegisters(J, Registers, Dirty, False);
+      Registers := Default(TEEJitRegisters);
+      Dirty := 0;
+      Kept := 0;
+      RunPast := K + 1;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+      if FloatEnabled and (MappedPast = 0) then
+      begin
+        var Plan := JitMappedFloatPlan(B, K, MappedPast);
+        if Plan <> nil then
+        begin
+          MappedDone := J.NewLabel;
+          if Length(Plan.Stages) = 0 then
+            J.Call(@TEECPU.RunMappedFloatRegion, [JSelf, JImm(Int64(NativeUInt(Plan)))])
+          else
+            J.Call(@TEECPU.RunStagedFloatRegion, [JSelf, JImm(Int64(NativeUInt(Plan)))]);
+          J.BranchTest(jcNe, jw8, JT0, JT0, MappedDone);
+        end;
+      end;
+      if not FJitDiagnostics then
+      begin
+        var Reads, Writes: array[TPS2RegIndex] of Integer;
+        FillChar(Reads, SizeOf(Reads), 0);
+        FillChar(Writes, SizeOf(Writes), 0);
+        var Past := K;
+        var A, C, Dest: Integer;
+        var Limit := B.Count;
+        if MappedPast <> 0 then
+          Limit := MappedPast;
+        while (Past < Limit) and JitRegisterAccess(B.Insts + Past, A, C, Dest, ExtendedRegisterRuns) do
+        begin
+          if A > 0 then
+            Inc(Reads[A]);
+          if C > 0 then
+            Inc(Reads[C]);
+          if Dest > 0 then
+            Inc(Writes[Dest]);
+          Inc(Past);
+        end;
+        RunPast := Max(Past, RunPast);
+        if Past - K >= 4 then
+          for var Host := jrS0 to jrS3 do
+          begin
+            var Best := 0;
+            var Gain := 1;
+            for var R := 1 to 31 do
+              if Registers[R] = jrSelf then
+              begin
+                // One load at entry and one writeback if written. Choose
+                // only registers whose ordinary references amortize both.
+                var Saving := Reads[R] + Writes[R] - 1 - Ord(Writes[R] <> 0);
+                if Saving > Gain then
+                begin
+                  Best := R;
+                  Gain := Saving;
+                end;
+              end;
+            if Best = 0 then
+              Break;
+            Registers[Best] := Host;
+            Kept := Kept or (Cardinal(1) shl Best);
+          end;
+        EEJitTransferRegisters(J, Registers, Kept, True);
+      end;
+{$ENDIF}
+    end;
+    var I := B.Insts + K;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    if FloatEnabled and ((Kept = 0) or ExtendedRegisterRuns) and ((I.Op shr 21) = $230) and ((I.Op and 63) <= 2) then
+    begin
+      FloatPast := JitEmitFloatRegion(B, K);
+      if FloatPast > K then
+      begin
+        RunPast := Max(RunPast, FloatPast);
+        Continue;
+      end;
+    end;
+{$ENDIF}
+    if not FJitDiagnostics and (Kept = 0) and (MacroPast = 0)
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+      and (MappedPast = 0)
+{$ENDIF}
+      and (I.Handler = @TEECPU.OpCOP2) and ((I.Op and $02000000) <> 0) then
+      MacroPast := JitEmitMacroBatch(B, K, Stops, MacroDone);
+    var Other: TJitLabel := -1;
+    if K = B.Count - 2 then
+      Other := FallThrough;
+    if not JitEmitOwn(I, Stops[K], Registers, Dirty, Fallbacks[K], Other) then
+    begin
+      if Stops[K] < 0 then
+        Stops[K] := J.NewLabel;
       // A COP2 macro operation the coprocessor has as code: called at once
       // while no micro program runs (else the handler waits for it), then
       // the handler's check of an exit request.
@@ -5173,34 +7327,87 @@ begin
       J.BranchTest(jcNe, jw8, JT0, JT0, Stops[K]);
       J.Bind(Done);
     end;
+    if Kept <> 0 then
+    begin
+      var A, C, Dest: Integer;
+      if JitRegisterAccess(I, A, C, Dest, ExtendedRegisterRuns) and (Dest > 0) and (Registers[Dest] <> jrSelf) then
+        Dirty := Dirty or (Cardinal(1) shl Dest);
+    end;
   end;
-  // All ran: the PC after the last, or where its branch went. (A block whose
-  // last is no delay slot has no branch: BranchTaken stays as it starts.)
-  var Last := B.Insts + (B.Count - 1);
+  if not Carried then
+    EEJitTransferRegisters(J, Registers, Dirty, False);
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if MappedPast <> 0 then
+    J.Bind(MappedDone);
+{$ENDIF}
+  if MacroPast <> 0 then
+    J.Bind(MacroDone);
+  // A jump followed by an ordinary non-stopping instruction has no
+  // fallthrough edge. A branch in the slot can still replace the target.
+  var TakenOnly := Jump and (Last.Flags = IFSlot) and (Stops[B.Count - 1] < 0);
   var NotTaken := J.NewLabel;
   if (Last.Flags and IFSlot) <> 0 then
   begin
-    J.Move(jw8, JT0, JMem(jrSelf, O.BranchTaken));
-    J.BranchTest(jcEq, jw8, JT0, JT0, NotTaken);
-    J.Move(jw32, JT0, JMem(jrSelf, O.BranchTarget));
+    if FallThrough >= 0 then
+      J.Move(jw32, JT0, JImm(Int64(Integer(B.Insts[B.Count - 2].Imm))))
+    else
+    begin
+      if not TakenOnly then
+      begin
+        J.Move(jw8, JT0, JMem(jrSelf, O.BranchTaken));
+        J.BranchTest(jcEq, jw8, JT0, JT0, NotTaken);
+      end;
+      J.Move(jw32, JT0, JMem(jrSelf, O.BranchTarget));
+    end;
     J.Move(jw32, JMem(jrSelf, O.PC), JT0);
-    JitEmitChain(B, 0, B.Count);
+    JitEmitChain(B, 0, Registers, Kept);
   end;
-  J.Bind(NotTaken);
-  J.Move(jw32, JT0, JImm(Int64(Integer(Last.Addr + 4))));
-  J.Move(jw32, JMem(jrSelf, O.PC), JT0);
-  JitEmitChain(B, 1, B.Count);
-  // Stopped after instruction K.
+  var Skipped: TJitLabel := -1;
+  if not TakenOnly then
+  begin
+    J.Bind(NotTaken);
+    if FallThrough >= 0 then
+    begin
+      J.Bind(FallThrough);
+      J.Move(jw8, JMem(jrSelf, O.BranchTaken), JImm(0));
+      var Emitted := JitEmitOwn(Last, Stops[B.Count - 1], Registers, Dirty, Fallbacks[B.Count - 1]);
+      Assert(Emitted and (Stops[B.Count - 1] < 0));
+    end;
+    J.Move(jw32, JT0, JImm(Int64(Integer(Last.Addr + 4))));
+    J.Move(jw32, JMem(jrSelf, O.PC), JT0);
+    if not Carried and (B.Count >= 2) and ((Last.Flags and IFSlot) <> 0)
+      and ((B.Insts[B.Count - 2].Flags and (IFLikely or IFSlot)) = IFLikely) then
+      Skipped := J.NewLabel;
+    JitEmitChain(B, 1, Registers, Kept, Skipped);
+  end;
+  // Keep the mapped accesses contiguous. Each cold edge spills the dirty
+  // registers from before its instruction. A returning handler can change
+  // any register; a stopping one leaves them in their canonical homes.
   for var K := 0 to B.Count - 1 do
   begin
-    if Stops[K] < 0 then
+    var Site: PEEJitFallback := @Fallbacks[K];
+    if Site.Inst = nil then
+      Continue;
+    J.Bind(Site.Slow);
+    EEJitTransferRegisters(J, Site.Registers, Site.Dirty, False);
+    J.Move(jw64, JT1, JImm(Int64(NativeUInt(Site.Inst))));
+    J.Call(Site.Inst.Handler, [JSelf, JT1]);
+    J.BranchTest(jcNe, jw8, JT0, JT0, Stops[K]);
+    EEJitTransferRegisters(J, Site.Registers, $FFFFFFFF, True);
+    J.Jump(Site.Resume);
+  end;
+  // Emit only the stops reached by the instructions above. The ordinal
+  // survives JitStop in the otherwise unused, callee-saved context role.
+  var StopTail := J.NewLabel;
+  for var K := 0 to B.Count - 1 do
+  begin
+    if (Stops[K] < 0) or not J.LabelPending(Stops[K]) then
       Continue;
     J.Bind(Stops[K]);
     // A likely branch skipping its slot can still continue in native code.
     // Charge just the instructions actually executed. Keep nested branches
     // and exceptional exits on the general path.
-    if (K = B.Count - 2) and ((B.Insts[K].Flags and (IFLikely or IFSlot)) = IFLikely) and
-      ((Last.Flags and IFSlot) <> 0) then
+    if (Skipped >= 0) and (K = B.Count - 2) then
     begin
       var Other := J.NewLabel;
       J.Move(jw8, JT0, JMem(jrSelf, O.Stop));
@@ -5208,14 +7415,20 @@ begin
       J.Move(jw8, JMem(jrSelf, O.Stop), JImm(0));
       J.Move(jw32, JT0, JImm(Int64(Integer(Last.Addr + 4))));
       J.Move(jw32, JMem(jrSelf, O.PC), JT0);
-      JitEmitChain(B, 1, K + 1);
+      J.Jump(Skipped);
       J.Bind(Other);
     end;
     J.Move(jw64, JT1, JImm(Int64(NativeUInt(B.Insts + K))));
+    J.Move(jw64, JCtx, JImm(K + 1));
+    J.Jump(StopTail);
+  end;
+  if J.LabelPending(StopTail) then
+  begin
+    J.Bind(StopTail);
     J.Call(@TEECPU.JitStop, [JSelf, JT1]);
     J.Move(jw64, JT1, JImm(Int64(NativeUInt(B))));
     J.Move(jw64, JMem(jrSelf, O.JitLast), JT1);
-    J.Leave(JImm(K + 1));
+    J.Leave(JCtx);
   end;
   J.ForgetLabels;
   J.Flush;
@@ -5225,21 +7438,90 @@ end;
 // the code of the block RunBlocks would run next, the one in B.Chain[K]
 // (JitLink finds and learns it), as long as RunBlocks would go on to it with
 // nothing else to do first; else back to RunBlocks (all counted: 0).
-procedure TEECPU.JitEmitChain(B: PEEBlock; K, Executed: Integer);
+// Entered from an already completed native block, with its exit record in
+// T1 and the next guest PC in T0. The three continuations belong to that
+// block, so its final native jump retains the original prediction site.
+procedure TEECPU.JitEmitChainDispatch;
+begin
+  var J := FJit;
+  var O := EEJitOff;
+  J.ForgetLabels;
+  J.Align(16);
+  FJitChainDispatch := J.Here;
+  var Link := J.NewLabel;
+  var Found := J.NewLabel;
+  var Denied := J.NewLabel;
+  J.Move(jw64, JT2, JT1);
+  for var I := 0 to High(TEEChainTargets) do
+  begin
+    J.Move(jw64, JT3, JMem(jrT1, 0));
+    J.BranchTest(jcEq, jw64, JT3, JT3, Link);
+    J.Branch(jcEq, jw32, JMem(jrT3, O.BPC), JT0, Found);
+    if I < High(TEEChainTargets) then
+      J.Alu(jaAdd, jw64, JT1, JImm(SizeOf(TEEChainTarget)));
+  end;
+  J.Bind(Link);
+  J.JumpIndirect(JMem(jrT2, Integer(NativeUInt(@PEEChainExit(nil).Link))));
+  J.Bind(Found);
+  J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr));
+  J.Move(jw32, JT4, JMem(jrT4, 0));
+  J.Branch(jcNe, jw32, JT4, JMem(jrT3, O.BGen), Link);
+  J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr2));
+  J.Move(jw32, JT4, JMem(jrT4, 0));
+  J.Branch(jcNe, jw32, JT4, JMem(jrT3, O.BGen2), Link);
+  J.Move(jw8, JT4, JMem(jrT1, Integer(NativeUInt(@PEEChainTarget(nil).Allowed))));
+  J.BranchTest(jcEq, jw8, JT4, JT4, Denied);
+  J.JumpIndirect(JMem(jrT2, Integer(NativeUInt(@PEEChainExit(nil).Checked))));
+  J.Bind(Denied);
+  J.JumpIndirect(JMem(jrT2, Integer(NativeUInt(@PEEChainExit(nil).Back))));
+  J.ForgetLabels;
+  J.Flush;
+end;
+
+procedure TEECPU.JitEmitChain(B: PEEBlock; K: Integer; const Registers: TEEJitRegisters; Kept: Cardinal; Skipped: TJitLabel);
 begin
   var J := FJit;
   var O := EEJitOff;
   var Again := J.NewLabel;
   var Link := J.NewLabel;
   var Back := J.NewLabel;
+  var Alternatives := J.NewLabel;
   // (The time counters are where the constructor was given them: their
   // addresses as constants.)
-  J.Move(jw64, JT1, JImm(Int64(NativeUInt(Now))));
-  J.Alu(jaAdd, jw64, JMem(jrT1, 0), JImm(Executed));
-  J.Alu(jaAdd, jw64, JMem(jrSelf, O.Executed), JImm(Executed));
-  J.Move(jw64, JT2, JImm(Int64(NativeUInt(Deadline))));
-  J.Move(jw64, JT2, JMem(jrT2, 0));
-  J.Branch(jcGe, jw64, JMem(jrT1, 0), JT2, Back);
+  J.Alu(jaAdd, jw64, JMem(jrCtx, 0), JImm(B.Count));
+  J.Alu(jaAdd, jw64, JMem(jrSelf, O.Executed), JImm(B.Count));
+  if Skipped >= 0 then
+  begin
+    var Counted := J.NewLabel;
+    J.Jump(Counted);
+    J.Bind(Skipped);
+    J.Alu(jaAdd, jw64, JMem(jrCtx, 0), JImm(B.Count - 1));
+    J.Alu(jaAdd, jw64, JMem(jrSelf, O.Executed), JImm(B.Count - 1));
+    J.Bind(Counted);
+  end;
+  if (K = 0) and (B.ScanKind <> 0) and not FJitDiagnostics then
+  begin
+    // The scan retires canonical GPRs. The existing carried link must see
+    // those results, even when the scan refused or stopped at a deadline.
+    if B.CarriedKey <> 0 then
+      EEJitTransferRegisters(J, Registers, Kept, False);
+    J.Move(jw64, JT1, JImm(Int64(NativeUInt(B))));
+    J.Call(@TEECPU.JitPrefixScan, [JSelf, JT1]);
+    if B.CarriedKey <> 0 then
+      EEJitTransferRegisters(J, Registers, Kept, True);
+    J.Move(jw32, JT0, JMem(jrSelf, O.PC));
+  end;
+  // Both counter addresses are fixed for this native invocation. Keep
+  // reading the live deadline, but address nearby counters through Now.
+  var DeadlineOffset: Int64 := Int64(NativeUInt(Deadline)) - Int64(NativeUInt(Now));
+  if (DeadlineOffset >= Low(Integer)) and (DeadlineOffset <= High(Integer)) then
+    J.Move(jw64, JT2, JMem(jrCtx, Integer(DeadlineOffset)))
+  else
+  begin
+    J.Move(jw64, JT2, JImm(Int64(NativeUInt(Deadline))));
+    J.Move(jw64, JT2, JMem(jrT2, 0));
+  end;
+  J.Branch(jcGe, jw64, JMem(jrCtx, 0), JT2, Back);
   if O.Attention then
   begin
     J.Move(jw32, JT2, JMem(jrSelf, O.IntPending));
@@ -5262,20 +7544,8 @@ begin
   J.Bind(Again);
   J.Move(jw64, JT3, JImm(Int64(NativeUInt(@B.Chain[K]))));
   J.Move(jw64, JT3, JMem(jrT3, 0));
-  J.BranchTest(jcEq, jw64, JT3, JT3, Link);
-  if (K = 0) and (B.Count >= 2) and
-    ((B.Insts[B.Count - 2].Handler = @TEECPU.OpJR) or (B.Insts[B.Count - 2].Handler = @TEECPU.OpJALR)) then
-  begin
-    var Validate := J.NewLabel;
-    J.Branch(jcEq, jw32, JMem(jrT3, O.BPC), JT0, Validate);
-    J.Move(jw64, JT3, JImm(Int64(NativeUInt(@B.Alternate))));
-    J.Move(jw64, JT3, JMem(jrT3, 0));
-    J.BranchTest(jcEq, jw64, JT3, JT3, Link);
-    J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Link);
-    J.Bind(Validate);
-  end
-  else
-    J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Link);
+  J.BranchTest(jcEq, jw64, JT3, JT3, Alternatives);
+  J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Alternatives);
   // Its code pages unchanged since it was found valid (else JitLink checks).
   J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr));
   J.Move(jw32, JT4, JMem(jrT4, 0));
@@ -5283,57 +7553,147 @@ begin
   J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr2));
   J.Move(jw32, JT4, JMem(jrT4, 0));
   J.Branch(jcNe, jw32, JT4, JMem(jrT3, O.BGen2), Link);
+  B.ChainExits[K].Checked := J.Here;
   // RunBlocks's PC history.
   J.Move(jw32, JT5, JMem(jrSelf, O.HistoryPos));
   J.Alu(jaAnd, jw32, JT5, JImm(15));
-  J.Shift(jsShl, jw64, jrT5, 2);
-  J.Alu(jaAdd, jw64, JT5, JReg(jrSelf));
-  J.Move(jw32, JMem(jrT5, O.History), JT0);
+  J.StoreIndexedWord(jrSelf, jrT5, jrT0, O.History);
   J.Alu(jaAdd, jw32, JMem(jrSelf, O.HistoryPos), JImm(1));
+  if B.CarriedKey <> 0 then
+  begin
+    var Canonical := J.NewLabel;
+    J.Branch(jcNe, jw32, JMem(jrT3, O.BCarriedKey), JImm(B.CarriedKey), Canonical);
+    J.JumpIndirect(JMem(jrT3, O.BCarried));
+    J.Bind(Canonical);
+    EEJitTransferRegisters(J, Registers, Kept, False);
+  end;
   J.JumpIndirect(JMem(jrT3, O.BInner));
   J.Bind(Link);
+  B.ChainExits[K].Link := J.Here;
+  if B.CarriedKey <> 0 then
+    EEJitTransferRegisters(J, Registers, Kept, False);
   J.Move(jw64, JT1, JImm(Int64(NativeUInt(B))));
   J.Call(@TEECPU.JitLink, [JSelf, JT1, JImm(K)]);
+  if B.CarriedKey <> 0 then
+    EEJitTransferRegisters(J, Registers, Kept, True);
   J.BranchTest(jcEq, jw64, JT0, JT0, Back);
   J.Move(jw32, JT0, JMem(jrSelf, O.PC));
   J.Jump(Again);
   J.Bind(Back);
+  B.ChainExits[K].Back := J.Here;
+  if B.CarriedKey <> 0 then
+    EEJitTransferRegisters(J, Registers, Kept, False);
   J.Move(jw64, JT1, JImm(Int64(NativeUInt(B))));
   J.Move(jw64, JMem(jrSelf, O.JitLast), JT1);
   J.Leave(JImm(0));
+  J.Bind(Alternatives);
+  J.Move(jw64, JT1, JImm(Int64(NativeUInt(@B.ChainExits[K]))));
+  J.Move(jw64, JT4, JImm(Int64(NativeUInt(FJitChainDispatch))));
+  J.JumpIndirect(JT4);
 end;
 
 // The compiled block at S.PC for B's exit K, learned into B.Chain[K] (as
 // RunBlocks would find it: valid, its code made); nil: none (RunBlocks runs
 // what comes next, as without chaining).
 function TEECPU.JitLink(B: PEEBlock; K: Integer): Pointer;
+
+  procedure Remember(Target: PEEBlock; Allowed: Boolean);
+  begin
+    if (Target = nil) or (Target.PC = 1) then
+      Exit;
+    var Slot := High(B.ChainExits[K].Targets);
+    for var I := 0 to High(B.ChainExits[K].Targets) do
+      if B.ChainExits[K].Targets[I].Target = Target then
+      begin
+        Slot := I;
+        Break;
+      end;
+    for var I := Slot downto 1 do
+      B.ChainExits[K].Targets[I] := B.ChainExits[K].Targets[I - 1];
+    B.ChainExits[K].Targets[0].Target := Target;
+    B.ChainExits[K].Targets[0].Allowed := Allowed;
+  end;
+
 begin
   Result := nil;
   var PC := S.PC;
   if ((PC and 3) <> 0) or (FReadMap[PC shr 12] = nil) then
     Exit;
   var Next := FindBlock(PC);
-  if (Next = nil) or (Next.NativeInner = nil) or Next.Spin or Next.Poll or (Next.CountKind <> 0) or
-    PollsWith(B, Next) or PollsWith(Next, B) then
+  if (Next = nil) or (Next.NativeInner = nil) then
     Exit;
-  if (K = 0) and (B.Chain[0] <> nil) and (B.Chain[0].PC <> PC) then
-    B.Alternate := B.Chain[0];
-  B.Chain[K] := Next;
+  if Next.Spin or Next.Poll or (Next.CountKind <> 0) or PollsWith(B, Next) or PollsWith(Next, B) then
+  begin
+    Remember(Next, False);
+    Exit;
+  end;
   Result := Next;
+  if B.Chain[K] = Next then
+    Exit;
+  // Refresh an existing additional target without duplicating it in the
+  // primary slot. New successful links keep the original fast entry.
+  for var I := 0 to High(B.ChainExits[K].Targets) do
+    if B.ChainExits[K].Targets[I].Target = Next then
+    begin
+      Remember(Next, True);
+      Exit;
+    end;
+  Remember(B.Chain[K], True);
+  B.Chain[K] := Next;
 end;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+// CVT.S.W is the truncation of an exact signed integer. SAE retains the
+// host status that the original integer-to-Double and bit extraction leave.
+function EEJitWordToSingle(Value: Cardinal): Cardinal;
+asm
+        .NOFRAME
+        vpxord  xmm0, xmm0, xmm0
+  // vcvtsi2ss xmm0, xmm0, ecx, {rz-sae}
+        db      $62, $F1, $7E, $78, $2A, $C1
+        vmovd   eax, xmm0
+        vzeroupper
+end;
+
+// Same exponent-zero and saturation cases as CVT.W.S. For the remaining
+// normal inputs, truncation has the same exact value and precision effect.
+function EEJitSingleToWord(Value: Cardinal): Cardinal;
+asm
+        .NOFRAME
+        mov     eax, ecx
+        shr     eax, 23
+        and     eax, $FF
+        cmp     eax, $9E
+        jae     @@Saturate
+        test    eax, eax
+        jz      @@Done
+        movd    xmm0, ecx
+        cvttss2si eax, xmm0
+        ret
+@@Saturate:
+        sar     ecx, 31
+        mov     eax, $7FFFFFFF
+        xor     eax, ecx
+@@Done:
+end;
+{$ENDIF}
 
 // Instruction I written out as host instructions doing what its handler does
 // (registers by I.S, I.T, I.D as the handler takes them); False: not one of
 // these. Stop: where the block stops after I (a likely branch not taken, or
 // the handler of a slow access).
-function TEECPU.JitEmitOwn(I: PEEInst; var Stop: TJitLabel): Boolean;
+function TEECPU.JitEmitOwn(I: PEEInst; var Stop: TJitLabel; const Registers: TEEJitRegisters; Dirty: Cardinal;
+  var Fallback: TEEJitFallback; FallThrough: TJitLabel): Boolean;
 var
   J: TJitAsm;
   O: TEEJitOffsets;
 
   function G(R: Integer): TJitOp;
   begin
-    Result := JMem(jrSelf, O.GPR + R * SizeOf(TPS2Reg128));
+    if Registers[R] <> jrSelf then
+      Result := JReg(Registers[R])
+    else
+      Result := JMem(jrSelf, O.GPR + R * SizeOf(TPS2Reg128));
   end;
 
   function GHi(R: Integer): TJitOp;
@@ -5353,18 +7713,28 @@ var
     J.Move(jw64, G(R), JT0);
   end;
 
-  procedure Shift32(Op: TJitShift);
+  procedure Shift32(Op: TJitShift; VariableCount: Boolean = False);
   begin
     J.Move(jw32, JT0, G(I.T));
-    if I.Sa <> 0 then
+    if VariableCount then
+    begin
+      J.Move(jw32, JT1, G(I.S));
+      J.ShiftVariable(Op, jw32, jrT0);
+    end
+    else if I.Sa <> 0 then
       J.Shift(Op, jw32, jrT0, I.Sa);
     Put32(I.D);
   end;
 
-  procedure Shift64(Op: TJitShift);
+  procedure Shift64(Op: TJitShift; VariableCount: Boolean = False);
   begin
     J.Move(jw64, JT0, G(I.T));
-    if I.Sa <> 0 then
+    if VariableCount then
+    begin
+      J.Move(jw64, JT1, G(I.S));
+      J.ShiftVariable(Op, jw64, jrT0);
+    end
+    else if I.Sa <> 0 then
       J.Shift(Op, jw64, jrT0, I.Sa);
     J.Move(jw64, G(I.D), JT0);
   end;
@@ -5376,8 +7746,44 @@ var
     Put32(I.D);
   end;
 
+  procedure AddImmediate(W: TJitWidth);
+  begin
+    var Dst := Registers[I.T];
+    if Dst = jrSelf then
+      Dst := jrT0;
+    if (Registers[I.S] <> jrSelf) and (I.Imm <> 0) then
+      J.Move(jw64, JReg(Dst), JAddr(Registers[I.S], Integer(I.Imm)))
+    else
+    begin
+      J.Move(W, JReg(Dst), G(I.S));
+      if I.Imm <> 0 then
+        J.Alu(jaAdd, W, JReg(Dst), Imm32);
+    end;
+    // ADDIU wraps at 32 bits even when the host formed a full address.
+    if W = jw32 then
+      J.SignExtend(jw32, Dst);
+    if Registers[I.T] = jrSelf then
+      J.Move(jw64, G(I.T), JReg(Dst));
+  end;
+
   procedure Logic64(Op: TJitAlu; const Src: TJitOp; R: Integer);
   begin
+    if Registers[R] <> jrSelf then
+    begin
+      if (Src.Kind <> okReg) or (Src.Reg <> Registers[R]) then
+      begin
+        J.Move(jw64, G(R), G(I.S));
+        J.Alu(Op, jw64, G(R), Src);
+        Exit;
+      end;
+      // The old destination is the right operand. Only a commutative
+      // operation may update it directly with the left operand.
+      if Op <> jaSub then
+      begin
+        J.Alu(Op, jw64, G(R), G(I.S));
+        Exit;
+      end;
+    end;
     J.Move(jw64, JT0, G(I.S));
     J.Alu(Op, jw64, JT0, Src);
     J.Move(jw64, G(R), JT0);
@@ -5397,10 +7803,19 @@ var
 
   // FBranchTaken := GPR[S] Cond B; FBranchTarget := I.Imm.
   procedure BranchIf(Cond: TJitCond; const B: TJitOp);
+  const
+    Opposite: array[jcEq..jcGe] of TJitCond = (jcNe, jcEq, jcGe, jcGt, jcLe, jcLt);
   begin
-    var L := J.NewLabel;
     J.Move(jw32, JMem(jrSelf, O.BranchTarget), Imm32);
     J.Move(jw64, JT0, G(I.S));
+    if FallThrough >= 0 then
+    begin
+      // Decide before the slot can overwrite a compared register.
+      J.Branch(Opposite[Cond], jw64, JT0, B, FallThrough);
+      J.Move(jw8, JMem(jrSelf, O.BranchTaken), JImm(1));
+      Exit;
+    end;
+    var L := J.NewLabel;
     J.Move(jw32, JT1, JImm(1));
     J.Branch(Cond, jw64, JT0, B, L);
     J.Move(jw32, JT1, JImm(0));
@@ -5424,35 +7839,46 @@ var
   end;
 
   // T2 := the host address of GPR[S] + Imm (masked by AddressMask) through
-  // Map, T1 its page index times 8; else to Slow (no page, or Align bits set).
-  procedure Address(Map: Integer; Align: Cardinal; AddressMask: Cardinal; Slow: TJitLabel);
+  // Map, T1 its page index; else to Slow (no page, or Align bits set).
+  // Indexed loads keep the page in T2 and its byte offset in T0.
+  procedure Address(Map: Integer; Align: Cardinal; AddressMask: Cardinal; Slow: TJitLabel; Indexed: Boolean = False);
   begin
-    J.Move(jw32, JT0, G(I.S));
-    J.Alu(jaAdd, jw32, JT0, Imm32);
+    // Only the low word reaches the page index and byte offset.
+    if (Registers[I.S] <> jrSelf) and (I.Imm <> 0) then
+      J.Move(jw64, JT0, JAddr(Registers[I.S], Integer(I.Imm)))
+    else
+    begin
+      J.Move(jw32, JT0, G(I.S));
+      if I.Imm <> 0 then
+        J.Alu(jaAdd, jw32, JT0, Imm32);
+    end;
     if AddressMask <> $FFFFFFFF then
       J.Alu(jaAnd, jw32, JT0, JImm(Int64(Integer(AddressMask))));
     if Align <> 0 then
       J.BranchTest(jcNe, jw32, JT0, JImm(Align), Slow);
     J.Move(jw32, JT1, JT0);
     J.Shift(jsShr, jw32, jrT1, 12);
-    J.Shift(jsShl, jw64, jrT1, 3);
-    J.Move(jw64, JT2, JMem(jrSelf, Map));
-    J.Alu(jaAdd, jw64, JT2, JT1);
-    J.Move(jw64, JT2, JMem(jrT2, 0));
+    if (Map = O.ReadMap) and J.Has(jrS4) then
+      J.LoadIndexedPointer(jrT2, jrS4, jrT1)
+    else
+    begin
+      J.Move(jw64, JT2, JMem(jrSelf, Map));
+      J.LoadIndexedPointer(jrT2, jrT2, jrT1);
+    end;
     J.BranchTest(jcEq, jw64, JT2, JT2, Slow);
     J.Alu(jaAnd, jw32, JT0, JImm($FFF));
-    J.Alu(jaAdd, jw64, JT2, JT0);
+    if not Indexed then
+      J.Alu(jaAdd, jw64, JT2, JT0);
   end;
 
-  // The handler for what the fast path left.
   procedure SlowCall(Slow, Done: TJitLabel);
   begin
-    J.Jump(Done);
-    J.Bind(Slow);
-    J.Move(jw64, JT1, JImm(Int64(NativeUInt(I))));
-    J.Call(I.Handler, [JSelf, JT1]);
     Stop := J.NewLabel;
-    J.BranchTest(jcNe, jw8, JT0, JT0, Stop);
+    Fallback.Inst := I;
+    Fallback.Slow := Slow;
+    Fallback.Resume := Done;
+    Fallback.Registers := Registers;
+    Fallback.Dirty := Dirty;
     J.Bind(Done);
   end;
 
@@ -5460,21 +7886,23 @@ var
   begin
     var Slow := J.NewLabel;
     var Done := J.NewLabel;
-    Address(O.ReadMap, Align, $FFFFFFFF, Slow);
-    J.Move(W, JT0, JMem(jrT2, 0));
-    if Sign then
-      J.SignExtend(W, jrT0);
-    J.Move(jw64, G(I.T), JT0);
+    Address(O.ReadMap, Align, $FFFFFFFF, Slow, True);
+    if Registers[I.T] <> jrSelf then
+      J.LoadIndexed(W, Registers[I.T], jrT2, jrT0, Sign)
+    else
+    begin
+      J.LoadIndexed(W, jrT0, jrT2, jrT0, Sign);
+      J.Move(jw64, G(I.T), JT0);
+    end;
     SlowCall(Slow, Done);
   end;
 
-  // After a store through T2 (T1 its page index times 8): its page's write
+  // After a store through T2 (T1 its page index): its page's write
   // generation.
   procedure Generation;
   begin
     J.Move(jw64, JT2, JMem(jrSelf, O.GenMap));
-    J.Alu(jaAdd, jw64, JT2, JT1);
-    J.Move(jw64, JT2, JMem(jrT2, 0));
+    J.LoadIndexedPointer(jrT2, jrT2, jrT1);
     J.Alu(jaAdd, jw32, JMem(jrT2, 0), JImm(1));
   end;
 
@@ -5578,13 +8006,9 @@ begin
   else if H = @TEECPU.OpSLTU then
     SetIf(jcBelow, G(I.T), I.D)
   else if H = @TEECPU.OpADDIU then
-  begin
-    J.Move(jw32, JT0, G(I.S));
-    J.Alu(jaAdd, jw32, JT0, Imm32);
-    Put32(I.T);
-  end
+    AddImmediate(jw32)
   else if H = @TEECPU.OpDADDIU then
-    Logic64(jaAdd, Imm32, I.T)
+    AddImmediate(jw64)
   else if H = @TEECPU.OpANDI then
     Logic64(jaAnd, JImm(I.Imm), I.T)
   else if H = @TEECPU.OpORI then
@@ -5772,6 +8196,36 @@ begin
     Generation;
     SlowCall(Slow, Done);
   end
+  else if H = @TEECPU.OpSLLV then
+    Shift32(jsShl, True)
+  else if H = @TEECPU.OpSRLV then
+    Shift32(jsShr, True)
+  else if H = @TEECPU.OpSRAV then
+    Shift32(jsSar, True)
+  else if H = @TEECPU.OpDSLLV then
+    Shift64(jsShl, True)
+  else if H = @TEECPU.OpDSRLV then
+    Shift64(jsShr, True)
+  else if H = @TEECPU.OpDSRAV then
+    Shift64(jsSar, True)
+  else if (H = @TEECPU.OpADD) or (H = @TEECPU.OpSUB) then
+  begin
+    var Slow := J.NewLabel;
+    var Done := J.NewLabel;
+    J.Move(jw32, JT0, G(I.S));
+    J.SignExtend(jw32, jrT0);
+    J.Move(jw32, JT1, G(I.T));
+    J.SignExtend(jw32, jrT1);
+    if H = @TEECPU.OpADD then
+      J.Alu(jaAdd, jw64, JT0, JT1)
+    else
+      J.Alu(jaSub, jw64, JT0, JT1);
+    J.Move(jw64, JT1, JT0);
+    J.SignExtend(jw32, jrT1);
+    J.Branch(jcNe, jw64, JT0, JT1, Slow);
+    J.Move(jw64, G(I.D), JT0);
+    SlowCall(Slow, Done);
+  end
   else if H = @TEECPU.OpADDI then
   begin
     // The 64-bit sum of the sign-extended operands, unless it is not its
@@ -5791,8 +8245,8 @@ begin
   begin
     var Slow := J.NewLabel;
     var Done := J.NewLabel;
-    Address(O.ReadMap, 3, $FFFFFFFF, Slow);
-    J.Move(jw32, JT0, JMem(jrT2, 0));
+    Address(O.ReadMap, 3, $FFFFFFFF, Slow, True);
+    J.LoadIndexed(jw32, jrT0, jrT2, jrT0, False);
     J.Move(jw32, F((I.Op shr 16) and 31), JT0);
     SlowCall(Slow, Done);
   end
@@ -5845,34 +8299,55 @@ begin
   end
   else if H = @TEECPU.OpFMOV then
   begin
-    J.Move(jw32, JT0, F(I.S));
-    J.Move(jw32, F(I.D), JT0);
-  end
-  else if (H = @TEECPU.OpFADD) or (H = @TEECPU.OpFMUL) or
-    ((H = @TEECPU.OpFPU) and (((I.Op shr 21) and 31) = $10) and ((I.Op and $3F) in [1, 5, 7])) then
-  begin
-    // Direct operands, with the same PS2 rounding and sticky flags as the
-    // interpreter. No decoded instruction or exit check in the helper.
-    J.Alu(jaAnd, jw32, JMem(jrSelf, O.FCR31), JImm(not Integer(FlagsOU)));
-    if (I.Op and $3F) in [5, 7] then
+    if I.S <> I.D then
     begin
       J.Move(jw32, JT0, F(I.S));
-      if (I.Op and $3F) = 5 then
-        J.Alu(jaAnd, jw32, JT0, JImm($7FFFFFFF))
-      else
-        J.Alu(jaXor, jw32, JT0, JImm($80000000));
-    end
-    else
-    begin
-      J.Move(jw32, JT1, F(I.S));
-      J.Move(jw32, JT2, F(I.T));
-      if (I.Op and $3F) = 1 then
-        J.Alu(jaXor, jw32, JT2, JImm($80000000));
-      if H = @TEECPU.OpFMUL then
-        J.Call(@TEECPU.FMul, [JSelf, JT1, JT2])
-      else
-        J.Call(@TEECPU.FAdd, [JSelf, JT1, JT2]);
+      J.Move(jw32, F(I.D), JT0);
     end;
+  end
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  else if (H = @TEECPU.OpFPU) and ((I.Op shr 21) = $234) and ((I.Op and 63) = $20) and PS2VectorAVX512 then
+  begin
+    J.Move(jw32, JT0, F(I.S));
+    J.Call(@EEJitWordToSingle, [JT0]);
+    J.Move(jw32, F(I.D), JT0);
+  end
+  else if (H = @TEECPU.OpFPU) and ((I.Op shr 21) = $230) and ((I.Op and 63) = $24) then
+  begin
+    J.Move(jw32, JT0, F(I.S));
+    J.Call(@EEJitSingleToWord, [JT0]);
+    J.Move(jw32, F(I.D), JT0);
+  end
+{$ENDIF}
+  else if (H = @TEECPU.OpFPU) and (((I.Op shr 21) and 31) = $10) and ((I.Op and $3F) in [$05, $07, $30]) then
+  begin
+    case I.Op and $3F of
+      $05, $07:
+        begin
+          J.Move(jw32, JT0, F(I.S));
+          if (I.Op and $3F) = $05 then
+            J.Alu(jaAnd, jw32, JT0, JImm($7FFFFFFF))
+          else
+            J.Alu(jaXor, jw32, JT0, JImm(Int64($80000000)));
+          J.Move(jw32, F(I.D), JT0);
+          J.Alu(jaAnd, jw32, JMem(jrSelf, O.FCR31), JImm(Integer(not Cardinal(FlagsOU))));
+        end;
+      $30:
+        J.Alu(jaAnd, jw32, JMem(jrSelf, O.FCR31), JImm(Integer(not Cardinal(FCRCondition))));
+    end;
+  end
+  else if (H = @TEECPU.OpFADD) or (H = @TEECPU.OpFMUL) or
+    ((H = @TEECPU.OpFPU) and (((I.Op shr 21) and 31) = $10) and ((I.Op and $3F) = 1)) then
+  begin
+    J.Alu(jaAnd, jw32, JMem(jrSelf, O.FCR31), JImm(not Integer(FlagsOU)));
+    J.Move(jw32, JT1, F(I.S));
+    J.Move(jw32, JT2, F(I.T));
+    if (I.Op and $3F) = 1 then
+      J.Alu(jaXor, jw32, JT2, JImm(Int64($80000000)));
+    if H = @TEECPU.OpFMUL then
+      J.Call(@TEECPU.FMul, [JSelf, JT1, JT2])
+    else
+      J.Call(@TEECPU.FAdd, [JSelf, JT1, JT2]);
     J.Move(jw32, F(I.D), JT0);
   end
   else if H = @TEECPU.OpMFC1 then
@@ -6079,6 +8554,13 @@ begin
         begin
           FJitResetPending := False;
           FJit.Reset;
+          FJitChainDispatch := nil;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+          if FJitFloatPlans <> nil then
+            FJitFloatPlans.Clear;
+          if FJitMappedPlans <> nil then
+            FJitMappedPlans.Clear;
+{$ENDIF}
           Inc(FJitResets);
         end;
       end
@@ -6341,6 +8823,195 @@ begin
   B.PollFirst := nil;
   B.PollPair := False;
   B.Poll := PollCode([B], B.PC, B.PollLoads, B.PollLoadCount);
+end;
+
+procedure TEECPU.FindPrefixScan(B: PEEBlock);
+
+  function Major(K: Integer): Cardinal;
+  begin
+    Result := B.Code[K] shr 26;
+  end;
+
+  function RS(K: Integer): Byte;
+  begin
+    Result := Byte((B.Code[K] shr 21) and 31);
+  end;
+
+  function RT(K: Integer): Byte;
+  begin
+    Result := Byte((B.Code[K] shr 16) and 31);
+  end;
+
+  function Imm(K: Integer): Word;
+  begin
+    Result := Word(B.Code[K]);
+  end;
+
+  function Addiu(K: Integer; Reg: Byte; Delta: Word): Boolean;
+  begin
+    Result := (Major(K) = $09) and (RS(K) = Reg) and (RT(K) = Reg) and (Imm(K) = Delta);
+  end;
+
+  function Addu(K: Integer; Dest, A, C: Byte): Boolean;
+  begin
+    Result := (Major(K) = 0) and ((B.Code[K] and $7FF) = $21) and
+      (((B.Code[K] shr 11) and 31) = Dest) and
+      (((RS(K) = A) and (RT(K) = C)) or ((RS(K) = C) and (RT(K) = A)));
+  end;
+
+  function Distinct(const Registers: array of Byte): Boolean;
+  begin
+    var Used := Cardinal(1); // r0 is never a live scan register.
+    for var R in Registers do
+    begin
+      var Bit := Cardinal(1) shl R;
+      if (Used and Bit) <> 0 then
+        Exit(False);
+      Used := Used or Bit;
+    end;
+    Result := True;
+  end;
+
+begin
+  B.ScanKind := 0;
+  if (B.Count = 9) and (Major(0) = $23) and (Imm(0) = 0) and
+    (Major(2) = $23) and (Imm(2) = 0) and (Major(4) = $0A) and
+    (Major(6) = $2B) and (Major(7) = $05) and (Imm(7) = $FFF8) then
+  begin
+    var Src := RS(0);
+    var Temp := RT(0);
+    var Counter := RS(1);
+    var Dest := RS(2);
+    var Value := RT(2);
+    var Pred := RT(4);
+    if not Distinct([Src, Temp, Counter, Dest, Value, Pred]) or
+      not Addiu(1, Counter, 1) or not Addiu(3, Src, 4) or (RS(4) <> Counter) or
+      not Addu(5, Value, Temp, Value) or (RS(6) <> Dest) or (RT(6) <> Value) or (Imm(6) <> 4) or
+      not (((RS(7) = Pred) and (RT(7) = 0)) or ((RS(7) = 0) and (RT(7) = Pred))) or
+      not Addiu(8, Dest, 4) then
+      Exit;
+    B.ScanKind := 1;
+    B.ScanSource := Src;
+    B.ScanTemp := Temp;
+    B.ScanCounter := Counter;
+    B.ScanDest := Dest;
+    B.ScanValue := Value;
+    B.ScanPred := Pred;
+    B.ScanBound := SmallInt(Imm(4));
+  end
+  else if (B.Count = 8) and (Major(0) = $25) and (Imm(0) = 0) and
+    (Major(2) = $29) and (Major(5) = $0C) and (Imm(5) = $FFFF) and
+    (Major(6) = 1) and (RT(6) = 1) and (Imm(6) = $FFF9) and (B.Code[7] = 0) then
+  begin
+    var Dest := RS(0);
+    var Temp := RT(0);
+    var Counter := RS(1);
+    var Value := RT(2);
+    if not Distinct([Dest, Temp, Counter, Value]) or not Addiu(1, Counter, $FFFF) or
+      (RS(2) <> Dest) or (Imm(2) <> 0) or not Addu(3, Temp, Value, Temp) or
+      not Addiu(4, Dest, 2) or (RS(5) <> Temp) or (RT(5) <> Value) or (RS(6) <> Counter) then
+      Exit;
+    B.ScanKind := 2;
+    B.ScanTemp := Temp;
+    B.ScanCounter := Counter;
+    B.ScanDest := Dest;
+    B.ScanValue := Value;
+  end;
+end;
+
+// The first original turn has completed and taken the backward branch.
+// All batched turns also take it. Keep the final turn and every unmapped,
+// overlapping, code-writing or deadline tail on the original native path.
+procedure TEECPU.JitPrefixScan(B: PEEBlock);
+begin
+  if (S.PC <> B.PC) or FIntPending or FExitRequest or FJitFull or FJitResetPending or
+    (WatchPtr <> nil) or (BlockProfile <> nil) or (Now^ >= Deadline^) then
+    Exit;
+  var Allowed := (Deadline^ - Now^ - 1) div B.Count;
+  var Counter := Int64(S.GPR[B.ScanCounter].Lo);
+  if S.GPR[B.ScanCounter].Lo <> SX32(Cardinal(Counter)) then
+    Exit;
+  var Address := Cardinal(S.GPR[B.ScanDest].Lo);
+  var Page := Address shr 12;
+  var Target := FReadMap[Page];
+  var Gen := FGenMap[Page];
+  if (Target = nil) or (FWriteMap[Page] <> Target) or (Gen = nil) or (Gen = B.GenPtr) or (Gen = B.GenPtr2) then
+    Exit;
+  Inc(Target, Address and $FFF);
+  var Count, Done: Integer;
+  Done := 0;
+  if B.ScanKind = 1 then
+  begin
+    var SrcAddress := Cardinal(S.GPR[B.ScanSource].Lo);
+    var Src := FReadMap[SrcAddress shr 12];
+    if (Src = nil) or (((SrcAddress or Address) and 3) <> 0) then
+      Exit;
+    var Turns := Min(Allowed, Int64(B.ScanBound) - Counter - 1);
+    Turns := Min(Turns, Int64(($1000 - (SrcAddress and $FFF)) div 4));
+    Turns := Min(Turns, Int64(($1000 - (Address and $FFF)) div 4) - 1);
+    if Turns < 4 then
+      Exit;
+    Count := Integer(Turns);
+    Inc(Src, SrcAddress and $FFF);
+    // The source cannot observe any destination word written by the scan.
+    if (NativeUInt(Src) < NativeUInt(Target) + NativeUInt((Count + 1) * 4)) and
+      (NativeUInt(Target) + 4 < NativeUInt(Src) + NativeUInt(Count * 4)) then
+      Exit;
+    var Sum := PCardinal(Target)^;
+    var Last: Cardinal := 0;
+    while Done < Count do
+    begin
+      if FIntPending or FExitRequest then
+        Break;
+      Last := PCardinal(Src + Done * 4)^;
+      Sum := Add32(Sum, Last);
+      PCardinal(Target + (Done + 1) * 4)^ := Sum;
+      Inc(Done);
+    end;
+    if Done = 0 then
+      Exit;
+    S.GPR[B.ScanTemp].Lo := SX32(Last);
+    S.GPR[B.ScanValue].Lo := SX32(Sum);
+    S.GPR[B.ScanSource].Lo := SX32(Add32(SrcAddress, Cardinal(Done * 4)));
+    S.GPR[B.ScanDest].Lo := SX32(Add32(Address, Cardinal(Done * 4)));
+    S.GPR[B.ScanCounter].Lo := SX32(Add32(Cardinal(Counter), Cardinal(Done)));
+    S.GPR[B.ScanPred].Lo := 1;
+  end
+  else
+  begin
+    if ((Address and 1) <> 0) or (S.GPR[B.ScanValue].Lo > $FFFF) then
+      Exit;
+    var Turns := Min(Allowed, Counter);
+    Turns := Min(Turns, Int64(($1000 - (Address and $FFF)) div 2));
+    if Turns < 4 then
+      Exit;
+    Count := Integer(Turns);
+    var Sum := Cardinal(S.GPR[B.ScanValue].Lo);
+    var Last: Cardinal := 0;
+    while Done < Count do
+    begin
+      if FIntPending or FExitRequest then
+        Break;
+      var Input := PWord(Target + Done * 2)^;
+      PWord(Target + Done * 2)^ := Word(Sum);
+      Last := Sum + Input;
+      Sum := Last and $FFFF;
+      Inc(Done);
+    end;
+    if Done = 0 then
+      Exit;
+    S.GPR[B.ScanTemp].Lo := SX32(Last);
+    S.GPR[B.ScanValue].Lo := Sum;
+    S.GPR[B.ScanDest].Lo := SX32(Add32(Address, Cardinal(Done * 2)));
+    S.GPR[B.ScanCounter].Lo := SX32(Sub32(Cardinal(Counter), Cardinal(Done)));
+  end;
+  Gen^ := Add32(Gen^, Cardinal(Done));
+  Inc(Now^, Int64(Done) * B.Count);
+  Inc(InstructionsExecuted, Int64(Done) * B.Count);
+  var History := PCHistoryPos and 15;
+  for var K := 0 to Min(Done, Length(PCHistory)) - 1 do
+    PCHistory[(History + K) and 15] := B.PC;
+  PCHistoryPos := Integer(Add32(Cardinal(PCHistoryPos), Cardinal(Done)));
 end;
 
 // Whether B is a loop that only counts down to its exit (see TEEBlock's

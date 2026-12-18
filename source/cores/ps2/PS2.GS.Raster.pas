@@ -3771,7 +3771,12 @@ begin
   D.ZTE := (Test and $10000) <> 0;
   D.ZTST := Integer((Test shr 17) and 3);
   if not D.ZTE then
+  begin
+    // Disabling the depth test also suppresses depth writes. The same
+    // GS pages may be used for colour while ZBUF still points at them.
     D.ZTST := 1;
+    D.ZMSK := True;
+  end;
   var Alpha := Regs[GSRegALPHA_1 + C];
   D.BlendA := Integer(Alpha and 3);
   D.BlendB := Integer((Alpha shr 2) and 3);

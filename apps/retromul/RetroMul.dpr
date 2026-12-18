@@ -305,6 +305,7 @@ uses
   HW.ATA in '..\..\source\hardware\HW.ATA.pas',
   Amiga.Gayle in '..\..\source\cores\amiga\Amiga.Gayle.pas',
   Amiga.Machine in '..\..\source\cores\amiga\Amiga.Machine.pas',
+  Amiga.Firmware in '..\..\source\cores\amiga\Amiga.Firmware.pas',
   Core.Platforms.Amiga.Adapter in '..\..\source\platforms\amiga\Core.Platforms.Amiga.Adapter.pas',
   RM.Platforms.Amiga in '..\..\source\platforms\amiga\RM.Platforms.Amiga.pas',
   ST.Disk in '..\..\source\cores\atarist\ST.Disk.pas',

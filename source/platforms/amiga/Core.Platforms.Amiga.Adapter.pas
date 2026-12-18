@@ -16,9 +16,10 @@ type
   TAmigaConfig = class(TEmulatorConfigBase)
   public
     Model: TAmigaModel;
-    NTSC, ProtectRaw: Boolean;
+    NTSC, ProtectRaw, AutoModel, LegacyROM: Boolean;
     FirmwareFile: string;
     SlowKiB, FastKiB: Integer;
+    constructor Create(const FileName: string; const Storage: IStorage);
   protected
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
   end;
@@ -59,7 +60,7 @@ type
     procedure KeyChange(Code: Byte; Pressed: Boolean);
     procedure RestoreInput(const Keys: THostKeyboardKeys);
   public
-    constructor Create(const Data: TBytes; const Name: string; const Storage: IStorage; const Archive: IArchiveContainer);
+    constructor Create(const Data: TBytes; const Name: string; const Storage: IStorage; const Archive: IArchiveContainer; const ArchiveName: string = '');
     destructor Destroy; override;
     function GetSystemId: string;
     function GetName: string;
@@ -104,7 +105,7 @@ implementation
 uses
   System.Diagnostics, System.UITypes, System.Math, System.StrUtils, PCM.Audio,
   Core.Audio.Output, Core.PerformanceHints, Core.Snapshots, Core.MediaArchive,
-  Core.SavePaths, System.Hash;
+  Core.SavePaths, System.Hash, Amiga.Firmware;
 
 function AmigaMedia(const Name: string; Size: Int64): Boolean;
 begin
@@ -113,15 +114,26 @@ begin
     (SameText(Ext, '.ipf') and (Size >= 88) and (Size <= AmigaDiskLimit));
 end;
 
+constructor TAmigaConfig.Create(const FileName: string; const Storage: IStorage);
+begin
+  inherited Create(FileName, Storage);
+  // The first Load creates the INI without calling LoadCoreSettings.
+  AutoModel := True;
+  ProtectRaw := True;
+  SlowKiB := 512;
+end;
+
 procedure TAmigaConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
   Model := A500;
-  var Profile := Ini.ReadString('Hardware', 'Model', 'A500');
+  var Profile := Ini.ReadString('Hardware', 'Model', 'Auto').Trim;
+  AutoModel := SameText(Profile, 'Auto') or Profile.IsEmpty;
+  LegacyROM := MatchText(Profile, ['A500-1.2', 'A1200-3.0']);
   if SameText(Profile, 'A500+') then
     Model := A500Plus
   else if SameText(Profile, 'A600') then
     Model := A600
-  else if SameText(Profile, 'A1200') then
+  else if MatchText(Profile, ['A1200', 'A1200-3.0']) then
     Model := A1200;
   NTSC := SameText(Ini.ReadString('Hardware', 'Region', 'PAL'), 'NTSC');
   ProtectRaw := Ini.ReadBool('Hardware', 'ReadOnly', True);
@@ -157,7 +169,99 @@ begin
   end;
 end;
 
-constructor TAmigaAdapter.Create(const Data: TBytes; const Name: string; const Storage: IStorage; const Archive: IArchiveContainer);
+function LoadKickstart(const Storage: IStorage; const FileName: string; AllowPair: Boolean): TBytes;
+begin
+  if not Storage.Exists(FileName) then
+    raise EArgumentException.Create('Select a Kickstart ROM in Amiga settings.');
+  var Image := Storage.OpenRead(FileName);
+  try
+    if IsMediaArchive(Storage.Describe(FileName).Name) then
+    begin
+      var Container := OpenMediaArchive(Image, FileName, Storage);
+      var Member := -1;
+      var Second := -1;
+      for var I := 0 to Container.Count - 1 do
+      begin
+        var Entry := Container.Entries[I];
+        if not Entry.IsDirectory and ((Entry.Size = $40000) or (Entry.Size = $80000)) and
+          MatchText(ExtractFileExt(Entry.Name), ['.rom', '.bin']) then
+        begin
+          if Member < 0 then
+            Member := I
+          else if AllowPair and (Second < 0) then
+            Second := I
+          else
+            raise EArgumentException.Create('Select a single Kickstart ROM.');
+        end;
+      end;
+      if Member < 0 then
+        raise EArgumentException.Create('Select a 256 or 512 KiB Kickstart ROM.');
+      Container.Read(Member, Result);
+      if Second >= 0 then
+      begin
+        var Bytes: TBytes;
+        Container.Read(Second, Bytes);
+        Result := JoinROM(Result, Bytes);
+      end;
+    end
+    else if (Image.Size <> $40000) and (Image.Size <> $80000) then
+      raise EArgumentException.Create('Select a 256 or 512 KiB Kickstart ROM.')
+    else
+      Result := ReadRomData(Image, $80000);
+  finally
+    Image.Free;
+  end;
+end;
+
+function DetectModel(const Name, ArchiveName: string; const ROM: TBytes; HardDisk: Boolean): TAmigaModel;
+begin
+  // Prefer an explicitly supplied ROM over media hints in automatic mode.
+  if Length(ROM) >= 16 then
+  begin
+    var Version := (Word(ROM[12]) shl 8) or ROM[13];
+    var Revision := (Word(ROM[14]) shl 8) or ROM[15];
+    case Version of
+      33, 34:
+        Exit(A500);
+      37:
+        if Revision >= 299 then
+          Exit(A600)
+        else
+          Exit(A500Plus);
+      39:
+        if Revision = 106 then
+          Exit(A1200);
+      40:
+        if Revision = 68 then
+          Exit(A1200);
+    end;
+  end;
+
+  // ADF/IPF do not require a chipset identifier. Prefer the member's
+  // explicit hardware tags, then check the name of its container.
+  var Tags := (ExtractFileName(Name) + ' ' + ExtractFileName(ArchiveName)).ToUpperInvariant;
+  for var Token in Tags.Replace('A500 PLUS', 'A500+').Split([' ', '.', '_', '-', '(', ')', '[', ']', ','], TStringSplitOptions.ExcludeEmpty) do
+  begin
+    if MatchStr(Token, ['AGA', 'A1200']) then
+      Exit(A1200);
+    if Token = 'A600' then
+      Exit(A600);
+    if HardDisk and (Token = 'ECS') then
+      Exit(A600);
+    if not HardDisk then
+    begin
+      if MatchStr(Token, ['A500+', 'A500PLUS', 'ECS']) then
+        Exit(A500Plus);
+      if MatchStr(Token, ['A500', 'OCS']) then
+        Exit(A500);
+    end;
+  end;
+  if HardDisk then
+    Exit(A1200);
+  Result := A500;
+end;
+
+constructor TAmigaAdapter.Create(const Data: TBytes; const Name: string; const Storage: IStorage; const Archive: IArchiveContainer; const ArchiveName: string);
 begin
   inherited Create;
   FLock := TCriticalSection.Create;
@@ -182,6 +286,10 @@ begin
   FConfig.Load;
   FPorts := LoadCoreInputPorts(Storage, AmigaSystemId, FConfig.FileName);
   FProtectRaw := Config.ProtectRaw;
+  if Config.FirmwareFile <> '' then
+    FFirmware := LoadKickstart(Storage, Config.FirmwareFile, Config.AutoModel or (Config.Model = A1200));
+  if Config.AutoModel then
+    Config.Model := DetectModel(Name, ArchiveName, FFirmware, HardDisk);
   if HardDisk then
   begin
     if not (Config.Model in [A600, A1200]) then
@@ -191,47 +299,10 @@ begin
   end
   else
     MountImage(Data, Name, 0);
-  if (Config.FirmwareFile = '') or not Storage.Exists(Config.FirmwareFile) then
-    raise EArgumentException.Create('Select a Kickstart ROM in Amiga settings.');
-  var Image := Storage.OpenRead(Config.FirmwareFile);
-  try
-    if IsMediaArchive(Storage.Describe(Config.FirmwareFile).Name) then
-    begin
-      var Container := OpenMediaArchive(Image, Config.FirmwareFile, Storage);
-      var Member := -1;
-      var Second := -1;
-      for var I := 0 to Container.Count - 1 do
-      begin
-        var Entry := Container.Entries[I];
-        if not Entry.IsDirectory and ((Entry.Size = $40000) or (Entry.Size = $80000)) and
-          MatchText(ExtractFileExt(Entry.Name), ['.rom', '.bin']) then
-        begin
-          if Member < 0 then
-            Member := I
-          else if (Config.Model = A1200) and (Second < 0) then
-            Second := I
-          else
-            raise EArgumentException.Create('Select a single Kickstart ROM.');
-        end;
-      end;
-      if Member < 0 then
-        raise EArgumentException.Create('Select a 256 or 512 KiB Kickstart ROM.');
-      Container.Read(Member, FFirmware);
-      if Second >= 0 then
-      begin
-        var Bytes: TBytes;
-        Container.Read(Second, Bytes);
-        FFirmware := JoinROM(FFirmware, Bytes);
-      end;
-    end
-    else if (Image.Size <> $40000) and (Image.Size <> $80000) then
-      raise EArgumentException.Create('Select a 256 or 512 KiB Kickstart ROM.')
-    else
-      FFirmware := ReadRomData(Image, $80000);
-  finally
-    Image.Free;
-  end;
-  FSlowKiB := Config.SlowKiB;
+  if Config.FirmwareFile = '' then
+    FFirmware := AmigaFirmware(Config.Model, Config.LegacyROM);
+  if Config.Model = A500 then
+    FSlowKiB := Config.SlowKiB;
   FFastKiB := Config.FastKiB;
   FModel := Config.Model;
   FNTSC := Config.NTSC;

@@ -292,12 +292,9 @@ begin
   for var Y := 0 to 261 do
   begin
     FLine := Y;
-    while FCycles < 342 do
-    begin
-      Z80Interrupt(FCPU, Ord(FVDP[1].Interrupt));
-      Inc(FCycles, Z80DoInstruction(FCPU, FBus, ReadOpcode));
-    end;
-    Dec(FCycles, 342);
+    // The 315-5124 latches horizontal scroll before it signals the line
+    // interrupt. The handler reads this line's V counter and prepares the
+    // next line, so neither the IRQ nor its register writes may slip a line.
     for var I := 0 to 1 do
     begin
       if Y < 192 then
@@ -309,6 +306,12 @@ begin
     if Y < 192 then
       for var X := 0 to 255 do
         FPixels[Y * 256 + X] := FVDP[Ord(FVDP[1].Opaque(X))].Pixels[Y * 256 + X];
+    while FCycles < 342 do
+    begin
+      Z80Interrupt(FCPU, Ord(FVDP[1].Interrupt));
+      Inc(FCycles, Z80DoInstruction(FCPU, FBus, ReadOpcode));
+    end;
+    Dec(FCycles, 342);
     AudioLine;
   end;
   FinishFrame;

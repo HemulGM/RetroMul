@@ -66,15 +66,15 @@ const
 begin
   Context.Heading('GroupAmigaMachine', 'System');
   Context.AddChoice('ChoiceAmigaModel', 'Model', Notice, 'Hardware', 'Model',
-    SettingChoices(['A500 · OCS · 512 KiB Chip RAM', 'A500+ · ECS · 1 MiB Chip RAM', 'A600 · ECS · 1 MiB Chip RAM', 'A1200 · AGA · 2 MiB Chip RAM'],
-      ['A500', 'A500+', 'A600', 'A1200']), 'A500', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+    SettingChoices(['Automatic', 'A500 · OCS · 512 KiB Chip RAM', 'A500+ · ECS · 1 MiB Chip RAM', 'A600 · ECS · 1 MiB Chip RAM', 'A1200 · AGA · 2 MiB Chip RAM',
+        'A500 · Kickstart 1.2', 'A1200 · Kickstart 3.0'], ['Auto', 'A500', 'A500+', 'A600', 'A1200', 'A500-1.2', 'A1200-3.0']), 'Auto', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaRegion', 'Region', Notice, 'Hardware', 'Region',
     SettingChoices(['PAL', 'NTSC'], ['PAL', 'NTSC']), 'PAL', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaSlow', 'Slow RAM (A500)', Notice, 'Hardware', 'SlowKiB',
     SettingChoices(['None', '512 KiB'], ['0', '512']), '512', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaFast', 'Fast RAM', Notice, 'Hardware', 'FastKiB',
     SettingChoices(['None', '2 MiB', '4 MiB'], ['0', '2048', '4096']), '0', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
-  Context.AddPath('PathAmigaFirmware', 'Kickstart ROM', 'A500 1.3, A500+ 2.04, A600 2.05, A1200 3.0/3.1. A1200 also accepts a two-chip ROM archive.',
+  Context.AddPath('PathAmigaFirmware', 'Kickstart ROM', 'Leave empty to use the built-in BIOS.',
     'Firmware', 'Kickstart', '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
 end;
 
@@ -258,11 +258,12 @@ begin
   finally
     Input.Free;
   end;
+  var ArchiveName := Context.RomName;
   var Storage := Context.EffectiveStorage;
   Result := TCoreMatch.Create(AmigaCoreId,
     function: IEmulationCore
     begin
-      Result := TAmigaAdapter.Create(Bytes, Name, Storage, Archive);
+      Result := TAmigaAdapter.Create(Bytes, Name, Storage, Archive, ArchiveName);
     end);
   Result.Format.SystemId := AmigaSystemId;
 end;

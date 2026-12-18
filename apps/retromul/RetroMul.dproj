@@ -310,6 +310,7 @@
         <DCCReference Include="..\..\source\hardware\HW.ATA.pas"/>
         <DCCReference Include="..\..\source\cores\amiga\Amiga.Gayle.pas"/>
         <DCCReference Include="..\..\source\cores\amiga\Amiga.Machine.pas"/>
+        <DCCReference Include="..\..\source\cores\amiga\Amiga.Firmware.pas"/>
         <DCCReference Include="..\..\source\platforms\amiga\Core.Platforms.Amiga.Adapter.pas"/>
         <DCCReference Include="..\..\source\platforms\amiga\RM.Platforms.Amiga.pas"/>
         <DCCReference Include="..\..\source\cores\atarist\ST.Disk.pas"/>

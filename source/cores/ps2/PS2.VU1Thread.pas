@@ -48,9 +48,13 @@ type
     Time: Int64;
     Source, Data: PByte;
     Size, Used, Key: Integer;
-    Mask, Offset, Value: Cardinal;
     Check, Expect: Boolean;
     Ready: Integer;
+    // A chain tag and a drain decision are mutually exclusive. Keep
+    // the tag with its descriptor for the whole replay session.
+    case Boolean of
+      False: (Mask, Offset, Value: Cardinal);
+      True: (Tag: array[0..1] of UInt64);
   end;
 
   PPS2DomainRead = ^TPS2DomainRead;
@@ -104,9 +108,14 @@ type
       FWake: TEvent;
       // 0 parked, 1 asked to run, 2 running; FStop asks it to park.
       FState, FStop, FEnded: Integer;
-      FComplete, FLast: Int64;
+      FComplete, FLast, FProgressEpoch: Int64;
       FOut: array[0..OutSize - 1] of TPS2DomainOutput;
-      FOutPosted, FOutDone: Int64;
+      // Producer and consumer advance different cursors. Keep the hot
+      // writes off each other's cache lines, independently of object alignment.
+      FOutPosted: Int64;
+      FOutPostedPadding: array[0..63] of Byte;
+      FOutDone: Int64;
+      FOutDonePadding: array[0..63] of Byte;
       FRequestPending, FRequestKind: Integer;
       FRequestTime, FRequestResult: Int64;
       FFailure: string;
@@ -115,7 +124,10 @@ type
       // The session's reads (in blocks), posted and checked; a read whose
       // copy differed from memory at its time (High(Int64): none).
       FReadBlocks: array[0..MaxReadBlocks - 1] of PByte;
-      FReadPosted, FReadChecked, FConflictAt: Int64;
+      FReadPosted: Int64;
+      FReadPostedPadding: array[0..63] of Byte;
+      FReadChecked, FConflictAt: Int64;
+      FReadCheckedPadding: array[0..63] of Byte;
       // Copies: blocks, the one in use (-1: none) and where in it; larger
       // copies; bytes in the session.
       FCopyBlocks, FCopyLarge: TList<PByte>;
@@ -128,7 +140,8 @@ type
       FReplayRead, FReplayAnswer: Int64;
     function Read(Index: Int64): PPS2DomainRead; inline;
     function CopySpace(Need: Integer): PByte;
-    function PostRead(Key: Integer; Time: Int64; Source, Data: PByte; Size: Integer): Int64;
+    function PostRead(Key: Integer; Time: Int64; Source, Data: PByte; Size: Integer; out R: PPS2DomainRead): Int64;
+    procedure FinishRead(R: PPS2DomainRead); inline;
     function ReplayAnswer(Kind: Integer; Time: Int64): Int64;
   protected
     procedure ExecuteWorker;
@@ -154,6 +167,9 @@ type
     function TakeFailure: string;
     // Domain thread.
     procedure Publish(Complete, Last: Int64);
+    procedure NoteProgress; inline;
+    function ProgressFlag: PInt64;
+    function NeedsService(Served, UpTo: Int64; out Progress, Complete: Int64): Boolean;
     procedure Output(Time: Int64; Kind: Integer; Value: Cardinal);
     function Request(Kind: Integer; Time: Int64): Int64;
     // Domain thread: whether the session has kept as much as it may.
@@ -199,6 +215,11 @@ type
   end;
 
 implementation
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+uses
+  PS2.VU.Float;
+{$ENDIF}
 
 constructor TPS2VU1Thread.Create(const Step: TFunc<TPS2AheadStep>);
 begin
@@ -259,7 +280,7 @@ begin
       Continue;
     end;
     try
-      while not Terminated and (TInterlocked.CompareExchange(FStop, 0, 0) = 0) do
+      while not Terminated and (LoadShared(FStop) = 0) do
       begin
         var R := FStep();
         if R <> asDone then
@@ -294,7 +315,7 @@ procedure TPS2VU1Thread.Pause(const Serve: TProc);
 begin
   TInterlocked.Exchange(FStop, 1);
   var Spins := 0;
-  while TInterlocked.CompareExchange(FState, 0, 0) <> 0 do
+  while LoadShared(FState) <> 0 do
   begin
     if Assigned(Serve) then
       Serve();
@@ -323,7 +344,7 @@ end;
 
 function TPS2VU1Thread.Ended: Boolean;
 begin
-  Result := TInterlocked.CompareExchange(FEnded, 0, 0) <> 0;
+  Result := LoadShared(FEnded) <> 0;
 end;
 
 function TPS2VU1Thread.Failed: Boolean;
@@ -344,10 +365,32 @@ begin
     Result := LoadShared(FRequestTime);
 end;
 
+// Until the domain hands ownership back, its worker is the only publisher.
+// The epoch is stored after the original queue head becomes visible.
+procedure TPS2VU1Thread.NoteProgress;
+begin
+  StoreShared(FProgressEpoch, FProgressEpoch + 1);
+end;
+
+function TPS2VU1Thread.ProgressFlag: PInt64;
+begin
+  Result := @FProgressEpoch;
+end;
+
+function TPS2VU1Thread.NeedsService(Served, UpTo: Int64; out Progress, Complete: Int64): Boolean;
+begin
+  Progress := LoadShared(FProgressEpoch);
+  Complete := LoadShared(FComplete);
+  // Completion and handback always require the original full service,
+  // even if the producer stops between a publication and its epoch store.
+  Result := (Progress <> Served) or (Complete > UpTo) or Parked;
+end;
+
 procedure TPS2VU1Thread.Publish(Complete, Last: Int64);
 begin
   StoreShared(FLast, Last);
   StoreShared(FComplete, Complete);
+  NoteProgress;
 end;
 
 procedure TPS2VU1Thread.Output(Time: Int64; Kind: Integer; Value: Cardinal);
@@ -366,6 +409,7 @@ begin
   O.Kind := Kind;
   O.Value := Value;
   StoreShared(FOutPosted, FOutPosted + 1);
+  NoteProgress;
 end;
 
 function TPS2VU1Thread.Request(Kind: Integer; Time: Int64): Int64;
@@ -375,15 +419,18 @@ begin
   FRequestKind := Kind;
   TInterlocked.Exchange(FRequestTime, Time);
   TInterlocked.Exchange(FRequestPending, 1);
+  NoteProgress;
   Result := 0;
-  while TInterlocked.CompareExchange(FRequestPending, 0, 0) <> 0 do
+  // Only cancellation needs to claim the request. Poll the published
+  // flag without taking write ownership of the EE's reply cache line.
+  while LoadShared(FRequestPending) <> 0 do
   begin
     // (Taken back: the question is withdrawn, the answer does not matter.)
     if (LoadShared(FQuiet) <> 0) and (TInterlocked.CompareExchange(FRequestPending, 0, 1) = 1) then
       Exit;
     YieldProcessor;
   end;
-  Result := TInterlocked.Read(FRequestResult);
+  Result := LoadShared(FRequestResult);
 end;
 
 function TPS2VU1Thread.SessionFull: Boolean;
@@ -454,7 +501,14 @@ begin
     FCopyLarge.Add(Result);
     Exit;
   end;
-  if (FCopyBlock < 0) or (FCopyAt + Need > CopyBlock) then
+  var Space := Need;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  // Keep the 64-byte stores of long copies within cache lines. Padding
+  // belongs to the arena, not the posted read or its replay accounting.
+  if (Need >= 1024 + ReadSlack) and (Need <= CopyBlock - 64) and PS2VectorAVX512 then
+    Inc(Space, 64);
+{$ENDIF}
+  if (FCopyBlock < 0) or (FCopyAt + Space > CopyBlock) then
   begin
     Inc(FCopyBlock);
     if FCopyBlock = FCopyBlocks.Count then
@@ -465,10 +519,18 @@ begin
     FCopyAt := 0;
   end;
   Result := FCopyBlocks[FCopyBlock] + FCopyAt;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if Space <> Need then
+  begin
+    var Padding := Integer((64 - (NativeUInt(Result) and 63)) and 63);
+    Inc(Result, Padding);
+    Inc(FCopyAt, Padding);
+  end;
+{$ENDIF}
   Inc(FCopyAt, (Need + 15) and not 15);
 end;
 
-function TPS2VU1Thread.PostRead(Key: Integer; Time: Int64; Source, Data: PByte; Size: Integer): Int64;
+function TPS2VU1Thread.PostRead(Key: Integer; Time: Int64; Source, Data: PByte; Size: Integer; out R: PPS2DomainRead): Int64;
 begin
   Result := FReadPosted;
   var B := Result shr ReadShift;
@@ -476,16 +538,27 @@ begin
     raise EPS2Replay.Create('VU1 session reads too much');
   if FReadBlocks[B] = nil then
     FReadBlocks[B] := AllocMem(ReadBlock * SizeOf(TPS2DomainRead));
-  var R := Read(Result);
+  R := Read(Result);
   R.Time := Time;
   R.Source := Source;
-  R.Data := Data;
+  if Data = nil then
+    R.Data := @R.Tag[0]
+  else
+    R.Data := Data;
   R.Size := Size;
   R.Used := -1;
   R.Key := Key;
   R.Check := False;
   R.Ready := 0;
   StoreShared(FReadPosted, Result + 1);
+end;
+
+// ReadHead must expose the deadline before the first source load.
+// Notify a waiting EE only when it can already check the copy.
+procedure TPS2VU1Thread.FinishRead(R: PPS2DomainRead);
+begin
+  StoreShared(R.Ready, 1);
+  NoteProgress;
 end;
 
 function TPS2VU1Thread.PostCheck(Time: Int64; Source: PCardinal; Mask, Offset, Value: Cardinal; Decided: Boolean): Boolean;
@@ -523,7 +596,107 @@ begin
   // (Decided from the register once the check is posted: TPS2DomainRead.)
   Result := (((Source^ and Mask) or Offset) = Value);
   R.Expect := Result;
-  StoreShared(R.Ready, 1);
+  FinishRead(R);
+end;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+// Whole disjoint DMA snapshots only. Keep the final loads within the
+// requested range, even when the source ends at the last byte of RAM.
+procedure CopyReadWide(Source, Target: PByte; Size: Integer);
+asm
+        .       NOFRAME
+@@Loop:
+        vmovdqu64 zmm0, [rcx]
+        vmovdqu64 zmm1, [rcx + 64]
+        vmovdqu64 [rdx], zmm0
+        vmovdqu64 [rdx + 64], zmm1
+        add     rcx, 128
+        add     rdx, 128
+        sub     r8d, 128
+        cmp     r8d, 128
+        jae     @@Loop
+        test    r8d, r8d
+        jnz     @@Tail
+        vzeroupper
+        ret
+@@Tail:
+        jmp     CopyQuadsAVX2
+end;
+
+function SameReadWide(Source, Data: PByte; Size: Integer): Boolean;
+asm
+        .       NOFRAME
+@@Loop:
+        vmovdqu64 zmm0, [rcx]
+        vmovdqu64 zmm1, [rcx + 64]
+        vpxord  zmm0, zmm0, [rdx]
+        vpxord  zmm1, zmm1, [rdx + 64]
+        vptestmd k1, zmm0, zmm0
+        vptestmd k2, zmm1, zmm1
+        kortestw k1, k2
+        jnz     @@Different
+        add     rcx, 128
+        add     rdx, 128
+        sub     r8d, 128
+        cmp     r8d, 128
+        jae     @@Loop
+        vzeroupper
+        test    r8d, r8d
+        jnz     @@Tail
+        mov     eax, 1
+        ret
+@@Tail:
+        jmp     SameQuads
+@@Different:
+        xor     eax, eax
+        vzeroupper
+end;
+{$ENDIF}
+
+// Copy only after posting the read. A DMA tag fits in one quadword;
+// fetch both halves before writing either of them.
+procedure CopyRead(Source, Target: PByte; Size: Integer); inline;
+begin
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if Size = 16 then
+  begin
+    var Lo := PUInt64(Source)^;
+    var Hi := PUInt64(Source + 8)^;
+    PUInt64(Target)^ := Lo;
+    PUInt64(Target + 8)^ := Hi;
+    Exit;
+  end;
+  if (Size > 0) and ((Size and 15) = 0) and PS2VectorAVX2 and
+    ((Source + Size <= Target) or (Target + Size <= Source)) then
+  begin
+    if (Size >= 128) and PS2VectorAVX512 then
+      CopyReadWide(Source, Target, Size)
+    else
+      CopyQuadsAVX2(Source, Target, Size);
+    Exit;
+  end;
+{$ENDIF}
+  Move(Source^, Target^, Size);
+end;
+
+function SameRead(Source, Data: PByte; Size: Integer): Boolean; inline;
+begin
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if (Size >= 128) and PS2VectorAVX2 then
+  begin
+    if PS2VectorAVX512 then
+      Exit(SameReadWide(Source, Data, Size));
+    var Bytes := Size and not 127;
+    if not SameBlocksAVX2(Source, Data, Bytes) then
+      Exit(False);
+    if Bytes = Size then
+      Exit(True);
+    Inc(Source, Bytes);
+    Inc(Data, Bytes);
+    Dec(Size, Bytes);
+  end;
+{$ENDIF}
+  Result := SameQuads(Source, Data, Size);
 end;
 
 function TPS2VU1Thread.ReadCopy(Key: Integer; Time: Int64; Source: PByte; Size: Integer; out Token: Int64): PByte;
@@ -544,29 +717,41 @@ begin
   // as memory still holds the same (the copy is then as one taken now: a
   // read the EE side waits for finds memory as the EE has it).
   // (Posted first, then compared or copied: TPS2DomainRead.)
+  var Posted: PPS2DomainRead;
   var Tail := PPS2ReadTail(@FTails[Key]);
   if Tail.Kept then
   begin
     Tail.Kept := False;
     if (Tail.Source = Source) and (Size <= Tail.Size) then
     begin
-      Token := PostRead(Key, Time, Source, Tail.Data, Size);
-      if SameQuads(Source, Tail.Data, Size) then
+      Token := PostRead(Key, Time, Source, Tail.Data, Size, Posted);
+      if SameRead(Source, Tail.Data, Size) then
       begin
-        StoreShared(Read(Token).Ready, 1);
+        FinishRead(Posted);
         Exit(Tail.Data);
       end;
       Result := CopySpace(Size + ReadSlack);
-      Read(Token).Data := Result;
-      Move(Source^, Result^, Size);
-      StoreShared(Read(Token).Ready, 1);
+      Posted.Data := Result;
+      CopyRead(Source, Result, Size);
+      FinishRead(Posted);
       Exit;
     end;
   end;
-  Result := CopySpace(Size + ReadSlack);
-  Token := PostRead(Key, Time, Source, Result, Size);
-  Move(Source^, Result^, Size);
-  StoreShared(Read(Token).Ready, 1);
+  // ReadTag (channel + 2) consumes exactly one quadword. Device data
+  // still gets its own slack. Charge both as before for SessionFull.
+  if (Key in [3, 4]) and (Size = 16) then
+  begin
+    Inc(FSessionBytes, Size + ReadSlack);
+    Token := PostRead(Key, Time, Source, nil, Size, Posted);
+    Result := Posted.Data;
+  end
+  else
+  begin
+    Result := CopySpace(Size + ReadSlack);
+    Token := PostRead(Key, Time, Source, Result, Size, Posted);
+  end;
+  CopyRead(Source, Result, Size);
+  FinishRead(Posted);
 end;
 
 procedure TPS2VU1Thread.ReadUsed(Token: Int64; Used: Integer);
@@ -657,7 +842,7 @@ begin
     if R.Check then
       Same := (((PCardinal(R.Source)^ and R.Mask) or R.Offset) = R.Value) = R.Expect
     else
-      Same := SameQuads(R.Source, R.Data, Size);
+      Same := SameRead(R.Source, R.Data, Size);
     if not Same then
     begin
       FConflictAt := R.Time;

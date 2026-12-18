@@ -1275,9 +1275,16 @@ begin
         'Choose a parent folder to fill the platform paths below.',
         'Detect automatically', DetectRomFoldersClick);
       for var Item in TPlatformRegistry.All do
+      begin
+        var FolderDescription := Translate('ROM folder') + ' · ' + Translate(PlatformKindCaption(Item.Kind));
+        var Names := Item.DetectableFolderNames;
+        if Length(Names) > 0 then
+          FolderDescription := FolderDescription + ' · ' + Translate('Detect automatically') +
+            ' (' + string.Join(', ', Names) + ')';
         PathEdit('RowRomFolder' + Item.Folder.Substring(0, 1).ToUpper + Item.Folder.Substring(1),
           Item.Name.Replace(' (experimental)', ''),
-          Translate('ROM folder') + ' · ' + Translate(PlatformKindCaption(Item.Kind)), 'RomFolders', Item.Id, '', True);
+          FolderDescription, 'RomFolders', Item.Id, '', True);
+      end;
     end
     else if FCategory = SETTINGS_CATEGORY_SCRAPING then
       BuildScrapingSettings

@@ -23,6 +23,7 @@ type
     ScreenScraperId: Cardinal; // Zero disables scraping unless the resolver supplies an ID.
     ScreenScraperResolver: TScreenScraperResolver;
     function CopyInfo: TPlatformInfo;
+    function DetectableFolderNames: TArray<string>;
   end;
 
   TPlatformRegistrationListener = reference to procedure(const Info: TPlatformInfo);
@@ -72,6 +73,23 @@ begin
   finally
     Supported.Free;
   end;
+end;
+
+function TPlatformInfo.DetectableFolderNames: TArray<string>;
+begin
+  // Preserve scan priority and reserve other platforms' names unless shared.
+  SetLength(Result, Length(ScanFolders));
+  var Count := 0;
+  for var Alias in ScanFolders do
+  begin
+    var OwnerPlatform: TPlatformInfo;
+    if TPlatformRegistry.Find(Alias, OwnerPlatform) and (OwnerPlatform.Id <> Id) and
+      (OwnerPlatform.Id <> SharedRomFolder) then
+      Continue;
+    Result[Count] := Alias;
+    Inc(Count);
+  end;
+  SetLength(Result, Count);
 end;
 
 class constructor TPlatformRegistry.Create;

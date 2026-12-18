@@ -533,12 +533,8 @@ begin
   var platform := TPlatformRegistry.Require(SystemId);
   // Alias order is significant: prefer a platform's own folder.
   var Children := Folders(Location);
-  for var Alias in platform.ScanFolders do
+  for var Alias in platform.DetectableFolderNames do
   begin
-    var OwnerPlatform: TPlatformInfo;
-    if TPlatformRegistry.Find(Alias, OwnerPlatform) and (OwnerPlatform.Id <> platform.Id) and
-      (OwnerPlatform.Id <> platform.SharedRomFolder) then
-      Continue;
     for var Child in Children do
     begin
       var Name := ExtractFileName(ExcludeTrailingPathDelimiter(Child));

@@ -124,6 +124,7 @@ type
     procedure HandleEvent(Event: TPS2Event; At: Int64);
     procedure HandleEventHere(Event: TPS2Event; At: Int64);
     procedure CatchUpDomain(T: Int64);
+    function PrepareEERun(Served: Boolean): Int64; inline;
     procedure RunEE(Limit: Int64);
     procedure IdleTo(Limit: Int64);
     procedure DomainLeft;
@@ -346,6 +347,7 @@ begin
           DMAC.PortDoneAt(Channel, Moved, GIF.GSBusyCyclesAt(Time), Time);
       end;
     FAheadThread := TPS2VU1Thread.Create(AheadStep);
+    GIF.AheadProgress := FAheadThread.ProgressFlag;
     SetLength(FViews, 1 shl 14);
     DMAC.OnAheadRead := AheadCopy;
     DMAC.OnAheadReadUsed := AheadCopyUsed;
@@ -353,6 +355,7 @@ begin
     DMAC.OnAheadCheck := AheadCheck;
     DMAC.OnAheadResume := AheadResume;
     GIF.OnAheadRead := AheadCopy;
+    GIF.BorrowPortCopies := True;
     GIF.OnAheadReadUsed := AheadCopyUsed;
     VU1Domain.OnAheadRead := ReadAheadRegister;
     VU1Domain.OnAheadBusy := AheadVU1Busy;
@@ -557,6 +560,8 @@ begin
   // (No going back: the domain goes with the console.)
   if (FAheadThread <> nil) and VU1Domain.Ahead then
     AbandonAhead;
+  if GIF <> nil then
+    GIF.AheadProgress := nil;
   FAheadThread.Free;
   IOPMachine.Free;
   Drive.Free;
@@ -818,7 +823,7 @@ begin
       Drive.Event;
     TPS2Event.SPU2:
       begin
-        IOP.Hardware.SPU2.Tick(SPU2Batch);
+        IOP.Hardware.SPU2.StartTick(SPU2Batch);
         Scheduler.Schedule(TPS2Event.SPU2, At + SPU2BatchCycles);
       end;
   end;
@@ -1316,6 +1321,7 @@ end;
 // The session ends (parked thread): the domain is the EE side's again.
 procedure TPS2Console.EndAhead;
 begin
+  GIF.RetirePortCopies;
   FAheadThread.EndSession;
   GIF.Discard(False);
   FViewDone := FViewPosted;
@@ -1449,12 +1455,20 @@ end;
 // applied), or it stopped.
 procedure TPS2Console.WaitDomain(T: Int64);
 begin
+  var Served: Int64 := -1;
   while VU1Domain.Ahead do
   begin
-    // (Before serving: complete past T, the domain has posted all its events
-    // up to T hand over, and serving takes or refuses all of it.)
-    var Done := (FAheadThread.Complete > T) and (FAheadThread.RequestTime > T);
+    var Progress, Complete: Int64;
+    if not FAheadThread.NeedsService(Served, T, Progress, Complete) then
+    begin
+      YieldProcessor;
+      Continue;
+    end;
+    // Captured before serving: a publication during service must trigger
+    // another round. Completion still drains every original queue up to T.
+    var Done := (Complete > T) and (FAheadThread.RequestTime > T);
     ServeAhead(T);
+    Served := Progress;
     // A parked thread hands the domain back once the EE has reached the last
     // event it ran (until then the EE reads what that left) or what it is
     // complete up to, a read whose copy differs from memory takes it back;
@@ -1468,6 +1482,14 @@ begin
     end;
     if Done then
       Break;
+    // The persistent worker handles preparation while the EE is busy.
+    // Claim a still-ready job here only if no new domain service is due.
+    if VIF1.PreparedPrefixPending then
+    begin
+      var NextProgress, NextComplete: Int64;
+      if not FAheadThread.NeedsService(Served, T, NextProgress, NextComplete) then
+        VIF1.PrepareHeldPrefix;
+    end;
     YieldProcessor;
   end;
   // (Taken back: what catching up handed over, ends the EE side holds.)
@@ -1701,20 +1723,38 @@ begin
 end;
 
 {$ENDIF}
+function TPS2Console.PrepareEERun(Served: Boolean): Int64;
+begin
+  if VU1Domain.Ahead then
+  begin
+    // On reentry the preceding wait has already drained this clock,
+    // including the register views. Check all live heads and handback
+    // before using the next stop without serving the same clock twice.
+    if Served then
+    begin
+      Result := NextDomainStop;
+      if (Result > Scheduler.Now) and not FAheadThread.Parked then
+        Exit;
+    end;
+    WaitDomain(Scheduler.Now);
+  end
+  else if CanGoAhead then
+    StartAhead;
+  Result := NextDomainStop;
+end;
+
 // The EE up to Limit (an event of its own, the IOP slice). It stops for the
 // VU1 domain's events too, which then run, and goes on: those stops do not
 // let the IOP or the scheduler run (they come only at the EE's own stops).
 procedure TPS2Console.RunEE(Limit: Int64);
 begin
+  var Served := False;
   while True do
   begin
-    if VU1Domain.Ahead then
-      WaitDomain(Scheduler.Now)
-    else if CanGoAhead then
-      StartAhead;
+    var Stop := PrepareEERun(Served);
     // (With the scheduler's next event: one scheduled since the caller
     // took its limit, while the EE ran.)
-    Scheduler.Deadline := Min(Min(Limit, Scheduler.NextDue), NextDomainStop);
+    Scheduler.Deadline := Min(Min(Limit, Scheduler.NextDue), Stop);
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     FRunLimit := Limit;
     FRunStop := Scheduler.Deadline;
@@ -1723,7 +1763,8 @@ begin
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     FRunStop := -1;
 {$ENDIF}
-    if VU1Domain.Ahead then
+    Served := VU1Domain.Ahead;
+    if Served then
       WaitDomain(Scheduler.Now)
     else
     begin
@@ -1831,7 +1872,7 @@ begin
     TPS2Event.SPU2:
       begin
       // 48 kHz output in batches (6144 EE cycles a sample).
-        IOP.Hardware.SPU2.Tick(SPU2Batch);
+        IOP.Hardware.SPU2.StartTick(SPU2Batch);
         Scheduler.Schedule(TPS2Event.SPU2, At + SPU2BatchCycles);
       end;
   end;
@@ -1839,48 +1880,52 @@ end;
 
 procedure TPS2Console.RunFrame;
 begin
-  if IOPMachine <> nil then
-  begin
-    RunMachine;
-    Exit;
-  end;
-  // One field: until the next VBlank start has been handled.
-  while True do
-  begin
-    var Event: TPS2Event;
-    var At: Int64;
-    while Scheduler.TakeDue(Event, At) do
+  try
+    if IOPMachine <> nil then
     begin
-      HandleEvent(Event, At);
-      if Event = TPS2Event.VBlankStart then
+      RunMachine;
+      Exit;
+    end;
+    // One field: until the next VBlank start has been handled.
+    while True do
+    begin
+      var Event: TPS2Event;
+      var At: Int64;
+      while Scheduler.TakeDue(Event, At) do
       begin
-        Inc(FFrameCount);
-        Exit;
+        HandleEvent(Event, At);
+        if Event = TPS2Event.VBlankStart then
+        begin
+          Inc(FFrameCount);
+          Exit;
+        end;
       end;
-    end;
-    var Limit := Scheduler.NextDue;
-    // IOP code runs in slices behind the EE.
-    var IOPActive := IOP.Active;
-    if IOPActive and (Limit > Scheduler.Now + IOPSlice) then
-      Limit := Scheduler.Now + IOPSlice;
-    if Kernel.Exited then
-    begin
-      StopAhead;
-      Scheduler.Now := Limit;
-      CatchUpDomain(Scheduler.Now);
-      Continue;
-    end;
-    if Kernel.Idle then
-    begin
-      // Nothing runs on the EE until the next event (or an interrupt from
-      // the VU1 domain).
-      IdleTo(Limit);
-      Kernel.Idle := False;
+      var Limit := Scheduler.NextDue;
+      // IOP code runs in slices behind the EE.
+      var IOPActive := IOP.Active;
+      if IOPActive and (Limit > Scheduler.Now + IOPSlice) then
+        Limit := Scheduler.Now + IOPSlice;
+      if Kernel.Exited then
+      begin
+        StopAhead;
+        Scheduler.Now := Limit;
+        CatchUpDomain(Scheduler.Now);
+        Continue;
+      end;
+      if Kernel.Idle then
+      begin
+        // Nothing runs on the EE until the next event (or an interrupt from
+        // the VU1 domain).
+        IdleTo(Limit);
+        Kernel.Idle := False;
+        IOP.Run(Scheduler.Now);
+        Continue;
+      end;
+      RunEE(Limit);
       IOP.Run(Scheduler.Now);
-      Continue;
     end;
-    RunEE(Limit);
-    IOP.Run(Scheduler.Now);
+  finally
+    IOP.Hardware.SPU2.JoinTick;
   end;
 end;
 

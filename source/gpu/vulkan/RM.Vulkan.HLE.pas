@@ -220,6 +220,7 @@ stdcall
     Cmd: TVulkanCommands;
     Vertices: TVulkanBuffer;
     VertexCount: Integer;
+    ResolveBytes: UInt64;
     RecordingNumber: Int64;
     // Evicted textures referenced by this recording or an earlier one.
     Evicted: TVulkanHLETexture;
@@ -529,6 +530,9 @@ stdcall
 
 // CompareMem's result, with AVX2 for large ranges where the host has it.
 function VulkanHLEEqualBytes(P1, P2: Pointer; Size: NativeInt): Boolean;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+function VulkanHLEHasAVX2: Boolean;
+{$ENDIF}
 
 implementation
 
@@ -643,6 +647,13 @@ asm
 end;
 {$ENDIF}
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+function VulkanHLEHasAVX2: Boolean;
+begin
+  Result := CompareAVX2;
+end;
+{$ENDIF}
+
 function VulkanHLEEqualBytes(P1, P2: Pointer; Size: NativeInt): Boolean;
 begin
   {$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
@@ -653,8 +664,9 @@ begin
 end;
 
 const
-  // Release submits no fewer vertices.
+  // Enough work to release a recording without waiting for the GPU.
   ReleaseVertices = 6144;
+  ReleaseResolveBytes = 12 * 1024 * 1024;
   MaxTextures = 1024;
   MaxSets = 8192;
 
@@ -1308,6 +1320,7 @@ begin
     ReclaimTextures(S);
   Inc(S.RecordingNumber);
   S.VertexCount := 0;
+  S.ResolveBytes := 0;
   S.UploadUsed := 0;
   FPass := nil;
   FDrawCount := 0;
@@ -2484,7 +2497,9 @@ begin
   var Threshold := ReleaseVertices;
   if FDeviceResolve then
     Threshold := 2 * ReleaseVertices;
-  if Slot.VertexCount < Threshold then
+  // A few screen-sized resolves can fill a recording with transfer and
+  // compute work even when its vertex count is small.
+  if (Slot.VertexCount < Threshold) and (Slot.ResolveBytes < ReleaseResolveBytes) then
     Exit;
   if FSlots[(FSlot + 1) mod Length(FSlots)].Cmd.Done then
     Submit;

@@ -181,6 +181,12 @@ type
     // A held image supersedes device VRAM. A device-owned page supersedes
     // CPU memory until an actual host access or an explicit full sync.
     FDevicePages: TPS2GSPages;
+    // Completed mirror copies, still device-owned until a host access.
+    FDownloaded: TPS2GSPages;
+    FScanRead, FContinuousResolves: Boolean;
+    FScanStores: Int64;
+    FScanPage: Integer;
+    FMirrorReadback: TVulkanBuffer;
     FStoreKernel: TVulkanKernel;
     FEffectKernel: TVulkanKernel;
     FBlendTable: TVulkanBuffer;
@@ -327,6 +333,8 @@ type
     FMirrorValid: array[0..1023] of Boolean;
     FUsePagePins: Boolean;
     FNativePins, FGPUPins: array[0..1023] of TBytes;
+    FSparePins: array[0..1023] of TBytes;
+    FSpareCount: Integer;
     FJustUploaded: TPS2HLETarget;
     FJustDepth: Boolean;
     FPinReused, FPinCopied, FAfterUpload, FValidated: Int64;
@@ -1390,6 +1398,7 @@ begin
   end;
   FreeAndNil(FStoreKernel);
   FreeAndNil(FStorePlane);
+  FreeAndNil(FMirrorReadback);
   FreeAndNil(FMirrorRAM);
   FreeAndNil(FImageDecode);
   FreeAndNil(FImageLoader);
@@ -2408,6 +2417,14 @@ begin
     begin
       if FGPUPins[P] = nil then
         raise Exception.Create('Missing uploaded GS page');
+      // Recycle only the last reference. MarkDevice hides the old bytes
+      // until RequireHost replaces the entire page on download.
+      if (FSpareCount < Length(FSparePins)) and (Length(T.Pins[Z].Pages[I]) = DevicePinSize)
+        and (EmulationBufferReferences(Pointer(T.Pins[Z].Pages[I])) = 1) then
+      begin
+        FSparePins[FSpareCount] := T.Pins[Z].Pages[I];
+        Inc(FSpareCount);
+      end;
       T.Pins[Z].Pages[I] := FGPUPins[P];
       if Immediate then
         Inc(FAfterUpload, 4096);
@@ -2521,30 +2538,76 @@ begin
   Bytes := (Cardinal(Next) shl PageShift) - Base;
 end;
 
+// Consecutive IMAGE transfers often access adjacent pages of one store.
+// Extend a multi-page read within the current device run, never across a
+// hole or the end of VRAM. A single CLUT page does not start a stream.
+procedure ExtendDownload(var Fetch: TPS2GSPages; const Device, Downloaded: TPS2GSPages);
+const
+  WindowPages = 32;
+var
+  Base, Bytes: Cardinal;
+begin
+  var Next := 0;
+  if not NextPageRun(Fetch, Next, Base, Bytes) or (Bytes < 2 shl PageShift) then
+    Exit;
+  var Limit := Min(512, Integer(Base shr PageShift) + WindowPages);
+  while Next < Limit do
+  begin
+    var I := Next shr 5;
+    var Bit := Cardinal(1) shl (Next and 31);
+    if (Device[I] and not Downloaded[I] and Bit) = 0 then
+      Break;
+    Fetch[I] := Fetch[I] or Bit;
+    Inc(Next);
+  end;
+end;
+
 procedure TPS2GSVulkanHLE.RequireHost(const Pages: TPS2GSPages);
 var
-  Needed: TPS2GSPages;
+  Needed, Fetch: TPS2GSPages;
   Base, Bytes: Cardinal;
 begin
   if not Meets(Pages, FDevicePages) then
     Exit;
   for var I := 0 to High(Needed) do
+  begin
     Needed[I] := Pages[I] and FDevicePages[I];
-  Record_;
-  EndPass;
-  Slot.Cmd.FullBarrier;
+    Fetch[I] := Needed[I] and not FDownloaded[I];
+  end;
   var Next := 0;
-  while NextPageRun(Needed, Next, Base, Bytes) do
-    Slot.Cmd.Copy(FMirrorRAM, FReadback, Base, Base, Bytes);
-  SubmitReadback;
-  Inc(FDownloads);
-  Inc(FStats.Readbacks);
+  if AnyPage(Fetch) then
+  begin
+    // Scanout and target packing reuse the general readback buffer.
+    if FMirrorReadback = nil then
+      FMirrorReadback := FCompute.CreateBuffer(PS2GSMemorySize, vbkReadback, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    ExtendDownload(Fetch, FDevicePages, FDownloaded);
+    Record_;
+    EndPass;
+    Slot.Cmd.FullBarrier;
+    while NextPageRun(Fetch, Next, Base, Bytes) do
+    begin
+      Slot.Cmd.Copy(FMirrorRAM, FMirrorReadback, Base, Base, Bytes);
+      Inc(FDownloadBytes, Bytes);
+    end;
+    SubmitReadback;
+    Inc(FDownloads);
+    Inc(FStats.Readbacks);
+    for var I := 0 to High(Fetch) do
+      FDownloaded[I] := FDownloaded[I] or Fetch[I];
+  end;
   Next := 0;
   while NextPageRun(Needed, Next, Base, Bytes) do
   begin
-    FReadback.Invalidate(Base, Bytes);
-    Move((FReadback.Data + Base)^, (FMemory.Data + Base)^, Bytes);
-    Inc(FDownloadBytes, Bytes);
+    if FScanRead then
+    begin
+      // Learn only the first host demand after a display read. Later
+      // IMAGE transfers may belong to a different generation altogether.
+      FScanRead := False;
+      if Bytes = 1 shl PageShift then
+        FScanPage := Integer(Base shr PageShift) + 1;
+    end;
+    FMirrorReadback.Invalidate(Base, Bytes);
+    Move((FMirrorReadback.Data + Base)^, (FMemory.Data + Base)^, Bytes);
     for var J := Integer(Base shr 12) to Integer((Base + Bytes) shr 12) - 1 do
     begin
       // Materialize the immutable version also retained by any target pins.
@@ -2554,7 +2617,10 @@ begin
     end;
   end;
   for var I := 0 to High(Needed) do
+  begin
+    FDownloaded[I] := FDownloaded[I] and not Needed[I];
     FDevicePages[I] := FDevicePages[I] and not Needed[I];
+  end;
   Inc(FRevision);
 end;
 
@@ -2591,13 +2657,25 @@ begin
       // alone is sufficient for target reuse until a CPU reader arrives.
       if (Length(FGPUPins[J]) <> DevicePinSize) or (EmulationBufferReferences(Pointer(FGPUPins[J])) <> 1) then
       begin
-        FGPUPins[J] := nil;
-        SetLength(FGPUPins[J], DevicePinSize);
+        if FSpareCount > 0 then
+        begin
+          Dec(FSpareCount);
+          FGPUPins[J] := FSparePins[FSpareCount];
+          FSparePins[FSpareCount] := nil;
+        end
+        else
+        begin
+          FGPUPins[J] := nil;
+          SetLength(FGPUPins[J], DevicePinSize);
+        end;
       end;
       FGPUPins[J][DevicePinSize - 1] := 1;
     end;
   for var I := 0 to High(Pages) do
+  begin
+    FDownloaded[I] := FDownloaded[I] and not Pages[I];
     FDevicePages[I] := FDevicePages[I] or Pages[I];
+  end;
   Inc(FRevision);
 end;
 
@@ -2676,6 +2754,8 @@ begin
     Slot.Cmd.FullBarrier;
     FAPI.vkCmdCopyImageToBuffer(Slot.Cmd.Handle, Image, VK_IMAGE_LAYOUT_GENERAL, FStorePlane.Handle, 1, @Region);
     DispatchStore(P);
+    if FContinuousResolves then
+      Inc(Slot.ResolveBytes, UInt64(Region.imageExtent.width) * Region.imageExtent.height * 4);
     Inc(P.Y0, P.H);
   end;
   MarkDevice(Pages);
@@ -4593,6 +4673,7 @@ begin
   if not BatchStoresEnabled then
     Exit;
   var PackedCount := 0;
+  var HasPackedDepth := False;
   var Bytes: Int64 := 0;
   var Cap := Int64(FReadback.Size);
   var Planes := 0;
@@ -4651,6 +4732,7 @@ begin
           T.ZFlagAt := Bytes + ZBytes;
           Length := ZBytes + 4;
           T.ZPacked := True;
+          HasPackedDepth := True;
         end;
       end;
       if (Bytes > Cap) or (Length > Cap - Bytes) then
@@ -4666,7 +4748,9 @@ begin
     Exit;
   if FPartialStoreMask <> nil then
   begin
-    if (Planes < 2) and (PackedCount = 0) then
+    // A lone raw plane gains nothing from batching. A packed depth plane
+    // still avoids transferring the scaled samples and unpacking them on the CPU.
+    if (Planes < 2) and (PackedCount = 0) and not (HasPackedDepth and CanPackDepth) then
       Exit;
     Inc(FPartialBatches);
   end;
@@ -7335,8 +7419,188 @@ begin
   Emit(D, @FVertices[0], 6, X1, Y1, X2, Y2);
 end;
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+// One full CT32 page row at 2x. The centre is the right sample of
+// each pair in the lower row. Ignore its alpha as in the clipped path.
+function SameRGBCentres(Current, Previous: PCardinal): Boolean;
+asm
+        .       NOFRAME
+        vpcmpeqd ymm5, ymm5, ymm5
+        vpsrlq  ymm5, ymm5, 40
+        vpsllq  ymm5, ymm5, 32
+        vpxor   ymm4, ymm4, ymm4
+        mov     r8d, 4
+@@Loop:
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + 32]
+        vmovdqu ymm2, [rcx + 64]
+        vmovdqu ymm3, [rcx + 96]
+        vpxor   ymm0, ymm0, [rdx]
+        vpxor   ymm1, ymm1, [rdx + 32]
+        vpxor   ymm2, ymm2, [rdx + 64]
+        vpxor   ymm3, ymm3, [rdx + 96]
+        vpor    ymm0, ymm0, ymm1
+        vpor    ymm2, ymm2, ymm3
+        vpor    ymm0, ymm0, ymm2
+        vpor    ymm4, ymm4, ymm0
+        add     rcx, 128
+        add     rdx, 128
+        dec     r8d
+        jnz     @@Loop
+        xor     eax, eax
+        vptest  ymm4, ymm5
+        setz    al
+        vzeroupper
+end;
+
+// Four 2x2 blocks per iteration. A 64-bit lane qualifies if all four
+// samples agree and at least one of the three retained samples differs.
+function RepairRGBRow(Current, Previous: PCardinal; Stride: NativeInt): Integer;
+asm
+        .       NOFRAME
+        vpxor   ymm5, ymm5, ymm5
+        mov     r9d, 16
+@@Loop:
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + r8]
+        vmovdqu ymm2, [rdx]
+        vmovdqu ymm3, [rdx + r8]
+        vpshufd ymm4, ymm0, $B1
+        vpxor   ymm4, ymm4, ymm0
+        vpxor   ymm1, ymm1, ymm0
+        vpor    ymm4, ymm4, ymm1
+        vpxor   ymm1, ymm0, ymm3
+        vpsllq  ymm1, ymm1, 32
+        vpxor   ymm0, ymm0, ymm2
+        vpor    ymm0, ymm0, ymm1
+        vpxor   ymm1, ymm1, ymm1
+        vpcmpeqq ymm4, ymm4, ymm1
+        vpcmpeqq ymm0, ymm0, ymm1
+        vpandn  ymm0, ymm0, ymm4
+        vptest  ymm0, ymm0
+        jz      @@Next
+        vpsubq  ymm5, ymm5, ymm0
+        vpmaskmovd [rcx], ymm0, ymm2
+        vpsrlq  ymm0, ymm0, 32
+        vpmaskmovd [rcx + r8], ymm0, ymm3
+@@Next:
+        add     rcx, 32
+        add     rdx, 32
+        dec     r9d
+        jnz     @@Loop
+        vextracti128 xmm0, ymm5, 1
+        vpaddq  xmm5, xmm5, xmm0
+        vpsrldq xmm0, xmm5, 8
+        vpaddq  xmm5, xmm5, xmm0
+        vmovd   eax, xmm5
+        vzeroupper
+end;
+
+// Four complete blocks per group. Return the number of repairs, or
+// -1 if any block would differ from the previous output after repair.
+function RetainedRGBRow(Current, Previous: PCardinal; Stride: NativeInt; Groups: Integer): Integer;
+asm
+        .       NOFRAME
+        lea     eax, [r9 * 4]
+        vpxor   ymm5, ymm5, ymm5
+@@Loop:
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + r8]
+        vmovdqu ymm2, [rdx]
+        vmovdqu ymm3, [rdx + r8]
+        vpshufd ymm4, ymm0, $B1
+        vpxor   ymm4, ymm4, ymm0
+        vpxor   ymm3, ymm3, ymm1
+        vpxor   ymm1, ymm1, ymm0
+        vpor    ymm4, ymm4, ymm1
+        vpxor   ymm2, ymm2, ymm0
+        vpor    ymm2, ymm2, ymm3
+        vpxor   ymm0, ymm0, ymm0
+        vpcmpeqq ymm4, ymm4, ymm0
+        // A non-flat block must already match. The centre, including
+        // alpha, must match even when the other three samples change.
+        vpandn  ymm1, ymm4, ymm2
+        vpsrlq  ymm3, ymm3, 32
+        vpor    ymm1, ymm1, ymm3
+        vptest  ymm1, ymm1
+        jnz     @@Different
+        vpcmpeqq ymm2, ymm2, ymm0
+        vpaddq  ymm5, ymm5, ymm2
+        add     rcx, 32
+        add     rdx, 32
+        dec     r9d
+        jnz     @@Loop
+        vextracti128 xmm0, ymm5, 1
+        vpaddq  xmm5, xmm5, xmm0
+        vpsrldq xmm0, xmm5, 8
+        vpaddq  xmm5, xmm5, xmm0
+        vmovd   edx, xmm5
+        add     eax, edx
+        vzeroupper
+        ret
+@@Different:
+        mov     eax, -1
+        vzeroupper
+end;
+{$ENDIF}
+
 // (The display reads GS memory: frames are not read from the images.)
 procedure TPS2GSVulkanHLE.ProtectRGB(BP, BW: Cardinal; X, Y, W, H: Integer; var Pixels: TArray<Cardinal>);
+
+  function Owned(T: TPS2HLETarget; Pg, L, R, A, B: Integer): Boolean;
+  begin
+    var C := FPageOwners[Pg];
+    Result := (C.Target = T) and (C.Version = T.Version) and (C.Queue = GSReaderQueueId)
+      and (C.Prefix >= GSDisplayPageTimes^[Pg]) and (C.X0 <= L) and (C.X1 >= R) and (C.Y0 <= A) and (C.Y1 >= B);
+  end;
+
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  function Retain(T: TPS2HLETarget): Boolean;
+  begin
+    Result := False;
+    if ((X or W) and 63 <> 0) or (W <= 0) or (H <= 0) or not VulkanHLEHasAVX2 then
+      Exit;
+    // Prove the whole rectangle before looking at pixels. A failed
+    // certificate leaves both the previous lease and the raw cache intact.
+    var Pages := Default(TPS2GSPages);
+    var Count := 0;
+    for var J := Y div 32 to (Y + H - 1) div 32 do
+      for var I := X div 64 to (X + W - 1) div 64 do
+      begin
+        var Pg := (Integer(T.Addr shr 13) + J * Integer(BW) + I) and 511;
+        var K := Pg shr 5;
+        var Bit := Cardinal(1) shl (Pg and 31);
+        if ((FRGBLease.Pages[K] and not ChannelDamage^[K] and Bit) = 0)
+          or not Owned(T, Pg, I * 64, I * 64 + 63, Max(Y, J * 32), Min(Y + H - 1, J * 32 + 31)) then
+          Exit;
+        Pages[K] := Pages[K] or Bit;
+        Inc(Count);
+      end;
+    var Repairs := 0;
+    for var Row := 0 to H - 1 do
+    begin
+      var At := Row * W * 4;
+      var N := RetainedRGBRow(@Pixels[At], @FRGBLease.Pixels[At], W * 2 * SizeOf(Cardinal), W div 4);
+      if N < 0 then
+        Exit;
+      Inc(Repairs, N);
+    end;
+    if Repairs > 0 then
+    begin
+      Pixels := FRGBLease.Pixels;
+      Inc(FRGBRepairs);
+      Inc(FRGBBlocks, Repairs);
+    end
+    else
+      FRGBLease.Pixels := Pixels;
+    Inc(FRGBProtected, Count);
+    FRGBLease.Pages := Pages;
+    FRGBLease.Version := T.Version;
+    FRGBLease.Cut := ChannelTo;
+    Result := True;
+  end;
+{$ENDIF}
+
 begin
   var T := FReadSurface;
   if (T = nil)
@@ -7373,6 +7637,10 @@ begin
     and (FRGBLease.Y = Y)
     and (FRGBLease.W = W)
     and (FRGBLease.H = H);
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if Carry and Retain(T) then
+    Exit;
+{$ENDIF}
   var Good := Default(TPS2GSPages);
   var Patched := False;
   for var J := Y div 32 to (Y + H - 1) div 32 do
@@ -7381,19 +7649,11 @@ begin
       var Pg := (Integer(T.Addr shr 13) + J * Integer(BW) + I) and 511;
       var K := Pg shr 5;
       var Bit := Cardinal(1) shl (Pg and 31);
-      var C := FPageOwners[Pg];
       var L := Max(X, I * 64);
       var R := Min(X + W - 1, I * 64 + 63);
       var A := Max(Y, J * 32);
       var B := Min(Y + H - 1, J * 32 + 31);
-      if (C.Target <> T)
-        or (C.Version <> T.Version)
-        or (C.Queue <> GSReaderQueueId)
-        or (C.Prefix < GSDisplayPageTimes^[Pg])
-        or (C.X0 > L)
-        or (C.X1 < R)
-        or (C.Y0 > A)
-        or (C.Y1 < B) then
+      if not Owned(T, Pg, L, R, A, B) then
         Continue;
       Good[K] := Good[K] or Bit;
       if not Carry then
@@ -7408,10 +7668,22 @@ begin
         Inc(FRGBThreat);
         Continue;
       end;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+      var FullRow := (R - L = 63) and VulkanHLEHasAVX2;
+{$ENDIF}
       var Same := True;
       for var PY := A to B do
       begin
         var At := ((2 * (PY - Y) + 1) * W * 2 + 2 * (L - X) + 1);
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+        if FullRow then
+        begin
+          Same := SameRGBCentres(@Pixels[At - 1], @FRGBLease.Pixels[At - 1]);
+          if not Same then
+            Break;
+          Continue;
+        end;
+{$ENDIF}
         for var PX := L to R do
         begin
           if ((Pixels[At] xor FRGBLease.Pixels[At]) and $FFFFFF) <> 0 then
@@ -7431,6 +7703,14 @@ begin
       begin
         var At := 4 * (PY - Y) * W + 2 * (L - X);
         var Stride := 2 * W;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+        // The scalar path makes a private copy on the first repair.
+        if FullRow and Patched then
+        begin
+          Inc(FRGBBlocks, RepairRGBRow(@Pixels[At], @FRGBLease.Pixels[At], Stride * SizeOf(Cardinal)));
+          Continue;
+        end;
+{$ENDIF}
         for var PX := L to R do
         begin
           var C0 := Pixels[At];
@@ -7706,7 +7986,30 @@ begin
     Exit;
   FAPI
     .vkCmdCopyImageToBuffer(Slot.Cmd.Handle, Found.Color.Image, VK_IMAGE_LAYOUT_GENERAL, FReadback.Handle, 1, @Region);
+  // Small palette reads often recur after scanout. Include one recently
+  // requested page in this fence, leaving CPU memory and pins untouched.
+  var Page := FScanPage - 1;
+  FScanPage := 0;
+  if Page >= 0 then
+  begin
+    var Bit := Cardinal(1) shl (Page and 31);
+    if (FDevicePages[Page shr 5] and not FDownloaded[Page shr 5] and Bit) <> 0 then
+    begin
+      var Base := Cardinal(Page) shl PageShift;
+      Slot.Cmd.Copy(FMirrorRAM, FMirrorReadback, Base, Base, 1 shl PageShift);
+      Inc(FDownloadBytes, 1 shl PageShift);
+    end
+    else
+      Page := -1;
+  end;
   SubmitReadback;
+  // An idle display interval leaves room for the next burst. Only
+  // release smaller vertex batches while resolves continue across scans.
+  FContinuousResolves := FDeviceStores <> FScanStores;
+  FScanStores := FDeviceStores;
+  FScanRead := True;
+  if Page >= 0 then
+    FDownloaded[Page shr 5] := FDownloaded[Page shr 5] or (Cardinal(1) shl (Page and 31));
   FReadback.Invalidate(0, UInt64(Count) * 4);
   Pixels := FScanBank.Acquire(Count);
   DisplayAlpha(PCardinal(FReadback.Data), @Pixels[0], Count, Is16(PSM));

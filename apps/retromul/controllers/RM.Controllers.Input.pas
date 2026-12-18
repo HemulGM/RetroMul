@@ -16,6 +16,9 @@ type
   private
     FMenuShortcut: TGamepadMenuShortcut;
     F11Down: Boolean;
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    FShortcutHeld, FShortcutPressed: set of Byte;
+    {$ENDIF}
     function RuntimeContext: TInputRuntimeContext;
     function StartActions: TArray<Integer>;
     procedure PeripheralChanged(Sender: TObject);
@@ -503,6 +506,10 @@ begin
     (not FState.Session.OpeningRom or DialogActive);
   if not FState.Input.Manager.Enabled then
   begin
+    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    FShortcutHeld := [];
+    FShortcutPressed := [];
+    {$ENDIF}
     FMenuShortcut.Reset;
     PollRetroDialogInput(FView, nil, False);
     Exit;
@@ -535,6 +542,17 @@ begin
   end;
   {$ENDIF}
   var Keys := ReadHostKeys(FState.Input.Manager);
+  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  // Linux may deliver keys to FMX without exposing the keyboard to evdev.
+  // Merge both sources before edge detection, including taps between polls.
+  // Snapshot dialogs can clear KeysDown while the physical key is still held.
+  // Only a new down event may start another shortcut in that case.
+  for var Shortcut in FShortcutHeld do
+    Keys[Shortcut] := FState.Input.KeysDown[Shortcut];
+  for var Shortcut in FShortcutPressed do
+    Keys[Shortcut] := True;
+  FShortcutPressed := [];
+  {$ENDIF}
   if FMenuShortcut.Poll(FState.Input.Manager.Devices, FState.Input.Manager.Values,
     TThread.GetTickCount64, MenuActive) then
   begin
@@ -710,6 +728,16 @@ begin
   begin
     if (FState.Session.Emulation <> nil) and ((FView.Focused = nil) or not (FView.Focused.GetObject is TCustomEdit)) then
     begin
+      {$IF Defined(LINUX) and not Defined(ANDROID)}
+      var Shortcut := HostKeyCode(Key, KeyChar);
+      if (Shortcut in [vkF5, vkF6, vkF8, vkEscape]) and FState.Input.Manager.Enabled and
+        not FState.Input.Manager.Capturing and not FState.Session.OpeningRom then
+      begin
+        if not (Shortcut in FShortcutHeld) then
+          Include(FShortcutPressed, Shortcut);
+        Include(FShortcutHeld, Shortcut);
+      end;
+      {$ENDIF}
       if FState.Session.Emulation.HasCoinAcceptor and (FState.Input.Manager is TGamepadInputManager) and
         FState.Input.Manager.Enabled and not FState.Input.Manager.Capturing and
         not FState.Session.OpeningRom and not (ssAlt in Shift) and not (ssCtrl in Shift) then
@@ -818,6 +846,10 @@ end;
 
 procedure TInputController.FormKeyUp(Sender: TObject; var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
 begin
+  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  if not FState.Input.DispatchingInput and (Key <= High(Byte)) then
+    Exclude(FShortcutHeld, Key);
+  {$ENDIF}
   // Do not consume system volume keys in gameplay, dialogs or capture.
   if HostKeyCode(Key, KeyChar) in [vkVolumeUp, vkVolumeDown, vkVolumeMute] then
     Exit;

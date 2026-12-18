@@ -79,7 +79,15 @@ type
     VectorOffset: Cardinal;
   end;
 
+  // Kept outside TM68kState so existing 68000 save layouts stay intact.
+  TEC020Control = packed record
+    VBR, CACR, CAAR, SFC, DFC, MSP: Cardinal;
+  end;
+
+  PEC020Control = ^TEC020Control;
+
   TInstructionContext = record
+    EC020: PEC020Control;
     State: PM68kState;
     Callbacks: PM68kReadWriteCallbacks;
     CyclesLeftInInstruction: Cardinal;
@@ -589,7 +597,7 @@ procedure Clown68000Reset(var State: TM68kState; var Callbacks: TM68kReadWriteCa
 
 procedure Clown68000Interrupt(var State: TM68kState; Level: Cardinal);
 
-function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer = -1; ProgramRead: TMemoryReadCallback = nil; FlushPrefetch: TPrefetchFlushCallback = nil): Cardinal;
+function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer = -1; ProgramRead: TMemoryReadCallback = nil; FlushPrefetch: TPrefetchFlushCallback = nil; EC020: PEC020Control = nil): Cardinal;
 
 implementation
 
@@ -1084,7 +1092,12 @@ function ReadWord(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
 begin
   var Callbacks: PM68kReadWriteCallbacks := Stuff.Callbacks;
   if (Address and 1) <> 0 then
-    Group0Exception(Stuff, 3, Address, 1);
+  begin
+    if Stuff.EC020 = nil then
+      Group0Exception(Stuff, 3, Address, 1);
+    var Hi := ReadByte(Stuff, Address);
+    Exit((Hi shl 8) or ReadByte(Stuff, Add32(Address, 1)));
+  end;
   Result := Callbacks^.ReadCallback(
     Callbacks^.UserData,
     (Cardinal(Address div 2) and $7FFFFF),
@@ -1096,6 +1109,13 @@ end;
 
 function ReadLongWord(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
 begin
+  // MC68020UM, dynamic bus sizing. The current callback port is 16 bits wide.
+  if (Stuff.EC020 <> nil) and Odd(Address) then
+  begin
+    var Hi := ReadByte(Stuff, Address);
+    var Middle := ReadWord(Stuff, Add32(Address, 1));
+    Exit((Hi shl 24) or (Middle shl 8) or ReadByte(Stuff, Add32(Address, 3)));
+  end;
   var Value: Cardinal := 0;
   Value := Value or (ReadWord(Stuff, (Address)) shl 16);
   Result := Value or ReadWord(Stuff, (Add32(Address, 2)));
@@ -1103,6 +1123,8 @@ end;
 
 function ReadProgramWord(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
 begin
+  if (Stuff.EC020 <> nil) and Odd(Address) then
+    Group0Exception(Stuff, 3, Address, 1, 2);
   if not Assigned(Stuff.ProgramRead) then
     Exit(ReadWord(Stuff, Address));
   if Address and 1 <> 0 then
@@ -1120,6 +1142,8 @@ end;
 
 function ReadLongWordBackwards(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
 begin
+  if (Stuff.EC020 <> nil) and Odd(Address) then
+    Exit(ReadLongWord(Stuff, Address));
   var Value: Cardinal := 0;
   Value := Value or ReadWord(Stuff, (Add32(Address, 2)));
   Result := Value or (ReadWord(Stuff, (Address)) shl 16);
@@ -1145,7 +1169,13 @@ procedure WriteWord(var Stuff: TInstructionContext; Address: Cardinal; Value: Ca
 begin
   var Callbacks: PM68kReadWriteCallbacks := Stuff.Callbacks;
   if (Address and 1) <> 0 then
-    Group0Exception(Stuff, 3, Address, 0);
+  begin
+    if Stuff.EC020 = nil then
+      Group0Exception(Stuff, 3, Address, 0);
+    WriteByte(Stuff, Address, Value shr 8);
+    WriteByte(Stuff, Add32(Address, 1), Value);
+    Exit;
+  end;
   Callbacks^.WriteCallback(
     Callbacks^.UserData,
     (Cardinal(Address div 2) and $7FFFFF),
@@ -1158,12 +1188,24 @@ end;
 
 procedure WriteLongWord(var Stuff: TInstructionContext; Address: Cardinal; Value: Cardinal);
 begin
+  if (Stuff.EC020 <> nil) and Odd(Address) then
+  begin
+    WriteByte(Stuff, Address, Value shr 24);
+    WriteWord(Stuff, Add32(Address, 1), Value shr 8);
+    WriteByte(Stuff, Add32(Address, 3), Value);
+    Exit;
+  end;
   WriteWord(Stuff, (Address), (Value shr 16));
   WriteWord(Stuff, (Add32(Address, 2)), (Value));
 end;
 
 procedure WriteLongWordBackwards(var Stuff: TInstructionContext; Address: Cardinal; Value: Cardinal);
 begin
+  if (Stuff.EC020 <> nil) and Odd(Address) then
+  begin
+    WriteLongWord(Stuff, Address, Value);
+    Exit;
+  end;
   WriteWord(Stuff, (Add32(Address, 2)), (Value));
   WriteWord(Stuff, (Address), (Value shr 16));
 end;
@@ -1220,6 +1262,23 @@ procedure DoInterrupt(var Stuff: TInstructionContext; VectorOffset: Cardinal);
 begin
   var State: PM68kState := Stuff.State;
   var CopyStatusRegister: Word := State^.StatusRegister;
+  var Vector := VectorOffset shl 2;
+  if Stuff.EC020 <> nil then
+  begin
+    SetStatusRegister(Stuff, (CopyStatusRegister and $3FFF) or STATUS_SUPERVISOR);
+    var Format := Vector;
+    if VectorOffset in [5, 6, 7, 9] then
+    begin
+      Format := Format or $2000;
+      DecrementAddressRegister(State, 7, 4);
+      WriteLongWord(Stuff, State^.AddressRegisters[7], Stuff.StartingProgramCounter);
+    end
+    else if VectorOffset in [2, 3] then
+      Format := Format or $A000;
+    DecrementAddressRegister(State, 7, 2);
+    WriteWord(Stuff, State^.AddressRegisters[7], Format);
+    Vector := Add32(Vector, Stuff.EC020.VBR);
+  end;
   State^.StatusRegister := Word(State^.StatusRegister and (not STATUS_TRACE));
   SetSupervisorMode(State, 1);
   DecrementAddressRegister(State, 7, 4);
@@ -1228,7 +1287,7 @@ begin
   WriteWord(Stuff, State^.AddressRegisters[7], CopyStatusRegister);
   if Assigned(Stuff.FlushPrefetch) then
     Stuff.FlushPrefetch(Stuff.Callbacks^.UserData);
-  State^.ProgramCounter := ReadLongWord(Stuff, (Mul32(VectorOffset, 4)));
+  State^.ProgramCounter := ReadLongWord(Stuff, Vector);
   Stuff.CyclesLeftInInstruction := Cardinal(Stuff.CyclesLeftInInstruction + 30);
 end;
 
@@ -1242,11 +1301,26 @@ procedure Group0Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal
 begin
   var State: PM68kState := Stuff.State;
   Stuff.MovemWrite := False;
-  if Stuff.StackingGroup0 or ((State^.AddressRegisters[7] and 1) <> 0) then
+  if Stuff.StackingGroup0 or ((Stuff.EC020 = nil) and Odd(State^.AddressRegisters[7])) then
     State^.Halted := 1
   else
   begin
     Stuff.StackingGroup0 := True;
+    if Stuff.EC020 <> nil then
+    begin
+      var OldSR := State^.StatusRegister;
+      SetStatusRegister(Stuff, OldSR or STATUS_SUPERVISOR);
+      DecrementAddressRegister(State, 7, 24);
+      var P := State^.AddressRegisters[7];
+      for var I := 0 to 5 do
+        WriteLongWord(Stuff, P + Cardinal(4 * I), 0);
+      WriteLongWord(Stuff, P + 8, AccessAddress);
+      WriteWord(Stuff, P + 2, $100 or (IsARead shl 6) or BusFunction);
+      DoInterrupt(Stuff, VectorOffset);
+      WriteWord(Stuff, State^.AddressRegisters[7], OldSR);
+      Stuff.StackingGroup0 := False;
+      raise ECPUException.CreateCode(1);
+    end;
     DoInterrupt(Stuff, VectorOffset);
     DecrementAddressRegister(State, 7, 2);
     WriteWord(Stuff, State^.AddressRegisters[7], State^.InstructionRegister);
@@ -1257,6 +1331,50 @@ begin
     Stuff.StackingGroup0 := False;
   end;
   raise ECPUException.CreateCode(1);
+end;
+
+function Next020(var C: TInstructionContext; Size: Integer): Cardinal;
+begin
+  var PC := C.State^.ProgramCounter;
+  if Size = 2 then
+    Result := ReadProgramWord(C, PC)
+  else
+    Result := ReadProgramLong(C, PC);
+  IncrementProgramCounter(C.State, Size);
+end;
+
+function Indexed020(var C: TInstructionContext; Ext, Base, Index: Cardinal): Cardinal;
+
+  function Disp(Code: Cardinal): Cardinal;
+  begin
+    case Code of
+      2:
+        Result := Cardinal(SmallInt(Next020(C, 2)));
+      3:
+        Result := Next020(C, 4);
+    else
+      Result := 0;
+    end;
+  end;
+
+begin
+  Index := Index shl ((Ext shr 9) and 3);
+  if Ext and $100 = 0 then
+    Exit(Add32(Add32(Base, Index), Cardinal(ShortInt(Ext))));
+  if (Ext and $30 = 0) or (Ext and 8 <> 0) or (Ext and 7 = 4) then
+    Group1Or2Exception(C, 4);
+  if Ext and $80 <> 0 then
+    Base := 0;
+  if Ext and $40 <> 0 then
+    Index := 0;
+  Base := Add32(Base, Disp((Ext shr 4) and 3));
+  if Ext and 7 = 0 then
+    Exit(Add32(Base, Index));
+  var Outer := Disp(Ext and 3);
+  if Ext and 4 = 0 then
+    Result := Add32(ReadLongWord(C, Add32(Base, Index)), Outer)
+  else
+    Result := Add32(Add32(ReadLongWord(C, Base), Index), Outer);
 end;
 
 procedure DecodeMemoryAddressMode(var Stuff: TInstructionContext; var DecodedMemoryAddressMode: TDecodedMemoryAddressMode; OperationSizeInBytes: Cardinal; AddressMode: Integer; AddressModeRegister: Cardinal);
@@ -1398,10 +1516,11 @@ begin
       if (ExtensionWord and $0800) = 0 then
         DisplacementRegisterValue := Sub32(DisplacementRegisterValue and $7FFF, DisplacementRegisterValue and $8000);
 
-      var DisplacementLiteralValue := Sub32(ExtensionWord and $7F, ExtensionWord and $80);
-      Address := Add32(Address, DisplacementRegisterValue);
-      Address := Add32(Address, DisplacementLiteralValue);
       IncrementProgramCounter(State, 2);
+      if Stuff.EC020 <> nil then
+        Address := Indexed020(Stuff, ExtensionWord, Address, DisplacementRegisterValue)
+      else
+        Address := Add32(Add32(Address, DisplacementRegisterValue), Sub32(ExtensionWord and $7F, ExtensionWord and $80));
 
       if IsLongword then
         Inc(Stuff.CyclesLeftInInstruction, 14)
@@ -1412,6 +1531,7 @@ begin
 
   DecodedMemoryAddressMode.Address := Address;
   if (AddressMode = ADDRESS_MODE_SPECIAL) and
+    ((Stuff.EC020 = nil) or (AddressModeRegister = ADDRESS_MODE_REGISTER_SPECIAL_IMMEDIATE)) and
     (AddressModeRegister in [ADDRESS_MODE_REGISTER_SPECIAL_IMMEDIATE,
       ADDRESS_MODE_REGISTER_SPECIAL_PROGRAM_COUNTER_WITH_DISPLACEMENT,
       ADDRESS_MODE_REGISTER_SPECIAL_PROGRAM_COUNTER_WITH_INDEX]) then
@@ -1536,8 +1656,7 @@ begin
       end;
     DECODED_ADDRESS_MODE_TYPE_STATUS_REGISTER:
       begin
-        SetSupervisorMode(State, Ord((Value and Cardinal(STATUS_SUPERVISOR)) <> 0));
-        State^.StatusRegister := Word(Value and Cardinal(STATUS_REGISTER_MASK));
+        SetStatusRegister(Stuff, Value);
       end;
     DECODED_ADDRESS_MODE_TYPE_CONDITION_CODE_REGISTER:
       begin
@@ -2388,6 +2507,27 @@ end;
 procedure SetStatusRegister(var Stuff: TInstructionContext; Value: Cardinal);
 begin
   var State: PM68kState := Stuff.State;
+  if Stuff.EC020 <> nil then
+  begin
+    var Old := State^.StatusRegister;
+    if (Old xor Value) and $3000 <> 0 then
+    begin
+      if Old and $2000 = 0 then
+        State^.UserStackPointer := State^.AddressRegisters[7]
+      else if Old and $1000 = 0 then
+        State^.SupervisorStackPointer := State^.AddressRegisters[7]
+      else
+        Stuff.EC020.MSP := State^.AddressRegisters[7];
+      if Value and $2000 = 0 then
+        State^.AddressRegisters[7] := State^.UserStackPointer
+      else if Value and $1000 = 0 then
+        State^.AddressRegisters[7] := State^.SupervisorStackPointer
+      else
+        State^.AddressRegisters[7] := Stuff.EC020.MSP;
+    end;
+    State^.StatusRegister := Word(Value and $F71F);
+    Exit;
+  end;
   SetSupervisorMode(State, Ord((Value and Cardinal(STATUS_SUPERVISOR)) <> 0));
   State^.StatusRegister := Word(Value and Cardinal(STATUS_REGISTER_MASK));
 end;
@@ -2408,10 +2548,35 @@ end;
 procedure ActionRTE(var Stuff: TInstructionContext);
 begin
   var State: PM68kState := Stuff.State;
-  var NewStatus: Cardinal := ReadWord(Stuff, State^.AddressRegisters[7]) and Cardinal(STATUS_REGISTER_MASK);
+  var NewStatus: Cardinal := ReadWord(Stuff, State^.AddressRegisters[7]);
+  var Extra := Cardinal(0);
+  if Stuff.EC020 <> nil then
+  begin
+    var Format := ReadWord(Stuff, Add32(State^.AddressRegisters[7], 6)) shr 12;
+    // Format 1 switches back from the interrupt stack to the master stack.
+    if Format = 1 then
+    begin
+      IncrementAddressRegister(State, 7, 8);
+      SetStatusRegister(Stuff, NewStatus or STATUS_SUPERVISOR);
+      NewStatus := ReadWord(Stuff, State^.AddressRegisters[7]);
+      Format := ReadWord(Stuff, Add32(State^.AddressRegisters[7], 6)) shr 12;
+    end;
+    case Format of
+      0:
+        Extra := 2;
+      2:
+        Extra := 6;
+      10:
+        Extra := 26;
+      11:
+        Extra := 86;
+    else
+      Group1Or2Exception(Stuff, 14);
+    end;
+  end;
   IncrementAddressRegister(State, 7, 2);
   State^.ProgramCounter := ReadLongWord(Stuff, State^.AddressRegisters[7]);
-  IncrementAddressRegister(State, 7, 4);
+  IncrementAddressRegister(State, 7, 4 + Extra);
   SetStatusRegister(Stuff, NewStatus);
   ProgramCounterChanged(Stuff);
   Stuff.CyclesLeftInInstruction := Cardinal(Stuff.CyclesLeftInInstruction + 16);
@@ -3282,6 +3447,483 @@ begin
   Group1Or2Exception(Stuff, 11);
 end;
 
+// MC68EC020 extensions to the shared interpreter. The external bus is 24-bit.
+// The optional control block selects this path and owns all model-specific state.
+function Register020(CPU: PM68kState; N: Cardinal): PCardinal; inline;
+begin
+  if N and 8 <> 0 then
+    Result := @CPU^.AddressRegisters[N and 7]
+  else
+    Result := @CPU^.DataRegisters[N and 7];
+end;
+
+procedure Control020(var C: TInstructionContext);
+begin
+  SupervisorCheck(C);
+  var Ext := Next020(C, 2);
+  var R := Register020(C.State, Ext shr 12);
+  var Dest: PCardinal;
+  var Mask := Cardinal($FFFFFFFF);
+  case Ext and $FFF of
+    0:
+      begin
+        Dest := @C.EC020.SFC;
+        Mask := 7;
+      end;
+    1:
+      begin
+        Dest := @C.EC020.DFC;
+        Mask := 7;
+      end;
+    2:
+      begin
+        Dest := @C.EC020.CACR;
+        Mask := 3;
+      end;
+    $800:
+      Dest := @C.State^.UserStackPointer;
+    $801:
+      Dest := @C.EC020.VBR;
+    $802:
+      begin
+        Dest := @C.EC020.CAAR;
+        Mask := $FC;
+      end;
+    $803:
+      if C.State^.StatusRegister and $1000 <> 0 then
+        Dest := @C.State^.AddressRegisters[7]
+      else
+        Dest := @C.EC020.MSP;
+    $804:
+      if C.State^.StatusRegister and $1000 = 0 then
+        Dest := @C.State^.AddressRegisters[7]
+      else
+        Dest := @C.State^.SupervisorStackPointer;
+  else
+    Group1Or2Exception(C, 4);
+    Exit;
+  end;
+  if Odd(C.OpCode.Raw) then
+    Dest^ := R^ and Mask
+  else
+    R^ := Dest^;
+  Inc(C.CyclesLeftInInstruction, 8);
+end;
+
+procedure LogicalFlags020(CPU: PM68kState; Zero, Negative: Boolean);
+begin
+  CPU^.StatusRegister := (CPU^.StatusRegister and $FFF0) or (Ord(Zero) shl 2) or (Ord(Negative) shl 3);
+end;
+
+procedure Field020(var C: TInstructionContext);
+begin
+  var CPU := C.State;
+  var Op := (C.OpCode.Raw shr 8) and 7;
+  var Ext := Next020(C, 2);
+  var D := (Ext shr 12) and 7;
+  var Offset := Integer((Ext shr 6) and 31);
+  if Ext and $800 <> 0 then
+    Offset := Integer(CPU^.DataRegisters[Offset and 7]);
+  var Width := Integer(Ext and 31);
+  if Ext and $20 <> 0 then
+    Width := Integer(CPU^.DataRegisters[Width and 7] and 31);
+  if Width = 0 then
+    Width := 32;
+  var Mask := Cardinal($FFFFFFFF) shr (32 - Width);
+  var Mode := C.OpCode.PrimaryAddressMode;
+  var N := C.OpCode.PrimaryRegister;
+  var Base := Cardinal(0);
+  var Shift := Offset and 31;
+  var Value := UInt64(0);
+  var Bytes := 0;
+  if Mode = 0 then
+    Value := (UInt64(CPU^.DataRegisters[N]) shl 32) or CPU^.DataRegisters[N]
+  else
+  begin
+    if (Mode in [1, 3, 4]) or ((Mode = 7) and ((N > 3) or ((N > 1) and (Op in [2, 4, 6, 7])))) then
+      Group1Or2Exception(C, 4);
+    var EA: TDecodedMemoryAddressMode;
+    DecodeMemoryAddressMode(C, EA, 1, Mode, N);
+    Shift := Offset and 7;
+    Base := Add32(EA.Address, Cardinal((Offset - Shift) div 8));
+    Bytes := (Shift + Width + 7) div 8;
+    for var I := 0 to Bytes - 1 do
+      Value := Value or (UInt64(ReadByte(C, Add32(Base, I))) shl (56 - I * 8));
+  end;
+  var Pos := 64 - Width - Shift;
+  var Bits := Cardinal(Value shr Pos) and Mask;
+  var Sign := Cardinal(1) shl (Width - 1);
+  if Op = 7 then
+    Bits := CPU^.DataRegisters[D] and Mask;
+  LogicalFlags020(CPU, Bits = 0, Bits and Sign <> 0);
+  case Op of
+    1:
+      CPU^.DataRegisters[D] := Bits;
+    2:
+      Bits := Bits xor Mask;
+    3:
+      CPU^.DataRegisters[D] := Sub32(Bits xor Sign, Sign);
+    4:
+      Bits := 0;
+    5:
+      begin
+        var I := 0;
+        while (I < Width) and (Bits and Sign = 0) do
+        begin
+          Inc(I);
+          Bits := Bits shl 1;
+        end;
+        if Mode = 0 then
+          Offset := Shift;
+        CPU^.DataRegisters[D] := Add32(Cardinal(Offset), I);
+      end;
+    6:
+      Bits := Mask;
+  end;
+  if Op in [2, 4, 6, 7] then
+  begin
+    if Mode = 0 then
+    begin
+      var M := (Mask shl (32 - Width)) shr Shift;
+      var B := (Bits shl (32 - Width)) shr Shift;
+      if Shift + Width > 32 then
+      begin
+        M := M or (Mask shl Pos);
+        B := B or (Bits shl Pos);
+      end;
+      CPU^.DataRegisters[N] := (CPU^.DataRegisters[N] and not M) or B;
+    end
+    else
+    begin
+      Value := (Value and not (UInt64(Mask) shl Pos)) or (UInt64(Bits) shl Pos);
+      for var I := 0 to Bytes - 1 do
+        WriteByte(C, Add32(Base, I), Byte(Value shr (56 - I * 8)));
+    end;
+  end;
+  Inc(C.CyclesLeftInInstruction, 4 + Bytes * 2);
+end;
+
+procedure LongMath020(var C: TInstructionContext);
+begin
+  var Ext := Next020(C, 2);
+  var Mode: TDecodedAddressMode;
+  DecodeAddressMode(C, Mode, 4, C.OpCode.PrimaryAddressMode, C.OpCode.PrimaryRegister);
+  var Src := GetValueUsingDecodedAddressMode(C, Mode);
+  var CPU := C.State;
+  var Lo := (Ext shr 12) and 7;
+  var Hi := Ext and 7;
+  var L := CPU^.DataRegisters[Lo];
+  var SignedOp := Ext and $800 <> 0;
+  var Wide := Ext and $400 <> 0;
+  Inc(C.CyclesLeftInInstruction, 36);
+  if C.OpCode.Raw and $40 = 0 then
+  begin
+    var Product: UInt64;
+    if SignedOp then
+      Product := UInt64(Int64(Integer(L)) * Integer(Src))
+    else
+      Product := UInt64(L) * Src;
+    if Wide then
+    begin
+      CPU^.DataRegisters[Hi] := Product shr 32;
+      LogicalFlags020(CPU, Product = 0, Int64(Product) < 0);
+    end
+    else
+    begin
+      LogicalFlags020(CPU, Cardinal(Product) = 0, Integer(Product) < 0);
+      if (SignedOp and (Int64(Product) <> Integer(Product))) or (not SignedOp and (Product > High(Cardinal))) then
+        CPU^.StatusRegister := CPU^.StatusRegister or 2;
+    end;
+    CPU^.DataRegisters[Lo] := Cardinal(Product);
+    Exit;
+  end;
+  if Src = 0 then
+  begin
+    DoInterrupt(C, 5);
+    Exit;
+  end;
+  var Dividend := UInt64(L);
+  if Wide then
+    Dividend := Dividend or (UInt64(CPU^.DataRegisters[Hi]) shl 32)
+  else if SignedOp then
+    Dividend := UInt64(Int64(Integer(L)));
+  var Q, R: UInt64;
+  var Overflow: Boolean;
+  if SignedOp then
+  begin
+    if (Int64(Dividend) = Low(Int64)) and (Integer(Src) = -1) then
+    begin
+      Q := Dividend;
+      R := 0;
+    end
+    else
+    begin
+      Q := UInt64(Int64(Dividend) div Integer(Src));
+      R := UInt64(Int64(Dividend) mod Integer(Src));
+    end;
+    Overflow := Int64(Q) <> Integer(Q);
+  end
+  else
+  begin
+    Q := Dividend div UInt64(Src);
+    R := Dividend mod UInt64(Src);
+    Overflow := Q > High(Cardinal);
+  end;
+  if Overflow then
+    CPU^.StatusRegister := (CPU^.StatusRegister and $FFFC) or 2
+  else
+  begin
+    CPU^.DataRegisters[Hi] := Cardinal(R);
+    CPU^.DataRegisters[Lo] := Cardinal(Q);
+    LogicalFlags020(CPU, Q = 0, Integer(Q) < 0);
+  end;
+end;
+
+function SizeMask020(Size: Integer): Cardinal; inline;
+begin
+  Result := Cardinal($FFFFFFFF) shr (32 - 8 * Size);
+end;
+
+procedure Memory020(var C: TInstructionContext; Size: Integer; out EA: TDecodedMemoryAddressMode);
+begin
+  var Mode := C.OpCode.PrimaryAddressMode;
+  var N := C.OpCode.PrimaryRegister;
+  if (Mode < 2) or ((Mode = 7) and (N > 1)) then
+    Group1Or2Exception(C, 4);
+  DecodeMemoryAddressMode(C, EA, Size, Mode, N);
+end;
+
+procedure CompareSwap020(var C: TInstructionContext);
+begin
+  var Size := 1 shl (((C.OpCode.Raw shr 9) and 3) - 1);
+  var Mask := SizeMask020(Size);
+  var Sign := (Mask shr 1) + 1;
+  var CPU := C.State;
+  var Last := Ord((C.OpCode.Raw and $3F = $3C) and (Size > 1));
+  var EA: array[0..1] of TDecodedMemoryAddressMode;
+  var Ext, Value: array[0..1] of Cardinal;
+  var Equal := True;
+  for var I := 0 to Last do
+  begin
+    Ext[I] := Next020(C, 2);
+    if Last = 0 then
+      Memory020(C, Size, EA[I])
+    else
+    begin
+      EA[I].Address := Register020(CPU, Ext[I] shr 12)^;
+      if Size = 2 then
+        EA[I].AccessKind := MEMORY_WORD
+      else
+        EA[I].AccessKind := MEMORY_LONGWORD;
+    end;
+  end;
+  for var I := 0 to Last do
+  begin
+    Value[I] := ReadDecodedMemory(C, EA[I]) and Mask;
+    if not Equal then
+      Continue;
+    var D := CPU^.DataRegisters[Ext[I] and 7] and Mask;
+    var Diff := Sub32(Value[I], D) and Mask;
+    Equal := Diff = 0;
+    LogicalFlags020(CPU, Equal, Diff and Sign <> 0);
+    if Value[I] < D then
+      CPU^.StatusRegister := CPU^.StatusRegister or 1;
+    if (Value[I] xor D) and (Value[I] xor Diff) and Sign <> 0 then
+      CPU^.StatusRegister := CPU^.StatusRegister or 2;
+  end;
+  for var I := 0 to Last do
+    if Equal then
+      WriteDecodedMemory(C, EA[I], CPU^.DataRegisters[(Ext[I] shr 6) and 7] and Mask)
+    else
+    begin
+      var R: PCardinal := @CPU^.DataRegisters[Ext[I] and 7];
+      R^ := (R^ and not Mask) or Value[I];
+    end;
+  Inc(C.CyclesLeftInInstruction, 8 + Last * 8);
+end;
+
+procedure Bounds020(var C: TInstructionContext);
+begin
+  var Mode := C.OpCode.PrimaryAddressMode;
+  var N := C.OpCode.PrimaryRegister;
+  if (Mode in [0, 1, 3, 4]) or ((Mode = 7) and (N > 3)) then
+    Group1Or2Exception(C, 4);
+  var Ext := Next020(C, 2);
+  var Size := 1 shl ((C.OpCode.Raw shr 9) and 3);
+  var Mask := SizeMask020(Size);
+  var Sign := (Mask shr 1) + 1;
+  var EA: TDecodedMemoryAddressMode;
+  DecodeMemoryAddressMode(C, EA, Size, Mode, N);
+  var Lower := Integer(Sub32(ReadDecodedMemory(C, EA) xor Sign, Sign));
+  EA.Address := Add32(EA.Address, Size);
+  var Upper := Integer(Sub32(ReadDecodedMemory(C, EA) xor Sign, Sign));
+  var V := Integer(Register020(C.State, Ext shr 12)^);
+  if Ext and $8000 = 0 then
+    V := Integer(Sub32((Cardinal(V) and Mask) xor Sign, Sign));
+  var Outside := (V < Lower) or (V > Upper);
+  if Lower > Upper then
+    Outside := (V < Lower) and (V > Upper);
+  C.State^.StatusRegister := (C.State^.StatusRegister and $FFFA) or Word(Outside) or
+    (Word((V = Lower) or (V = Upper)) shl 2);
+  if Outside and (Ext and $800 <> 0) then
+    DoInterrupt(C, 6);
+  Inc(C.CyclesLeftInInstruction, 8);
+end;
+
+procedure Moves020(var C: TInstructionContext);
+begin
+  SupervisorCheck(C);
+  var Ext := Next020(C, 2);
+  var Size := 1 shl C.OpCode.Bits6and7;
+  var Mask := SizeMask020(Size);
+  var Reg := Register020(C.State, Ext shr 12);
+  var EA: TDecodedMemoryAddressMode;
+  Memory020(C, Size, EA);
+  // All function codes share the same physical bus on this board.
+  if Ext and $800 <> 0 then
+    WriteDecodedMemory(C, EA, Reg^ and Mask)
+  else
+  begin
+    var V := ReadDecodedMemory(C, EA);
+    var Sign := (Mask shr 1) + 1;
+    if Ext and $8000 <> 0 then
+      Reg^ := Sub32(V xor Sign, Sign)
+    else
+      Reg^ := (Reg^ and not Mask) or V;
+  end;
+  Inc(C.CyclesLeftInInstruction, 8);
+end;
+
+procedure Packed020(var C: TInstructionContext);
+
+  function Previous(N: Cardinal): Cardinal;
+  begin
+    DecrementAddressRegister(C.State, N, 1 + Ord(N = 7));
+    Result := C.State^.AddressRegisters[N];
+  end;
+
+begin
+  var Adjust := Next020(C, 2);
+  var Src := C.OpCode.PrimaryRegister;
+  var Dst := C.OpCode.SecondaryRegister;
+  var Mem := C.OpCode.Raw and 8 <> 0;
+  var Unpack := C.OpCode.Raw and $80 <> 0;
+  var V := C.State^.DataRegisters[Src];
+  if Mem then
+  begin
+    V := ReadByte(C, Previous(Src));
+    if not Unpack then
+      V := V or (ReadByte(C, Previous(Src)) shl 8);
+  end;
+  var Mask := Cardinal($FFFF);
+  if Unpack then
+    V := (((V and $F0) shl 4) + (V and 15) + Adjust) and Mask
+  else
+  begin
+    V := Add32(V, Adjust);
+    V := ((V shr 4) and $F0) or (V and 15);
+    Mask := $FF;
+  end;
+  if Mem then
+  begin
+    WriteByte(C, Previous(Dst), Byte(V));
+    if Unpack then
+      WriteByte(C, Previous(Dst), V shr 8);
+  end
+  else
+    C.State^.DataRegisters[Dst] := (C.State^.DataRegisters[Dst] and not Mask) or V;
+  Inc(C.CyclesLeftInInstruction, 4 + 8 * Ord(Mem));
+end;
+
+function Execute020(var C: TInstructionContext): Boolean;
+begin
+  var CPU := C.State;
+  var Op := C.OpCode.Raw;
+  var N := C.OpCode.PrimaryRegister;
+  var EA: TDecodedAddressMode;
+  Result := True;
+  if Op and $F0FF = $60FF then
+  begin
+    var PC := CPU^.ProgramCounter;
+    var Disp := Next020(C, 4);
+    if (Op and $F00 = $100) or (IsOpcodeConditionTrue(CPU, Op) <> 0) then
+    begin
+      if Op and $F00 = $100 then
+      begin
+        DecrementAddressRegister(CPU, 7, 4);
+        WriteLongWord(C, CPU^.AddressRegisters[7], CPU^.ProgramCounter);
+      end;
+      CPU^.ProgramCounter := Add32(PC, Disp);
+      ProgramCounterChanged(C);
+    end;
+    Inc(C.CyclesLeftInInstruction, 4);
+  end
+  else if (Op and $F9C0 = $08C0) and (Op and $600 <> 0) then
+    CompareSwap020(C)
+  else if (Op and $F9C0 = $00C0) and (Op and $600 <> $600) then
+    Bounds020(C)
+  else if (Op and $FF00 = $0E00) and (Op and $C0 <> $C0) then
+    Moves020(C)
+  else if (Op and $F1F0 = $8140) or (Op and $F1F0 = $8180) then
+    Packed020(C)
+  else if Op and $F1C0 = $4100 then
+  begin
+    DecodeAddressMode(C, EA, 4, C.OpCode.PrimaryAddressMode, N);
+    var Bound := Integer(GetValueUsingDecodedAddressMode(C, EA));
+    var V := Integer(CPU^.DataRegisters[C.OpCode.SecondaryRegister]);
+    if (V < 0) or (V > Bound) then
+    begin
+      CPU^.StatusRegister := (CPU^.StatusRegister and $FFF7) or (Ord(V < 0) shl 3);
+      DoInterrupt(C, 6);
+    end;
+  end
+  else if Op and $F8C0 = $E8C0 then
+    Field020(C)
+  else if Op and $FF80 = $4C00 then
+    LongMath020(C)
+  else if Op and $FFF8 = $49C0 then
+  begin
+    CPU^.DataRegisters[N] := Cardinal(ShortInt(CPU^.DataRegisters[N]));
+    LogicalFlags020(CPU, CPU^.DataRegisters[N] = 0, Integer(CPU^.DataRegisters[N]) < 0);
+  end
+  else if Op and $FFC0 = $42C0 then
+  begin
+    DecodeAddressMode(C, EA, 2, C.OpCode.PrimaryAddressMode, N);
+    SetValueUsingDecodedAddressMode(C, EA, CPU^.StatusRegister and $1F);
+  end
+  else if Op and $FFF8 = $4808 then
+  begin
+    var Disp := Next020(C, 4);
+    DecrementAddressRegister(CPU, 7, 4);
+    WriteLongWord(C, CPU^.AddressRegisters[7], CPU^.AddressRegisters[N]);
+    CPU^.AddressRegisters[N] := CPU^.AddressRegisters[7];
+    IncrementAddressRegister(CPU, 7, Disp);
+  end
+  else if Op and $FFFE = $4E7A then
+    Control020(C)
+  else if Op = $4E74 then
+  begin
+    var Disp := SmallInt(Next020(C, 2));
+    ActionRTS(C);
+    IncrementAddressRegister(CPU, 7, Cardinal(Disp));
+  end
+  else if (Op and $F0F8 = $50F8) and (N in [2, 3, 4]) then
+  begin
+    if N = 2 then
+      IncrementProgramCounter(CPU, 2)
+    else if N = 3 then
+      IncrementProgramCounter(CPU, 4);
+    if IsOpcodeConditionTrue(CPU, Op) <> 0 then
+      DoInterrupt(C, 7);
+  end
+  else
+  begin
+    if Op and $FFC0 = $40C0 then
+      SupervisorCheck(C);
+    Result := False;
+  end;
+end;
+
 procedure Clown68000Reset(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; ProgramRead: TMemoryReadCallback);
 begin
   var StateRef: PM68kState := @State;
@@ -3311,7 +3953,7 @@ begin
   StateRef^.PendingInterrupt := Byte(Level);
 end;
 
-function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer; ProgramRead: TMemoryReadCallback; FlushPrefetch: TPrefetchFlushCallback): Cardinal;
+function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer; ProgramRead: TMemoryReadCallback; FlushPrefetch: TPrefetchFlushCallback; EC020: PEC020Control): Cardinal;
 begin
   var StateRef: PM68kState := @State;
   var CallbacksRef: PM68kReadWriteCallbacks := @Callbacks;
@@ -3325,6 +3967,7 @@ begin
   Stuff.Callbacks := CallbacksRef;
   Stuff.ProgramRead := ProgramRead;
   Stuff.FlushPrefetch := FlushPrefetch;
+  Stuff.EC020 := EC020;
   Stuff.CyclesLeftInInstruction := 0;
   Stuff.CyclesDone := 0;
   Stuff.TerminateEarly := 0;
@@ -3346,6 +3989,8 @@ begin
         Instruction := DecodeOpcode(Stuff.OpCode, ReadProgramWord(Stuff, StateRef^.ProgramCounter));
         StateRef^.InstructionRegister := Word(Stuff.OpCode.Raw);
         IncrementProgramCounter(StateRef, 2);
+        if (EC020 <> nil) and Execute020(Stuff) then
+          Instruction := -1;
         case Instruction of
           INSTRUCTION_ABCD:
             begin
@@ -4353,10 +4998,21 @@ begin
       else if (PendingInterrupt = 7) or (PendingInterrupt > InterruptMask) then
       begin
         StateRef^.Stopped := 0;
+        var Vector := Add32(24, PendingInterrupt);
         if InterruptVector >= 0 then
-          DoInterrupt(Stuff, Cardinal(InterruptVector))
-        else
-          DoInterrupt(Stuff, (Add32(24, PendingInterrupt)));
+          Vector := Cardinal(InterruptVector);
+        var Master := (EC020 <> nil) and (StateRef^.StatusRegister and $1000 <> 0);
+        DoInterrupt(Stuff, Vector);
+        if Master then
+        begin
+          var SavedSR := StateRef^.StatusRegister;
+          SetStatusRegister(Stuff, SavedSR and $EFFF);
+          DecrementAddressRegister(StateRef, 7, 8);
+          var SP := StateRef^.AddressRegisters[7];
+          WriteWord(Stuff, SP, SavedSR);
+          WriteLongWord(Stuff, Add32(SP, 2), StateRef^.ProgramCounter);
+          WriteWord(Stuff, Add32(SP, 6), $1000 or (Vector shl 2));
+        end;
         Stuff.CyclesLeftInInstruction := Cardinal(Stuff.CyclesLeftInInstruction + 14);
         StateRef^.StatusRegister := Word(StateRef^.StatusRegister and (not STATUS_INTERRUPT_MASK));
         StateRef^.StatusRegister := Word(StateRef^.StatusRegister or (PendingInterrupt shl 8));

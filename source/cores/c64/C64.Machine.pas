@@ -3,8 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.UITypes, Core.Input.Keyboard, Core.Snapshots, HW.MOS6510,
-  C64.CIA, C64.Media, C64.Drive1541, HW.Sound.SID;
+  System.SysUtils, System.UITypes, Core.Input.Keyboard, Core.Snapshots,
+  HW.MOS6510, HW.CIA, C64.Media, C64.Drive1541, HW.Sound.SID;
 
 const
   C64Width = 384;
@@ -18,7 +18,7 @@ type
         RAM: array[0..65535] of Byte;
         ColorRAM: array[0..1023] of Byte;
         VIC: array[0..63] of Byte;
-        CIA1, CIA2: TC64CIA;
+        CIA1, CIA2: TCIA;
         Raster, Cycle, AudioPhase, TODPhase, Bank, TapeOffset, TapeCycles: Integer;
         AutoIndex, AutoStage: Integer;
         LoadReturn: Word;

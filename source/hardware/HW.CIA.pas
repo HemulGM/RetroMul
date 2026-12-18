@@ -1,9 +1,9 @@
-﻿unit C64.CIA;
+﻿unit HW.CIA;
 
 interface
 
 type
-  TC64CIA = packed record
+  TCIA = packed record
   private
     FRegs: array[0..15] of Byte;
     FCounter, FLatch: array[0..1] of Word;
@@ -15,6 +15,10 @@ type
     procedure Reset;
     procedure Clock;
     procedure TODPulse;
+    procedure BinaryPulse;
+    procedure Receive(Value: Byte);
+    function Read8520(Address, PortA, PortB: Byte): Byte;
+    procedure Write8520(Address, Value: Byte);
     procedure Flag;
     function IRQ: Boolean;
     function DrivenHigh(Port: Integer): Byte;
@@ -25,16 +29,19 @@ type
 
 implementation
 
-procedure TC64CIA.Reset;
+uses
+  System.SysUtils;
+
+procedure TCIA.Reset;
 begin
-  Self := Default(TC64CIA);
+  Self := Default(TCIA);
   FCounter[0] := $FFFF;
   FCounter[1] := $FFFF;
   FLatch := FCounter;
   FTOD[3] := 1;
 end;
 
-function TC64CIA.TickTimer(Index: Integer; Enabled: Boolean): Boolean;
+function TCIA.TickTimer(Index: Integer; Enabled: Boolean): Boolean;
 begin
   var Control := FRegs[14 + Index];
   var Pin := Byte($40 shl Index);
@@ -56,14 +63,73 @@ begin
     FRegs[14 + Index] := Control and $FE;
 end;
 
-procedure TC64CIA.Clock;
+procedure TCIA.Clock;
 begin
   var UnderflowA := TickTimer(0, FRegs[14] and $20 = 0);
   var ModeB := (FRegs[15] shr 5) and 3;
   TickTimer(1, (ModeB = 0) or ((ModeB >= 2) and UnderflowA));
 end;
 
-procedure TC64CIA.TODPulse;
+// MOS 8520 uses a 24-bit event counter instead of the 6526 BCD clock.
+procedure TCIA.BinaryPulse;
+begin
+  if FHalted then
+    Exit;
+  for var I := 0 to 2 do
+  begin
+    FTOD[I] := Byte(FTOD[I] + 1);
+    if FTOD[I] <> 0 then
+      Break;
+  end;
+  if CompareMem(@FTOD, @FAlarm, 3) then
+    FPending := FPending or 4;
+end;
+
+procedure TCIA.Receive(Value: Byte);
+begin
+  FRegs[12] := Value;
+  FPending := FPending or 8;
+end;
+
+function TCIA.Read8520(Address, PortA, PortB: Byte): Byte;
+begin
+  if Address = 11 then
+    Exit($FF);
+  if (Address = 10) and not FLatched then
+  begin
+    FReadTOD := FTOD;
+    FLatched := True;
+  end;
+  Result := ReadRegister(Address, PortA, PortB);
+end;
+
+procedure TCIA.Write8520(Address, Value: Byte);
+begin
+  case Address of
+    8..10:
+      if FRegs[15] and $80 <> 0 then
+        FAlarm[Address - 8] := Value
+      else
+      begin
+        FTOD[Address - 8] := Value;
+        if Address <> 9 then
+          FHalted := Address = 10;
+      end;
+    5, 7:
+      begin
+        WriteRegister(Address, Value);
+        var Timer := (Address - 5) div 2;
+        if FRegs[14 + Timer] and 8 <> 0 then
+          WriteRegister(14 + Timer, FRegs[14 + Timer] or $11);
+      end;
+    11:
+      Exit;
+  else
+    WriteRegister(Address, Value);
+  end;
+end;
+
+procedure TCIA.TODPulse;
 const
   Limits: array[0..2] of Byte = ($10, $60, $60);
 begin
@@ -103,22 +169,22 @@ begin
     FPending := FPending or 4;
 end;
 
-procedure TC64CIA.Flag;
+procedure TCIA.Flag;
 begin
   FPending := FPending or $10;
 end;
 
-function TC64CIA.IRQ: Boolean;
+function TCIA.IRQ: Boolean;
 begin
   Result := FPending and FMask <> 0;
 end;
 
-function TC64CIA.DrivenHigh(Port: Integer): Byte;
+function TCIA.DrivenHigh(Port: Integer): Byte;
 begin
   Result := FRegs[Port] and FRegs[Port + 2];
 end;
 
-function TC64CIA.Pins(Port: Integer): Byte;
+function TCIA.Pins(Port: Integer): Byte;
 begin
   Result := FRegs[Port] or not FRegs[Port + 2];
   if Port = 1 then
@@ -130,7 +196,7 @@ begin
       end;
 end;
 
-function TC64CIA.ReadRegister(Address, PortA, PortB: Byte): Byte;
+function TCIA.ReadRegister(Address, PortA, PortB: Byte): Byte;
 begin
   case Address of
     0:
@@ -165,7 +231,7 @@ begin
   end;
 end;
 
-procedure TC64CIA.WriteRegister(Address, Value: Byte);
+procedure TCIA.WriteRegister(Address, Value: Byte);
 const
   TODMasks: array[0..3] of Byte = ($0F, $7F, $7F, $9F);
 begin

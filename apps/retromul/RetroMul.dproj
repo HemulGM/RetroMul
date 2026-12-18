@@ -304,6 +304,14 @@
         <DCCReference Include="..\..\source\cores\nds\NDS.Sound.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.Console.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.Cartridge.pas"/>
+        <DCCReference Include="..\..\source\hardware\floppy\HW.Floppy.IPF.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.CIA.pas"/>
+        <DCCReference Include="..\..\source\cores\amiga\Amiga.Disk.pas"/>
+        <DCCReference Include="..\..\source\hardware\HW.ATA.pas"/>
+        <DCCReference Include="..\..\source\cores\amiga\Amiga.Gayle.pas"/>
+        <DCCReference Include="..\..\source\cores\amiga\Amiga.Machine.pas"/>
+        <DCCReference Include="..\..\source\platforms\amiga\Core.Platforms.Amiga.Adapter.pas"/>
+        <DCCReference Include="..\..\source\platforms\amiga\RM.Platforms.Amiga.pas"/>
         <DCCReference Include="..\..\source\cores\atarist\ST.Disk.pas"/>
         <DCCReference Include="..\..\source\cores\atarist\ST.Machine.pas"/>
         <DCCReference Include="..\..\source\cores\atarist\ST.Firmware.pas"/>
@@ -754,7 +762,6 @@
         <DCCReference Include="..\..\source\cores\at5200\A5200.AudioMachine.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.pas"/>
         <DCCReference Include="..\..\source\cores\c64\C64.AudioMachine.pas"/>
-        <DCCReference Include="..\..\source\cores\c64\C64.CIA.pas"/>
         <DCCReference Include="..\..\source\cores\c64\C64.Media.pas"/>
         <DCCReference Include="..\..\source\cores\c64\C64.VIA6522.pas"/>
         <DCCReference Include="..\..\source\cores\c64\C64.Disk1541.pas"/>
@@ -2501,6 +2508,12 @@
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
+                <DeployFile LocalName="..\..\source\cores\ps1\PS1.Arcade.ROMData.inc" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Win64">
+                        <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
                 <DeployFile LocalName="..\..\source\cores\system32\S32.RomData.inc" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Android64">
                         <RemoteDir>.\assets\internal\</RemoteDir>
@@ -2521,6 +2534,12 @@
                 </DeployFile>
                 <DeployFile LocalName="..\..\source\gpu\shaders\GCCMPRDecode.pasm" Configuration="Release" Class="ProjectFile">
                     <Platform Name="Linux64">
+                        <RemoteDir>.\</RemoteDir>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployFile LocalName="..\..\source\gpu\shaders\GCCMPRDecode.pasm" Configuration="Release" Class="ProjectFile">
+                    <Platform Name="Win64">
                         <RemoteDir>.\</RemoteDir>
                         <Overwrite>true</Overwrite>
                     </Platform>

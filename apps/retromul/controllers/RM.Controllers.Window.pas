@@ -39,9 +39,15 @@ type
 
 implementation
 
+{$IF Defined(LINUX) and not Defined(ANDROID)}
+// FMX.Platform.Linux reads MAINICON as PNG RCDATA when creating each window.
+{$R '..\RetroMul.dres'}
+{$ENDIF}
+
 uses
   System.SysUtils, System.Classes, System.Math, System.UITypes, FMX.Types,
-  FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles, RM.Input.Runtime
+  FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles,
+  RM.Input.Runtime
   {$IFDEF ISMOBILE}
     , RM.Settings
   {$ENDIF}

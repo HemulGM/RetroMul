@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes;
+  System.SysUtils, System.Classes, HW.Floppy.IPF;
 
 type
   TSTSector = record
@@ -19,8 +19,7 @@ type
   private
     type
       TTrack = record
-        Blocks, Offset, Size: Integer;
-        StartBit: Cardinal;
+        IPF: TIPFTrack;
         Decoded: Boolean;
         Stream, ReadStream: TBytes;
         Sectors: TArray<TSTSector>;
@@ -29,9 +28,8 @@ type
     FImage: TBytes;
     FDirty, FWriteProtected: Boolean;
     FTracks: array[0..85, 0..1] of TTrack;
-    FRawHeads, FRawSectors, FEncoder: Integer;
-    function BE32(P: Integer): Cardinal;
-    procedure IndexIPF;
+    FRawHeads, FRawSectors: Integer;
+    FIPF: TIPFImage;
     procedure ExpandMSA;
     procedure DecodeTrack(var Track: TTrack);
     function WritableIPFSector(Cylinder, Head, ID: Integer): Integer;
@@ -50,20 +48,9 @@ type
 
 implementation
 
-uses
-  System.ZLib;
-
 procedure Invalid;
 begin
   raise EReadError.Create('Invalid Atari ST floppy image');
-end;
-
-function TSTDisk.BE32(P: Integer): Cardinal;
-begin
-  if (P < 0) or (P > Length(FImage) - 4) then
-    Invalid;
-  Result := Cardinal(FImage[P]) shl 24 or Cardinal(FImage[P + 1]) shl 16 or
-    Cardinal(FImage[P + 2]) shl 8 or FImage[P + 3];
 end;
 
 constructor TSTDisk.Create(const Image: TBytes; const Extension: string);
@@ -73,7 +60,10 @@ begin
   if SameText(Extension, '.ipf') then
   begin
     FWriteProtected := True;
-    IndexIPF;
+    FIPF.Load(Image);
+    for var C := Low(FTracks) to High(FTracks) do
+      for var H := 0 to 1 do
+        FTracks[C, H].IPF := FIPF.Tracks[C, H];
   end
   else if SameText(Extension, '.msa') then
     ExpandMSA
@@ -168,89 +158,6 @@ begin
   FImage := Raw;
 end;
 
-procedure TSTDisk.IndexIPF;
-type
-  TIndex = record
-    C, H: Integer;
-    Known, Found: Boolean;
-  end;
-var
-  Tracks: array[0..511] of TIndex;
-  Zero: Cardinal;
-begin
-  if (BE32(0) <> $43415053) or (BE32(4) <> 12) then
-    Invalid;
-  FillChar(Tracks, SizeOf(Tracks), 0);
-  Zero := 0;
-  var P := 0;
-  while P < Length(FImage) do
-  begin
-    var Kind := BE32(P);
-    var Len := BE32(P + 4);
-    if (Len < 12) or (Len > Cardinal(Length(FImage) - P)) then
-      Invalid;
-    var CRC := crc32(0, @FImage[P], 8);
-    CRC := crc32(CRC, @Zero, 4);
-    if Len > 12 then
-      CRC := crc32(CRC, @FImage[P + 12], Len - 12);
-    if CRC <> BE32(P + 8) then
-      Invalid;
-    var Payload := P + 12;
-    Inc(P, Integer(Len));
-    case Kind of
-      $494E464F:
-        begin // INFO
-          if Len < 64 then
-            Invalid;
-          FEncoder := BE32(Payload + 4);
-          if not (FEncoder in [1, 2]) then
-            Invalid;
-        end;
-      $494D4745:
-        begin // IMGE
-          if Len < 80 then
-            Invalid;
-          var C := BE32(Payload);
-          var H := BE32(Payload + 4);
-          var ID := BE32(Payload + 52);
-          var Count := BE32(Payload + 40);
-          if (C > High(FTracks)) or (H > 1) or (ID > High(Tracks)) or
-            Tracks[ID].Known or (Count > 256) then
-            Invalid;
-          Tracks[ID].Known := True;
-          Tracks[ID].C := C;
-          Tracks[ID].H := H;
-          FTracks[C, H].Blocks := Count;
-          FTracks[C, H].StartBit := BE32(Payload + 24);
-        end;
-      $44415441:
-        begin // DATA
-          if Len <> 28 then
-            Invalid;
-          var Size := BE32(Payload);
-          var ID := BE32(Payload + 12);
-          if (ID > High(Tracks)) or not Tracks[ID].Known or Tracks[ID].Found or
-            (Size > Cardinal(Length(FImage) - P)) then
-            Invalid;
-          Tracks[ID].Found := True;
-          var Track: ^TTrack := @FTracks[Tracks[ID].C, Tracks[ID].H];
-          if Size < Cardinal(Track.Blocks * 32) then
-            Invalid;
-          if (Size > 0) and (crc32(0, @FImage[P], Size) <> BE32(Payload + 8)) then
-            Invalid;
-          Track.Offset := P;
-          Track.Size := Size;
-          Inc(P, Integer(Size));
-        end;
-    end;
-  end;
-  if (FEncoder = 0) or (FTracks[0, 0].Size = 0) then
-    Invalid;
-  for var Entry in Tracks do
-    if Entry.Known and not Entry.Found then
-      Invalid;
-end;
-
 function DiskCRC(const Data: TBytes; P, Count: Integer): Word;
 begin
   Result := $CDB4; // CRC-CCITT after three missing-clock A1 sync bytes.
@@ -266,157 +173,8 @@ begin
 end;
 
 procedure TSTDisk.DecodeTrack(var Track: TTrack);
-const
-  MaxCells = 1024 * 1024;
-type
-  TGapSample = record
-    Offset, Bits, Span: Integer;
-  end;
-
-  TGapList = TArray<TGapSample>;
 var
   Cells: TBytes;
-  Cursor, Limit, LastData: Integer;
-
-  function ElementSize(var P: Integer; Tag: Byte): Integer;
-  begin
-    var Width := Tag shr 5;
-    if (Width = 0) or (Width > 4) or (P > Limit - Width) then
-      Invalid;
-    Result := 0;
-    for var I := 1 to Width do
-    begin
-      if Result > MaxCells then
-        Invalid;
-      Result := Result * 256 + FImage[P];
-      Inc(P);
-    end;
-    if Result > MaxCells then
-      Invalid;
-  end;
-
-  function ImageBit(Base, BitIndex: Integer): Byte;
-  begin
-    Result := (FImage[Base + BitIndex div 8] shr (7 - (BitIndex and 7))) and 1;
-  end;
-
-  procedure PutCell(Bit: Byte);
-  begin
-    if Cursor >= Length(Cells) then
-      Invalid;
-    Cells[Cursor] := Bit;
-    Inc(Cursor);
-  end;
-
-  procedure PutData(Bit: Byte);
-  begin
-    PutCell(1 xor (LastData or Bit));
-    PutCell(Bit);
-    LastData := Bit;
-  end;
-
-  procedure ReadGapList(var P: Integer; out Samples: TGapList; out Fixed: Integer);
-  begin
-    Samples := nil;
-    Fixed := 0;
-    var Span := 0;
-    while P < Limit do
-    begin
-      var Tag := FImage[P];
-      Inc(P);
-      if Tag = 0 then
-        Exit;
-      var N := ElementSize(P, Tag);
-      case Tag and 31 of
-        1:
-          Span := N * 2; // The stored length counts data bits, before MFM encoding.
-          2:
-          begin
-            if (N = 0) or (P > Limit - (N + 7) div 8) or (Length(Samples) >= 1024) then
-              Invalid;
-            var J := Length(Samples);
-            SetLength(Samples, J + 1);
-            Samples[J].Offset := P;
-            Samples[J].Bits := N;
-            Samples[J].Span := Span;
-            Inc(Fixed, Span);
-            if Fixed > MaxCells then
-              Invalid;
-            Span := 0;
-            Inc(P, (N + 7) div 8);
-          end;
-      else
-        Invalid;
-      end;
-    end;
-    Invalid;
-  end;
-
-  procedure GapPattern(const Sample: TGapSample; Count: Integer; FromEnd: Boolean);
-  begin
-    var Phase := 0;
-    if FromEnd then
-      Phase := (Sample.Bits - (Count div 2 mod Sample.Bits)) mod Sample.Bits;
-    for var I := 1 to Count div 2 do
-    begin
-      PutData(ImageBit(Sample.Offset, Phase));
-      Inc(Phase);
-      if Phase = Sample.Bits then
-        Phase := 0;
-    end;
-    if Odd(Count) then
-      PutCell(0);
-  end;
-
-  procedure Gap(Header, Count, Flags: Integer);
-  begin
-    if Count = 0 then
-      Exit;
-    var P: Integer;
-    var ForwardList, BackwardList: TGapList;
-    var F, B: Integer;
-    F := 0;
-    B := 0;
-    if (FEncoder = 2) and (Flags and 3 <> 0) then
-    begin
-      var Offset := BE32(Header + 8);
-      if (Offset < Cardinal(Track.Blocks * 32)) or (Offset >= Cardinal(Track.Size)) then
-        Invalid;
-      P := Track.Offset + Integer(Offset);
-      if Odd(Flags) then
-        ReadGapList(P, ForwardList, F);
-      if Flags and 2 <> 0 then
-        ReadGapList(P, BackwardList, B);
-    end;
-    var Extra := Count - F - B;
-    if Extra < 0 then
-      Invalid;
-    var Left := Extra;
-    if Length(BackwardList) > 0 then
-    begin
-      // Only a list with an open span can absorb the variable part of the gap.
-      // Splitting it across a fixed suffix shifts the MFM phase inside the
-      // repeated pattern when a sector extends past the last block.
-      if Length(ForwardList) = 0 then
-        Left := 0
-      else if BackwardList[0].Span = 0 then
-        if ForwardList[High(ForwardList)].Span = 0 then
-          Left := Extra div 2
-        else
-          Left := 0;
-    end;
-    for var I := 0 to High(ForwardList) do
-      GapPattern(ForwardList[I], ForwardList[I].Span + Ord(I = High(ForwardList)) * Left, False);
-    if (Length(ForwardList) = 0) and (Length(BackwardList) = 0) then
-    begin
-      var DefaultSample: TGapSample;
-      DefaultSample.Offset := Header + 27;
-      DefaultSample.Bits := 8;
-      GapPattern(DefaultSample, Extra, False);
-    end;
-    for var I := 0 to High(BackwardList) do
-      GapPattern(BackwardList[I], BackwardList[I].Span + Ord(I = 0) * (Extra - Left), True);
-  end;
 
   function DecodeByte(Start: Integer): Byte;
   begin
@@ -429,63 +187,8 @@ begin
   Track.Decoded := False;
   Track.Sectors := nil;
   Track.Stream := nil;
-  Limit := Track.Offset + Track.Size;
-  Cursor := 0;
-  LastData := 0;
-  var Total: Int64 := 0;
-  for var Block := 0 to Track.Blocks - 1 do
-  begin
-    var Header := Track.Offset + Block * 32;
-    Inc(Total, Int64(BE32(Header)) + BE32(Header + 4));
-    if Total > MaxCells then
-      Invalid;
-  end;
-  SetLength(Cells, Total);
-  for var Block := 0 to Track.Blocks - 1 do
-  begin
-    var Header := Track.Offset + Block * 32;
-    var EndData := Cursor + Integer(BE32(Header));
-    var Flags := BE32(Header + 20);
-    if EndData > Cursor then
-    begin
-      var Offset := BE32(Header + 28);
-      if (Offset >= Cardinal(Track.Size)) or (Offset < Cardinal(Track.Blocks * 32)) then
-        Invalid;
-      var P := Track.Offset + Integer(Offset);
-      while P < Limit do
-      begin
-        var Tag := FImage[P];
-        Inc(P);
-        if Tag = 0 then
-          Break;
-        var N := ElementSize(P, Tag);
-        if (FEncoder <> 2) or (Flags and 4 = 0) then
-          N := N * 8;
-        var Kind := Tag and 31;
-        if not (Kind in [1..5]) then
-          Invalid;
-        if (Kind <> 5) and (P > Limit - (N + 7) div 8) then
-          Invalid;
-        for var I := 0 to N - 1 do
-          case Kind of
-            1, 4:
-              begin
-                LastData := ImageBit(P, I);
-                PutCell(LastData);
-              end;
-            2, 3:
-              PutData(ImageBit(P, I));
-            5:
-              PutData(0);
-          end;
-        if Kind <> 5 then
-          Inc(P, (N + 7) div 8);
-      end;
-      if Cursor <> EndData then
-        Invalid;
-    end;
-    Gap(Header, BE32(Header + 4), Flags);
-  end;
+  Cells := FIPF.Decode(Track.IPF);
+  var Cursor := Length(Cells);
   if Cursor < 64 then
   begin
     Track.Decoded := True;
@@ -497,7 +200,7 @@ begin
   for var I := Revolution to High(Cells) do
     Cells[I] := Cells[I - Revolution];
   var Shift: Word := 0;
-  var NextByte := (Revolution - Integer(Track.StartBit mod Cardinal(Revolution))) mod Revolution;
+  var NextByte := (Revolution - Integer(Track.IPF.StartBit mod Cardinal(Revolution))) mod Revolution;
   SetLength(Track.Stream, (Revolution + 15) div 16 + 8);
   var StreamCount := 0;
   var ByteAtBit: TArray<Integer>;

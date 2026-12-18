@@ -244,6 +244,7 @@ type
   PPS2VUCompiledBlock = ^TPS2VUCompiledBlock;
 
   TPS2VUFastPlan = record
+    FirstDivide: Integer;
     Issue: array[0..PS2VUBlockPairs - 1] of Integer;
     // First external read's issue time and last internal write's issue time.
     ReadAt, WriteAt: array[0..31, 0..3] of Integer;
@@ -878,6 +879,22 @@ begin
     Exit((Lower and $3F) in [$30, $31, $32, $34, $35]);
   Result := (((Lower shr 4) and $7C) or (Lower and 3)) in
     [$30, $31, $34..$43, $64, $68, $69, $70..$7E];
+end;
+
+// DIV, SQRT and RSQRT share a non-pipelined unit. A second issue
+// waits for the previous Q before either half of the pair reads it.
+function DividerLatency(Lower, Upper: Cardinal): Integer; inline;
+begin
+  if (Upper and $80000000) <> 0 then
+    Exit(0);
+  case Lower and $FE0007FF of
+    $800003BC, $800003BD:
+      Result := 7;
+    $800003BE:
+      Result := 13;
+  else
+    Result := 0;
+  end;
 end;
 
 // A pair whose lower op is DIV, SQRT or RSQRT (its upper one as FastPair
@@ -2971,6 +2988,7 @@ begin
     Exit;
   FillChar(Plan, SizeOf(Plan), $FF);
   Cycle := 0;
+  var DividerReady := -1;
   var PC := Block.PC;
   for var I := 0 to Block.PairCount - 1 do
   begin
@@ -2984,6 +3002,17 @@ begin
     Need(P.U.S2, P.U.M2);
     Need(P.L.S1, P.L.M1);
     Need(P.L.S2, P.L.M2);
+    var Latency := DividerLatency(P.Lower, P.Upper);
+    if Latency <> 0 then
+    begin
+      if DividerReady < 0 then
+        Plan.FirstDivide := Cycle
+      else
+        Cycle := Max(Cycle, DividerReady);
+      DividerReady := Cycle + Latency;
+    end
+    else if ((P.Upper and $80000000) = 0) and ((P.Lower and $FE0007FF) = $800003BF) then
+      DividerReady := 0; // WAITQ already lands the pending result.
     ReadExternal(P.U.S1, P.U.M1);
     ReadExternal(P.U.S2, P.U.M2);
     ReadExternal(P.L.S1, P.L.M1);
@@ -8188,6 +8217,10 @@ var
     var CarryEnabled := (Region = nil) and (FIndex = 1) and FVectorMemorySafe and J.HasVectors
       and PS2VectorAVX512 and (Block.PairCount <= PS2VUPlanPairs);
     J.Bind(BodyStart);
+    // The incoming divider deadline is dynamic, including on a back edge.
+    // A longer delay requires the ordinary pair scheduler before any work.
+    if Plan.FirstDivide >= 0 then
+      J.Branch(jcGt, jw32, M(@S.QDelay), JImm(Plan.FirstDivide + 1), Stall);
     if CarryEnabled and (Loop <> nil) and (Block.PC = Loop.HeadPC) then
     begin
       var Original := J.NewLabel;
@@ -8300,7 +8333,8 @@ var
     if ClipKnown and not ResumeStage then
     begin
       Copy32(M(@FClipVisible).Disp, M(@S.ClipBase).Disp);
-      FBlockMap.EmitFastEntry := J.Here;
+      if Plan.FirstDivide < 0 then
+        FBlockMap.EmitFastEntry := J.Here;
     end;
     // The events whose MAC flag and status are read: by flag reads, into the
     // queue the run leaves (each way it may, see below) and S.MAC/S.Status
@@ -10271,6 +10305,11 @@ var
 
 begin
   J := FJit;
+  if DividerLatency(P.Lower, P.Upper) <> 0 then
+  begin
+    J.Call(@TPS2VUCore.PreparePair, [JSelf, JCtx]);
+    Exit;
+  end;
   var Done := J.NewLabel;
   var Normal := J.NewLabel;
   J.Branch(jcEq, jw64, M(@RunTrace), JImm(0), Normal);
@@ -13254,6 +13293,9 @@ begin
     // Registers still in the FMAC pipeline stall the pair; Q/P and the
     // clip flag move on meanwhile.
   var Stall := HazardStall(Pair^);
+  // Preparation below accounts for one cycle of the remaining delay.
+  if (S.QDelay > 1) and (DividerLatency(LowerOp, UpperOp) <> 0) then
+    Stall := Max(Stall, S.QDelay - 1);
   if Stall > 0 then
     AdvanceCycles(Stall);
   if FKickPending and (S.Cycles >= FKickDue) then

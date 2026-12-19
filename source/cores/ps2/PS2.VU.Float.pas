@@ -1411,6 +1411,30 @@ asm
 
 @@Normal:
         vmulps  xmm2, xmm0, xmm1
+        cmp     byte ptr[rip + VectorAVX512], 0
+        je      @@Legacy
+  // The RZ product above still sets host precision. Only the integer
+  // loss test uses masks, retaining the nonzero lanes of both inputs.
+        vptestnmd k1, xmm0, [rip + CMantissa]
+        vptestmd k2, xmm0, [rip + CExpMask]
+        vptestmd k3, xmm1, [rip + CExpMask]
+        vmovdqa xmm0, xmm2
+        kandw   k1, k1, k2
+        ktestw  k1, k3
+        jz      @@Product
+        cmp     byte ptr[rip + PS2MulLostBit], 0
+        je      @@Product
+        vpslld  xmm3, xmm1, 1
+        vpslld  xmm4, xmm1, 2
+        vpternlogd xmm3, xmm4, xmm1, $2A
+        vptestmd k2, xmm3, [rip + COddBits]
+        kandw   k1, k1, k3
+        kandw   k1, k1, k2
+        vpmovm2d xmm4, k1
+        vpaddd  xmm0, xmm0, xmm4
+        jmp     @@Product
+
+@@Legacy:
         vpxor   xmm3, xmm3, xmm3
         vpand   xmm4, xmm0, [rip + CMantissa]
         vpcmpeqd xmm4, xmm4, xmm3

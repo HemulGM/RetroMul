@@ -149,6 +149,12 @@ type
     // True while a micro program runs (the transfers' Sync and Interlock
     // then wait for it); nil: unknown (the EE's code calls the handlers).
     function RunningFlag: PBoolean; virtual;
+    // Run the first sync and report whether it also counted the next.
+    function SyncVFPair: Boolean; virtual;
+    // Begin runs the first sync only if a sequence of VF writes can
+    // defer its remaining probes. End leaves the final transfer pending.
+    function BeginVFTransfers: Boolean; virtual;
+    procedure EndVFTransfers(Written, Last: Cardinal; Count: Integer); virtual;
   end;
 
   // Called for SYSCALL with the HLE kernel (PC is already past it), and for
@@ -387,8 +393,6 @@ type
     FStop: Byte;
     FBranchTaken: Boolean;
     FBranchTarget: Cardinal;
-    FHostRoundSaved: TRoundingMode;
-    FHostMaskSaved: TArithmeticExceptionMask;
     FBlockHead: array[0..BlockBuckets - 1] of PEEBlock;
     FBlockChunks: TArray<TArray<TEEBlock>>;
     FInstChunks: TArray<TArray<TEEInst>>;
@@ -419,8 +423,13 @@ type
     FJitCarriedPages: TDictionary<Cardinal, TEECarriedPage>;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     function JitEmitFloatRegion(B: PEEBlock; First: Integer): Integer;
+    function SyncVFPair: Boolean;
+    function JitReadVFPair(B: PEEBlock; First: Integer): Boolean;
+    function JitEmitVFTransfers(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
+    function BeginVFTransfers(Base, Offset, Bytes: Integer): PByte;
+    procedure EndVFTransfers(Written, Last: Cardinal; Count: Integer);
     function JitMappedFloatPlan(B: PEEBlock; First: Integer; out Past: Integer): PEEFloatMappedPlan;
-    function MappedFloatMemoryStable(P: PByte; Size: NativeUInt): Boolean;
+    function MappedMemoryStable(P: PByte; Size: NativeUInt): Boolean;
     function RunMappedFloatRegion(Plan: PEEFloatMappedPlan): Boolean;
     function RunStagedFloatRegion(Plan: PEEFloatMappedPlan): Boolean;
 {$ENDIF}
@@ -942,6 +951,21 @@ begin
   Target := nil;
   Running := nil;
   Result := nil;
+end;
+
+function TEECop2.SyncVFPair: Boolean;
+begin
+  Sync;
+  Result := False;
+end;
+
+function TEECop2.BeginVFTransfers: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TEECop2.EndVFTransfers(Written, Last: Cardinal; Count: Integer);
+begin
 end;
 
 function TEECop2.RunningFlag: PBoolean;
@@ -5138,18 +5162,30 @@ end;
 
 procedure TEECPU.Run;
 begin
-  FHostMaskSaved := GetExceptionMask;
-  FHostRoundSaved := GetRoundMode;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  // The Win64 RTL stores both settings in MXCSR. Change them together,
+  // clearing the status flags just as its individual setters do.
+  const ModeMask = $7F80;
+  var Saved := GetMXCSR;
+  SetMXCSR(Saved or ModeMask);
+{$ELSE}
+  var SavedMask: TArithmeticExceptionMask := GetExceptionMask;
+  var SavedRound: TRoundingMode := GetRoundMode;
   SetExceptionMask(exAllArithmeticExceptions);
   SetRoundMode(rmTruncate);
+{$ENDIF}
   FCop2.RunStarts;
   try
     RunBlocks;
   finally
     FCop2.RunEnds;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    SetMXCSR((GetMXCSR and not Cardinal(ModeMask)) or (Saved and ModeMask));
+{$ELSE}
     ClearExceptions(False);
-    SetExceptionMask(FHostMaskSaved);
-    SetRoundMode(FHostRoundSaved);
+    SetExceptionMask(SavedMask);
+    SetRoundMode(SavedRound);
+{$ENDIF}
   end;
 end;
 
@@ -6779,7 +6815,7 @@ end;
 // The whole range is certified before the first guest change. Only memory
 // owned by the EE can be staged; MMIO, other devices, aliases and page splits
 // use the existing per-instruction paths.
-function TEECPU.MappedFloatMemoryStable(P: PByte; Size: NativeUInt): Boolean;
+function TEECPU.MappedMemoryStable(P: PByte; Size: NativeUInt): Boolean;
 begin
   if FBus.IsEERAM(P, Size) then
     Exit(True);
@@ -6819,7 +6855,7 @@ var
     if P = nil then
       Exit;
     Host := P + (First and $FFF);
-    Result := MappedFloatMemoryStable(Host, NativeUInt(Last - First + 4));
+    Result := MappedMemoryStable(Host, NativeUInt(Last - First + 4));
   end;
 
 begin
@@ -6898,8 +6934,8 @@ begin
   Result := False;
   if not ResolveMappedFloatSpans(Address(Plan.ReadBase), Address(Plan.WriteBase), FReadMap, FWriteMap, FGenMap, Plan^, Input, Output, Gen) then
     Exit;
-  if not MappedFloatMemoryStable(Input, NativeUInt(Plan.ReadMax - Plan.ReadMin + 4))
-    or not MappedFloatMemoryStable(Output, NativeUInt(Plan.WriteMax - Plan.WriteMin + 4)) then
+  if not MappedMemoryStable(Input, NativeUInt(Plan.ReadMax - Plan.ReadMin + 4))
+    or not MappedMemoryStable(Output, NativeUInt(Plan.WriteMax - Plan.WriteMin + 4)) then
     Exit;
   RunMappedFloatPlan(@S.FPR[0], @S.FCR31, Input, Output, Gen, Plan^);
   Result := True;
@@ -7004,6 +7040,170 @@ begin
   var O := EEJitOff;
   FJit.Call(@RunFloatWaves, [JAddr(jrSelf, O.FPR), JAddr(jrSelf, O.FCR31),
     JImm(Int64(NativeUInt(@Waves[0]))), JImm(WaveCount)]);
+  Result := Past;
+end;
+
+function TEECPU.SyncVFPair: Boolean;
+begin
+  Result := FCop2.SyncVFPair;
+end;
+
+// QMFC2, one non-trapping MMI and QMFC2. The MMI may consume the
+// first result or write the second destination. Keep the two stores
+// on their original sides of it, even when both address one GPR.
+function TEECPU.JitReadVFPair(B: PEEBlock; First: Integer): Boolean;
+begin
+  Result := False;
+  if First + 2 >= B.Count then
+    Exit;
+  var A := B.Insts + First;
+  var M := A + 1;
+  var C := A + 2;
+  if (A.Flags <> 0) or (M.Flags <> 0) or (C.Flags <> 0)
+    or (A.Handler <> @TEECPU.OpCOP2) or (C.Handler <> @TEECPU.OpCOP2)
+    or ((A.Op and $FFE00001) <> $48200000) or ((C.Op and $FFE00001) <> $48200000)
+    or (M.Handler <> @TEECPU.OpMMIKernel) then
+    Exit;
+  var J := FJit;
+  var Slow := J.NewLabel;
+  var Done := J.NewLabel;
+  J.Call(@TEECPU.SyncVFPair, [JSelf]);
+  J.Move(jw32, JS0, JT0);
+  J.Move(jw64, JS1, JImm(Int64(NativeUInt(@FCop2.VF[0]))));
+  J.VectorLoad(jv0, JMem(jrS1, Integer((A.Op shr 11) and 31) * 16));
+  J.VectorStore(JMem(jrSelf, EEJitOff.GPR + A.T * 16), jv0);
+  var Registers := Default(TEEJitRegisters);
+  var Stop: TJitLabel := -1;
+  var Fallback: TEEJitFallback;
+  if not JitEmitOwn(M, Stop, Registers, 0, Fallback) or (Stop >= 0) then
+    raise Exception.Create('Unexpected instruction in VF reads');
+  J.BranchTest(jcEq, jw8, JS0, JS0, Slow);
+  J.VectorLoad(jv0, JMem(jrS1, Integer((C.Op shr 11) and 31) * 16));
+  J.VectorStore(JMem(jrSelf, EEJitOff.GPR + C.T * 16), jv0);
+  J.Jump(Done);
+  J.Bind(Slow);
+  J.Call(@TEECPU.OpCOP2, [JSelf, JImm(Int64(NativeUInt(C)))]);
+  J.Bind(Done);
+  Result := True;
+end;
+
+function TEECPU.BeginVFTransfers(Base, Offset, Bytes: Integer): PByte;
+begin
+  Result := nil;
+  var A := Cardinal(Int64(Cardinal(S.GPR[Base].Lo)) + Offset) and not Cardinal(15);
+  var P := FReadMap[A shr 12];
+  if (P = nil) or (Integer(A and $FFF) + Bytes > 4096) then
+    Exit;
+  Inc(P, A and $FFF);
+  if MappedMemoryStable(P, Bytes) and FCop2.BeginVFTransfers then
+    Result := P;
+end;
+
+procedure TEECPU.EndVFTransfers(Written, Last: Cardinal; Count: Integer);
+begin
+  FCop2.EndVFTransfers(Written, Last, Count);
+end;
+
+// Distinct VF destinations, with only non-trapping integer operations
+// between transfers. All loads use one stable page and one unchanged base.
+function TEECPU.JitEmitVFTransfers(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
+begin
+  Result := 0;
+  var Base := -1;
+  var Offset := 0;
+  var Bytes := 0;
+  var Modified: Cardinal := 0;
+  var Written: Cardinal := 0;
+  var Last: Cardinal := 0;
+  var Count := 0;
+  var Past := First;
+  for var K := First to Min(First + 23, B.Count - 1) do
+  begin
+    var I := B.Insts + K;
+    if I.Flags <> 0 then
+      Break;
+    var R: Integer;
+    if (I.Handler = @TEECPU.OpCOP2) and (((I.Op shr 21) and 31) = 5) then
+      R := (I.Op shr 11) and 31
+    else if I.Handler = @TEECPU.OpLQC2 then
+    begin
+      R := (I.Op shr 16) and 31;
+      if (Modified and (Cardinal(1) shl I.S)) <> 0 then
+        Break;
+      if Base < 0 then
+      begin
+        Base := I.S;
+        Offset := Integer(I.Imm);
+      end;
+      if (Base <> I.S) or (Integer(I.Imm) <> Offset + Bytes) then
+        Break;
+    end
+    else if (I.Handler = @TEECPU.OpMMIKernel) or (I.Handler = @TEECPU.OpADDU)
+      or (I.Handler = @TEECPU.OpSLL) or (I.Handler = @TEECPU.OpSRL) or (I.Handler = @TEECPU.OpDSRL)
+      or (FMMIKernels and (I.Handler = @TEECPU.OpMMI) and ((I.Op and $3F) = $09) and (I.Sa = 28)) then
+    begin
+      if I.D < 32 then
+        Modified := Modified or (Cardinal(1) shl I.D);
+      Continue;
+    end
+    else if (I.Handler = @TEECPU.OpANDI) or (I.Handler = @TEECPU.OpADDIU) then
+    begin
+      if I.T < 32 then
+        Modified := Modified or (Cardinal(1) shl I.T);
+      Continue;
+    end
+    else
+      Break;
+    if (R = 0) or (Written and (Cardinal(1) shl R) <> 0) then
+      Break;
+    if I.Handler = @TEECPU.OpLQC2 then
+      Inc(Bytes, 16);
+    Last := Cardinal(1) shl R;
+    Written := Written or Last;
+    Inc(Count);
+    Past := K + 1;
+  end;
+  if (Count < 4) or (Bytes = 0) then
+    Exit;
+  var J := FJit;
+  var Original := J.NewLabel;
+  Done := J.NewLabel;
+  J.Call(@TEECPU.BeginVFTransfers, [JSelf, JImm(Base), JImm(Offset), JImm(Bytes)]);
+  J.BranchTest(jcEq, jw64, JT0, JT0, Original);
+  J.Move(jw64, JS0, JT0);
+  J.Move(jw64, JS1, JImm(Int64(NativeUInt(@FCop2.VF[0]))));
+  var Registers := Default(TEEJitRegisters);
+  for var K := First to Past - 1 do
+  begin
+    var I := B.Insts + K;
+    var From: TJitReg;
+    var At, R: Integer;
+    if I.Handler = @TEECPU.OpLQC2 then
+    begin
+      From := jrS0;
+      At := Integer(I.Imm) - Offset;
+      R := (I.Op shr 16) and 31;
+    end
+    else if I.Handler = @TEECPU.OpCOP2 then
+    begin
+      From := jrSelf;
+      At := EEJitOff.GPR + I.T * SizeOf(TPS2Reg128);
+      R := (I.Op shr 11) and 31;
+    end
+    else
+    begin
+      var Stop: TJitLabel := -1;
+      var Fallback: TEEJitFallback;
+      if not JitEmitOwn(I, Stop, Registers, 0, Fallback) or (Stop >= 0) then
+        raise Exception.Create('Unexpected instruction in VF transfers');
+      Continue;
+    end;
+    J.VectorLoad(jv0, JMem(From, At));
+    J.VectorStore(JMem(jrS1, R * 16), jv0);
+  end;
+  J.Call(@TEECPU.EndVFTransfers, [JSelf, JImm(Written xor Last), JImm(Last), JImm(Count)]);
+  J.Jump(Done);
+  J.Bind(Original);
   Result := Past;
 end;
 {$ENDIF}
@@ -7155,7 +7355,7 @@ begin
   end;
   var ExtendedRegisterRuns := False;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
-  var FloatPast := 0;
+  var EmittedPast := 0;
   var MappedPast := 0;
   var MappedDone: TJitLabel;
   var FloatEnabled := not FJitDiagnostics and (J.VectorKeepCount > 0)
@@ -7204,7 +7404,7 @@ begin
       J.Bind(MappedDone);
       MappedPast := 0;
     end;
-    if K < FloatPast then
+    if K < EmittedPast then
       Continue;
 {$ENDIF}
     if K = RunPast then
@@ -7215,6 +7415,16 @@ begin
       Kept := 0;
       RunPast := K + 1;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+      if not FJitDiagnostics and (MappedPast = 0) and (MacroPast = 0)
+        and (B.Insts[K].Handler = @TEECPU.OpCOP2) and JitReadVFPair(B, K) then
+      begin
+        EmittedPast := K + 3;
+        RunPast := EmittedPast;
+        Continue;
+      end;
+      if not FJitDiagnostics and (MappedPast = 0) and (MacroPast = 0)
+        and ((B.Insts[K].Handler = @TEECPU.OpLQC2) or (B.Insts[K].Handler = @TEECPU.OpCOP2)) then
+        MappedPast := JitEmitVFTransfers(B, K, MappedDone);
       if FloatEnabled and (MappedPast = 0) then
       begin
         var Plan := JitMappedFloatPlan(B, K, MappedPast);
@@ -7279,10 +7489,10 @@ begin
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     if FloatEnabled and ((Kept = 0) or ExtendedRegisterRuns) and ((I.Op shr 21) = $230) and ((I.Op and 63) <= 2) then
     begin
-      FloatPast := JitEmitFloatRegion(B, K);
-      if FloatPast > K then
+      EmittedPast := JitEmitFloatRegion(B, K);
+      if EmittedPast > K then
       begin
-        RunPast := Max(RunPast, FloatPast);
+        RunPast := Max(RunPast, EmittedPast);
         Continue;
       end;
     end;
@@ -8115,6 +8325,78 @@ begin
     J.Move(jw64, GHi(I.T), JT0);
     SlowCall(Slow, Done);
   end
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  else if (H = @TEECPU.OpMMIKernel) and ((I.Op and $3F) in [$08, $28]) and (I.Sa in [18, 22, 26]) then
+  begin
+    // PEXTL / PEXTU interleave T then S. Both sources precede the
+    // destination store, including when a register aliases the result.
+    J.VectorLoad(jv0, G(I.T));
+    J.VectorLoad(jv1, G(I.S));
+    // Byte, halfword and word forms are four Sa slots apart.
+    var Code := Byte($60 + (26 - I.Sa) div 4);
+    if (I.Op and $20) <> 0 then
+      Inc(Code, 8);
+    J.EmitX64Bytes([$66, $0F, Code, $C1]); // punpck{l,h}{bw,wd,dq}
+    J.VectorStore(G(I.D), jv0);
+  end
+  else if (H = @TEECPU.OpMMIKernel) and ((I.Op and $3F) = $08) and (I.Sa = 23) then
+  begin
+    // PPACH takes the low half of each word without saturating it.
+    J.VectorLoad(jv0, G(I.T));
+    J.VectorLoad(jv1, G(I.S));
+    J.EmitX64Bytes([$66, $0F, $72, $F0, 16, $66, $0F, $72, $F1, 16]); // pslld
+    J.EmitX64Bytes([$66, $0F, $72, $E0, 16, $66, $0F, $72, $E1, 16]); // psrad
+    J.EmitX64Bytes([$66, $0F, $6B, $C1]); // packssdw
+    J.VectorStore(G(I.D), jv0);
+  end
+  else if (H = @TEECPU.OpMMIKernel) and ((I.Op and $3F) in [$34, $36, $37, $3C, $3E, $3F]) then
+  begin
+    var Code := Byte($71 + ((I.Op shr 3) and 1));
+    var Count := I.Sa;
+    if Code = $71 then
+      Count := Count and 15;
+    var ModRM := Byte($F0);
+    case I.Op and 3 of
+      2:
+        ModRM := $D0;
+      3:
+        ModRM := $E0;
+    end;
+    J.VectorLoad(jv0, G(I.T));
+    J.EmitX64Bytes([$66, $0F, Code, ModRM, Count]); // psll / psrl / psra
+    J.VectorStore(G(I.D), jv0);
+  end
+  else if FMMIKernels and (H = @TEECPU.OpMMI) and ((I.Op and $3F) = $09) and (I.Sa = 28) then
+  begin
+    // PMULTH: interleave low and signed high halves to recover all
+    // eight products. LO takes 0,1,4,5; HI takes 2,3,6,7; D the evens.
+    J.VectorLoad(jv0, G(I.S));
+    J.VectorLoad(jv1, G(I.T));
+    J.VectorShuffle(jv2, jv0, $E4);
+    J.EmitX64Bytes([$66, $0F, $D5, $C1]); // pmullw xmm0, xmm1
+    J.EmitX64Bytes([$66, $0F, $E5, $D1]); // pmulhw xmm2, xmm1
+    J.VectorShuffle(jv3, jv0, $E4);
+    J.EmitX64Bytes([$66, $0F, $61, $C2]); // punpcklwd xmm0, xmm2
+    J.EmitX64Bytes([$66, $0F, $69, $DA]); // punpckhwd xmm3, xmm2
+    J.VectorShuffle(jv1, jv0, $E4);
+    J.VectorShuffle(jv2, jv0, $E4);
+    J.VectorShufflePair(jv1, jv3, $44);
+    J.VectorShufflePair(jv2, jv3, $EE);
+    J.VectorShufflePair(jv0, jv3, $88);
+    J.VectorStore(JMem(jrSelf, O.LO), jv1);
+    J.VectorStore(JMem(jrSelf, O.HI), jv2);
+    J.VectorStore(G(I.D), jv0);
+  end
+  else if FMMIKernels and (H = @TEECPU.OpMMI) and ((I.Op and $3F) = $30) and (I.Sa = 4) then
+  begin
+    // PMFHL.SH takes signed saturated halves in the original groups.
+    J.VectorLoad(jv0, JMem(jrSelf, O.LO));
+    J.VectorLoad(jv1, JMem(jrSelf, O.HI));
+    J.EmitX64Bytes([$66, $0F, $6B, $C1]); // packssdw
+    J.VectorShuffle(jv0, jv0, $D8);
+    J.VectorStore(G(I.D), jv0);
+  end
+{$ENDIF}
   else if H = @TEECPU.OpMMIKernel then
   begin
     // The 64-bit ones written out (both sources read before the result is

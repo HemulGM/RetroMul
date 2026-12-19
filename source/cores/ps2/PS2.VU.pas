@@ -560,7 +560,8 @@ type
     function RunLoadedMaddRegion(Plan: PPS2VULoadedMaddRegion): NativeUInt;
     procedure PrepareMaddRangeInputs(Run: PPS2VURun; Inputs: Cardinal);
     procedure EmitFast(const Block: TPS2VUCompiledBlock; const Plan: TPS2VUFastPlan; Slow, Stall, Stale, Chain: TJitLabel;
-      Region: PPS2VURegionPlan = nil; Loop: TPS2VUIndependentLoopPlan = nil; FastExit: PPS2VUFastExit = nil);
+      Region: PPS2VURegionPlan = nil; Loop: TPS2VUIndependentLoopPlan = nil; FastExit: PPS2VUFastExit = nil;
+      Prefix: Boolean = False);
     procedure EmitGeneral(PC: Cardinal; Done, Stale: TJitLabel);
     procedure NoteQueues(PC: Cardinal; Queues, BlockIndex: Integer);
     procedure ResetJit;
@@ -730,6 +731,13 @@ type
     property ReusedPairs: Int64 read FReusedPairs;
   end;
 
+  // Straight microcode up to and including the next four-pair wait.
+  TVUPollPath = record
+    PC: Cardinal;
+    Pairs, Guard, Wait: Integer;
+    Code: array[0..35] of UInt64;
+  end;
+
   // VU0 as coprocessor 2 of the EE.
   TPS2VU0 = class(TEECop2)
   private
@@ -762,15 +770,20 @@ type
     // since can differ from then (the loop's code aside).
     FProbeKnown: Boolean;
     FProbeTouched, FTouches, FProbeTouches: UInt64;
+    FPollPaths: array[0..15] of TVUPollPath;
+    function LeavePoll(out Lead: Integer): Integer;
+    procedure FinishPoll(Done, NextChunk: Integer);
     procedure NoteProbe;
-    function SpinCodeSame: Boolean;
+    function SpinCodeSame: Boolean; inline;
     function KnownProbe: Boolean;
     procedure RunUntilBlocked;
     procedure RunUntilBlockedHeld;
-    function Spins: Boolean;
+    function PollTurn(StopTPC: Cardinal): Boolean;
+    function Spins(NextChunk: Integer = 0): Boolean;
     procedure NoteSpin(Pairs: Integer; const Before: TPS2VUState; LoadReg, BranchReg: Integer; LoadOld, BranchOld: Cardinal);
+    procedure RememberSpin(Pairs: Integer; Cycles: Int64; VFFree: Boolean);
     function SpinKnown: Boolean;
-    procedure SkipSpin(Turns: Integer);
+    procedure SkipSpin(Turns: Integer); inline;
     function Now: Int64; inline;
     function VU1Busy: Boolean;
     procedure ResetVU1;
@@ -792,6 +805,9 @@ type
     function MacroRoutine(Op: Cardinal; out Target: Pointer; out Running: PBoolean): Pointer; override;
     function MacroBatchRoutine(const Ops: array of Cardinal; out Count: Integer; out Target: Pointer; out Running: PBoolean): Pointer; override;
     function RunningFlag: PBoolean; override;
+    function SyncVFPair: Boolean; override;
+    function BeginVFTransfers: Boolean; override;
+    procedure EndVFTransfers(Written, Last: Cardinal; Count: Integer); override;
     property Core: TPS2VUCore read FCore;
     // Turns of known spin loops taken without running them (diagnostics).
     property SkippedTurns: Int64 read FSkippedTurns;
@@ -1102,7 +1118,8 @@ type
     Inputs, Writes, InputStart, WriteStart: Integer;
     Recent: Boolean;
     Spans: array[0..255] of TVUDataSpan;
-    Bytes: array[0..24575] of Byte;
+    // Room for the kick stream as well as both images of touched spans.
+    Bytes: array[0..27 * 1024 - 1] of Byte;
   end;
 
   PVUChunk = ^TVUChunk;
@@ -1279,6 +1296,54 @@ begin
   Inc(R.Kicks);
 end;
 
+// Rebase four registers per turn. Leave VF00, empty registers and
+// individual unwritten lanes unchanged, including their zero deadlines.
+procedure ReplayReady(Source, Dest, SourceAny, DestAny: PInt64; Delta: Int64);
+asm
+        .       NOFRAME
+        vpbroadcastq ymm0, [rsp + 40]
+        vpxor   ymm1, ymm1, ymm1
+        xor     eax, eax
+@@Next:
+        vmovdqu ymm2, [r8 + rax]
+        vpcmpeqq ymm3, ymm2, ymm1
+        vpandn  ymm3, ymm3, ymm0
+        vpaddq  ymm2, ymm2, ymm3
+        vmovdqu [r9 + rax], ymm2
+        vmovdqu ymm4, [rcx + rax * 4]
+        vpermq  ymm2, ymm3, $00
+        vpcmpeqq ymm5, ymm4, ymm1
+        vpandn  ymm5, ymm5, ymm2
+        vpaddq  ymm4, ymm4, ymm5
+        vmovdqu [rdx + rax * 4], ymm4
+        vmovdqu ymm4, [rcx + rax * 4 + 32]
+        vpermq  ymm2, ymm3, $55
+        vpcmpeqq ymm5, ymm4, ymm1
+        vpandn  ymm5, ymm5, ymm2
+        vpaddq  ymm4, ymm4, ymm5
+        vmovdqu [rdx + rax * 4 + 32], ymm4
+        vmovdqu ymm4, [rcx + rax * 4 + 64]
+        vpermq  ymm2, ymm3, $AA
+        vpcmpeqq ymm5, ymm4, ymm1
+        vpandn  ymm5, ymm5, ymm2
+        vpaddq  ymm4, ymm4, ymm5
+        vmovdqu [rdx + rax * 4 + 64], ymm4
+        vmovdqu ymm4, [rcx + rax * 4 + 96]
+        vpermq  ymm2, ymm3, $FF
+        vpcmpeqq ymm5, ymm4, ymm1
+        vpandn  ymm5, ymm5, ymm2
+        vpaddq  ymm4, ymm4, ymm5
+        vmovdqu [rdx + rax * 4 + 96], ymm4
+        add     eax, 32
+        cmp     eax, 256
+        jb      @@Next
+        mov     rax, [r8]
+        vmovdqu ymm4, [rcx]
+        mov     [r9], rax
+        vmovdqu [rdx], ymm4
+        vzeroupper
+end;
+
 procedure TVUReuse.Replay(V: TPS2VUCore; R: PVURecord);
 begin
   // Only the prefix copied by each kick changes. Preserve the tail of the
@@ -1330,16 +1395,7 @@ begin
       V.S.ClipQValue[I] := Previous.ClipQValue[I];
     end;
   end;
-  Move(R.Ready, V.FReady, SizeOf(V.FReady));
-  Move(R.ReadyAny, V.FReadyAny, SizeOf(V.FReadyAny));
-  for var Reg := 1 to 31 do
-    if V.FReadyAny[Reg] <> 0 then
-    begin
-      Inc(V.FReadyAny[Reg], Delta);
-      for var K := 0 to 3 do
-        if V.FReady[Reg, K] <> 0 then
-          Inc(V.FReady[Reg, K], Delta);
-    end;
+  ReplayReady(@R.Ready, @V.FReady, @R.ReadyAny, @V.FReadyAny, Delta);
   V.FLoadReg := R.LoadReg;
   V.FBranchReg := R.BranchReg;
   V.FLoadOld := R.LoadOld;
@@ -2693,6 +2749,8 @@ end;
 {$ENDIF}
 
 function TPS2VUCore.CompileBlock(PC: Cardinal): Pointer;
+const
+  ProbePairs = 8;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 
   // Fold the three possible read cycles into the existing 32-bit test.
@@ -2840,11 +2898,33 @@ begin
   if not HasPlan or (FIndex <> 1) then
   begin
     J.Bind(Slow);
+    // VU0 probes start with 16 pairs, often with half of them left at a
+    // straight block. Schedule a prefix and resume the ordinary checks
+    // at its first unexecuted pair. Keep flag reads on the original path.
+    var Resume: TJitLabel := -1;
+    if HasPlan and (FIndex = 0) and (Block.PairCount > 16) and FVectorMemorySafe then
+    begin
+      var Short := Block;
+      Short.PairCount := ProbePairs;
+      var Eligible := True;
+      for var I := 0 to ProbePairs - 1 do
+        if ((Short.Words[2 * I + 1] and $80000000) = 0) and ((Short.Words[2 * I] shr 25) in [$10..$1C]) then
+          Eligible := False;
+      if Eligible and PlanFast(Short, Plan) then
+      begin
+        var General := J.NewLabel;
+        Resume := J.NewLabel;
+        EmitFast(Short, Plan, General, General, Stale, Resume, nil, nil, nil, True);
+        J.Bind(General);
+      end;
+    end;
     var Last := False;
     for var K := 0 to Block.PairCount - 1 do
     begin
       var LowerOp := PCardinal(FCode + PC)^;
       var UpperOp := PCardinal(FCode + PC + 4)^;
+      if (K = ProbePairs) and (Resume >= 0) then
+        J.Bind(Resume);
       EmitGeneral(PC, Done, Stale);
       if Last then
         Break;
@@ -5908,7 +5988,7 @@ end;
 // trace capture, pending branches/ends/kicks and unexpected input latencies
 // use the general path. Internal stalls and final ready times are constants.
 procedure TPS2VUCore.EmitFast(const Block: TPS2VUCompiledBlock; const Plan: TPS2VUFastPlan; Slow, Stall, Stale, Chain: TJitLabel;
-  Region: PPS2VURegionPlan; Loop: TPS2VUIndependentLoopPlan; FastExit: PPS2VUFastExit);
+  Region: PPS2VURegionPlan; Loop: TPS2VUIndependentLoopPlan; FastExit: PPS2VUFastExit; Prefix: Boolean);
 type
   TKickSite = record
     Pending, Resume: TJitLabel;
@@ -6385,6 +6465,9 @@ var
   procedure StoreReady(const Schedule: TPS2VUFastPlan; LastCycle, Offset: Integer);
   begin
     var Pending := Max(LastCycle - 3, -1);
+    // VU0 can return to the EE at a prefix cut. SaveRun includes retired lanes.
+    if FIndex = 0 then
+      Pending := -1;
     for var R := 1 to 31 do
       if Schedule.WriteAny[R] > Pending then
       begin
@@ -8322,9 +8405,9 @@ var
     for var I := 0 to 3 do
       WholeQueueKnown := WholeQueueKnown and (Slots[I] >= 0);
     // Check both specialized input shapes against the general replay.
-    var DirectFlags := (FIndex = 1) and FVectorMemorySafe and (Region = nil) and not Fixed and WholeQueueKnown
+    var DirectFlags := FVectorMemorySafe and (Region = nil) and not Fixed and WholeQueueKnown
       and (ClipEmpty.EvReady[0] = 0) and SameFlagTail(FlagEmpty) and (not FlagQ.Valid or SameFlagTail(FlagQ));
-    var Passive := (FIndex = 1) and (Region = nil) and FVectorMemorySafe and not Fixed
+    var Passive := (Region = nil) and FVectorMemorySafe and not Fixed
       and (EventCount = 0) and (ClipEmpty.EvReady[0] = 0) and (FlagQ.Count0 = 0) and (ClipQ.Count0 = 0);
     // A scheduled predecessor already left the visible CLIP at its
     // base. Start and RestoreRun can enter with a different value. Only
@@ -8662,9 +8745,13 @@ var
         else
           KickProgress(Plan.Issue[I]);
       end;
-      // (The integer history is read by a branch, at most in the last pair but
-      // one, and left as the last two pairs make it: the earlier updates are
-      // overwritten unread.)
+      // The final three pairs supply the branch operands. VU0's saved
+      // history also retains the old value of an earlier integer write.
+      if (FIndex = 0) and (I < Block.PairCount - 3) and (P.VIWrite > 0) then
+      begin
+        J.Move(jw32, JT0, JMem(jrS3, P.VIWrite * 4));
+        J.Move(jw32, M(@FLoadOld), JT0);
+      end;
       if (I >= Block.PairCount - 3) and (Region = nil) and (FIndex = 1) and FVectorMemorySafe then
         TailHistory(I, P.VIWrite)
       else if (I >= Block.PairCount - 3) or ((Region <> nil) and (I >= Region.Split - 3) and (I < Region.Split)) then
@@ -9477,6 +9564,10 @@ begin
   if Length(FBlockGens) = 0 then
     SetLength(FBlockGens, PS2VUMaxBlocks * 4);
   var GenIndex := FBlockCount;
+  // VU0 has no diamond regions. Give its prefix a separate generation
+  // slot so validating it cannot certify a changed tail.
+  if Prefix then
+    Inc(GenIndex, PS2VUMaxBlocks);
   if Region <> nil then
     Inc(GenIndex, PS2VUMaxBlocks * (1 + Region.Arm));
   FBlockGens[GenIndex] := FCodeGen;
@@ -9870,19 +9961,18 @@ begin
   begin
     var Lanes := Mask;
     var Value := jv0;
-    var CheckSticky := FEmitLazyFlags and (FIndex = 1);
     var Known: TJitLabel := -1;
-    if CheckSticky then
+    if FEmitLazyFlags then
     begin
       // Only sticky bits survive these deferred events. Once ZS and SS
       // are set, this result can only contribute underflow/overflow.
       Known := J.NewLabel;
       J.Move(jw32, JT1, JMem(jrSelf, Integer(NativeInt(@S.Status) - NativeInt(Self))));
       J.Alu(jaAnd, jw32, JT1, JImm($C0));
-      if PS2VectorAVX512 then
+      if PS2VectorAVX512 and ((FIndex = 1) or FLazyPending) then
       begin
-        // EmitBody already cleared the accumulator. T0 holds only U/O
-        // in bits 8..15, so equality also proves there is nothing to OR.
+        // VU1 clears the accumulator on entry. VU0 must store its first
+        // deferred event even if there is nothing new to OR into it.
         Unchanged := J.NewLabel;
         J.Alu(jaOr, jw32, JT1, JT0);
         J.Branch(jcEq, jw32, JT1, JImm($C0), Unchanged);
@@ -9902,7 +9992,7 @@ begin
       Value := jv2;
       J.VectorShuffle(Value, jv0, $1B); // MAC field order: w,z,y,x
     end;
-    if (((FIndex = 1) and (FEmitPC >= 0)) or FEmitMacroFlags) and PS2VectorAVX512 then
+    if ((FIndex = 0) or (FEmitPC >= 0)) and PS2VectorAVX512 then
       J.VectorMask(jvmSignZero, jrT3, Value)
     else
     begin
@@ -9911,7 +10001,7 @@ begin
       J.Shift(jsShl, jw32, jrT1, 4);
       J.Alu(jaOr, jw32, JT3, JT1);
     end;
-    if CheckSticky then
+    if FEmitLazyFlags then
       J.Bind(Known);
     J.Alu(jaOr, jw32, JT3, JT0);
     // Sign/zero masks have only four bits; the math routine returns only
@@ -10162,8 +10252,7 @@ begin
   var J := FJit;
   J.Alu(jaAnd, jw32, JT1, JImm($FFFF));
   J.Move(jw64, JT0, JImm(NativeInt(@MACGroups[0])));
-  J.Alu(jaAdd, jw64, JT0, JT1);
-  J.Move(jw8, JT1, JMem(jrT0, 0));
+  J.LoadIndexed(jw8, jrT1, jrT0, jrT1, False);
 end;
 
 // The first deferred result starts a new group. A plain store avoids both
@@ -10576,6 +10665,25 @@ function EFULength(V: PPS2Reg128): Cardinal; forward;
 function EFUInverseLength(V: PPS2Reg128): Cardinal; forward;
 
 {$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+// RSQRT keeps its Double root through the division. Even a zero
+// numerator must evaluate the root before returning the requested sign.
+function VUScalarRootQuotient(A, B, Status: PCardinal): Cardinal;
+begin
+  var Numerator := A^;
+  var Divisor := B^;
+  if (Divisor and $7F800000) = 0 then
+  begin
+    Status^ := Status^ or $820;
+    Exit((Numerator and $80000000) or $7FFFFFFF);
+  end;
+  if (Divisor and $80000000) <> 0 then
+    Status^ := Status^ or $410;
+  var Value: Single := EEFloatIn(Numerator) / Sqrt(Abs(EEFloatIn(Divisor)));
+  Result := PCardinal(@Value)^;
+  if (Numerator and $7F800000) = 0 then
+    Result := Numerator and $80000000;
+end;
+
 // The DIV datapath. Unlike host Singles the VU uses exponent 255 for
 // finite values and treats exponent 0 as signed zero. The ordinary inputs
 // convert exactly to Double. Keep both original host rounding operations.
@@ -10957,9 +11065,10 @@ begin
         end;
       end;
 {$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
-      $38: // DIV: the fields are fixed in this decoded pair
+      $38, $3A: // DIV / RSQRT: the fields are fixed in this decoded pair
       begin
-        if (FIndex <> 1) or not FVectorMemorySafe or (Group <> $40) then
+        if not FVectorMemorySafe or (Group <> $40) or ((Index = $38) and (FIndex <> 1))
+          or ((Index = $3A) and (FIndex <> 0)) then
           Exit(False);
 
         // A prepared DIV only clears I/D. The deferred MAC groups affect
@@ -11017,8 +11126,11 @@ begin
         end;
         if not Prepared then
         begin
+          var Routine: Pointer := @VUScalarQuotient;
+          if Index = $3A then
+            Routine := @VUScalarRootQuotient;
           J.Call(
-            @VUScalarQuotient,
+            Routine,
             [
               JAddr(jrS0, Fs * 16 + Integer((Op shr 21) and 3) * 4),
               JAddr(jrS0, Ft * 16 + Integer((Op shr 23) and 3) * 4),
@@ -11029,7 +11141,7 @@ begin
             J.Bind(QuotientDone);
         end;
         J.Move(jw32, M(@S.PendingQ), JT0);
-        J.Move(jw32, M(@S.QDelay), JImm(7));
+        J.Move(jw32, M(@S.QDelay), JImm(DividerLatency(Op, 0)));
       end;
 {$ENDIF}
       $3C: // MTIR
@@ -11140,7 +11252,7 @@ begin
     and (((P.Lower shr 25) = $01) or ((P.Lower and $FFE007FF) = $81E0037D));
 end;
 
-// The disjoint full VU1 transfer has no intervening observation. Both
+// The disjoint full transfer has no intervening observation. Both
 // halves have read their inputs, jv0 still holds any paired upper result.
 procedure TPS2VUCore.EmitIndexedQuadword(Reg, Base, Disp: Integer; Store, Increment: Boolean);
 var
@@ -11226,11 +11338,11 @@ begin
       J.Move(jw32, JT2, JT0);
       Address := jrT2;
     end;
-    // The old address masks the shifted VI to 16 KiB. Use the same ten
-    // index bits, doubled for the backend's scaled eight-byte addressing.
-    J.Alu(jaAnd, jw32, JReg(Address), JImm($3FF));
+    // Wrap at the unit's own data size, then double the index for the
+    // backend's scaled eight-byte addressing.
+    J.Alu(jaAnd, jw32, JReg(Address), JImm(FDataMask shr 4));
 {$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
-    if PS2VectorAVX2 then
+    if (FIndex = 1) and PS2VectorAVX2 then
       J.StoreIndexedByte(jrSelf, Address, Integer(NativeInt(@FTouched) - NativeInt(Self)), 1);
 {$ENDIF}
     J.Shift(jsShl, jw32, Address, 1);
@@ -11758,7 +11870,9 @@ begin
       var Imm11 := Integer(Op and $7FF);
       if Imm11 >= $400 then
         Dec(Imm11, $800);
-      if (Kind in [$00, $01]) and CanIndexedQuadword((Op shr 21) and 15) then
+      var Full := ((Op shr 21) and 15) = $F;
+      if (Kind in [$00, $01]) and Full and FVectorMemorySafe and J.HasVectors
+        and (((FIndex = 0) and (FDataMask = $FFF)) or ((FIndex = 1) and (FDataMask = $3FFF))) then
       begin
         if Kind = $00 then
           EmitIndexedQuadword(Integer((Op shr 16) and 31), Base, Imm11, False, False)
@@ -13906,6 +14020,8 @@ end;
 // cannot release one that reads no VF register either.
 procedure TPS2VU0.RunUntilBlocked;
 begin
+  if KnownProbe then
+    Exit;
   FCore.HoldMath(True);
   try
     RunUntilBlockedHeld;
@@ -13914,10 +14030,226 @@ begin
   end;
 end;
 
-procedure TPS2VU0.RunUntilBlockedHeld;
+// A wait on a VI, an optional leading guard and a straight body ending
+// at another wait. The branch before that wait tests the same VI as
+// the wait, a register untouched by the entire body.
+function MakePollPath(var Path: TVUPollPath; Code: PByte; Limit, PC: Cardinal): Boolean;
+const
+  EmptyPair = UInt64($000002FF8000033C);
+  BranchBack = UInt64($000002FF400007FD);
 begin
-  if KnownProbe then
+  Result := False;
+  Path.Pairs := 0;
+  if PC > Limit + 1 - SizeOf(Path.Code) then
     Exit;
+  var Written: Cardinal := 0;
+  var Guard := -1;
+  // Leave the delay slot and all four pairs of the wait in the key.
+  for var I := 0 to High(Path.Code) - 5 do
+  begin
+    var P := Code + PC + I * 8;
+    var Lo := PCardinal(P)^;
+    if (PCardinal(P + 4)^ and $F8000000) <> 0 then
+      Exit;
+    if (Lo and $FFF0F800) = $50000000 then
+    begin
+      var R := Integer((Lo shr 16) and 15);
+      if I = 0 then
+        Guard := R
+      else
+      begin
+        if (I < 16) or ((Written and (Cardinal(1) shl R)) <> 0)
+          or ((PCardinal(P + 8)^ and $FE0007FF) <> $8000033C) or (PCardinal(P + 12)^ and $F8000000 <> 0)
+          or ((PCardinal(P + 16)^ and $FFFFF800) <> (Lo and $FFFFF800)) or (PCardinal(P + 20)^ <> $2FF)
+          or (PUInt64(P + 24)^ <> EmptyPair) or (PUInt64(P + 32)^ <> BranchBack) or (PUInt64(P + 40)^ <> EmptyPair) then
+          Exit;
+        Path.Guard := Guard;
+        Path.Wait := R;
+        Path.PC := PC;
+        Path.Pairs := I + 2;
+        Move((Code + PC)^, Path.Code, (Path.Pairs + 4) * 8);
+        Exit(True);
+      end;
+    end
+    // LQ/SQ, IADDIU/ISUBIU, MTIR, MOVE and RSQRT. No other branch,
+    // kick or observation can intervene before the terminal test.
+    else if (Lo shr 25) in [$00, $01] then
+      Continue
+    else if ((Lo shr 25) in [$08, $09]) or ((Lo and $FE0007FF) = $800003FC) then
+      Written := Written or (Cardinal(1) shl ((Lo shr 16) and 15))
+    else if ((Lo and $FE0007FF) <> $8000033C) and ((Lo and $FE0007FF) <> $800003BE) then
+      Exit;
+  end;
+end;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+// Poll bodies include the four waiting pairs. Check at least 22 pairs,
+// overlapping the last vector to stay inside the compared program.
+function SamePoll(A, B: PByte; Bytes: NativeInt): Boolean;
+asm
+        .       NOFRAME
+        vmovdqu64 zmm0, [rcx]
+        vmovdqu64 zmm1, [rcx + 64]
+        vmovdqu64 zmm2, [rcx + r8 - 64]
+        vpcmpuq k1, zmm0, [rdx], 4
+        vpcmpuq k2, zmm1, [rdx + 64], 4
+        vpcmpuq k3, zmm2, [rdx + r8 - 64], 4
+        korw    k1, k1, k2
+        cmp     r8, 192
+        jbe     @@Done
+        vmovdqu64 zmm0, [rcx + 128]
+        vpcmpuq k2, zmm0, [rdx + 128], 4
+        korw    k1, k1, k2
+        cmp     r8, 256
+        jbe     @@Done
+        vmovdqu64 zmm0, [rcx + 192]
+        vpcmpuq k2, zmm0, [rdx + 192], 4
+        korw    k1, k1, k2
+@@Done:
+        kortestw k1, k3
+        sete    al
+        vzeroupper
+end;
+
+procedure SaveBlockedVF(Src, Dest: Pointer);
+asm
+        .       NOFRAME
+        vmovdqu64 zmm0, [rcx]
+        vmovdqu64 [rdx], zmm0
+        vmovdqu64 zmm1, [rcx + 64]
+        vmovdqu64 [rdx + 64], zmm1
+        vmovdqu64 zmm2, [rcx + 128]
+        vmovdqu64 [rdx + 128], zmm2
+        vmovdqu64 zmm3, [rcx + 192]
+        vmovdqu64 [rdx + 192], zmm3
+        vmovdqu64 zmm0, [rcx + 256]
+        vmovdqu64 [rdx + 256], zmm0
+        vmovdqu64 zmm1, [rcx + 320]
+        vmovdqu64 [rdx + 320], zmm1
+        vmovdqu64 zmm2, [rcx + 384]
+        vmovdqu64 [rdx + 384], zmm2
+        vmovdqu64 zmm3, [rcx + 448]
+        vmovdqu64 [rdx + 448], zmm3
+        vzeroupper
+end;
+
+function SameVIWide(A, B: Pointer): Boolean;
+asm
+        .       NOFRAME
+        vmovdqu64 zmm0, [rcx]
+        vpcmpuq k1, zmm0, [rdx], 4
+        kortestw k1, k1
+        sete    al
+        vzeroupper
+end;
+
+procedure TraceTurns(PC, Dest: Pointer);
+asm
+        .       NOFRAME
+        vbroadcasti32x4 zmm0, [rcx]
+        vmovdqu64 [rdx], zmm0
+        vmovdqu64 [rdx + 64], zmm0
+        vzeroupper
+end;
+
+function ReadyForPoll(Ready: PInt64; Cycle: Int64): Boolean;
+asm
+        .       NOFRAME
+        vpbroadcastq zmm0, rdx
+        vpcmpq  k1, zmm0, [rcx], 1
+        vpcmpq  k2, zmm0, [rcx + 64], 1
+        vpcmpq  k3, zmm0, [rcx + 128], 1
+        vpcmpq  k4, zmm0, [rcx + 192], 1
+        korw    k1, k1, k2
+        korw    k3, k3, k4
+        kortestw k1, k3
+        sete    al
+        vzeroupper
+end;
+{$ENDIF}
+
+function TPS2VU0.LeavePoll(out Lead: Integer): Integer;
+const
+  EmptyPair = UInt64($000002FF8000033C);
+  BranchBack = UInt64($000002FF400007FD);
+begin
+  Result := 0;
+  var C := FCore;
+  if not SpinSkips or not FProbeKnown or not FSpinValid or (FSpinPairs <> 4) or not FSpinVFFree
+    or (FProbeTouched <> C.Touched) or (FProbeTouches <> FTouches) or not C.FVectorMemorySafe
+    or (C.RunTrace <> nil) or Assigned(C.JitProfile) or C.FKickPending or (C.FLoadReg <> -1)
+    or C.S.EndPending or (C.FJitClipCount <> 0) or (C.S.PDelay <> 0) or (C.S.QDelay <> 0) or not C.FUseJit then
+    Exit;
+  var Head := C.S.BranchTarget;
+  if (Head > C.FCodeMask - 31) or (C.S.TPC < Head) or (C.S.TPC > Head + 24)
+    or (((C.S.TPC or Head) and 7) <> 0) or (C.S.BranchPending <> (C.S.TPC = Head + 24)) then
+    Exit;
+  var P := C.FCode + Head;
+  var Cond := PCardinal(P)^;
+  if ((Cond and $FFF0F800) <> $50000000) or (PCardinal(P + 4)^ <> $2FF)
+    or (Word(VI[(Cond shr 16) and 15]) <> Word(VI[0])) or (PUInt64(P + 8)^ <> EmptyPair)
+    or (PUInt64(P + 16)^ <> BranchBack) or (PUInt64(P + 24)^ <> EmptyPair) then
+    Exit;
+  var PC := Cardinal(Integer(Head) + 8 + 8 * SignExt11(Cond)) and C.FCodeMask;
+  var Path: ^TVUPollPath := @FPollPaths[(PC shr 3) and High(FPollPaths)];
+  var Valid := (Path.Pairs <> 0) and (Path.PC = PC);
+  if Valid then
+  begin
+    var Bytes := (Path.Pairs + 4) * 8;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    if PS2VectorAVX512 then
+      Valid := SamePoll(C.FCode + PC, @Path.Code, Bytes)
+    else
+{$ENDIF}
+      Valid := CompareMem(C.FCode + PC, @Path.Code, Bytes);
+  end;
+  if not Valid then
+    if not MakePollPath(Path^, C.FCode, C.FCodeMask, PC) then
+      Exit;
+  if ((Path.Guard >= 0) and (Word(VI[Path.Guard]) = Word(VI[0]))) or (Word(VI[Path.Wait]) = Word(VI[0])) then
+    Exit;
+  Lead := ((4 - Integer((C.S.TPC - Head) shr 3)) and 3) + 2;
+  var Total := Lead + Path.Pairs;
+  if Total > 32 then
+    Exit;
+  // A scheduled Single operation can set host inexact where the
+  // shorter run used exact Double arithmetic. Keep both original
+  // budgets until that sticky bit is set and exceptions are masked.
+  if (ReadHostMXCSR and $1FA0) <> $1FA0 then
+  begin
+    Lead := 0;
+    Exit(Total);
+  end;
+  // The remaining pairs of the wait are branches and empty slots.
+  // No result is pending. The next 32-pair run replaces their trace.
+  C.S.BranchPending := False;
+  C.S.BranchTarget := PC;
+  C.S.TPC := PC;
+  C.FBranchReg := -1;
+  C.FBranchOld := C.FLoadOld;
+  C.FClipVisible := C.S.ClipBase;
+  Inc(C.S.Cycles, Lead);
+  Inc(C.Executed, Lead);
+  Result := Total;
+end;
+
+procedure TPS2VU0.RunUntilBlockedHeld;
+
+  procedure BlockHere;
+  begin
+    FBlocked := True;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    if PS2VectorAVX512 then
+      SaveBlockedVF(@VF[0], @FBlockVF[0])
+    else
+{$ENDIF}
+      Move(VF[0], FBlockVF[0], SizeOf(FBlockVF));
+    Move(VI[0], FBlockVI[0], SizeOf(FBlockVI));
+    if FSpinValid then
+      NoteProbe;
+  end;
+
+begin
   if FBlocked and SameWords(@VI[0], @FBlockVI[0], SizeOf(FBlockVI) div 8) then
     if SameWords(@VF[0], @FBlockVF[0], SizeOf(FBlockVF) div 8) then
     begin
@@ -13939,6 +14271,31 @@ begin
       NoteProbe;
       Exit;
     end;
+  if FBlocked then
+  begin
+    var Lead: Integer;
+    var Total := LeavePoll(Lead);
+    if Total <> 0 then
+    begin
+      // The first probe starts inside the body and cannot return to
+      // its start. The next 32 pairs overwrite the entire trace suffix.
+      FBlocked := False;
+      FSpinValid := False;
+      if Lead = 0 then
+      begin
+        FCore.Run(16);
+        FCore.Run(Total - 16);
+      end
+      else
+      begin
+        FCore.Run(Total - Lead);
+        Inc(FCore.Touched); // The straight part of the probe was a separate run.
+      end;
+      FinishPoll(Total - 16, 32);
+      BlockHere;
+      Exit;
+    end;
+  end;
   FBlocked := False;
   // Short runs first: a released program often goes back to waiting soon.
   var Chunk := 16;
@@ -13948,19 +14305,131 @@ begin
     FCore.Run(Chunk);
     Dec(Budget, Chunk);
     Chunk := Min(Chunk * 2, 4096);
-    if FCore.S.Running and Spins then
+    if FCore.S.Running and Spins(Chunk) then
     begin
-      FBlocked := True;
-      Move(VF[0], FBlockVF[0], SizeOf(FBlockVF));
-      Move(VI[0], FBlockVI[0], SizeOf(FBlockVI));
+      BlockHere;
       Break;
     end;
   end;
 end;
 
-// Runs up to 64 pairs: True when the program came back to the same TPC with
-// the same registers (a loop that waits).
-function TPS2VU0.Spins: Boolean;
+// IBEQ/IBNE falls through to a branch back, with both delay slots empty.
+// No register changes until the EE releases the poll at the next interlock.
+function TPS2VU0.PollTurn(StopTPC: Cardinal): Boolean;
+const
+  EmptyPair = UInt64($000002FF8000033C);
+  BranchBack = UInt64($000002FF400007FD);
+begin
+  var C := FCore;
+  var PC := C.S.TPC;
+  if ((PC and 7) <> 0) or (PC > C.FCodeMask - 31) or ((StopTPC >= PC) and (StopTPC < PC + 32))
+    or C.S.BranchPending or C.S.EndPending or C.FKickPending
+    or (C.FLoadReg <> -1) or (C.FJitClipCount <> 0) or (C.RunTrace <> nil) or Assigned(C.JitProfile) then
+    Exit(False);
+  var Code := C.FCode + PC;
+  var Op := PCardinal(Code)^;
+  if not ((Op shr 25) in [$28, $29]) or (PCardinal(Code + 4)^ <> $2FF)
+    or (PUInt64(Code + 8)^ <> EmptyPair) or (PUInt64(Code + 16)^ <> BranchBack)
+    or (PUInt64(Code + 24)^ <> EmptyPair) then
+    Exit(False);
+  var Equal := Word(VI[(Op shr 11) and 15]) = Word(VI[(Op shr 16) and 15]);
+  Result := Equal <> ((Op shr 25) = $28);
+end;
+
+procedure TPS2VU0.FinishPoll(Done, NextChunk: Integer);
+begin
+  var Left := 64 - Done;
+  var Phase := Left and 3;
+  var PC := FCore.S.TPC;
+  // The poll reads neither Q/P nor the flag queues. Retire results
+  // through the last issue and preserve the integer delay history.
+  var LastIssue := FCore.S.Cycles + Left + NextChunk - 1;
+  var S: PPS2VUState := @FCore.S;
+  if (S.FlagQCount = 4) and (S.ClipQCount = 0) and (FCore.FJitClipCount = 0)
+    and (S.FlagQReady[0] <= LastIssue) and (S.FlagQReady[1] <= LastIssue)
+    and (S.FlagQReady[2] <= LastIssue) and (S.FlagQReady[3] <= LastIssue) then
+  begin
+    // Draining a full queue leaves its final entry in every slot.
+    S.MACBase := S.FlagQMAC[3];
+    S.StatusBase := S.FlagQStatus[3];
+    for var K := 0 to 2 do
+    begin
+      S.FlagQMAC[K] := S.MACBase;
+      S.FlagQStatus[K] := S.StatusBase;
+      S.FlagQReady[K] := S.FlagQReady[3];
+    end;
+    S.FlagQCount := 0;
+    FCore.FClipVisible := S.ClipBase;
+  end
+  else
+    FCore.FinishFastFlags(0, LastIssue, LastIssue);
+  FCore.FBranchReg := -1;
+  FCore.FBranchOld := FCore.FLoadOld;
+  FCore.S.BranchTarget := PC;
+  FCore.S.TPC := PC + Cardinal(Phase * 8);
+  FCore.S.BranchPending := Phase = 3;
+  FCore.AdvanceCycles(Left + NextChunk);
+  Inc(FCore.Executed, Left + NextChunk);
+  Inc(FSkippedTurns, (Left + NextChunk) div 4);
+  Inc(FCore.Touched, (Left + 1) div 2 + 1);
+  for var I := 0 to 3 do
+    FSpinPC[I] := PC + Cardinal((I + Phase) and 3) * 8;
+  // The run contains whole turns. The final probe then overwrites
+  // only the suffix corresponding to each straight part of one turn.
+  var TraceAt := Length(FCore.LoopTrace) - NextChunk;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if PS2VectorAVX512 and (NextChunk = 32) then
+    TraceTurns(@FSpinPC[0], @FCore.LoopTrace[TraceAt])
+  else
+{$ENDIF}
+    for var I := 0 to NextChunk div 4 - 1 do
+      PPS2Reg128(@FCore.LoopTrace[TraceAt + I * 4])^ := PPS2Reg128(@FSpinPC[0])^;
+  // Phases 0 and 2 finish on two whole pairs. The other phases
+  // end on one pair after a run of three or a delay slot and two.
+  var Last := High(FCore.LoopTrace);
+  Inc(FCore.Touched, 2);
+  case Phase of
+    1:
+      begin
+        FCore.LoopTrace[Last - 2] := FSpinPC[0];
+        FCore.LoopTrace[Last - 1] := FSpinPC[1];
+      end;
+    3:
+      begin
+        FCore.LoopTrace[Last - 1] := FSpinPC[1];
+        Inc(FCore.Touched);
+      end;
+  end;
+  var Drained := (FCore.S.FlagQCount = 0) and (FCore.S.ClipQCount = 0);
+  if not Drained then
+    FCore.FinishFastFlags(0, FCore.S.Cycles + 3, FCore.S.Cycles + 3);
+  Inc(FCore.S.Cycles, 4);
+  Inc(FCore.Executed, 4);
+  Inc(FSkippedTurns);
+  // The four checked pairs cannot change anything but the clock once
+  // the queues and scalar units have drained. A restored horizon may
+  // still leave VF lanes pending at the start of the final turn.
+  if not Drained then
+    Exit;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if PS2VectorAVX512 then
+  begin
+    if not ReadyForPoll(@FCore.FReadyAny[0], FCore.S.Cycles - 4) then
+      Exit;
+  end
+  else
+{$ENDIF}
+    for var R := 0 to 31 do
+      if FCore.FReadyAny[R] > FCore.S.Cycles - 4 then
+        Exit;
+  for var I := 0 to 3 do
+    PUInt64(@FSpinWords[I * 2])^ := PUInt64(FCore.FCode + FSpinPC[I])^;
+  RememberSpin(4, 4, True);
+end;
+
+// Probe up to 64 pairs for a return to the same TPC and registers. NextChunk
+// is the run before the next probe, or zero when probing a blocked program.
+function TPS2VU0.Spins(NextChunk: Integer): Boolean;
 var
   SavedVF: array[0..31] of TPS2Reg128;
   SavedVI: array[0..15] of Cardinal;
@@ -13996,6 +14465,14 @@ begin
       SameWords(@VI[0], @SavedVI[0], SizeOf(SavedVI) div 8) then
     begin
       NoteSpin(Done, Before, LoadReg, BranchReg, LoadOld, BranchOld);
+      Exit(True);
+    end;
+    if SpinSkips and (NextChunk >= 4) and (NextChunk <= Length(FCore.LoopTrace)) and ((NextChunk and 3) = 0)
+      and (FCore.S.QDelay <= NextChunk) and (FCore.S.PDelay <= NextChunk) and PollTurn(TPC) then
+    begin
+      // This probe cannot return to its start. Finish it at the exact phase
+      // of the poll, then account for the next run of whole turns.
+      FinishPoll(Done, NextChunk);
       Exit(True);
     end;
   end;
@@ -14044,13 +14521,19 @@ begin
     FSpinWords[K * 2] := Lower;
     FSpinWords[K * 2 + 1] := Upper;
   end;
+  RememberSpin(Pairs, C.S.Cycles - Before.Cycles, VFFree);
+end;
+
+procedure TPS2VU0.RememberSpin(Pairs: Integer; Cycles: Int64; VFFree: Boolean);
+begin
+  var C := FCore;
   FSpinPairs := Pairs;
-  FSpinCycles := C.S.Cycles - Before.Cycles;
+  FSpinCycles := Cycles;
   FSpinState := C.S;
-  FSpinLoadReg := LoadReg;
-  FSpinBranchReg := BranchReg;
-  FSpinLoadOld := LoadOld;
-  FSpinBranchOld := BranchOld;
+  FSpinLoadReg := C.FLoadReg;
+  FSpinBranchReg := C.FBranchReg;
+  FSpinLoadOld := C.FLoadOld;
+  FSpinBranchOld := C.FBranchOld;
   FSpinVFFree := VFFree;
   FSpinValid := True;
 end;
@@ -14079,6 +14562,13 @@ end;
 function TPS2VU0.SpinCodeSame: Boolean;
 begin
   var Code := FCore.FCode;
+{$IF DEFINED(CPUX64)}
+  if FSpinPairs = 4 then
+    Exit((PUInt64(Code + FSpinPC[0])^ = PUInt64(@FSpinWords[0])^) and
+      (PUInt64(Code + FSpinPC[1])^ = PUInt64(@FSpinWords[2])^) and
+      (PUInt64(Code + FSpinPC[2])^ = PUInt64(@FSpinWords[4])^) and
+      (PUInt64(Code + FSpinPC[3])^ = PUInt64(@FSpinWords[6])^));
+{$ENDIF}
   for var K := 0 to FSpinPairs - 1 do
     if (PCardinal(Code + FSpinPC[K])^ <> FSpinWords[K * 2]) or
       (PCardinal(Code + FSpinPC[K] + 4)^ <> FSpinWords[K * 2 + 1]) then
@@ -14094,6 +14584,71 @@ begin
   VFWritten := 0;
 end;
 
+// Compare all sixteen VI registers in one reduction, including high bits.
+function SameVI(A, B: PUInt64): Boolean;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+asm
+        .       NOFRAME
+        movdqu  xmm0, [rcx]
+        movdqu  xmm1, [rcx + 16]
+        movdqu  xmm2, [rcx + 32]
+        movdqu  xmm3, [rcx + 48]
+        movdqu  xmm4, [rdx]
+        movdqu  xmm5, [rdx + 16]
+        pcmpeqd xmm0, xmm4
+        pcmpeqd xmm1, xmm5
+        movdqu  xmm4, [rdx + 32]
+        movdqu  xmm5, [rdx + 48]
+        pcmpeqd xmm2, xmm4
+        pcmpeqd xmm3, xmm5
+        pand    xmm0, xmm1
+        pand    xmm2, xmm3
+        pand    xmm0, xmm2
+        pmovmskb eax, xmm0
+        cmp     eax, $FFFF
+        sete    al
+end;
+{$ELSE}
+begin
+  Result := SameWords(A, B, 8);
+end;
+{$ENDIF}
+
+// The mask is nonzero. Most EE transfers set just one bit.
+function FirstWrittenVF(Bits: Cardinal): Integer;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+asm
+        .       NOFRAME
+        bsf     eax, ecx
+end;
+{$ELSE}
+begin
+  Result := 0;
+  while (Bits and 1) = 0 do
+  begin
+    Inc(Result);
+    Bits := Bits shr 1;
+  end;
+end;
+{$ENDIF}
+
+// Only for VF-independent loops. Each changed register in a run of
+// distinct transfers adds a sixteen-pair run before the following probe.
+function RefreshVF(VF, Blocked: PPS2Reg128; Written: Cardinal): Integer; inline;
+begin
+  Result := 0;
+  while Written <> 0 do
+  begin
+    var R := FirstWrittenVF(Written);
+    if (VF[R].Lo <> Blocked[R].Lo) or (VF[R].Hi <> Blocked[R].Hi) then
+    begin
+      Inc(Result);
+      Blocked[R] := VF[R];
+    end;
+    Written := Written and (Written - 1);
+  end;
+end;
+
 // RunUntilBlockedHeld's probe where nothing but VI and VF registers the EE
 // wrote can have changed since the last probe found the known loop (the
 // core's state then, cycles aside, the known loop's): what the probe below
@@ -14103,36 +14658,43 @@ function TPS2VU0.KnownProbe: Boolean;
 begin
   Result := False;
   if not FProbeKnown or not FBlocked or not SpinSkips or not FSpinValid or (FProbeTouched <> FCore.Touched) or
-    (FProbeTouches <> FTouches) or not SameWords(@VI[0], @FBlockVI[0], SizeOf(FBlockVI) div 8) or
-    not SpinCodeSame then
+    (FProbeTouches <> FTouches) then
     Exit;
-  var Written := VFWritten;
-  var Same := True;
-  var R := 0;
-  var Bits := Written;
-  while Bits <> 0 do
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if PS2VectorAVX512 then
   begin
-    if (Bits and 1) <> 0 then
-      if (VF[R].Lo <> FBlockVF[R].Lo) or (VF[R].Hi <> FBlockVF[R].Hi) then
-      begin
-        Same := False;
-        Break;
-      end;
-    Bits := Bits shr 1;
-    Inc(R);
-  end;
-  if Same then
-    SkipSpin(1)
-  else if FSpinVFFree and (16 mod FSpinPairs = 0) then
-  begin
-    SkipSpin(16 div FSpinPairs + 1);
-    // (The others are as blocked.)
-    for var K := 0 to 31 do
-      if ((Written shr K) and 1) <> 0 then
-        FBlockVF[K] := VF[K];
+    if not SameVIWide(@VI[0], @FBlockVI[0]) then
+      Exit;
   end
   else
+{$ENDIF}
+    if not SameVI(@VI[0], @FBlockVI[0]) then
+      Exit;
+  if not SpinCodeSame then
     Exit;
+  var Written := VFWritten;
+  var Turns := 1;
+  if Written <> 0 then
+    if FSpinVFFree and (FSpinPairs = 4) then
+    begin
+      // One probe even when several registers changed since the last.
+      if RefreshVF(@VF[0], @FBlockVF[0], Written) <> 0 then
+        Turns := 5;
+    end
+    else if FSpinVFFree and (16 mod FSpinPairs = 0) then
+    begin
+      if RefreshVF(@VF[0], @FBlockVF[0], Written) <> 0 then
+        Inc(Turns, 16 div FSpinPairs);
+    end
+    else
+      while Written <> 0 do
+      begin
+        var R := FirstWrittenVF(Written);
+        if (VF[R].Lo <> FBlockVF[R].Lo) or (VF[R].Hi <> FBlockVF[R].Hi) then
+          Exit;
+        Written := Written and (Written - 1);
+      end;
+  SkipSpin(Turns);
   VFWritten := 0;
   Result := True;
 end;
@@ -14143,6 +14705,34 @@ begin
   Inc(FCore.S.Cycles, Turns * FSpinCycles);
   Inc(FCore.Executed, Turns * FSpinPairs);
   Inc(FSkippedTurns, Turns);
+end;
+
+function TPS2VU0.SyncVFPair: Boolean;
+begin
+  if FCore.S.Running then
+    RunUntilBlocked;
+  if not FCore.S.Running then
+    Exit(True);
+  // Only a successful probe can leave this exact certificate. There
+  // are no code or register writes before the second VF read.
+  Result := SpinSkips and FBlocked and FSpinValid and FProbeKnown and (VFWritten = 0)
+    and (FProbeTouched = FCore.Touched) and (FProbeTouches = FTouches);
+  if Result then
+    SkipSpin(1);
+end;
+
+function TPS2VU0.BeginVFTransfers: Boolean;
+begin
+  Result := FCore.S.Running and FSpinVFFree and (FSpinPairs = 4) and KnownProbe;
+end;
+
+// BeginVFTransfers ran the first probe. Each distinct register except
+// the last has been seen by one subsequent probe; a changed value adds
+// sixteen pairs before that probe. The loop cannot observe VF itself.
+procedure TPS2VU0.EndVFTransfers(Written, Last: Cardinal; Count: Integer);
+begin
+  SkipSpin(Count - 1 + 4 * RefreshVF(@VF[0], @FBlockVF[0], Written));
+  VFWritten := Last;
 end;
 
 procedure TPS2VU0.Interlock;

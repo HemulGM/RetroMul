@@ -6,7 +6,7 @@ uses
   System.Classes, System.SysUtils;
 
 const
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   PhysicalCDSupported = True;
   {$ELSE}
   PhysicalCDSupported = False;
@@ -75,7 +75,7 @@ uses
   System.Hash, System.Math,
   {$IF Defined(MSWINDOWS)}
   Core.CD.Physical.Windows,
-  {$ELSEIF Defined(LINUX) and not Defined(ANDROID)}
+  {$ELSEIF Defined(LINUX)}
   Core.CD.Physical.Linux,
   {$ENDIF}
   Core.Storage;
@@ -106,7 +106,7 @@ type
 
 function OpticalCDDrives: TArray<string>;
 begin
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   Result := PlatformOpticalDrives;
   {$ELSE}
   Result := nil;
@@ -115,7 +115,7 @@ end;
 
 function OpticalCDDriveExists(const Drive: string): Boolean;
 begin
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   Result := PlatformOpticalDriveExists(Drive);
   {$ELSE}
   Result := False;
@@ -125,7 +125,7 @@ end;
 function OpticalCDLocation(const Drive: string): string;
 begin
   Result := '';
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   var DeviceId := PlatformOpticalDriveId(Drive);
   if DeviceId <> '' then
     Result := DrivePrefix + DeviceId;
@@ -135,7 +135,7 @@ end;
 function OpticalCDDrive(const Location: string): string;
 begin
   Result := '';
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   if not Location.StartsWith(DrivePrefix, True) then
     Exit;
   var DeviceId := Location.Substring(Length(DrivePrefix));
@@ -162,7 +162,7 @@ end;
 
 function OpenDevice(const Drive: string): IPhysicalCDDevice;
 begin
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   Result := OpenPlatformOpticalDisc(Drive);
   {$ELSE}
   raise EReadError.Create('Optical drive is unavailable.');

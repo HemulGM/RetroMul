@@ -39,7 +39,7 @@ type
 
 implementation
 
-{$IF Defined(LINUX) and not Defined(ANDROID)}
+{$IF Defined(LINUX)}
 // FMX.Platform.Linux reads MAINICON as PNG RCDATA when creating each window.
 {$R '..\RetroMul.dres'}
 {$ENDIF}

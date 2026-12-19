@@ -87,7 +87,7 @@ type
     procedure Stop;
     procedure StopOnError;
     procedure TimerUpdateTimer(Sender: TObject);
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     procedure FramePollTick;
     {$ENDIF}
     function UpdateFrame: Boolean;
@@ -645,7 +645,7 @@ procedure TSessionController.SyncActivity;
 begin
   if FState.Session.SnapshotBusy then
   begin
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     FView.SetFramePollEnabled(False);
     {$ENDIF}
     FView.TimerUpdate.Enabled := False;
@@ -759,7 +759,7 @@ begin
   var NeedsFrames := (FState.Session.Emulation <> nil) and
     not FState.Session.EmulationFaulted and not FState.Session.Emulation.IsPaused;
   FView.TimerUpdate.Enabled := NeedsInput or NeedsFrames;
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   FView.SetFramePollEnabled(NeedsFrames and (FState.Settings.View = nil));
   {$ENDIF}
   {$ENDIF}
@@ -1332,15 +1332,15 @@ begin
                   Title := Source.DisplayName;
               end;
             end;
-            Core := CreateEmulationCore(Stream, Storage, Path, TargetPlatform, PreferredPlatform);
+            Core := LoadEmulationCore(Stream, Storage, Path, TargetPlatform, PreferredPlatform, ErrorText);
             CheckCancelled();
-            if Assigned(Configure) then
+            if (Core <> nil) and Assigned(Configure) then
               Configure(Core);
           finally
             Stream.Free;
           end;
           var Info: IEmulationSnapshotLocation;
-          if OfferAutosave and Core.SupportsSnapshots and Supports(Core, IEmulationSnapshotLocation, Info) then
+          if (Core <> nil) and OfferAutosave and Core.SupportsSnapshots and Supports(Core, IEmulationSnapshotLocation, Info) then
             Autosave := FindAutosave(Storage, Info.GetSnapshotDirectory);
         except
           on E: ECoreSelectionRequired do
@@ -1704,7 +1704,7 @@ begin
   end;
 end;
 
-{$IF Defined(LINUX) and not Defined(ANDROID)}
+{$IF Defined(LINUX)}
 procedure TSessionController.FramePollTick;
 begin
   if not FView.TimerUpdate.Enabled or FState.Session.SnapshotBusy or
@@ -1738,7 +1738,7 @@ begin
 
   var Video: TEmulationVideoFrame;
   var NewFrame: Boolean;
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   // The dedicated platform timer owns frame retrieval while it is active.
   if FView.HasFramePoll then
     NewFrame := False

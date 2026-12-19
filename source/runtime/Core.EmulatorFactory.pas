@@ -11,6 +11,9 @@ function CreateEmulationCore(const FileName: string): IEmulationCore; overload;
 // RomName always identifies the original location, including an enclosing archive.
 function CreateEmulationCore(Stream: TStream; const Storage: IStorage; const RomName: string = ''; const PlatformId: string = ''; const PreferredPlatformId: string = ''): IEmulationCore; overload;
 
+// Returns nil and a diagnostic for invalid media. Platform selection and cancellation are unchanged.
+function LoadEmulationCore(Stream: TStream; const Storage: IStorage; const RomName, PlatformId, PreferredPlatformId: string; out MediaError: string): IEmulationCore;
+
 implementation
 
 uses
@@ -32,6 +35,15 @@ end;
 
 function CreateEmulationCore(Stream: TStream; const Storage: IStorage; const RomName, PlatformId, PreferredPlatformId: string): IEmulationCore;
 begin
+  var MediaError: string;
+  Result := LoadEmulationCore(Stream, Storage, RomName, PlatformId, PreferredPlatformId, MediaError);
+  if MediaError <> '' then
+    raise ECoreInvalidMedia.Create(MediaError);
+end;
+
+function LoadEmulationCore(Stream: TStream; const Storage: IStorage; const RomName, PlatformId, PreferredPlatformId: string; out MediaError: string): IEmulationCore;
+begin
+  MediaError := '';
   // Core constructors must read per-game hardware settings before boot.
   // The scope is local to this loader thread and is restored on every exit.
   var GameSettings := TStorage.BeginGameSettings(Storage, RomName);
@@ -42,7 +54,7 @@ begin
     var Position := Stream.Position;
     var LoadError: string;
     try
-      Exit(CreateEmulationCore(Stream, Storage, RomName, PreferredPlatformId));
+      Exit(LoadEmulationCore(Stream, Storage, RomName, PreferredPlatformId, '', MediaError));
     except
       on E: EAbort do
         raise;
@@ -95,7 +107,20 @@ begin
   end;
   var Context := TCoreLoadContext.Create(Stream, Storage, RomName);
   try
-    var Match := ResolveEmulationCore(Context, PlatformId);
+    // Android64 can halt while unwinding through the context cleanup.
+    // Consume a definitive media failure before leaving this frame.
+    var Match: TCoreMatch;
+    try
+      Match := ResolveEmulationCore(Context, PlatformId);
+    except
+      on E: ECoreInvalidMedia do
+      begin
+        MediaError := E.Message;
+        if MediaError = '' then
+          MediaError := E.ClassName;
+        Exit(nil);
+      end;
+    end;
     if Match = nil then
     begin
       if PlatformId <> '' then

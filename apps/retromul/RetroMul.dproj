@@ -557,10 +557,7 @@
         <DCCReference Include="..\..\source\runtime\Core.InputConfig.pas"/>
         <DCCReference Include="..\..\dependencies\FMXInput\FMXInput.pas"/>
         <DCCReference Include="platform\RM.DocumentTransfer.Android.pas"/>
-        <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Android.AudioTrack.pas"/>
         <DCCReference Include="..\..\dependencies\DelphiWinUI3\Fixes\D13\FMX.Platform.Win.pas"/>
-        <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Windows.MMSystem.pas"/>
-        <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Linux.Alsa.pas"/>
         <DCCReference Include="..\..\source\media\cd\Core.CD.Physical.Linux.pas"/>
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Apple.AudioQueue.pas"/>
         <DCCReference Include="..\..\dependencies\PCMAudio\PCM.Audio.Null.pas"/>

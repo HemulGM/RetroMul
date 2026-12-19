@@ -16,7 +16,7 @@ type
   private
     FMenuShortcut: TGamepadMenuShortcut;
     F11Down: Boolean;
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     FShortcutHeld, FShortcutPressed: set of Byte;
     {$ENDIF}
     function RuntimeContext: TInputRuntimeContext;
@@ -506,7 +506,7 @@ begin
     (not FState.Session.OpeningRom or DialogActive);
   if not FState.Input.Manager.Enabled then
   begin
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     FShortcutHeld := [];
     FShortcutPressed := [];
     {$ENDIF}
@@ -542,7 +542,7 @@ begin
   end;
   {$ENDIF}
   var Keys := ReadHostKeys(FState.Input.Manager);
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   // Linux may deliver keys to FMX without exposing the keyboard to evdev.
   // Merge both sources before edge detection, including taps between polls.
   // Snapshot dialogs can clear KeysDown while the physical key is still held.
@@ -728,7 +728,7 @@ begin
   begin
     if (FState.Session.Emulation <> nil) and ((FView.Focused = nil) or not (FView.Focused.GetObject is TCustomEdit)) then
     begin
-      {$IF Defined(LINUX) and not Defined(ANDROID)}
+      {$IF Defined(LINUX)}
       var Shortcut := HostKeyCode(Key, KeyChar);
       if (Shortcut in [vkF5, vkF6, vkF8, vkEscape]) and FState.Input.Manager.Enabled and
         not FState.Input.Manager.Capturing and not FState.Session.OpeningRom then
@@ -846,7 +846,7 @@ end;
 
 procedure TInputController.FormKeyUp(Sender: TObject; var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
 begin
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   if not FState.Input.DispatchingInput and (Key <= High(Byte)) then
     Exclude(FShortcutHeld, Key);
   {$ENDIF}

@@ -53,7 +53,7 @@ implementation
 {$IF Defined(MSWINDOWS)}
 uses
   Winapi.MMSystem, PCM.Audio.Windows.MMSystem;
-{$ELSEIF Defined(LINUX) and not Defined(ANDROID)}
+{$ELSEIF Defined(LINUX)}
 
 uses
   PCM.Audio.Backend, PCM.Audio.Linux.Alsa, PCM.Audio.Linux.PulseAudio;
@@ -170,7 +170,7 @@ begin
       Result := nil;
   end;
 end;
-{$ELSEIF Defined(LINUX) and not Defined(ANDROID)}
+{$ELSEIF Defined(LINUX)}
 
 type
   TLinuxMicrophone = class(TInterfacedObject, IMicrophoneSource)
@@ -377,7 +377,7 @@ begin
   Result := TryOpenMicrophone(DeviceId);
   if (Result = nil) and (DeviceId <> WAVE_MAPPER) then
     Result := TryOpenMicrophone(WAVE_MAPPER);
-  {$ELSEIF Defined(LINUX) and not Defined(ANDROID)}
+  {$ELSEIF Defined(LINUX)}
   var Revision: Integer;
   var Source := TLinuxMicrophone.Create;
   try

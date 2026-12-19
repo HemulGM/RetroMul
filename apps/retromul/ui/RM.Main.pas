@@ -145,7 +145,7 @@ type
   private
     // The concrete controller types are private to the implementation.
     FControllers: TObject;
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     FFramePollEnabled: Boolean;
     FFramePollBusy: Boolean;
     FFramePollService: IFMXTimerService;
@@ -160,7 +160,7 @@ type
     {$IFNDEF ISMOBILE}
     FHelpResumeCore: IEmulationCore;
     {$ENDIF}
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     procedure PollVideoFrame;
     procedure AttachFramePoll;
     procedure DetachFramePoll;
@@ -264,13 +264,13 @@ type
     function CreateCore(const FileName: string): IEmulationCore; virtual;
     procedure DoOnSettingChange; override;
     procedure DoShow; override;
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     procedure CreateHandle; override;
     procedure DestroyHandle; override;
     procedure DoHide; override;
     {$ENDIF}
   public
-    {$IF Defined(LINUX) and not Defined(ANDROID)}
+    {$IF Defined(LINUX)}
     procedure SetFramePollEnabled(Enabled: Boolean);
     function HasFramePoll: Boolean;
     {$ENDIF}
@@ -328,8 +328,8 @@ uses
     Androidapi.JNI.GraphicsContentViewText, Androidapi.JNI.JavaTypes,
     Androidapi.JNI.Net
   {$ENDIF}
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
-    , Posix.Stdlib
+  {$IF Defined(LINUX)}
+    , FMXInput.FireLinux, Posix.Stdlib
   {$ENDIF};
 
 {$R *.fmx}
@@ -876,7 +876,7 @@ end;
 
 destructor TFormMain.Destroy;
 begin
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   SetFramePollEnabled(False);
   {$ENDIF}
   if TMethod(Application.OnException).Data = Self then
@@ -952,7 +952,9 @@ end;
 
 function TFormMain.CreateHostInput: TInputManager;
 begin
-  {$IF Defined(ANDROID) or Defined(IOS) or Defined(MSWINDOWS) or Defined(LINUX) or Defined(MACOS)}
+  {$IF Defined(LINUX)}
+  Result := TGamepadInputManager.Create(CreateLinuxWindowBackend);
+  {$ELSEIF Defined(ANDROID) or Defined(IOS) or Defined(MSWINDOWS) or Defined(MACOS)}
   Result := TGamepadInputManager.Create(CreateFMXInputBackend);
   {$ELSE}
   Result := nil;
@@ -1182,7 +1184,7 @@ begin
   TMessageManager.DefaultManager.SendMessage(Self, TInternalSettingChangedMessage.Create(StyleBook, Self), True);
 end;
 
-{$IF Defined(LINUX) and not Defined(ANDROID)}
+{$IF Defined(LINUX)}
 procedure TFormMain.PollVideoFrame;
 begin
   if FFramePollBusy or not HasFramePoll or (FControllers = nil) then
@@ -1271,7 +1273,7 @@ begin
   end;
   {$ENDIF}
   inherited;
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   AttachFramePoll;
   {$ENDIF}
   if FControllers <> nil then
@@ -1718,7 +1720,7 @@ begin
   if TNSWorkspace.Wrap(TNSWorkspace.OCClass.sharedWorkspace).openFile(StrToNSStr(Directory)) then
     Exit;
   {$ENDIF}
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  {$IF Defined(LINUX)}
   var Quoted := #39 + Directory.Replace(#39, #39 + '"' + #39 + '"' + #39) + #39;
   if Posix.Stdlib._system(PAnsiChar(UTF8String('xdg-open ' + Quoted))) = 0 then
     Exit;

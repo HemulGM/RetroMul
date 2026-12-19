@@ -6,7 +6,7 @@ uses
   System.StartUpCopy,
   System.Classes,
   FMX.Forms,
-  {$IFDEF IOS}
+  {$IF (Defined(ANDROID) or Defined(IOS))}
   FMX.Skia,
   {$ENDIF }
   Core.Input.Touch in '..\..\source\runtime\Core.Input.Touch.pas',
@@ -504,23 +504,17 @@ uses
   FMXInput in '..\..\dependencies\FMXInput\FMXInput.pas',
   {$IFDEF ANDROID}
   RM.DocumentTransfer.Android in 'platform\RM.DocumentTransfer.Android.pas',
-  {$ENDIF }
-  {$IF Defined(ANDROID) and not Defined(PCM_AUDIO_NULL)}
   PCM.Audio.Android.AudioTrack in '..\..\dependencies\PCMAudio\PCM.Audio.Android.AudioTrack.pas',
   {$ENDIF }
   {$IF Defined(MSWINDOWS)}
   FMX.Platform.Win in '..\..\dependencies\DelphiWinUI3\Fixes\D13\FMX.Platform.Win.pas',
-  {$ENDIF }
-  {$IF Defined(MSWINDOWS) and not Defined(PCM_AUDIO_NULL)}
   PCM.Audio.Windows.MMSystem in '..\..\dependencies\PCMAudio\PCM.Audio.Windows.MMSystem.pas',
   {$ENDIF }
-  {$IF Defined(LINUX) and not Defined(ANDROID) and not Defined(PCM_AUDIO_NULL)}
+  {$IF Defined(LINUX)}
+  Core.CD.Physical.Linux in '..\..\source\media\cd\Core.CD.Physical.Linux.pas',
   PCM.Audio.Linux.Alsa in '..\..\dependencies\PCMAudio\PCM.Audio.Linux.Alsa.pas',
   {$ENDIF }
-  {$IF Defined(LINUX) and not Defined(ANDROID)}
-  Core.CD.Physical.Linux in '..\..\source\media\cd\Core.CD.Physical.Linux.pas',
-  {$ENDIF }
-  {$IF (Defined(MACOS) or Defined(IOS)) and not Defined(PCM_AUDIO_NULL)}
+  {$IF (Defined(MACOS) or Defined(IOS))}
   PCM.Audio.Apple.AudioQueue in '..\..\dependencies\PCMAudio\PCM.Audio.Apple.AudioQueue.pas',
   {$ENDIF }
   PCM.Audio.Null in '..\..\dependencies\PCMAudio\PCM.Audio.Null.pas',
@@ -1283,8 +1277,7 @@ uses
 {$R *.res}
 
 begin
-  // Linux keeps FMXLinux's native Cairo canvas, including for Vulkan video.
-  {$IFDEF IOS}
+  {$IF (Defined(ANDROID) or Defined(IOS))}
   GlobalUseSkia := True;
   {$ENDIF}
   Application.Initialize;

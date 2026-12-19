@@ -377,7 +377,14 @@ procedure TCoreLoadContext.PrepareArchive;
 begin
   if FArchiveEntry or (FArchive <> nil) or not IsMediaArchive(FSourceName) then
     Exit;
-  FArchive := OpenMediaArchive(FStream, FSourceName, EffectiveStorage);
+  try
+    FArchive := OpenMediaArchive(FStream, FSourceName, EffectiveStorage);
+  except
+    on E: EAbort do
+      raise;
+    on E: Exception do
+      raise ECoreInvalidMedia.Create(E.Message);
+  end;
   FOwnedStream := TArchiveSourceStream.Create(FStream, FArchive);
   FStream := FOwnedStream;
 end;
@@ -943,6 +950,19 @@ begin
   end;
 end;
 
+// Another platform cannot repair a failed archive read.
+procedure ReadArchiveImage(const Archive: IArchiveContainer; Index: Integer; out Bytes: TBytes);
+begin
+  try
+    Archive.Read(Index, Bytes);
+  except
+    on E: EAbort do
+      raise;
+    on E: Exception do
+      raise ECoreInvalidMedia.Create(E.Message);
+  end;
+end;
+
 procedure SelectArchiveImage(Context: TCoreLoadContext);
 begin
   if Context.Archive = nil then
@@ -974,7 +994,7 @@ begin
       if not Suitable and (Size <= MAX_ARCHIVE_IMAGE_SIZE) then
       begin
         var Bytes: TBytes;
-        Archive.Read(i, Bytes);
+        ReadArchiveImage(Archive, i, Bytes);
         var Input := TBytesStream.Create(Bytes);
         try
           var Probe := TCoreLoadContext.Create(Input, Context.Storage, Context.RomName, Name, True);
@@ -1042,7 +1062,7 @@ begin
         if Assigned(Registration.ArchiveImageName) then
           Name := Registration.ArchiveImageName(Name);
       var Bytes: TBytes;
-      Archive.Read(Candidate, Bytes);
+      ReadArchiveImage(Archive, Candidate, Bytes);
       Context.LoadArchiveEntry(Bytes, Name);
       Exit;
     end;

@@ -44,7 +44,7 @@ begin
   TInterlocked.Exchange(RequestedBackend, Ord(TPCMAudioBackendKind.Auto));
 end;
 
-{$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+{$IF Defined(MSWINDOWS) or Defined(LINUX)}
 type
   TGameAudioOutput = class(TInterfacedObject, IPCMAudioBackend, IPCMAudioPlaybackControl, IPCMAudioBackendSelection)
   private
@@ -172,7 +172,7 @@ end;
 
 function CreateGameAudio(const Format: TPCMAudioFormat): TPCMAudio;
 begin
-  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   Result := TPCMAudio.Create(Format, TGameAudioOutput.Create(Format));
   {$ELSE}
   Result := TPCMAudio.Create(Format);

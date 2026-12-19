@@ -1362,6 +1362,49 @@ asm
         jmp     ProductRZ
 end;
 
+const
+  CMulRangeStart: array[0..7] of Cardinal = ($60000000, $60000000, $60000000, $60000000,
+    $60000000, $60000000, $60000000, $60000000);
+  CMulRangeWidth: array[0..7] of Cardinal = ($5DFFFFFF, $5DFFFFFF, $5DFFFFFF, $5DFFFFFF,
+    $5DFFFFFF, $5DFFFFFF, $5DFFFFFF, $5DFFFFFF);
+
+// Test both operands at once, stripping their sign bits by shifting
+// left. Signed zeros are allowed; other exponents outside 96..189
+// still use the ordinary sum guard and denormal handling.
+function MulRegistersRZ512(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+        vinserti128 ymm2, ymm0, xmm1, 1
+        vpslld  ymm2, ymm2, 1
+        vpsubd  ymm3, ymm2, [rip + CMulRangeStart]
+        vptestmd k1, ymm2, ymm2
+        vpcmpud k2, ymm3, [rip + CMulRangeWidth], 6
+        ktestw  k1, k2
+        vzeroupper
+        jnz     MulRegistersRZ
+        vmulps  xmm2, xmm0, xmm1
+  // The range check already supplied the eight nonzero bits. Fold the
+  // upper operand into the lower half, then mask powers of two there.
+        kshiftrw k3, k1, 4
+        vptestnmd k2, xmm0, [rip + CMantissa]
+        vmovdqa xmm0, xmm2
+        kandw   k1, k1, k2
+        ktestw  k1, k3
+        jz      @@Plain
+        cmp     byte ptr[rip + PS2MulLostBit], 0
+        je      @@Plain
+        vpslld  xmm3, xmm1, 1
+        vpslld  xmm4, xmm1, 2
+        vpternlogd xmm3, xmm4, xmm1, $2A
+        vptestmd k2, xmm3, [rip + COddBits]
+        kandw   k1, k1, k3
+        kandw   k1, k1, k2
+        vpmovm2d xmm4, k1
+        vpaddd  xmm0, xmm0, xmm4
+@@Plain:
+        XOR     eax, eax
+end;
+
 function ProductRZ(Context: Pointer): NativeUInt;
 asm
         .       NOFRAME
@@ -6768,7 +6811,10 @@ begin
       vrmMul:
         case Mode of
           rmTruncate:
-            Result := @MulRegistersRZ;
+            if VectorAVX512 then
+              Result := @MulRegistersRZ512
+            else
+              Result := @MulRegistersRZ;
           rmNearest:
             if VectorAVX512 then
               Result := @MulRegistersRN512

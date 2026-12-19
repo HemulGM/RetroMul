@@ -451,6 +451,7 @@ type
     FAccelerator: TPS2GSAccelerator;
     FVulkan, FHLE: Boolean;
     FHLEResolution, FHLETextureScale: Integer;
+    FNativeBounds: UInt64;
     FDisplayLUID: UInt64;
     FHLETextureFilter: TTexScaleFilter;
     FVulkanError: string;
@@ -504,6 +505,8 @@ type
     procedure RunSolo(const C: TPS2GSCommand; Drawer: TPS2GSDrawer);
     procedure CopyLocal(Buf, Pos, Reg: UInt64);
     procedure Kick(DrawingKick: Boolean; EmptyNative: Boolean = False);
+    function VertexOffset: UInt64; inline;
+    procedure StripVertex(const Vertex: TPS2GSVertex; DrawingKick, EmptyNative: Boolean; Off: UInt64);
     procedure SetupDraw;
     procedure DrawSpriteList(Data: PPS2Reg128; Count: Integer);
     function ShadowTriangle(const V0, V1, V2: TPS2GSVertex): PPS2GSCoverageMemo;
@@ -754,6 +757,7 @@ type
       EntryVertexOnly = 133;
       EntryEmptyTriangle = 134;
       EntrySprites = 135;
+      EntryNativeBounds = 136;
       ReadSlots = 8;
   private
     type
@@ -818,7 +822,7 @@ type
     destructor Destroy; override;
     procedure PutRegister(Index: Integer; Value: UInt64);
     procedure PutVertex(const Vertex: TPS2GSVertex; DrawingKick: Boolean);
-    procedure CompleteVertex(EmptyNative: Boolean); inline;
+    procedure CompleteVertex(EmptyNative: Boolean; Bounds: UInt64 = 0); inline;
     procedure PutImage(const Data: TPS2Reg128);
     procedure PutImages(Data: PByte; Count: Integer);
     // Read after what is queued (Need: see FReadNeed), handed over at once.
@@ -833,6 +837,11 @@ type
     // Entries queued so far.
     property Written: Int64 read FWrite;
   end;
+
+threadvar
+  // A scheduling hint only. The worker still consumes exactly the
+  // prefix acquired at the start of its current run.
+  GSQueuedEntries: Int64;
 
 var
   // Software sprites sampling one texture level take their texels' addresses
@@ -885,10 +894,21 @@ function TriangleCoverage(X0, Y0, X1, Y1, X2, Y2: Int64; SX0, SY0, SX1, SY1: Int
   {$MESSAGE FATAL 'CopyVertex copies 13 words'}
 {$IFEND}
 
-// A vertex copied word by word. (A record copy or Move takes it in pieces
-// that overlap; a copy of that copy then loads words two of those stores
-// wrote, which waits until the stores reach the cache: behind the GPU's
-// state stores, a long wait. Each word here comes from one store.)
+// Non-overlapping stores let the next copy forward each load from one store.
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+procedure CopyVertex(const Source: TPS2GSVertex; var Dest: TPS2GSVertex);
+asm
+        .       NOFRAME
+        movdqu  xmm0, [rcx]
+        movdqu  xmm1, [rcx + 16]
+        movdqu  xmm2, [rcx + 32]
+        mov     eax, [rcx + 48]
+        movdqu  [rdx], xmm0
+        movdqu  [rdx + 16], xmm1
+        movdqu  [rdx + 32], xmm2
+        mov     [rdx + 48], eax
+end;
+{$ELSE}
 procedure CopyVertex(const Source: TPS2GSVertex; var Dest: TPS2GSVertex); inline;
 begin
   var S := PCardinal(@Source);
@@ -907,6 +927,7 @@ begin
   D[11] := S[11];
   D[12] := S[12];
 end;
+{$ENDIF}
 
 function SpriteCoverage(X0, Y0, X1, Y1: Integer; SX0, SY0, SX1, SY1: Integer): Int64; forward;
 
@@ -1087,7 +1108,8 @@ begin
   FFinish := Source.FFinish;
   FQueue := Source.FQueue;
   FQueueCount := Source.FQueueCount;
-  FStripIndex := Source.FStripIndex;
+  // The front stores the queue in logical order, including on restore.
+  FStripIndex := 0;
   FCurrent := Source.FCurrent;
   FQ := Source.FQ;
   FScopedFresh := False;
@@ -3187,6 +3209,15 @@ begin
           HasRect := (X0 <= X1) and (Y0 <= Y1);
 
           Inc(FPixels, Covered);
+          if GsEmptyHints and FHLE and (FHLEResolution = 1) and (FWorker <> nil) then
+          begin
+            // Only a positive count proves nonzero area. A valid box with
+            // no native samples still goes through the usual Vulkan checks.
+            if Covered > 0 then
+              FNativeBounds := UInt64(X0) or (UInt64(Y0) shl 16) or (UInt64(X1 + 1) shl 32) or (UInt64(Y1 + 1) shl 48)
+            else if not HasRect then
+              FNativeBounds := High(UInt64);
+          end;
           if GsEmptyHints then
             EmptyNative := Covered = 0;
         end;
@@ -3340,7 +3371,15 @@ begin
       Accepted := FAccelerator.Sprite(FD, V0, V1, X0, Y0, X1, Y1, 0);
     end
     else
-      Accepted := BorrowTriangle(V0, V1, V2);
+    begin
+      var Box := FNativeBounds;
+      if (Box = 0) or (FHLEResolution <> 1) then
+        Accepted := BorrowTriangle(V0, V1, V2)
+      else if Box = High(UInt64) then
+        Accepted := True
+      else
+        Accepted := FAccelerator.Triangle(FD, V0, V1, V2, Word(Box), Word(Box shr 16), Word(Box shr 32), Word(Box shr 48));
+    end;
     if Accepted then
     begin
       NoteRoute;
@@ -3645,10 +3684,16 @@ begin
     FlushTransfer;
   if Index in [GSRegBITBLTBUF, GSRegTRXPOS, GSRegTRXREG, GSRegTRXDIR] then
     FXferGPURevision := -1;
-  Regs[Index] := Value;
   if not (Index
     in [GSRegRGBAQ, GSRegST, GSRegUV, GSRegFOG, GSRegXYZF2, GSRegXYZ2, GSRegXYZF3, GSRegXYZ3, GSRegHWREG]) then
-    FDrawDirty := True;
+  begin
+    // Repeated register writes still restart strips and reload palettes.
+    // TEX2 also replaces fields of TEX0 even if TEX2 itself is unchanged.
+    FScopedFresh := False;
+    if (Regs[Index] <> Value) or (Index in [GSRegTEX2_1, GSRegTEX2_2]) then
+      FDrawDirty := True;
+  end;
+  Regs[Index] := Value;
   case Index of
     GSRegPRIM:
       begin
@@ -3859,23 +3904,68 @@ begin
   FD := D;
 end;
 
+function TPS2GSRaster.VertexOffset: UInt64;
+begin
+  var Attr := Regs[GSRegPRIM];
+  if (Regs[GSRegPRMODECONT] and 1) = 0 then
+    Attr := Regs[GSRegPRMODE];
+  Result := Regs[GSRegXYOFFSET_1 + Integer((Attr shr 9) and 1)];
+end;
+
+procedure TPS2GSRaster.StripVertex(const Vertex: TPS2GSVertex; DrawingKick, EmptyNative: Boolean; Off: UInt64);
+begin
+  // Only the worker rotates slots. The front keeps the serialized order.
+  var Next := FStripIndex + FQueueCount;
+  if Next >= 3 then
+    Dec(Next, 3);
+  var Target: ^TPS2GSVertex := @FQueue[Next];
+  CopyVertex(Vertex, Target^);
+  Target.X := Vertex.X - Integer(Off and $FFFF);
+  Target.Y := Vertex.Y - Integer((Off shr 32) and $FFFF);
+  if FQueueCount < 2 then
+    Inc(FQueueCount)
+  else
+  begin
+    var First := FStripIndex;
+    Inc(FStripIndex);
+    if FStripIndex = 3 then
+      FStripIndex := 0;
+    if DrawingKick then
+    begin
+      // A clipped strip still advances the queue. No draw state is
+      // needed until a subsequent primitive can reach the renderer.
+      if (FNativeBounds = High(UInt64)) and FastHLEFront and FHLE and (FHLEResolution = 1)
+        and (FAccelerator <> nil) and (PrimLog = nil) and (WatchX < 0) then
+      begin
+        Inc(FPrimitives);
+        FRoute := rtNone;
+        NoteRoute;
+        Exit;
+      end;
+      if FDrawDirty then
+        SetupDraw;
+      Draw(gpTriangle, FQueue[First], FQueue[FStripIndex], Target^, EmptyNative);
+    end;
+  end;
+end;
+
 procedure TPS2GSRaster.Kick(DrawingKick: Boolean; EmptyNative: Boolean);
 begin
   var Queued := (FWorker <> nil) and GsVertexQueue;
   if Queued then
   begin
     EmptyNative := False;
+    FNativeBounds := 0;
     FWorker.PutVertex(FCurrent, DrawingKick);
   end;
-  var Attr := Regs[GSRegPRIM];
-  if (Regs[GSRegPRMODECONT] and 1) = 0 then
-    Attr := (Attr and 7) or (Regs[GSRegPRMODE] and not UInt64(7));
-  var C := Integer((Attr shr 9) and 1);
-  var Off := Regs[GSRegXYOFFSET_1 + C];
-  // A strip feeds the queue directly on both the shadow and worker.
-  // Keep the same physical order for snapshots and ADC-only vertices.
+  var Off := VertexOffset;
   var Prim := Integer(Regs[GSRegPRIM] and 7);
   var V: TPS2GSVertex;
+  if (Prim = 4) and FUncounted then
+  begin
+    StripVertex(FCurrent, DrawingKick, EmptyNative, Off);
+    Exit;
+  end;
   if Prim = 4 then
   begin
     var Dest: ^TPS2GSVertex;
@@ -3977,7 +4067,7 @@ begin
       end;
   end;
   if Queued and GsEmptyHints then
-    FWorker.CompleteVertex(EmptyNative);
+    FWorker.CompleteVertex(EmptyNative, FNativeBounds);
 end;
 
 { TPS2GSDrawer }
@@ -6519,7 +6609,8 @@ begin
   // last row is written. Other callers can alias the destination VRAM.
   var Contiguous := PrivateRun and (Stride = SizeOf(TPS2Reg128));
   var Packed16 := Contiguous and (PSM = PSMCT16);
-  if Contiguous and ((Bits = 32) or Packed16) then
+  var Packed8 := Contiguous and (PSM = PSMT8);
+  if Contiguous and ((Bits = 32) or Packed16 or Packed8) then
     Pixels := PCardinal(Data)
   else
     for var Q := 0 to Quads - 1 do
@@ -6552,7 +6643,9 @@ begin
     var N := Min(Total - I, Width - FXferX);
     var X := Cardinal((DSAX + FXferX) and $7FF);
     var Y := Cardinal((DSAY + FXferY) and $7FF);
-    if Packed16 then
+    if Packed8 then
+      Target.WriteRowT8(DBP, DBW, X, Y, Data + I, N)
+    else if Packed16 then
       Target.WriteRowCT16(DBP, DBW, X, Y, System.PWord(Data) + I, N)
     else
       Target.WriteRow(PSM, DBP, DBW, X, Y, @Pixels[I], N);
@@ -7187,6 +7280,10 @@ begin
     var Last := FLines.Ready;
     while Position < Last do
     begin
+{$IF DEFINED(PS2_VULKAN) AND DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+      if (Position and 63) = 0 then
+        GSQueuedEntries := FLines.Ready - Position;
+{$ENDIF}
       var E: PEntry := @FRing[Position and RingMask];
       var Kind := FKinds[Position and RingMask];
       try
@@ -7233,17 +7330,30 @@ begin
               finally
                 if R <> nil then
                   R.EndDisplayFence;
+                if FInner.FHLE and (FInner.FAccelerator <> nil) then
+                  TPS2GSHLE(FInner.FAccelerator).Renderer.DrainJobs;
               end;
 {$ELSE}
               FInner.Sync;
 {$ENDIF}
             end;
           EntryFence:
-            ;
+            begin
+{$IFDEF PS2_VULKAN}
+              // Drain(False) can hand Inner to the caller without a sync.
+              if FInner.FHLE and (FInner.FAccelerator <> nil) then
+                TPS2GSHLE(FInner.FAccelerator).Renderer.DrainJobs;
+{$ENDIF}
+            end;
           EntryRead:
             begin
               var K := Integer(E.Value);
               try
+{$IFDEF PS2_VULKAN}
+                // A read can enter the renderer without a page sync.
+                if FInner.FHLE and (FInner.FAccelerator <> nil) then
+                  TPS2GSHLE(FInner.FAccelerator).Renderer.DrainJobs;
+{$ENDIF}
                 if Synced < FReadNeed[K] then
                   FInner.SyncPages(FReadPages[K]);
                 FReads[K](FInner.FMemory);
@@ -7251,7 +7361,7 @@ begin
                 FReads[K] := nil;
               end;
             end;
-          EntryVertex, EntryVertexOnly, EntryEmptyTriangle, EntrySprites:
+          EntryVertex, EntryVertexOnly, EntryEmptyTriangle, EntrySprites, EntryNativeBounds:
             begin
               if E.Csr <> Csr then
               begin
@@ -7264,15 +7374,65 @@ begin
             // writes must be recorded before this vertex can draw.
               if (FInner.FAccelerator <> nil) and FInner.FAccelerator.Staging then
                 FInner.FAccelerator.CommitStaged;
-              CopyVertex(FVertices[Position and RingMask], FInner.FCurrent);
+              var Vertex: ^TPS2GSVertex := @FVertices[Position and RingMask];
               if Kind = EntrySprites then
               begin
+                CopyVertex(Vertex^, FInner.FCurrent);
                 var Packet := @FVertices[(Position and RingMask) + 1];
                 Inc(Position, Integer(E.Value) - 1);
                 FInner.DrawSpriteList(PPS2Reg128(Packet), Integer(E.Value));
               end
               else
-                FInner.Kick(Kind <> EntryVertexOnly, Kind = EntryEmptyTriangle);
+              begin
+                if Kind = EntryNativeBounds then
+                  FInner.FNativeBounds := E.Value
+                else
+                  FInner.FNativeBounds := 0;
+                // Each vertex in this published run replaces the complete
+                // current register. Keep the final one at every boundary.
+                if (Position + 1 < Last) and (FInner.Regs[GSRegPRIM] and 7 = 4) and
+                  (FKinds[(Position + 1) and RingMask] in [EntryVertex, EntryVertexOnly, EntryEmptyTriangle, EntryNativeBounds]) then
+                begin
+                  var Off := FInner.VertexOffset;
+                  while True do
+                  begin
+                    FInner.StripVertex(Vertex^, Kind <> EntryVertexOnly, Kind = EntryEmptyTriangle, Off);
+{$IFDEF PS2_VULKAN}
+                    // While both GPU flags remain pending and GpuDone is
+                    // the earlier cursor, only BandsDone can advance. Stop
+                    // before every publication and keep the last vertex.
+                    if not GsWorkerLoop or (Position + 2 >= Last) or ((Position + 1) and 63 = 0)
+                      or (FMainWaiting <> 0) or not FInner.FHLE or (FInner.FAccelerator = nil)
+                      or not FInner.FAccelerator.Pending or FInner.FAccelerator.Staging
+                      or not TPS2GSHLE(FInner.FAccelerator).DisplayPending or (BandsDone < GpuDone)
+                      or not (FKinds[(Position + 2) and RingMask] in
+                        [EntryVertex, EntryVertexOnly, EntryEmptyTriangle, EntryNativeBounds])
+                      or (FRing[(Position + 1) and RingMask].Csr <> Csr) then
+                      Break;
+{$IFDEF PS2_CHECKED}
+                    if HostControlWord <> Csr then
+                      raise Exception.Create('GS strip host control word changed');
+{$ENDIF}
+                    Inc(Position);
+                    if not FInner.FPending then
+                      BandsDone := Position;
+                    Kind := FKinds[Position and RingMask];
+                    if Kind = EntryNativeBounds then
+                      FInner.FNativeBounds := FRing[Position and RingMask].Value
+                    else
+                      FInner.FNativeBounds := 0;
+                    Vertex := @FVertices[Position and RingMask];
+{$ELSE}
+                    Break;
+{$ENDIF}
+                  end;
+                end
+                else
+                begin
+                  CopyVertex(Vertex^, FInner.FCurrent);
+                  FInner.Kick(Kind <> EntryVertexOnly, Kind = EntryEmptyTriangle);
+                end;
+              end;
             end;
           GSRegXYZF2, GSRegXYZ2, GSRegXYZF3, GSRegXYZ3:
             begin
@@ -7301,13 +7461,20 @@ begin
       // in memory on that side.
       if not FInner.FPending then
         BandsDone := Position;
-      if (FInner.FAccelerator = nil) or not FInner.FAccelerator.Newer then
-        GpuDone := Position;
+      var Renderer := FInner.FAccelerator;
       {$IFDEF PS2_VULKAN}
-      if FInner.FHLE and (FInner.FAccelerator <> nil) and
-        not TPS2GSHLE(FInner.FAccelerator).DisplayPending then
-        FDisplayDone := BandsDone;
+      if FInner.FHLE and (Renderer <> nil) then
+      begin
+        // HLE publishes both pending flags on each page transition.
+        if not Renderer.Pending then
+          GpuDone := Position;
+        if not TPS2GSHLE(Renderer).DisplayPending then
+          FDisplayDone := BandsDone;
+      end
+      else
       {$ENDIF}
+        if (Renderer = nil) or not Renderer.Newer then
+          GpuDone := Position;
       if Min(BandsDone, GpuDone) <> Synced then
       begin
         Synced := Min(BandsDone, GpuDone);
@@ -7431,12 +7598,15 @@ end;
 
 // The reservation is already a complete ordinary vertex if a producer fails.
 // Attach the proof before publication; Written/page marks keep their old order.
-procedure TPS2GSWorker.CompleteVertex(EmptyNative: Boolean);
+procedure TPS2GSWorker.CompleteVertex(EmptyNative: Boolean; Bounds: UInt64);
 begin
-  if EmptyNative then
+  if Bounds <> 0 then
   begin
+    FRing[(FWrite - 1) and RingMask].Value := Bounds;
+    FKinds[(FWrite - 1) and RingMask] := EntryNativeBounds;
+  end
+  else if EmptyNative then
     FKinds[(FWrite - 1) and RingMask] := EntryEmptyTriangle;
-  end;
   if FWrite - FPublishedHere >= 64 then
     Publish;
 end;

@@ -46,7 +46,7 @@ interface
 {$I ..\..\Core.Definitions.Inc}
 
 uses
-  PS2.GS.Scanout, System.SysUtils, System.Math, System.Diagnostics,
+  System.Classes, System.SyncObjs, PS2.GS.Scanout, System.SysUtils, System.Math, System.Diagnostics,
   Core.Emulation.Types, RM.Vulkan.PipelineState, RM.Vulkan.Bindings,
   RM.Vulkan.Loader, RM.Vulkan.Compute, RM.Vulkan.HLE, RM.Vulkan.TexScale,
   PS2.Display.Pixels, PS2.GS.PascalShaders, PS2.Types, PS2.GS.Memory,
@@ -127,6 +127,7 @@ type
   TPS2HLETriangle = record
     P: array[0..2] of TPS2HLEPoint;
     Left, Top, Right, Bottom: Integer;
+    Thin: Boolean;
   end;
 
   // As shaders/PS2.GS.HLEPush.glsl declares it.
@@ -185,7 +186,42 @@ type
     Base, DataAt, Mask, Blend: Cardinal;
   end;
 
+  // A descriptor/scissor change (Count = 0) or one draw and the
+  // pipeline, push data and depth dependency immediately preceding it.
+  TPS2HLEDrawItem = record
+    Pass: TPS2HLEPass;
+    Control: Cardinal;
+    Texture, TargetSet: VkDescriptorSet;
+    Rect: VkRect2D;
+    First, Count: Integer;
+    Scissor, Bind, Barrier: Boolean;
+  end;
+
+  PPS2HLEDrawItem = ^TPS2HLEDrawItem;
+
   TPS2GSVulkanHLE = class(TVulkanHLERenderer)
+  private
+    const
+      // Avoid competing with the EE on a nearly empty GS queue.
+      RecordThreshold = 96 * 1024;
+      RecordSpins = 6000;
+    var
+      FRecorder: TThread;
+      FSignal: TEvent;
+      FInlineOnly: Boolean;
+      FDrawJobs: array[0..1023] of TPS2HLEDrawItem;
+      FPosted, FRecorded: Int64;
+      FPostedPadding: array[0..63] of Byte;
+      FDone: Int64;
+      FWaiting, FEnding: Integer;
+      FError: string;
+      FDonePadding: array[0..63] of Byte;
+    procedure StartRecorder;
+    procedure WakeRecorder; inline;
+    function NextJob: PPS2HLEDrawItem;
+    procedure PublishJob;
+    procedure RecordJobs;
+    procedure RecordJob(Item: PPS2HLEDrawItem);
   private
     // A held image supersedes device VRAM. A device-owned page supersedes
     // CPU memory until an actual host access or an explicit full sync.
@@ -259,8 +295,11 @@ type
     // What it binds: one or two passes, the texture, the scissor.
     FPasses: array[0..1] of TPS2HLEPass;
     FPassCount: Integer;
-    FAlphaTriangles: array[0..15] of TPS2HLETriangle;
+    FAlphaTriangles: array[0..31] of TPS2HLETriangle;
+    FAlphaBoxes: array[0..31] of UInt64;
     FAlphaCount: Integer;
+    FPassAlpha: Cardinal;
+    FPassPrefix: Integer;
     FTexSet: VkDescriptorSet;
     FSampledImage: VkImage;
     FScissor: VkRect2D;
@@ -276,6 +315,7 @@ type
     FExtentUses, FExtentDeclines: Int64;
     FRecheckOwnRead: Boolean;
     FCopyOffX, FCopyOffY: Integer;
+    FAlphaFeedback: Boolean;
     FCopyX1, FCopyY1, FCopyX2, FCopyY2: Integer;
     // Rows of the colour's and the depth's pages.
     FPageRows, FZPageRows: Integer;
@@ -461,7 +501,8 @@ type
     function PaletteLevel(T: TVulkanHLETexture; L, W, H: Integer; Src, Pal: PCardinal; Count: Integer): Boolean;
     function DecodeImage(T: TVulkanHLETexture; Level, W, H: Integer; const Push; Size: Cardinal): Boolean;
     procedure SyncMirror(Addr, Size: Cardinal);
-    function DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Count: Integer): Boolean;
+    // Number of levels decoded (zero selects the host path).
+    function DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Count: Integer): Integer;
     procedure ApplyBindings;
     procedure PreparePipelines;
     procedure PrepareComputePipelines;
@@ -512,6 +553,8 @@ type
     procedure ReleaseWatches; override;
     procedure RecordFrame(T: TVulkanHLETarget; W, H: Integer); override;
   public
+    // Return the command buffer to the caller without closing its pass.
+    procedure DrainJobs;
     procedure BindWorkerState(D: PPS2GSDraw; Fresh, Busy: PBoolean; TransferCount: PInteger);
     // Memory: the GS memory drawn; Clut: the raster's CLUT (512 entries).
     constructor Create(Memory: TPS2GSMemory; Clut: PWord; Compute: TVulkanCompute; Resolution: Integer = 1);
@@ -584,7 +627,7 @@ const
 implementation
 
 uses
-  System.Threading, HW.HostFPU
+  PS2.VU1Domain, System.Threading, HW.HostFPU
   {$IFDEF VULKAN_PRESENT}, RM.Vulkan.Scanout{$ENDIF};
 
 const
@@ -599,6 +642,7 @@ const
   FLAG_ALPHA1 = 16;
   FLAG_BLEND = 32;
   FLAG_COMPACT_TEXTURE = 512;
+  PixelLocalAlpha = Cardinal(1) shl 27;
   PipelineShaderBlend = UInt64(1) shl 22;
   PipelineDirect = UInt64(1) shl 25;
   MirrorEnabled = True;
@@ -876,7 +920,7 @@ end;
 
 {$IFOPT Q+}{$DEFINE HLE_OVERFLOW}{$Q-}{$ENDIF}
 // Hashing wraps around.
-function FNV(H: UInt64; V: UInt64): UInt64;
+function FNV(H: UInt64; V: UInt64): UInt64; inline;
 begin
   Result := (H xor V) * UInt64($100000001B3);
 end;
@@ -1375,12 +1419,27 @@ end;
 
 destructor TPS2GSVulkanHLE.Destroy;
 begin
+  FInlineOnly := True;
   if FDeviceResolve and (FTargets <> nil) and Pending then
   try
     SyncAll;
   except
       // Destruction must still release the device after device loss.
   end;
+  if FRecorder <> nil then
+  begin
+    while LoadShared(FDone) < FPosted do
+    begin
+      WakeRecorder;
+      YieldProcessor;
+    end;
+    FRecorded := FPosted;
+    TInterlocked.Exchange(FEnding, 1);
+    FSignal.SetEvent;
+    FRecorder.WaitFor;
+    FreeAndNil(FRecorder);
+  end;
+  FreeAndNil(FSignal);
   inherited;
 end;
 
@@ -2951,9 +3010,9 @@ begin
   Result := True;
 end;
 
-function TPS2GSVulkanHLE.DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Count: Integer): Boolean;
+function TPS2GSVulkanHLE.DecodeMirror(T: TVulkanHLETexture; Request: Pointer; L, X, Y, W, H: Integer; Count: Integer): Integer;
 begin
-  Result := False;
+  Result := 0;
   var R := PPS2HLETexRequest(Request);
   var D := R.D;
   if not MirrorEnabled
@@ -2965,6 +3024,11 @@ begin
     in [PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMZ32, PSMZ24, PSMZ16, PSMZ16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH])
     or (Slot.Upload.Size > FCompute.Properties.limits.maxStorageBufferRange) then
     Exit;
+  // A full PSMT8 chain has one palette and no intervening draws. Limit
+  // the largest level to half the scratch space for the packed tail.
+  var Chain := FDeviceResolve and (L = 0) and (T.Levels > 1) and (T.Levels <= 7) and (D.TPSM = PSMT8) and D.Clut32
+    and (R.U0 = 0) and (R.V0 = 0) and (W = 1 shl D.TW) and (H = 1 shl D.TH)
+    and (W * H <= PS2GSMemorySize div 8) and (W shr (T.Levels - 1) > 0) and (H shr (T.Levels - 1) > 0);
   if not FTexGathered then
     raise Exception.Create('GPU decoder without a closed source footprint');
   PrepareMirror;
@@ -2978,8 +3042,13 @@ begin
   if Count > 0 then
   begin
     var Bytes := 2 * FClutCount;
+    if Chain then
+      Inc(Bytes, 4 * T.Levels);
     var Data := StageUpload(Bytes, Off);
-    Move(FClutCopy[0], Data^, Bytes);
+    Move(FClutCopy[0], Data^, 2 * FClutCount);
+    if Chain then
+      for var I := 0 to T.Levels - 1 do
+        PCardinal(Data)[256 + I] := D.LevelTBP[I] or (D.LevelTBW[I] shl 16);
     Slot.Upload.Flush(Off, Bytes);
     Inc(FPaletteDecodes);
   end;
@@ -3000,7 +3069,7 @@ begin
   begin
     Inc(FMirrorLevels);
     Inc(FMirrorTexels, Int64(W) * H);
-    Exit(True);
+    Exit(1);
   end;
   if FMirrorDecoded = nil then
   begin
@@ -3026,21 +3095,39 @@ begin
   end;
   Slot.Cmd.FullBarrier;
   FMirrorKernel.ActiveSet := Id;
-  Slot.Cmd.Dispatch(FMirrorKernel, (W + 7) div 8, (H + 7) div 8, 1, P, SizeOf(P));
+  var Levels := 1;
+  if Chain then
+  begin
+    Levels := T.Levels;
+    // Bits 8..10 select the stacked dispatch. Level addresses
+    // follow the 256 entries in the immutable upload.
+    P.Format := P.Format or (Cardinal(Levels) shl 8);
+  end;
+  var Rows := 0;
+  var Pixels := 0;
+  var Regions: array[0..6] of VkBufferImageCopy;
+  for var I := 0 to Levels - 1 do
+  begin
+    var Region: ^VkBufferImageCopy := @Regions[I];
+    Region^ := Default(VkBufferImageCopy);
+    Region.bufferOffset := Pixels * 4;
+    Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
+    Region.imageSubresource.layerCount := 1;
+    Region.imageSubresource.mipLevel := L + I;
+    Region.imageExtent.width := W shr I;
+    Region.imageExtent.height := H shr I;
+    Region.imageExtent.depth := 1;
+    Inc(Rows, H shr I);
+    Inc(Pixels, (W shr I) * (H shr I));
+  end;
+  Slot.Cmd.Dispatch(FMirrorKernel, (W + 7) div 8, (Rows + 7) div 8, 1, P, SizeOf(P));
   Slot.Cmd.FullBarrier;
-  var Region := Default(VkBufferImageCopy);
-  Region.imageSubresource.aspectMask := VK_IMAGE_ASPECT_COLOR_BIT;
-  Region.imageSubresource.layerCount := 1;
-  Region.imageSubresource.mipLevel := L;
-  Region.imageExtent.width := W;
-  Region.imageExtent.height := H;
-  Region.imageExtent.depth := 1;
-  FAPI
-    .vkCmdCopyBufferToImage(Slot.Cmd.Handle, FMirrorDecoded.Handle, T.Image.Image, VK_IMAGE_LAYOUT_GENERAL, 1, @Region);
+  FAPI.vkCmdCopyBufferToImage(Slot.Cmd.Handle, FMirrorDecoded.Handle, T.Image.Image, VK_IMAGE_LAYOUT_GENERAL,
+    Levels, @Regions[0]);
   ImageBarrier;
-  Inc(FMirrorLevels);
-  Inc(FMirrorTexels, Int64(W) * H);
-  Result := True;
+  Inc(FMirrorLevels, Levels);
+  Inc(FMirrorTexels, Pixels);
+  Result := Levels;
 end;
 
 procedure TPS2GSVulkanHLE.PrepareUpload;
@@ -5319,11 +5406,39 @@ begin
   Result := True;
 end;
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+// Reassemble eight 32-bit entries from the two halves of the GS palette.
+procedure InterleaveClut(Source, Dest: PWord; Count: Integer);
+asm
+        .       NOFRAME
+@@Next:
+        movdqu  xmm0, [rcx]
+        movdqu  xmm1, [rcx + 512]
+        movdqa  xmm2, xmm0
+        punpcklwd xmm0, xmm1
+        punpckhwd xmm2, xmm1
+        movdqu  [rdx], xmm0
+        movdqu  [rdx + 16], xmm2
+        add     rcx, 16
+        add     rdx, 32
+        sub     r8d, 8
+        jnz     @@Next
+end;
+{$ENDIF}
+
 procedure TPS2GSVulkanHLE.CopyClut(const D: TPS2GSDraw);
 begin
   var Count := 16;
   if D.TPSM in [PSMT8, PSMT8H] then
     Count := 256;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if D.Clut32 and ((D.ClutOffset and 255) <= 256 - Count) then
+  begin
+    InterleaveClut(FClut + (D.ClutOffset and 255), @FClutCopy[0], Count);
+    FClutCount := Count * 2;
+    Exit;
+  end;
+{$ENDIF}
   var N := 0;
   for var I := 0 to Count - 1 do
   begin
@@ -5613,8 +5728,12 @@ begin
   // parts for primitives reading the same pages, and a few for primitives
   // crossing a texture in turn.
   var BU0, BV0, BU1, BV1: Integer;
+  // A draw reading its own changed target must recheck each primitive.
+  // A cached whole image need not force a full decode for every strip.
+  var Strip := FRecheckOwnRead and (FScale = 1) and (Count = 6) and (D.TPSM = PSMCT32)
+    and (D.WMS = 1) and (D.WMT = 1);
   var Box := (ScaleFor(Request.W, Request.H) = 1) and (Levels = 1) and
-    (Request.W * Request.H >= 65536) and (FindTexture(Key) = nil) and
+    (Request.W * Request.H >= 65536) and (Strip or (FindTexture(Key) = nil)) and
     // At a one-page pitch successive strips alias. Decode their compact
     // physical footprint once instead of resolving every growing strip.
     (CompactTextureHeight(D, Request.W, Request.H, Levels) = 0) and
@@ -5783,6 +5902,15 @@ begin
     PSMT4, PSMT4HL, PSMT4HH:
       Indices := 16;
   end;
+  // Every mip uses the same palette. Both the bilinear and mip filters
+  // are convex integer sums, so they cannot lower its minimum alpha.
+  T.MinAlpha := 0;
+  if (Indices > 0) and (T.Scale = 1) and D.Clut32 then
+  begin
+    T.MinAlpha := 255;
+    for var I := 0 to Indices - 1 do
+      T.MinAlpha := Min(T.MinAlpha, Cardinal(FClutCopy[2 * I + 1] shr 8));
+  end;
   var HostReady := False;
   var Words := PCardinal(FMemory.Data);
   var Halves := PWord(FMemory.Data);
@@ -5805,7 +5933,10 @@ begin
         H := T.Height;
       end;
     end;
-    if DecodeMirror(T, R, L, X0, Y0, W, H, Indices) then
+    var Decoded := DecodeMirror(T, R, L, X0, Y0, W, H, Indices);
+    if Decoded > 1 then
+      Exit;
+    if Decoded = 1 then
       Continue;
     if not HostReady then
     begin
@@ -6528,6 +6659,15 @@ begin
     FScissor.offset.y := Y1 * FScale;
     FScissor.extent.width := Cardinal(Max(X2 - X1 + 1, 0) * FScale);
     FScissor.extent.height := Cardinal(Max(Y2 - Y1 + 1, 0) * FScale);
+    FAlphaFeedback := FFeedback and FBlended and FDirectSampling and (FScale = 1)
+      and (FCopyOffX = 0) and (FCopyOffY = 0) and (D.TPSM = PSMCT32) and (T.Format = PSMCT32)
+      and (D.FBMSK = $FFFFFF) and (D.TFX = 0) and D.TCC and not D.Linear and not D.UseLod
+      and (D.WMS <= 1) and (D.WMT <= 1) and D.ATE and (D.ATST = 0) and (D.AFAIL = 1)
+      and (T.Width <= 2048) and (T.Height <= 2048) and (FCompute.Properties.limits.subPixelPrecisionBits >= 8);
+    FPassAlpha := 256;
+    if (FPassCount = 2) and D.TME and (Source = nil) and D.TCC and (D.TFX = 0)
+      and (D.ATST = 5) and (Tex.MinAlpha > 0) then
+      FPassAlpha := (Cardinal(D.AREF) * 128 + Tex.MinAlpha - 1) div Tex.MinAlpha;
     FTarget := T;
     // The passes are new: bound again before the next draw.
     FBoundPass := -1;
@@ -6542,6 +6682,153 @@ begin
   finally
     FPinScope := False;
   end;
+end;
+
+// Within one render pass the recorder owns the command buffer from
+// the first published item to DrainJobs. The GS thread still assembles
+// vertices and prepares immutable descriptors for subsequent draws.
+procedure TPS2GSVulkanHLE.StartRecorder;
+begin
+  try
+    FSignal := TEvent.Create(nil, False, False, '');
+    FRecorder := TThread.CreateAnonymousThread(RecordJobs);
+    FRecorder.FreeOnTerminate := False;
+    FRecorder.Start;
+  except
+    FInlineOnly := True;
+    TInterlocked.Exchange(FEnding, 1);
+    FreeAndNil(FRecorder);
+    FreeAndNil(FSignal);
+  end;
+end;
+
+procedure TPS2GSVulkanHLE.WakeRecorder;
+begin
+  if LoadShared(FWaiting) <> 0 then
+    FSignal.SetEvent;
+end;
+
+function TPS2GSVulkanHLE.NextJob: PPS2HLEDrawItem;
+begin
+  while FPosted - FRecorded >= Length(FDrawJobs) do
+  begin
+    FRecorded := LoadShared(FDone);
+    if (FRecorded = FPosted) and (FError <> '') then
+      raise Exception.Create(FError);
+    if FPosted - FRecorded >= Length(FDrawJobs) then
+    begin
+      WakeRecorder;
+      YieldProcessor;
+    end;
+  end;
+  Result := @FDrawJobs[FPosted and High(FDrawJobs)];
+end;
+
+procedure TPS2GSVulkanHLE.PublishJob;
+begin
+  // Record locally when close to the producer. Once a stream is
+  // handed over, only a fully drained boundary transfers ownership back.
+  var Item: PPS2HLEDrawItem := @FDrawJobs[FPosted and High(FDrawJobs)];
+  if FRecorded = FPosted then
+  begin
+    if (GSQueuedEntries >= RecordThreshold) and (FRecorder = nil) and not FInlineOnly then
+      StartRecorder;
+    if (GSQueuedEntries < RecordThreshold) or (FRecorder = nil) then
+    begin
+      RecordJob(Item);
+      Exit;
+    end;
+  end;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  Item.Control := ReadHostMXCSR;
+{$ENDIF}
+  StoreShared(FPosted, FPosted + 1);
+  WakeRecorder;
+end;
+
+procedure TPS2GSVulkanHLE.DrainJobs;
+begin
+  if FRecorded = FPosted then
+    Exit;
+  while LoadShared(FDone) < FPosted do
+  begin
+    // Also cover a concurrent transition to sleep at the last post.
+    WakeRecorder;
+    YieldProcessor;
+  end;
+  FRecorded := FPosted;
+  if FError <> '' then
+    raise Exception.Create(FError);
+end;
+
+procedure TPS2GSVulkanHLE.RecordJobs;
+begin
+  TThread.NameThreadForDebugging('PS2 GS recorder');
+  var Done: Int64 := 0;
+  while LoadShared(FEnding) = 0 do
+  begin
+    var Spins := 0;
+    while (Done = LoadShared(FPosted)) and (LoadShared(FEnding) = 0) do
+    begin
+      if Spins < RecordSpins then
+      begin
+        Inc(Spins);
+        YieldProcessor;
+        Continue;
+      end;
+      TInterlocked.Exchange(FWaiting, 1);
+      if (Done = LoadShared(FPosted)) and (LoadShared(FEnding) = 0) then
+        FSignal.WaitFor(High(Cardinal));
+      TInterlocked.Exchange(FWaiting, 0);
+      Spins := 0;
+    end;
+    var Stop := LoadShared(FPosted);
+    while Done < Stop do
+    begin
+      if FError = '' then
+        try
+          var Item: PPS2HLEDrawItem := @FDrawJobs[Done and High(FDrawJobs)];
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+          if ReadHostMXCSR <> Item.Control then
+            WriteHostMXCSR(Item.Control);
+{$ENDIF}
+          RecordJob(Item);
+        except
+          on E: Exception do
+            FError := E.ClassName + ': ' + E.Message;
+        end;
+      Inc(Done);
+    end;
+    StoreShared(FDone, Done);
+  end;
+end;
+
+procedure TPS2GSVulkanHLE.RecordJob(Item: PPS2HLEDrawItem);
+begin
+  var Cmd := Slot.Cmd.Handle;
+  if Item.Count = 0 then
+  begin
+    if Item.Texture <> 0 then
+      FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FLayout, 0, 1, @Item.Texture, 0, nil);
+    if Item.TargetSet <> 0 then
+      FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FBlendLayout, 1, 1, @Item.TargetSet, 0, nil);
+    if Item.Scissor then
+      FAPI.vkCmdSetScissor(Cmd, 0, 1, @Item.Rect);
+    Exit;
+  end;
+  if Item.Bind then
+    BindPass(Item.Pass);
+  // The alpha-fail pass can test depth before the first pass retires its late writes.
+  if Item.Barrier then
+  begin
+    var Dep := Default(VkMemoryBarrier);
+    Dep.sType := VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    Dep.srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    Dep.dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    FAPI.vkCmdPipelineBarrier(Cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, @Dep, 0, nil, 0, nil);
+  end;
+  FAPI.vkCmdDraw(Cmd, Item.Count, 1, Item.First, 0);
 end;
 
 // What SetupState chose, bound where it is not yet (the command buffer or its
@@ -6567,24 +6854,29 @@ end;
 
 procedure TPS2GSVulkanHLE.BindResources(T: TPS2HLETarget; Blended: Boolean; Texture: VkDescriptorSet; const Scissor: VkRect2D);
 begin
-  var Cmd := Slot.Cmd.Handle;
-  // (Set 0 and the push constants are alike in both layouts.)
+  var Item := NextJob;
+  Item.Count := 0;
+  Item.Texture := 0;
+  Item.TargetSet := 0;
   if Texture <> FBoundSet then
   begin
-    FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FLayout, 0, 1, @Texture, 0, nil);
+    Item.Texture := Texture;
     FBoundSet := Texture;
   end;
   if Blended and (T.BlendSet <> FBoundTargetSet) then
   begin
-    FAPI.vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, FBlendLayout, 1, 1, @T.BlendSet, 0, nil);
+    Item.TargetSet := T.BlendSet;
     FBoundTargetSet := T.BlendSet;
   end;
-  if not FScissorValid or not CompareMem(@Scissor, @FBoundScissor, SizeOf(VkRect2D)) then
+  Item.Scissor := not FScissorValid or not CompareMem(@Scissor, @FBoundScissor, SizeOf(VkRect2D));
+  if Item.Scissor then
   begin
-    FAPI.vkCmdSetScissor(Cmd, 0, 1, @Scissor);
+    Item.Rect := Scissor;
     FBoundScissor := Scissor;
     FScissorValid := True;
   end;
+  if Item.Scissor or (Item.TargetSet <> 0) or (Item.Texture <> 0) then
+    PublishJob;
 end;
 
 procedure TPS2GSVulkanHLE.BatchBounds(X1, Y1, X2, Y2: Integer);
@@ -6610,10 +6902,79 @@ begin
   Result := (B.X - A.X) * (P.Y - A.Y) - (B.Y - A.Y) * (P.X - A.X);
 end;
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+{$IF (SizeOf(TPS2HLEVertex) <> 36) or (SizeOf(TPS2HLEPoint) <> 8)}
+  {$MESSAGE FATAL 'FixedXY requires packed HLE positions and points'}
+{$IFEND}
+const
+  CoordGrid: array[0..3] of Single = (16, 16, 16, 16);
+
+// Pack the three XY pairs and their bounds together. Z is nonnegative,
+// so the unsigned bit comparison also excludes values outside [0, 1].
+function FixedXY(V: PPS2HLEVertex; var Tri: TPS2HLETriangle; W, H: Integer): Boolean;
+asm
+        .       NOFRAME
+        movq    xmm0, [rcx]
+        movq    xmm1, [rcx + 36]
+        movq    xmm2, [rcx + 72]
+        movups  xmm3, [rip + CoordGrid]
+        movlhps xmm0, xmm1
+        mulps   xmm0, xmm3
+        mulps   xmm2, xmm3
+        cvttps2dq xmm1, xmm0
+        cvttps2dq xmm3, xmm2
+        movdqu  [rdx], xmm1
+        movq    [rdx + 16], xmm3
+        movaps  xmm1, xmm0
+        pshufd  xmm3, xmm0, $4E
+        minps   xmm0, xmm3
+        maxps   xmm1, xmm3
+        minps   xmm0, xmm2
+        maxps   xmm1, xmm2
+        cvttps2dq xmm0, xmm0
+        cvttps2dq xmm1, xmm1
+        movq    [rdx + 24], xmm0
+        movq    [rdx + 32], xmm1
+        cmp     dword ptr [rcx + 8], $3F800000
+        ja      @@No
+        cmp     dword ptr [rcx + 44], $3F800000
+        ja      @@No
+        cmp     dword ptr [rcx + 80], $3F800000
+        ja      @@No
+        shl     r8d, 4
+        shl     r9d, 4
+        cmp     dword ptr [rdx + 24], 16
+        jl      @@No
+        cmp     dword ptr [rdx + 28], 16
+        jl      @@No
+        cmp     [rdx + 32], r8d
+        jge     @@No
+        cmp     [rdx + 36], r9d
+        jge     @@No
+        mov     eax, 1
+        ret
+@@No:
+        xor     eax, eax
+end;
+{$ENDIF}
+
+// Coordinates may move by a quarter grid unit. For a determinant the
+// three absolute X derivatives sum to twice the Y span, and vice versa.
+// The two products of perturbations add at most half a unit. The edge
+// test is integral and requires a strict separation beyond this bound.
+function EdgeMargin(Width, Height: Integer): Integer; inline;
+begin
+  Result := (Width + Height + 1) shr 1;
+end;
+
 // Positions already include the sample bias. Keep the 1/16-pixel grid and
 // stay inside the clip volume so the rasterizer sees the same three vertices.
 function AlphaTriangle(T: TPS2HLETarget; V: PPS2HLEVertex; out Tri: TPS2HLETriangle): Boolean;
 begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if not FixedXY(V, Tri, T.Width, T.Height) then
+    Exit(False);
+{$ELSE}
   for var I := 0 to 2 do
   begin
     if (V[I].X < 1) or (V[I].X >= T.Width) or (V[I].Y < 1) or (V[I].Y >= T.Height)
@@ -6626,9 +6987,10 @@ begin
   Tri.Top := Min(Tri.P[0].Y, Min(Tri.P[1].Y, Tri.P[2].Y));
   Tri.Right := Max(Tri.P[0].X, Max(Tri.P[1].X, Tri.P[2].X));
   Tri.Bottom := Max(Tri.P[0].Y, Max(Tri.P[1].Y, Tri.P[2].Y));
+{$ENDIF}
   var Area := EdgeSide(Tri.P[0], Tri.P[1], Tri.P[2]);
-  if Abs(Area) <= Tri.Right - Tri.Left + Tri.Bottom - Tri.Top + 1 then
-    Exit(False);
+  // Snapping must preserve orientation for shared-edge proofs.
+  Tri.Thin := Abs(Area) <= EdgeMargin(Tri.Right - Tri.Left, Tri.Bottom - Tri.Top);
   // Orient the private copy only. The vertex buffer keeps the GS order.
   if Area < 0 then
   begin
@@ -6637,6 +6999,12 @@ begin
     Tri.P[1] := Temp;
   end;
   Result := True;
+end;
+
+// Keep the wider area margin for interpolation and feedback checks.
+function StableInterpolation(const Tri: TPS2HLETriangle): Boolean; inline;
+begin
+  Result := Abs(EdgeSide(Tri.P[0], Tri.P[1], Tri.P[2])) > Tri.Right - Tri.Left + Tri.Bottom - Tri.Top + 1;
 end;
 
 function SeparatingEdge(const A, B: TPS2HLETriangle; Margin, Scale: Integer): Boolean;
@@ -6673,44 +7041,147 @@ begin
   Result := False;
 end;
 
+// A covered sample is a convex combination of the snapped vertices.
+// With the same weights on the original vertices it moves by at most
+// 1/4 grid unit on either axis. Test the original supporting lines, even
+// when the thin face could change winding under the snap.
+function OutsideEdge(const A, B, P: TPS2HLEPoint): Boolean; inline;
+begin
+  var Guard := (Abs(B.X - A.X) + Abs(B.Y - A.Y)) shr 2;
+  Result := EdgeSide(A, B, P) < -Guard;
+end;
+
+function OutsideTriangle(const T: TPS2HLETriangle; const P: TPS2HLEPoint): Boolean; inline;
+begin
+  Result := OutsideEdge(T.P[0], T.P[1], P) or OutsideEdge(T.P[1], T.P[2], P)
+    or OutsideEdge(T.P[2], T.P[0], P);
+end;
+
+// Small triangles can intersect between device sample centres. Keep any
+// centre near an edge, regardless of which side wins the tie.
+function SeparateSamples(const A, B: TPS2HLETriangle; Scale: Integer): Boolean;
+begin
+  var Step := 16 div Scale;
+  var Half := Step div 2;
+  var X0 := ((Max(A.Left, B.Left) + Half - 1) and not (Step - 1)) + Half;
+  var Y0 := ((Max(A.Top, B.Top) + Half - 1) and not (Step - 1)) + Half;
+  var X1 := Min(A.Right, B.Right);
+  var Y1 := Min(A.Bottom, B.Bottom);
+  if (X0 > X1) or (Y0 > Y1) then
+    Exit(True);
+  if (X1 - X0 >= 8 * Step) or (Y1 - Y0 >= 8 * Step) then
+    Exit(False);
+  var P: TPS2HLEPoint;
+  P.Y := Y0;
+  while P.Y <= Y1 do
+  begin
+    P.X := X0;
+    while P.X <= X1 do
+    begin
+      if not OutsideTriangle(A, P) and not OutsideTriangle(B, P) then
+        Exit(False);
+      Inc(P.X, Step);
+    end;
+    Inc(P.Y, Step);
+  end;
+  Result := True;
+end;
+
 function DisjointTriangles(const A, B: TPS2HLETriangle; Scale: Integer): Boolean;
 begin
   if (A.Right < B.Left) or (B.Right < A.Left) or (A.Bottom < B.Top) or (B.Bottom < A.Top) then
     Exit(True);
+{$IF DEFINED(CPUX64)}
+  // The newest strip vertex is always P[2]. Once both windings are
+  // certified, a common edge traversed in reverse separates the interiors.
+  if not A.Thin and not B.Thin then
+    if ((PUInt64(@A.P[2])^ = PUInt64(@B.P[0])^) and (PUInt64(@A.P[1])^ = PUInt64(@B.P[1])^))
+      or ((PUInt64(@A.P[2])^ = PUInt64(@B.P[1])^) and (PUInt64(@A.P[0])^ = PUInt64(@B.P[0])^)) then
+      Exit(True);
+{$ENDIF}
   // Allow 1/64 pixel per coordinate for viewport rounding and subpixel snap.
   // Each difference in the cross product can move by half a grid unit.
-  var Margin := Max(A.Right, B.Right) - Min(A.Left, B.Left) + Max(A.Bottom, B.Bottom) - Min(A.Top, B.Top) + 1;
-  Result := SeparatingEdge(A, B, Margin, Scale) or SeparatingEdge(B, A, Margin, Scale);
+  var Margin := EdgeMargin(Max(A.Right, B.Right) - Min(A.Left, B.Left),
+    Max(A.Bottom, B.Bottom) - Min(A.Top, B.Top));
+  Result := (not A.Thin and not B.Thin and (SeparatingEdge(A, B, Margin, Scale) or SeparatingEdge(B, A, Margin, Scale)))
+    or SeparateSamples(A, B, Scale);
 end;
 
-// Only disjoint triangles can move ahead of an earlier alpha-fail pass.
+const
+  BoxBias = UInt64($8000800080008000);
+
+// Compare four endpoints in parallel. Each 16-bit lane has a bias so
+// subtraction cannot borrow from a neighbouring lane. Bounds are sample
+// indices: an adjacent grid position is farther than any allowed snap.
+function SampleBox(const Tri: TPS2HLETriangle; Scale: Integer; out Query: UInt64): UInt64; inline;
+begin
+  var X0 := (Tri.Left * Scale + 7) shr 4;
+  var X1 := (Tri.Right * Scale - 8) shr 4;
+  var Y0 := (Tri.Top * Scale + 7) shr 4;
+  var Y1 := (Tri.Bottom * Scale - 8) shr 4;
+  Result := BoxBias or UInt64(X1) or (UInt64(Y1) shl 16)
+    or (UInt64(4096 - X0) shl 32) or (UInt64(4096 - Y0) shl 48);
+  Query := UInt64(X0) or (UInt64(Y0) shl 16) or (UInt64(4096 - X1) shl 32) or (UInt64(4096 - Y1) shl 48);
+end;
+
 procedure TPS2GSVulkanHLE.BatchAlpha(T: TPS2HLETarget; V: PPS2HLEVertex; Count: Integer);
 begin
+  // For constant vertex alpha, MODULATE and GEQUAL can rule out every
+  // failing fragment. Such triangles may overlap in the original order.
+  var A := V[0].Color shr 24;
+  var Passing := (Count = 3) and (A >= FPassAlpha) and (V[1].Color shr 24 = A) and (V[2].Color shr 24 = A);
+  // A one-step alpha gradient on an unclipped face stays above the
+  // threshold even allowing for edge snap and the shader's byte rounding.
+  if not Passing and (Count = 3) and (A >= FPassAlpha + 4) and (FScale <= 2)
+    and (T.Width <= 2048) and (T.Height <= 2048) and (FCompute.Properties.limits.subPixelPrecisionBits >= 8) then
+  begin
+    var B := V[1].Color shr 24;
+    var C := V[2].Color shr 24;
+    var MinA := Min(A, Min(B, C));
+    var MaxA := Max(A, Max(B, C));
+    var Face: TPS2HLETriangle;
+    Passing := (MaxA - MinA <= 1) and (MinA >= FPassAlpha + 4) and AlphaTriangle(T, V, Face)
+      and StableInterpolation(Face);
+  end;
+  if Passing then
+  begin
+    if FDrawCount <> FPassPrefix then
+      FinishBatch;
+    FPassPrefix := FDrawCount + Count;
+    Exit;
+  end;
+  // Only the suffix starting at the first uncertain primitive needs a
+  // second pass. Its first pass can follow the known prefix directly.
+  var HasSuffix := FDrawCount > FPassPrefix;
   var Tri: TPS2HLETriangle;
   // Limit coordinates to 15 bits so the signed edge products fit in Integer.
   if (Count <> 3) or FFeedback or FRecheckOwnRead or not FNextLocal or (FScale > 2)
     or (T.Width > 2048) or (T.Height > 2048) or (FCompute.Properties.limits.subPixelPrecisionBits < 8)
     or not AlphaTriangle(T, V, Tri) then
   begin
-    if FDrawCount <> 0 then
-      FlushDraw;
+    if HasSuffix then
+      FinishBatch;
     FAlphaCount := 0;
     Exit;
   end;
-  if FDrawCount <> 0 then
+  var Query: UInt64;
+  var Box := SampleBox(Tri, FScale, Query);
+  if HasSuffix then
   begin
     if (FAlphaCount = 0) or (FAlphaCount = Length(FAlphaTriangles)) then
-      FlushDraw
+      FinishBatch
     else
       for var I := FAlphaCount - 1 downto 0 do
-        if not DisjointTriangles(FAlphaTriangles[I], Tri, FScale) then
+        if (((FAlphaBoxes[I] - Query) and BoxBias) = BoxBias)
+          and not DisjointTriangles(FAlphaTriangles[I], Tri, FScale) then
         begin
-          FlushDraw;
+          FinishBatch;
           Break;
         end;
   end;
-  if FDrawCount = 0 then
+  if FDrawCount = FPassPrefix then
     FAlphaCount := 0;
+  FAlphaBoxes[FAlphaCount] := Box;
   FAlphaTriangles[FAlphaCount] := Tri;
   Inc(FAlphaCount);
 end;
@@ -6764,27 +7235,27 @@ begin
       FDrawCount := Count;
     end;
   end;
-  var Cmd := Slot.Cmd.Handle;
   for var P := 0 to FPassCount - 1 do
   begin
-    if FBoundPass <> P then
+    if (P > 0) and (FPassPrefix = FDrawCount) then
+      Break;
+    var Item := NextJob;
+    Item.Bind := FBoundPass <> P;
+    if Item.Bind then
     begin
-      BindPass(FPasses[P]);
+      Item.Pass := FPasses[P];
       FBoundPass := P;
     end;
-    // The alpha-fail pass can test depth before the first pass retires its late writes.
-    if (P = 1) and FDepthWrites then
-    begin
-      var Dep := Default(VkMemoryBarrier);
-      Dep.sType := VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      Dep.srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-      Dep.dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-      FAPI.vkCmdPipelineBarrier(Cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, @Dep, 0, nil, 0, nil);
-    end;
-    FAPI.vkCmdDraw(Cmd, FDrawCount, 1, FDrawFirst, 0);
+    Item.Barrier := (P = 1) and FDepthWrites;
+    var Skip := 0;
+    if P = 1 then
+      Skip := FPassPrefix;
+    Item.Count := FDrawCount - Skip;
+    Item.First := FDrawFirst + Skip;
+    PublishJob;
     Inc(FStats.Draws);
   end;
+  FPassPrefix := 0;
   FDrawCount := 0;
 end;
 
@@ -6806,6 +7277,7 @@ begin
   begin
     var B: PPS2HLEBatch := @FPendingBlends[I];
     BindResources(T, True, B.Texture, B.Scissor);
+    DrainJobs;
     BindPass(B.Pass);
     FAPI.vkCmdDraw(Slot.Cmd.Handle, B.Count, 1, B.First, 0);
     Inc(FStats.Draws);
@@ -6813,10 +7285,12 @@ begin
   FBoundPass := -1;
 end;
 
+// EndPass calls this before touching the command buffer again.
 procedure TPS2GSVulkanHLE.FlushDraw;
 begin
   FinishBatch;
   DrainBlends;
+  DrainJobs;
 end;
 
 procedure TPS2GSVulkanHLE.BindPass(const Pass: TPS2HLEPass);
@@ -6838,6 +7312,21 @@ begin
     SizeOf(TPS2HLEPush),
     @Pass.Push
   );
+end;
+
+// At 1x with Q = 1, the difference between UV and screen position is
+// affine. A 1/8 texel bound at all vertices leaves the nearest lookup
+// well inside the fragment's own pixel. Exclude clipping and thin faces.
+function LocalAlphaTriangle(const D: TPS2GSDraw; T: TPS2HLETarget; V: PPS2HLEVertex): Boolean;
+begin
+  var W := Min(T.Width, 1 shl D.TW);
+  var H := Min(T.Height, 1 shl D.TH);
+  for var I := 0 to 2 do
+    if (V[I].Q <> 1) or (V[I].X >= W) or (V[I].Y >= H)
+      or not (Abs(V[I].X * 16 - V[I].S) <= 2) or not (Abs(V[I].Y * 16 - V[I].T) <= 2) then
+      Exit(False);
+  var Tri: TPS2HLETriangle;
+  Result := AlphaTriangle(T, V, Tri) and StableInterpolation(Tri);
 end;
 
 // Count vertices of D drawing pixels X1..X2, Y1..Y2 (inside the scissor).
@@ -6940,7 +7429,24 @@ begin
     HoldNewDepthRows(T, ZY1, ZY2);
   if FFeedback then
   begin
-    RefreshCopy(V, Count);
+    var Local := FAlphaFeedback and (Count = 3) and LocalAlphaTriangle(D, T, V);
+    if FAlphaFeedback and (Local <> ((FPasses[0].Push.Pixel and PixelLocalAlpha) <> 0)) then
+    begin
+      FlushDraw;
+      FBoundPass := -1;
+      if Local then
+      begin
+        FPasses[0].Push.Pixel := FPasses[0].Push.Pixel or PixelLocalAlpha;
+        FPasses[0].Push.Flags := FPasses[0].Push.Flags and not Cardinal(FLAG_TEXTURED);
+      end
+      else
+      begin
+        FPasses[0].Push.Pixel := FPasses[0].Push.Pixel and not PixelLocalAlpha;
+        FPasses[0].Push.Flags := FPasses[0].Push.Flags or FLAG_TEXTURED;
+      end;
+    end;
+    if not Local then
+      RefreshCopy(V, Count);
     FCopyX1 := Min(FCopyX1, X1);
     FCopyY1 := Min(FCopyY1, Y1);
     FCopyX2 := Max(FCopyX2, X2);
@@ -7083,6 +7589,7 @@ begin
   Rect.extent.width := Side;
   Rect.extent.height := Side;
   BindResources(FBlendChart, False, Tex, Rect);
+  DrainJobs;
   FDirectSampling := True;
   for var Layer := 0 to 1 do
   begin
@@ -7331,7 +7838,7 @@ begin
     or FRecheckOwnRead
     or FFeedback
     or (FPass <> FTarget)
-    or (FPassCount <> 1) then
+    or (FPassCount = 0) or ((FPassCount > 1) and (FBlendCount <> 0)) then
     Exit;
   var T := TPS2HLETarget(FTarget);
   if (X0 < 0)
@@ -7348,6 +7855,53 @@ begin
     Exit;
   Result := Sl;
 end;
+
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+{$IF (SizeOf(TPS2GSVertex) <> 52) or (SizeOf(TPS2HLEVertex) <> 36)}
+  {$MESSAGE FATAL 'Project24 requires the GS and HLE vertex layouts'}
+{$IFEND}
+// GS X/Y, 24-bit Z and fog convert exactly before the power-of-two
+// scales. Leave Q as bits, including the second copy used for LOD.
+const
+  VertexScale24: array[0..3] of Single = (0.0625, 0.0625, 1.0 / 16777216, 1.0);
+  // NativeCenterBias for 1x and 2x, packed for X and Y.
+  VertexBias: array[1..2] of UInt64 = ($3F0000003F000000, $3F4000003F400000);
+
+procedure Project24(Dest: PPS2HLEVertex; const A, B, C: TPS2GSVertex; Extent, Bias: UInt64);
+asm
+        .       NOFRAME
+        movups  xmm3, [rip + VertexScale24]
+        movq    xmm4, [rsp + 48]
+        movq    xmm5, [rsp + 40]
+        cvtdq2ps xmm5, xmm5
+        mov     r10d, 3
+@@Next:
+        movdqu  xmm0, [rdx]
+        movdqu  xmm1, [rdx + 16]
+        movq    xmm2, [rdx + 32]
+        cvtdq2ps xmm0, xmm0
+        packssdw xmm1, xmm1
+        mulps   xmm0, xmm3
+        packuswb xmm1, xmm1
+        mulps   xmm2, xmm5
+        addps   xmm0, xmm4
+        movq    [rcx], xmm0
+        movhlps xmm0, xmm0
+        punpckldq xmm0, xmm1
+        movd    xmm1, [rdx + 40]
+        movq    [rcx + 8], xmm0
+        punpckldq xmm1, xmm1
+        movlhps xmm2, xmm1
+        movups  [rcx + 16], xmm2
+        movhlps xmm0, xmm0
+        movd    [rcx + 32], xmm0
+        mov     rdx, r8
+        mov     r8, r9
+        add     rcx, 36
+        dec     r10d
+        jnz     @@Next
+end;
+{$ENDIF}
 
 function TPS2GSVulkanHLE.Triangle(const D: TPS2GSDraw; const V0, V1, V2: TPS2GSVertex; X0, Y0, X1, Y1: Integer): Boolean;
 var
@@ -7395,31 +7949,47 @@ begin
   var Dest := PPS2HLEVertex(@FVertices[0]);
   if Sl <> nil then
     Dest := PPS2HLEVertex(Sl.Vertices.Data + Int64(Sl.VertexCount) * SizeOf(TPS2HLEVertex));
-  Bias := NativeCenterBias(FScale);
-  ZFactor := 1.0 / FZScale;
   Width := (1 shl D.TW) * 16;
   Height := (1 shl D.TH) * 16;
-  // Flat shading takes the last vertex's colour.
-  if D.IIP then
-  begin
-    Put(Dest[0], V0, V0);
-    Put(Dest[1], V1, V1);
-  end
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if (Sl <> nil) and D.IIP and not D.FST and (FScale in [1, 2]) and (D.ZPSM = PSMZ24)
+    and ((V0.Z or V1.Z or V2.Z) <= $FFFFFF) and (FDepthClamp or (D.ZMax = $FFFFFF)) then
+    Project24(Dest, V0, V1, V2, UInt64(Width) or (UInt64(Height) shl 32), VertexBias[FScale])
   else
+{$ENDIF}
   begin
-    Put(Dest[0], V0, V2);
-    Put(Dest[1], V1, V2);
+    Bias := NativeCenterBias(FScale);
+    ZFactor := 1.0 / FZScale;
+    // Flat shading takes the last vertex's colour.
+    if D.IIP then
+    begin
+      Put(Dest[0], V0, V0);
+      Put(Dest[1], V1, V1);
+    end
+    else
+    begin
+      Put(Dest[0], V0, V2);
+      Put(Dest[1], V1, V2);
+    end;
+    Put(Dest[2], V2, V2);
   end;
-  Put(Dest[2], V2, V2);
   if Sl = nil then
     Emit(D, Dest, 3, X0, Y0, X1 - 1, Y1 - 1)
   else
   begin
     if FDelayBlend or (FBlendCount <> 0) then
       BatchBounds(X0, Y0, X1 - 1, Y1 - 1);
+    var T := TPS2HLETarget(FTarget);
+    if FPassCount > 1 then
+    begin
+      // The triangle is in the mapped slot but must not be counted in
+      // the preceding batch if its alpha passes require a boundary.
+      BatchAlpha(T, Dest, 3);
+      if FDrawCount = 0 then
+        FDrawFirst := Sl.VertexCount;
+    end;
     Inc(Sl.VertexCount, 3);
     Inc(FDrawCount, 3);
-    var T := TPS2HLETarget(FTarget);
     Drawn(T, X0, Y0, X1 - 1, Y1 - 1);
     if FDepthWrites then
     begin

@@ -136,6 +136,7 @@ type
     // host-to-local transfers; each source value retains scalar write order.
     procedure WriteRow(PSM: Integer; BP, BW, X, Y: Cardinal; Values: PCardinal; Count: Integer);
     procedure WriteRowCT16(BP, BW, X, Y: Cardinal; Values: PWord; Count: Integer);
+    procedure WriteRowT8(BP, BW, X, Y: Cardinal; Values: PByte; Count: Integer);
     // The same in two steps: a pixel's address in format PSM's units (words,
     // halfwords, bytes or nibbles), then its value there.
     function Locate(PSM: Integer; BP, BW, X, Y: Cardinal): Cardinal; inline;
@@ -591,6 +592,59 @@ begin
   {$ENDIF}
   for var K := 0 to Count - 1 do
     WriteRaw(PSM, BP, BW, (X + Cardinal(K)) and $7FF, Y, Values[K]);
+end;
+
+// Packed indices from an immutable worker entry. Each aligned line of 16
+// texels fits in one GS block. The two groups of four swap on bit 5.
+procedure TPS2GSMemory.WriteRowT8(BP, BW, X, Y: Cardinal; Values: PByte; Count: Integer);
+begin
+  if Count <= 0 then
+    Exit;
+  X := X and $7FF;
+  Y := Y and $7FF;
+{$IFNDEF GS_RACECHECK}
+  var RowBase := (BP shl 8) + (((Y shr 6) * ((BW + 1) shr 1)) shl 13);
+  while Count > 0 do
+  begin
+    var N := Min(Count, 128 - Integer(X and 127));
+    var Base := RowBase + ((X shr 7) shl 13);
+    var Offsets: PWord := @PageOffsets8[Y and 63, X and 127];
+    var First := 0;
+    if (X and 15) = 0 then
+      while First + 16 <= N do
+      begin
+        var At := (Base + Offsets[First]) and $3FFFFF;
+        var A := FData + At;
+        var B := FData + (At xor 32);
+        var S := Values + First;
+        A[0] := S[0];
+        A[4] := S[1];
+        A[16] := S[2];
+        A[20] := S[3];
+        B[0] := S[4];
+        B[4] := S[5];
+        B[16] := S[6];
+        B[20] := S[7];
+        A[2] := S[8];
+        A[6] := S[9];
+        A[18] := S[10];
+        A[22] := S[11];
+        B[2] := S[12];
+        B[6] := S[13];
+        B[18] := S[14];
+        B[22] := S[15];
+        Inc(First, 16);
+      end;
+    for var K := First to N - 1 do
+      FData[(Base + Offsets[K]) and $3FFFFF] := Values[K];
+    Inc(Values, N);
+    Dec(Count, N);
+    X := (X + Cardinal(N)) and $7FF;
+  end;
+{$ELSE}
+  for var K := 0 to Count - 1 do
+    WriteRaw(PSMT8, BP, BW, (X + Cardinal(K)) and $7FF, Y, Values[K]);
+{$ENDIF}
 end;
 
 // A packed CT16 transfer. Each aligned group of eight stays inside one

@@ -1371,31 +1371,6 @@ begin
       var PathIndex := 1;
       if Direct then
         PathIndex := 2;
-      // A detached PACKED ST/RGBA/XYZF list. Decode the tag normally
-      // (including PRE) and leave the last kick at its exact busy boundary.
-      // The three passes of a strip can share positions but carry distinct
-      // attributes, context, draw enables and texture state.
-      var Tag := PPS2Reg128(Data);
-      var N := Integer(Tag.Lo and $7FFF);
-      if not Direct and not Path[1].Active and (N > 1) and (Count = 1 + 3 * N)
-        and (Tag.Lo shr 58 = 12) and ((Tag.Hi and $FFF) = $412)
-        and FGS.Raster.Async then
-      begin
-        TransferHere(1, Data, 1, False);
-        var V := PPS2Reg128(Data + SizeOf(TPS2Reg128));
-        if FGS.Raster.WritePackedVertices(V, N - 1) then
-        begin
-          Path[1].Loop := N - 1;
-          Path[1].Q := PPS2Reg128(Data + (Count - 6) * SizeOf(TPS2Reg128)).UW[2];
-          Data := Data + (Count - 3) * SizeOf(TPS2Reg128);
-          Count := 3;
-        end
-        else
-        begin
-          Inc(Data, SizeOf(TPS2Reg128));
-          Dec(Count);
-        end;
-      end;
       // Stable data, one EE time, no IRQ writes. Keep the last quad separate:
       // its preceding busy update then leaves exactly the scalar timeline.
       TransferHere(PathIndex, Data, Count - 1, False, True);
@@ -1827,6 +1802,23 @@ begin
     case P.Flg of
       0:
         begin
+          // A detached packet can contain state tags and several strips.
+          // Consume complete ST/RGBAQ/XYZF2 triples within this tag only.
+          if Detached and (P.Reg = 0) and (P.NReg = 3) and ((P.Regs and $FFF) = $412) then
+          begin
+            var N := (Count - Result) div 3;
+            if N > P.NLoop - P.Loop then
+              N := P.NLoop - P.Loop;
+            if (N > 0) and FGS.Raster.WritePackedVertices(Q, N) then
+            begin
+              P.Q := Q[3 * N - 3].UW[2];
+              Inc(P.Loop, N);
+              P.Active := P.Loop < P.NLoop;
+              Inc(Q, 3 * N);
+              Inc(Result, 3 * N);
+              Continue;
+            end;
+          end;
           var Reg := Integer((P.Regs shr (P.Reg * 4)) and $F);
           PackedWrite(P^, Reg, Q^);
           Inc(P.Reg);

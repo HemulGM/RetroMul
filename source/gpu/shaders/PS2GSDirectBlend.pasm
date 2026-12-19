@@ -342,6 +342,10 @@ begin
       else
         R := R and Integer3(255);
       var A := C.A;
+      // For pixel-local alpha feedback the old attachment value is the
+      // source texel, read in rasterization order inside the interlock.
+      if (PixelBits and (Cardinal(1) shl 27)) <> 0 then
+        A := Min(255, ArithmeticShiftRight(A * DA, 7));
       if (PixelBits and (Cardinal(1) shl 26)) <> 0 then
         A := A or 128;
       var Color := Cardinal(R.R) or (Cardinal(R.G) shl 8) or (Cardinal(R.B) shl 16) or (Cardinal(A and 255) shl 24);

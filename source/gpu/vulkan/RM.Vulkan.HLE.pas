@@ -185,6 +185,8 @@ stdcall
     // The image's texels per the console's along a side: 1, or the texture
     // scaling option's (ScaleTexture).
     Scale: Integer;
+    // A lower bound across all decoded levels, zero if unknown.
+    MinAlpha: Cardinal;
     // The bytes it was decoded from (KeepSource). Without them all in host
     // memory it cannot be compared and is decoded again in every run.
     Source: TBytes;

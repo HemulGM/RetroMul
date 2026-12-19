@@ -1117,6 +1117,7 @@ type
     ReadyAny: array[0..31] of Int64;
     Inputs, Writes, InputStart, WriteStart: Integer;
     Recent: Boolean;
+    SpanMiss: Byte;
     Spans: array[0..255] of TVUDataSpan;
     // Room for the kick stream as well as both images of touched spans.
     Bytes: array[0..27 * 1024 - 1] of Byte;
@@ -1136,6 +1137,7 @@ type
       MinPairs = 256;
       MissWindow = 256;
       MinHits = 16;
+      SpanRetry = 8;
     var
       FChunks: array[0..63] of PVUChunk;
       FSlots: array[0..4095] of PVURecord;
@@ -1571,6 +1573,8 @@ begin
   var Id := CodeId(V);
   var R: PVURecord;
   var B := H and High(FIndex);
+  var Previous: PVURecord := nil;
+  var RepeatMiss := False;
   // The wide graph may depend on the incoming sticky precision bit.
   var Flags := ReadHostMXCSR or (Cardinal(Ord(PS2MulLostBit)) shl 16);
   for var Way := 0 to 1 do
@@ -1590,9 +1594,26 @@ begin
         if FHits >= MinHits then
           FStreaming := False;
         R.Recent := True;
+        R.SpanMiss := 0;
         Replay(V, R);
         Exit;
       end;
+      if Previous = nil then
+        Previous := R
+      else
+        RepeatMiss := True;
+    end;
+  end;
+  // Both ways match the live registers but not the local RAM. Probe
+  // them as usual, recording a replacement only periodically while
+  // the input stream keeps changing.
+  if RepeatMiss then
+  begin
+    Previous.SpanMiss := (Previous.SpanMiss + 1) mod SpanRetry;
+    if Previous.SpanMiss <> 0 then
+    begin
+      V.Run(MaxPairs);
+      Exit;
     end;
   end;
   // Measure actual reuse among repeated inputs. A streaming workload
@@ -1651,6 +1672,7 @@ begin
     if FIndex[R.Key and High(FIndex), Way] = R then
       FIndex[R.Key and High(FIndex), Way] := nil;
   R.Recent := False;
+  R.SpanMiss := 0;
   R.Input.VF := V.FVF^;
   R.Input.VI := V.FVI^;
   Move(V.S, R.Input.Head, SizeOf(R.Input.Head));

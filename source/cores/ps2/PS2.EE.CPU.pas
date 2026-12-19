@@ -425,8 +425,10 @@ type
     function JitEmitFloatRegion(B: PEEBlock; First: Integer): Integer;
     function SyncVFPair: Boolean;
     function JitReadVFPair(B: PEEBlock; First: Integer): Boolean;
-    function JitEmitVFTransfers(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
+    function JitEmitVFTransfers(B: PEEBlock; First: Integer; const Stops: TArray<TJitLabel>; out Done: TJitLabel): Integer;
+    function BeginVFRegisters: Boolean;
     function BeginVFTransfers(Base, Offset, Bytes: Integer): PByte;
+    procedure EndVFControl(Written: Cardinal; Count: Integer; I: PEEInst);
     procedure EndVFTransfers(Written, Last: Cardinal; Count: Integer);
     function JitMappedFloatPlan(B: PEEBlock; First: Integer; out Past: Integer): PEEFloatMappedPlan;
     function MappedMemoryStable(P: PByte; Size: NativeUInt): Boolean;
@@ -7087,6 +7089,11 @@ begin
   Result := True;
 end;
 
+function TEECPU.BeginVFRegisters: Boolean;
+begin
+  Result := FCop2.BeginVFTransfers;
+end;
+
 function TEECPU.BeginVFTransfers(Base, Offset, Bytes: Integer): PByte;
 begin
   Result := nil;
@@ -7099,6 +7106,15 @@ begin
     Result := P;
 end;
 
+// The final CTC2 waits for the last VF write as well. It still
+// writes the control register last and takes its ordinary stop edge.
+procedure TEECPU.EndVFControl(Written: Cardinal; Count: Integer; I: PEEInst);
+begin
+  FCop2.EndVFTransfers(Written, 0, Count + 1);
+  FCop2.WriteControl((I.Op shr 11) and 31, Cardinal(S.GPR[I.T].Lo));
+  FStop := StopLeave;
+end;
+
 procedure TEECPU.EndVFTransfers(Written, Last: Cardinal; Count: Integer);
 begin
   FCop2.EndVFTransfers(Written, Last, Count);
@@ -7106,7 +7122,7 @@ end;
 
 // Distinct VF destinations, with only non-trapping integer operations
 // between transfers. All loads use one stable page and one unchanged base.
-function TEECPU.JitEmitVFTransfers(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
+function TEECPU.JitEmitVFTransfers(B: PEEBlock; First: Integer; const Stops: TArray<TJitLabel>; out Done: TJitLabel): Integer;
 begin
   Result := 0;
   var Base := -1;
@@ -7117,11 +7133,19 @@ begin
   var Last: Cardinal := 0;
   var Count := 0;
   var Past := First;
+  var ControlWrite := False;
   for var K := First to Min(First + 23, B.Count - 1) do
   begin
     var I := B.Insts + K;
     if I.Flags <> 0 then
       Break;
+    if (I.Handler = @TEECPU.OpCOP2) and (((I.Op shr 21) and 31) = 6)
+      and (((I.Op shr 11) and 31) in [1..15]) then
+    begin
+      ControlWrite := True;
+      Past := K;
+      Break;
+    end;
     var R: Integer;
     if (I.Handler = @TEECPU.OpCOP2) and (((I.Op shr 21) and 31) = 5) then
       R := (I.Op shr 11) and 31
@@ -7163,14 +7187,24 @@ begin
     Inc(Count);
     Past := K + 1;
   end;
-  if (Count < 4) or (Bytes = 0) then
+  // A register pair already amortizes the first probe. For memory
+  // transfers also cover the cost of checking the mapped page.
+  if (Count < 2) or ((Count < 4) and (Bytes <> 0)) then
     Exit;
   var J := FJit;
   var Original := J.NewLabel;
   Done := J.NewLabel;
-  J.Call(@TEECPU.BeginVFTransfers, [JSelf, JImm(Base), JImm(Offset), JImm(Bytes)]);
-  J.BranchTest(jcEq, jw64, JT0, JT0, Original);
-  J.Move(jw64, JS0, JT0);
+  if Bytes = 0 then
+  begin
+    J.Call(@TEECPU.BeginVFRegisters, [JSelf]);
+    J.BranchTest(jcEq, jw8, JT0, JT0, Original);
+  end
+  else
+  begin
+    J.Call(@TEECPU.BeginVFTransfers, [JSelf, JImm(Base), JImm(Offset), JImm(Bytes)]);
+    J.BranchTest(jcEq, jw64, JT0, JT0, Original);
+    J.Move(jw64, JS0, JT0);
+  end;
   J.Move(jw64, JS1, JImm(Int64(NativeUInt(@FCop2.VF[0]))));
   var Registers := Default(TEEJitRegisters);
   for var K := First to Past - 1 do
@@ -7201,8 +7235,18 @@ begin
     J.VectorLoad(jv0, JMem(From, At));
     J.VectorStore(JMem(jrS1, R * 16), jv0);
   end;
-  J.Call(@TEECPU.EndVFTransfers, [JSelf, JImm(Written xor Last), JImm(Last), JImm(Count)]);
-  J.Jump(Done);
+  if ControlWrite then
+  begin
+    J.Call(@TEECPU.EndVFControl, [JSelf, JImm(Written), JImm(Count), JImm(Int64(NativeUInt(B.Insts + Past)))]);
+    Stops[Past] := J.NewLabel;
+    J.Jump(Stops[Past]);
+    Inc(Past);
+  end
+  else
+  begin
+    J.Call(@TEECPU.EndVFTransfers, [JSelf, JImm(Written xor Last), JImm(Last), JImm(Count)]);
+    J.Jump(Done);
+  end;
   J.Bind(Original);
   Result := Past;
 end;
@@ -7424,7 +7468,7 @@ begin
       end;
       if not FJitDiagnostics and (MappedPast = 0) and (MacroPast = 0)
         and ((B.Insts[K].Handler = @TEECPU.OpLQC2) or (B.Insts[K].Handler = @TEECPU.OpCOP2)) then
-        MappedPast := JitEmitVFTransfers(B, K, MappedDone);
+        MappedPast := JitEmitVFTransfers(B, K, Stops, MappedDone);
       if FloatEnabled and (MappedPast = 0) then
       begin
         var Plan := JitMappedFloatPlan(B, K, MappedPast);

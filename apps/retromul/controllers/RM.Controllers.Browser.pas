@@ -222,7 +222,7 @@ begin
     FView.LabelMobileMenuTitle.Text := Translate('Game');
   if Parent <> nil then
     FView.LabelMobileMenuTitle.Text := Parent.Text;
-  FView.LabelMobileMenuStatus.Text := Translate('Paused') + ' · ' + Translate(FState.Session.Emulation.Name);
+  FView.LabelMobileMenuStatus.Text := FState.Session.PausedTitle + ' · ' + FState.Session.PlatformTitle;
   var TwoColumns := not FMenuPortrait and (Parent = nil);
   var Left := FView.LayoutMobileMenuLeft;
   var Right := FView.LayoutMobileMenuRight;
@@ -999,9 +999,10 @@ begin
 
   if FState.Browser.GamePlatform <> nil then
   begin
-    FState.Browser.GamePlatform.Text := LibrarySystemName(FState.Input.SystemId);
     if FState.Session.Emulation <> nil then
-      FState.Browser.GamePlatform.Text := Translate(FState.Session.Emulation.Name);
+      FState.Browser.GamePlatform.Text := FState.Session.PlatformTitle
+    else
+      FState.Browser.GamePlatform.Text := LibrarySystemName(FState.Input.SystemId);
   end;
   if FState.Browser.GameStatus <> nil then
   begin

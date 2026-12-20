@@ -263,12 +263,12 @@ begin
     if not SameSession then
       Exit;
     if Assigned(Completed) then
-      FView.SetStatus(Translate(FState.Session.Emulation.Name))
+      FView.SetStatus(FState.Session.PlatformTitle)
     else
     begin
       FView.FormDeactivate(FView);
       FView.FormActivate(FView);
-      FView.SetStatus(Translate(FState.Session.Emulation.Name));
+      FView.SetStatus(FState.Session.PlatformTitle);
     end;
     if FSnapshotCancelled then
       Exit;
@@ -589,7 +589,7 @@ end;
 function TSnapshotsController.StartAutosaveOnExit: Boolean;
 begin
   Result := (FSnapshotOperation = nil) and FState.Autosave.OnExit and
-    (FState.Session.Emulation <> nil) and not FState.Session.PendingAutosaveChoice and
+    (FState.Session.Emulation <> nil) and not FState.Session.PendingLaunchChoice and
     not FState.Session.PreserveOpeningAutosave and not FState.Session.EmulationFaulted and
     FState.Session.Emulation.SupportsSnapshots;
   if Result then
@@ -652,7 +652,7 @@ begin
   if Finished and (FFinishedAutosaveCore <> FState.Session.Emulation) and
     (FState.Autosave.OnExit or FState.Autosave.Periodic) and
     not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
-    not FState.Session.PendingAutosaveChoice and not FState.Session.PreserveOpeningAutosave then
+    not FState.Session.PendingLaunchChoice and not FState.Session.PreserveOpeningAutosave then
   begin
     // Save once at guest exit, even though the completed core is paused.
     // Remember the attempt so a storage error does not open a dialog every tick.
@@ -666,7 +666,7 @@ begin
     Exit;
   end;
   if not FState.Autosave.Periodic or (FState.Session.Emulation = nil) or FState.Session.EmulationFaulted or
-    FState.Session.OpeningRom or FState.Session.PendingAutosaveChoice or FState.Browser.ViewingLibrary or
+    FState.Session.OpeningRom or FState.Session.PendingLaunchChoice or FState.Browser.ViewingLibrary or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) or
     FState.Session.Emulation.IsPaused or not FState.Session.Emulation.SupportsSnapshots then
     Exit;

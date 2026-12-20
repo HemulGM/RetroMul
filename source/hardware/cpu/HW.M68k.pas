@@ -6,6 +6,17 @@ uses
   System.SysUtils, System.Math, HW.Arithmetic;
 
 type
+  // MC68000 sequential instruction queue. Addresses are bus word indices.
+  TM68kPrefetch = packed record
+    Address: Cardinal;
+    Head, Tail: Word;
+    procedure Flush; inline;
+    procedure Fetch(Addr: Cardinal; Sequential: Boolean; const RAM: TBytes; Next: Cardinal); inline;
+    procedure Advance(Addr: Cardinal; Sequential: Boolean; const RAM: TBytes; Next: Cardinal); inline;
+    function Covers(Addr: Cardinal): Boolean; inline;
+    procedure AfterWrite(Addr: Cardinal; Op, Value: Word); inline;
+  end;
+
   TSplitOpcode = record
     Raw: Cardinal;
     PrimaryRegister: Cardinal;
@@ -604,6 +615,52 @@ implementation
 var
   // Immutable after unit initialization; no per-console or snapshot state.
   InstructionLookup: array[0..65535] of Byte;
+
+procedure TM68kPrefetch.Flush;
+begin
+  Address := $FFFFFFFF;
+end;
+
+procedure TM68kPrefetch.Fetch(Addr: Cardinal; Sequential: Boolean; const RAM: TBytes; Next: Cardinal);
+begin
+  if Sequential then
+    Head := Tail
+  else
+    Head := Word(RAM[Next]) shl 8 or RAM[Next + 1];
+  Tail := Word(RAM[Next + 2]) shl 8 or RAM[Next + 3];
+  Address := Addr;
+end;
+
+procedure TM68kPrefetch.Advance(Addr: Cardinal; Sequential: Boolean; const RAM: TBytes; Next: Cardinal);
+begin
+  Fetch(Addr + 1, Sequential, RAM, Next);
+end;
+
+function TM68kPrefetch.Covers(Addr: Cardinal): Boolean;
+begin
+  Result := (Addr >= Address) and (Addr - Address < 2);
+end;
+
+function MoveMemoryToAbsoluteLong(Op: Word): Boolean; inline;
+begin
+  Result := (Op and $0FC0 = $03C0) and (Op and $38 >= $10) and (Op and $3F <> $3C);
+end;
+
+procedure TM68kPrefetch.AfterWrite(Addr: Cardinal; Op, Value: Word);
+begin
+  // JSR fetches the second target word after the stack write.
+  if (Op and $FFC0 = $4E80) and (Addr <> Address) then
+    Tail := Value;
+  // MOVE to -(An) prefetches both words before writing. Other MOVE
+  // destinations defer one fetch, or both for memory to absolute long.
+  if (Op shr 12 in [1..3]) and (Op and $1C0 <> $100) then
+  begin
+    if MoveMemoryToAbsoluteLong(Op) then
+      Flush
+    else if Addr <> Address then
+      Tail := Value;
+  end;
+end;
 
 constructor ECPUException.CreateCode(Value: Integer);
 begin
@@ -1297,6 +1354,29 @@ begin
   raise ECPUException.CreateCode(2);
 end;
 
+procedure AdjustAddressErrorPC(var Stuff: TInstructionContext; Reading: Boolean);
+begin
+  // On the 68000 the stacked PC follows bus activity, not the length of
+  // the decoded instruction. Leave odd instruction fetches alone.
+  var State := Stuff.State;
+  if Odd(State^.ProgramCounter) then
+    Exit;
+  var Op := State^.InstructionRegister;
+  if (Op and $FB80 = $4880) and (Stuff.OpCode.PrimaryAddressMode >= 2) then
+    IncrementProgramCounter(State, 2) // MOVEM has already prefetched the next word.
+  else if not Reading and (Op shr 12 in [2, 3]) then
+  begin
+    if Stuff.OpCode.SecondaryAddressMode in [2, 3, 4] then
+      IncrementProgramCounter(State, 2)
+    else if MoveMemoryToAbsoluteLong(Op) then
+      State^.ProgramCounter := Sub32(State^.ProgramCounter, 2);
+  end
+  else if Reading and (Op and $FFC0 <> $4E40) and
+    ((Stuff.OpCode.PrimaryAddressMode in [5, 6]) or (Op and $3F in [$3A, $3B])) then
+    // Displaced and indexed reads still point at the extension word.
+    State^.ProgramCounter := Sub32(State^.ProgramCounter, 2);
+end;
+
 procedure Group0Exception(var Stuff: TInstructionContext; VectorOffset: Cardinal; AccessAddress: Cardinal; IsARead: Byte; BusFunction: Byte);
 begin
   var State: PM68kState := Stuff.State;
@@ -1321,6 +1401,8 @@ begin
       Stuff.StackingGroup0 := False;
       raise ECPUException.CreateCode(1);
     end;
+    if (VectorOffset = 3) and (BusFunction = $E) then
+      AdjustAddressErrorPC(Stuff, IsARead <> 0);
     DoInterrupt(Stuff, VectorOffset);
     DecrementAddressRegister(State, 7, 2);
     WriteWord(Stuff, State^.AddressRegisters[7], State^.InstructionRegister);
@@ -2501,7 +2583,17 @@ begin
   var State: PM68kState := Stuff.State;
   var ProgramCounter: Cardinal := State^.ProgramCounter;
   if (ProgramCounter and 1) <> 0 then
-    Group0Exception(Stuff, 3, ProgramCounter, 1);
+  begin
+    // A taken 68000 BRA/Bcc faults on the target fetch. The address-error
+    // frame holds the odd target separately from the branch PC + 2.
+    var FunctionCode: Byte := $E;
+    if (Stuff.EC020 = nil) and (Stuff.OpCode.Raw and $F000 = $6000) and (Stuff.OpCode.Raw and $0F00 <> $0100) then
+    begin
+      State^.ProgramCounter := Add32(Stuff.StartingProgramCounter, 2);
+      FunctionCode := 2 or (Ord(State^.StatusRegister and STATUS_SUPERVISOR <> 0) shl 2);
+    end;
+    Group0Exception(Stuff, 3, ProgramCounter, 1, FunctionCode);
+  end;
 end;
 
 procedure SetStatusRegister(var Stuff: TInstructionContext; Value: Cardinal);
@@ -2659,7 +2751,7 @@ end;
 
 function ReadMOVEMWord(var Stuff: TInstructionContext; Address: Cardinal): Cardinal;
 begin
-  if (Stuff.OpCode.PrimaryAddressMode = ADDRESS_MODE_SPECIAL) and
+  if (Stuff.EC020 = nil) and (Stuff.OpCode.PrimaryAddressMode = ADDRESS_MODE_SPECIAL) and
     (Stuff.OpCode.PrimaryRegister in [ADDRESS_MODE_REGISTER_SPECIAL_PROGRAM_COUNTER_WITH_DISPLACEMENT,
       ADDRESS_MODE_REGISTER_SPECIAL_PROGRAM_COUNTER_WITH_INDEX]) then
     Result := ReadProgramWord(Stuff, Address)
@@ -3953,6 +4045,24 @@ begin
   StateRef^.PendingInterrupt := Byte(Level);
 end;
 
+// These read-only operands are illegal in the 68000 instruction table.
+// The 020 also accepts An for word and long TST, but never for TST.B.
+function DecodeReadOnly020(const Op: TSplitOpcode): Integer;
+begin
+  Result := INSTRUCTION_ILLEGAL;
+  if Op.Bits6and7 = 3 then
+    Exit;
+  case Op.Raw shr 8 of
+    $4A:
+      if ((Op.PrimaryAddressMode = ADDRESS_MODE_ADDRESS_REGISTER) and (Op.Bits6and7 <> 0)) or
+        ((Op.PrimaryAddressMode = ADDRESS_MODE_SPECIAL) and (Op.PrimaryRegister in [2..4])) then
+        Result := INSTRUCTION_TST;
+    $0C:
+      if (Op.PrimaryAddressMode = ADDRESS_MODE_SPECIAL) and (Op.PrimaryRegister in [2, 3]) then
+        Result := INSTRUCTION_CMPI;
+  end;
+end;
+
 function Clown68000DoCycles(var State: TM68kState; var Callbacks: TM68kReadWriteCallbacks; CyclesToDo: Cardinal; InterruptVector: Integer; ProgramRead: TMemoryReadCallback; FlushPrefetch: TPrefetchFlushCallback; EC020: PEC020Control): Cardinal;
 begin
   var StateRef: PM68kState := @State;
@@ -3989,8 +4099,13 @@ begin
         Instruction := DecodeOpcode(Stuff.OpCode, ReadProgramWord(Stuff, StateRef^.ProgramCounter));
         StateRef^.InstructionRegister := Word(Stuff.OpCode.Raw);
         IncrementProgramCounter(StateRef, 2);
-        if (EC020 <> nil) and Execute020(Stuff) then
-          Instruction := -1;
+        if EC020 <> nil then
+        begin
+          if Execute020(Stuff) then
+            Instruction := -1
+          else if Instruction = INSTRUCTION_ILLEGAL then
+            Instruction := DecodeReadOnly020(Stuff.OpCode);
+        end;
         case Instruction of
           INSTRUCTION_ABCD:
             begin

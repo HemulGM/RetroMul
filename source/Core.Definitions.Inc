@@ -15,10 +15,10 @@
 {$IF ((Defined(MSWINDOWS) or Defined(LINUX)) and Defined(CPUX64)) or
   (Defined(ANDROID) and Defined(CPUARM64))}
   {$DEFINE GC_NATIVE_GEOMETRY}
+  {$DEFINE GC_PARALLEL_GX}
 {$ENDIF}
 
 {$IF Defined(MSWINDOWS) and Defined(CPUX64)}
-  {$DEFINE GC_PARALLEL_RASTER}
   {$DEFINE PS2_VU_SSE}
   {$DEFINE AVM2_WIN64_JIT}
   {$IFNDEF AVM2_NO_NUMERIC_IR}
@@ -26,10 +26,13 @@
   {$ENDIF}
 {$ENDIF}
 
-{$IF Defined(ANDROID) or Defined(IOS)}
-  {$DEFINE SNES_PARALLEL_WORKERS}
+{$IF Defined(MSWINDOWS) or Defined(LINUX) or (Defined(MACOS) and not Defined(IOS)) or
+  (Defined(ANDROID) and Defined(CPUARM64))}
+  {$DEFINE GC_PARALLEL_RASTER}
 {$ENDIF}
 
-{$IF Defined(ANDROID) and Defined(CPUARM64) and not Defined(RETROMUL_GBA_NO_NATIVE_QUIET)}
+{$IF not Defined(RETROMUL_GBA_NO_NATIVE_QUIET) and
+  (((Defined(MSWINDOWS) or Defined(LINUX)) and Defined(CPUX64)) or
+  (Defined(ANDROID) and Defined(CPUARM64)))}
   {$DEFINE RETROMUL_GBA_NATIVE_QUIET}
 {$ENDIF}

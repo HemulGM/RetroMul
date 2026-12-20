@@ -60,7 +60,7 @@ const
   GXPointMipFractionShift = GC.GX.Backend.GXPointMipFractionShift;
   GXGeometryMaxTiles = ( GXMaxDrawWidth div GXGeometryTileWidth) * (GXMaxDrawHeight div GXGeometryTileHeight);
   GXGeometryHeaderWords = 20;
-  {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_SYNC_VULKAN_RECORDING)}
+  {$IF Defined(GC_PARALLEL_GX) and not Defined(GC_SYNC_VULKAN_RECORDING)}
   // Submit smaller packets while the worker records ahead of the next
   // CPU readback. Extra slots avoid waiting to reuse the oldest packet.
   GXDrawBatchLimit = 64;
@@ -1491,7 +1491,7 @@ begin
   {$IFDEF MSWINDOWS}
   Priority := tpLower;
   {$ENDIF}
-  {$IF Defined(WIN64) and Defined(CPUX64)}
+  {$IFDEF GC_PARALLEL_GX}
   for var Index := 0 to Min(Length(FHelpers), TThread.ProcessorCount div 2 - 1) - 1 do
   try
     var Helper := TThread.CreateAnonymousThread(
@@ -1501,7 +1501,9 @@ begin
       end);
     Helper.FreeOnTerminate := False;
     FHelpers[Index] := Helper;
+    {$IFDEF MSWINDOWS}
     Helper.Priority := tpLower;
+    {$ENDIF}
     Helper.Start;
   except
     on E: EThread do
@@ -2092,7 +2094,7 @@ begin
   var MaxOutputSize := MaxTexelsPerSide * MaxTexelsPerSide * SizeOf(Cardinal);
   FOutput := FCompute.CreateBuffer(MaxOutputSize, vbkDevice);
   FReadback := FCompute.CreateBuffer(MaxOutputSize, vbkReadback);
-  {$IF Defined(MSWINDOWS) and Defined(CPUX64) and not Defined(GC_SYNC_VULKAN_RECORDING)}
+  {$IF Defined(GC_PARALLEL_GX) and not Defined(GC_SYNC_VULKAN_RECORDING)}
   try
     FCommandWorker := TVulkanCommandWorker.Create;
   except
@@ -6896,7 +6898,7 @@ begin
   try
     if FDecoder = nil then
       FDecoder := TGXVulkanTextures.Create(FShaderStorage, FDisplay, FPendingMemoryCopy, FRAMVersions, FShaderTitle);
-    {$IF Defined(WIN64) and Defined(CPUX64)}
+    {$IFDEF GC_PARALLEL_GX}
     if (FShaderStorage <> nil) and (GetEnvironmentVariable('RETROMUL_GC_PREWARM') <> '0') then
       FDecoder.PrimePipelines(FShaderTitle);
     {$ENDIF}

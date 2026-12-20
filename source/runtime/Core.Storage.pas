@@ -522,6 +522,16 @@ begin
     Result := Ini.ReadString('RomFolders', platform.Id, '').Trim;
     if (Result = '') and (platform.SharedRomFolder <> '') then
       Result := Ini.ReadString('RomFolders', platform.SharedRomFolder, '').Trim;
+    {$IFDEF IOS}
+    // An app update can move the iOS container. Resolve bundled user folders
+    // from today's Documents path and respect explicitly cleared settings.
+    if (Result = '') and not Ini.ValueExists('RomFolders', platform.Id) then
+    begin
+      var LocalFolder := TPath.Combine(TPath.Combine(FRoot, 'ROMs'), platform.Id);
+      if TDirectory.Exists(LocalFolder) then
+        Result := LocalFolder;
+    end;
+    {$ENDIF}
   finally
     Ini.Free;
   end;

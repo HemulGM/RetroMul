@@ -16,7 +16,7 @@ type
   TAmigaConfig = class(TEmulatorConfigBase)
   public
     Model: TAmigaModel;
-    NTSC, ProtectRaw, AutoModel, LegacyROM: Boolean;
+    NTSC, ProtectRaw, AutoModel, AutoRegion, LegacyROM: Boolean;
     FirmwareFile: string;
     SlowKiB, FastKiB: Integer;
     constructor Create(const FileName: string; const Storage: IStorage);
@@ -24,7 +24,7 @@ type
     procedure LoadCoreSettings(Ini: TCustomIniFile); override;
   end;
 
-  TAmigaAdapter = class(TInterfacedObject, IEmulationCore, IEmulationKeyboard, IEmulationMouseInput, IEmulationDiscControl, IEmulationLiveSettings, IEmulationInputPorts, IEmulationAudioDiagnostics, IEmulationSnapshotLocation)
+  TAmigaAdapter = class(TInterfacedObject, IEmulationCore, IEmulationKeyboard, IEmulationMouseInput, IEmulationDiscControl, IEmulationLiveSettings, IEmulationInputPorts, IEmulationAudioDiagnostics, IEmulationSnapshotLocation, IEmulationMediaCheck)
   private
     FStorage: IStorage;
     FConfig: IEmulatorConfig;
@@ -65,6 +65,7 @@ type
     function GetSystemId: string;
     function GetName: string;
     function GetSupportsSnapshots: Boolean;
+    function BootVirusName: string;
     function GetSnapshotDirectory: string;
     function GetHasCoinAcceptor: Boolean;
     procedure InsertCoin1;
@@ -119,6 +120,7 @@ begin
   inherited Create(FileName, Storage);
   // The first Load creates the INI without calling LoadCoreSettings.
   AutoModel := True;
+  AutoRegion := True;
   ProtectRaw := True;
   SlowKiB := 512;
 end;
@@ -128,14 +130,16 @@ begin
   Model := A500;
   var Profile := Ini.ReadString('Hardware', 'Model', 'Auto').Trim;
   AutoModel := SameText(Profile, 'Auto') or Profile.IsEmpty;
-  LegacyROM := MatchText(Profile, ['A500-1.2', 'A1200-3.0']);
+  LegacyROM := MatchText(Profile, ['A500-1.2', 'A1200-3.0', 'A600-1.3']);
   if SameText(Profile, 'A500+') then
     Model := A500Plus
-  else if SameText(Profile, 'A600') then
+  else if MatchText(Profile, ['A600', 'A600-1.3']) then
     Model := A600
   else if MatchText(Profile, ['A1200', 'A1200-3.0']) then
     Model := A1200;
-  NTSC := SameText(Ini.ReadString('Hardware', 'Region', 'PAL'), 'NTSC');
+  var Region := Ini.ReadString('Hardware', 'Region', 'Auto').Trim;
+  AutoRegion := Region.IsEmpty or SameText(Region, 'Auto');
+  NTSC := SameText(Region, 'NTSC');
   ProtectRaw := Ini.ReadBool('Hardware', 'ReadOnly', True);
   FirmwareFile := Ini.ReadString('Firmware', 'Kickstart', '').Trim;
   SlowKiB := Ini.ReadInteger('Hardware', 'SlowKiB', 512);
@@ -211,6 +215,24 @@ begin
   finally
     Image.Free;
   end;
+end;
+
+function DetectNTSC(const Name, ArchiveName: string): Boolean;
+begin
+  // Prefer an explicit video standard over a release territory. A shared
+  // (USA, Europe) release or an untagged image retains the PAL default.
+  for var Source in [ExtractFileName(Name), ExtractFileName(ArchiveName)] do
+  begin
+    var Tags := Source.ToUpperInvariant;
+    if Tags.Contains('(NTSC)') or Tags.Contains('[NTSC]') then
+      Exit(True);
+    if Tags.Contains('(PAL)') or Tags.Contains('[PAL]') then
+      Exit(False);
+  end;
+  var Tags := ExtractFileName(Name).ToUpperInvariant;
+  if Tags.Contains('(EUROPE)') or Tags.Contains('(USA, EUROPE)') then
+    Exit(False);
+  Result := Tags.Contains('(USA)') or ExtractFileName(ArchiveName).ToUpperInvariant.Contains('(USA)');
 end;
 
 function DetectModel(const Name, ArchiveName: string; const ROM: TBytes; HardDisk: Boolean): TAmigaModel;
@@ -305,12 +327,15 @@ begin
     FSlowKiB := Config.SlowKiB;
   FFastKiB := Config.FastKiB;
   FModel := Config.Model;
-  FNTSC := Config.NTSC;
+  if Config.AutoRegion then
+    FNTSC := DetectNTSC(Name, ArchiveName)
+  else
+    FNTSC := Config.NTSC;
   FMachine := TAmigaMachine.Create(FFirmware, FSlowKiB, FFastKiB, FNTSC, FModel);
   if HardDisk then
   begin
-    if (FModel = A600) and (FFirmware[12] = 0) and (FFirmware[13] = 37) and
-      ((Word(FFirmware[14]) shl 8) or FFirmware[15] < 300) then
+    if (FModel = A600) and ((Length(FFirmware) <> $80000) or ((FFirmware[12] = 0) and (FFirmware[13] = 37) and
+      ((Word(FFirmware[14]) shl 8) or FFirmware[15] < 300))) then
       raise EArgumentException.Create('Select A600 with HD Kickstart or A1200 for HDF.');
     FMachine.Gayle.Attach(Data);
     if Storage.Exists(FHardPath) then
@@ -557,6 +582,13 @@ procedure TAmigaAdapter.InsertCoin2;
 begin
 end;
 
+function TAmigaAdapter.BootVirusName: string;
+begin
+  Result := '';
+  if FDisk <> nil then
+    Result := FDisk.BootVirusName;
+end;
+
 function TAmigaAdapter.GetSnapshotDirectory: string;
 begin
   Result := FSnapshotDirectory;
@@ -617,9 +649,18 @@ begin
           Machine := NewMachine;
         end;
         var Options := FSlowKiB + FFastKiB + Ord(FNTSC) + (Ord(FModel) shl 16);
+        const HasPrefetch = $40000000;
+        const HasAutoConfig = $20000000;
         var Expected := Options;
+        if FModel <> A1200 then
+          Options := Options or HasPrefetch;
+        if FFastKiB > 0 then
+          Options := Options or HasAutoConfig;
         State.Field(Options, SizeOf(Options));
-        if Options <> Expected then
+        var LegacyFast := Options and HasAutoConfig = 0;
+        if FFastKiB > 0 then
+          Options := Options and not HasAutoConfig;
+        if (Options <> Expected) and ((FModel = A1200) or (Options <> (Expected or HasPrefetch))) then
           raise EReadError.Create('Amiga model, memory or region mismatch');
         CheckImage(State, FFirmware);
 
@@ -670,7 +711,7 @@ begin
         end;
         if State.Loading then
           Machine.Mount(NewDisk);
-        Machine.TransferState(State.Field, State.Loading);
+        Machine.TransferState(State.Field, State.Loading, Options and HasPrefetch = 0, LegacyFast);
         if not State.Loading then
           for var I := Low(Keys) to High(Keys) do
             Keys[I] := FHostKeys[I] or FScreenKeys[I];

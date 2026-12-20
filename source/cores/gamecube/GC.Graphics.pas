@@ -762,7 +762,7 @@ begin
       DefaultGXWorkerMaxDistance));
   FFifoClockPercent := EnsureRange(StrToIntDef(GetEnvironmentVariable('RETROMUL_GC_FIFO_CLOCK_PERCENT'), 100), 1, 1000);
   var WorkerSetting := GetEnvironmentVariable('RETROMUL_GC_FIFO_WORKER');
-  {$IF Defined(WIN64) and Defined(CPUX64)}
+  {$IFDEF GC_PARALLEL_GX}
   // Gekko owns CP timing and forwards pending stores. The decoder owns
   // raster state and commits stores to MEM1 in the guest command order.
   if (WorkerSetting = '') and VulkanTextures and (Backend = nil) and not FFifoDeterministic then

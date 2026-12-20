@@ -31,6 +31,7 @@ type
     InvalidateCallbacks: TProc;
     SoundErrorShown: Boolean;
     RomDisplayName: string;
+    PlatformTitle, PausedTitle, FinishedTitle: string;
     RomLocation: string;
     RomMetadata: IRomMetadata;
     LastReportError, LastReportRom, LastReportFilename, LastReportPlatform: string;
@@ -38,7 +39,7 @@ type
     OpeningRom: Boolean;
     SnapshotBusy: Boolean;
     Reporting: Boolean;
-    PendingAutosaveChoice: Boolean;
+    PendingLaunchChoice: Boolean;
     PreserveOpeningAutosave: Boolean;
     EmulationFaulted: Boolean;
     HasPresentedFrame: Boolean;

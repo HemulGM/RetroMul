@@ -16,6 +16,9 @@ function CreateGameAudio(const Format: TPCMAudioFormat): TPCMAudio;
 implementation
 
 uses
+  {$IFDEF IOS}
+  iOSapi.AVFAudio, iOSapi.Foundation,
+  {$ENDIF}
   System.SysUtils, System.SyncObjs, System.TypInfo, PCM.Audio.Factory;
 
 var
@@ -170,10 +173,179 @@ begin
 end;
 {$ENDIF}
 
+{$IFDEF IOS}
+
+type
+  TIOSGameAudio = class(TInterfacedObject, IPCMAudioBackend)
+  private
+    FEngine: AVAudioEngine;
+    FPlayer: AVAudioPlayerNode;
+    FFormat: AVAudioFormat;
+    FChannels: Integer;
+    FState: TPCMAudioQueueState;
+    FEnds: TArray<Int64>;
+    FHead: Integer;
+    FTail: Int64;
+    FError: string;
+    function StartEngine: Boolean;
+    procedure UpdateQueue;
+  public
+    constructor Create(const Format: TPCMAudioFormat);
+    destructor Destroy; override;
+    procedure Submit(const Samples: array of SmallInt; Count: Integer);
+    procedure Clear;
+    function QueueState: TPCMAudioQueueState;
+    function GetError: string;
+  end;
+
+constructor TIOSGameAudio.Create(const Format: TPCMAudioFormat);
+begin
+  inherited Create;
+  Format.Validate;
+  FChannels := Format.Channels;
+  SetLength(FEnds, Format.BlockCount);
+  FFormat := TAVAudioFormat.Wrap(TAVAudioFormat.Alloc.initStandardFormatWithSampleRate(
+      Format.SampleRate, Cardinal(FChannels)));
+  FEngine := TAVAudioEngine.Create;
+  FPlayer := TAVAudioPlayerNode.Create;
+  FEngine.attachNode(FPlayer);
+  FEngine.connect(FPlayer, FEngine.mainMixerNode, FFormat);
+end;
+
+destructor TIOSGameAudio.Destroy;
+begin
+  if FPlayer <> nil then
+    FPlayer.stop;
+  if FEngine <> nil then
+    FEngine.stop;
+  if FPlayer <> nil then
+    FPlayer.release;
+  if FEngine <> nil then
+    FEngine.release;
+  if FFormat <> nil then
+    FFormat.release;
+  inherited;
+end;
+
+function TIOSGameAudio.StartEngine: Boolean;
+begin
+  var Session := TAVAudioSession.OCClass.sharedInstance;
+  Result := Session.setCategory(AVAudioSessionCategoryPlayback, nil) and
+    Session.setActive(True, nil) and FEngine.startAndReturnError(nil);
+  if Result then
+    FError := ''
+  else
+    FError := 'Cannot start iOS audio playback';
+end;
+
+procedure TIOSGameAudio.Clear;
+begin
+  FPlayer.stop;
+  FHead := 0;
+  FTail := 0;
+  FState.QueuedBlocks := 0;
+  Inc(FState.Clears);
+end;
+
+procedure TIOSGameAudio.UpdateQueue;
+begin
+  FState.DeviceOpen := FEngine.isRunning;
+  if not FState.DeviceOpen or not FPlayer.isPlaying then
+    Exit;
+  var RenderTime := FPlayer.lastRenderTime;
+  if RenderTime = nil then
+    Exit;
+  var Position := FPlayer.playerTimeForNodeTime(RenderTime);
+  if Position = nil then
+    Exit;
+  // Track scheduled blocks on the player timeline. After an underrun the
+  // next buffer starts at the current sample, not the end of the last block.
+  var Frame := Position.sampleTime;
+  while (FState.QueuedBlocks > 0) and (Frame >= FEnds[FHead]) do
+  begin
+    FHead := (FHead + 1) mod Length(FEnds);
+    Dec(FState.QueuedBlocks);
+  end;
+  if Frame > FTail then
+    FTail := Frame;
+end;
+
+procedure TIOSGameAudio.Submit(const Samples: array of SmallInt; Count: Integer);
+begin
+  var Pool := TNSAutoreleasePool.Create;
+  try
+    UpdateQueue;
+    if not FState.DeviceOpen then
+    begin
+      if FState.QueuedBlocks > 0 then
+        Clear;
+      if not StartEngine then
+      begin
+        Inc(FState.DroppedSamples, Count);
+        Exit;
+      end;
+    end;
+    if FState.QueuedBlocks = Length(FEnds) then
+    begin
+      Inc(FState.DroppedSamples, Count);
+      Exit;
+    end;
+    var Buffer := TAVAudioPCMBuffer.Wrap(TAVAudioPCMBuffer.Alloc.initWithPCMFormat(FFormat, Count));
+    try
+      Buffer.setFrameLength(Count);
+      // The mixer consumes planar Float32. Emulator cores submit interleaved PCM16.
+      var Planes := Buffer.floatChannelData;
+      for var Channel := 0 to FChannels - 1 do
+      begin
+        var Dest := Planes^;
+        var Src: PSmallInt := @Samples[Channel];
+        for var I := 0 to Count - 1 do
+        begin
+          Dest^ := Src^ * (1.0 / 32768);
+          Inc(Dest);
+          Inc(Src, FChannels);
+        end;
+        Inc(Planes);
+      end;
+      FPlayer.scheduleBuffer(Buffer, nil);
+      Inc(FTail, Count);
+      FEnds[(FHead + FState.QueuedBlocks) mod Length(FEnds)] := FTail;
+      Inc(FState.QueuedBlocks);
+      Inc(FState.SubmittedSamples, Count);
+      // Keep one spare block at startup to absorb normal frame timing jitter.
+      if not FPlayer.isPlaying and ((FState.QueuedBlocks >= 2) or (Length(FEnds) = 1)) then
+        FPlayer.play;
+    finally
+      Buffer.release;
+    end;
+  finally
+    Pool.release;
+  end;
+end;
+
+function TIOSGameAudio.QueueState: TPCMAudioQueueState;
+begin
+  var Pool := TNSAutoreleasePool.Create;
+  try
+    UpdateQueue;
+    Result := FState;
+  finally
+    Pool.release;
+  end;
+end;
+
+function TIOSGameAudio.GetError: string;
+begin
+  Result := FError;
+end;
+{$ENDIF}
+
 function CreateGameAudio(const Format: TPCMAudioFormat): TPCMAudio;
 begin
   {$IF Defined(MSWINDOWS) or Defined(LINUX)}
   Result := TPCMAudio.Create(Format, TGameAudioOutput.Create(Format));
+  {$ELSEIF Defined(IOS)}
+  Result := TPCMAudio.Create(Format, TIOSGameAudio.Create(Format));
   {$ELSE}
   Result := TPCMAudio.Create(Format);
   {$ENDIF}

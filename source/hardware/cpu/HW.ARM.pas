@@ -6,8 +6,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Math, Core.Snapshots
-  {$IFDEF RETROMUL_ARM_THUMB_NATIVE}, ARM.NativeThumbPrototype, HW.JIT{$ENDIF};
+  System.SysUtils, System.Classes, System.Math, Core.Snapshots;
 
 type
   TARMRead = function(Address: Cardinal; Size: Integer): Cardinal of object;
@@ -34,6 +33,7 @@ type
   TARMRegisterPair = packed record
     Value: UInt64;
   end;
+
   PARMRegisterPair = ^TARMRegisterPair;
 
   TARMCheckpoint = record
@@ -101,10 +101,7 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     procedure Refill;
     function Reg(Index: Integer): Cardinal; inline;
     procedure StepARM(Op: Cardinal);
-    procedure StepThumb(Op: Word); {$IFDEF RETROMUL_ARM_THUMB_NATIVE}inline;{$ENDIF}
-    {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-    procedure StepThumbInterpreted(Op: Word);
-    {$ENDIF}
+    procedure StepThumb(Op: Word);
     function StepARMv5(Op: Cardinal): Boolean;
     function StepTwoStage(IRQ: Boolean): Integer;
     function AddFlags(A, B, Carry: Cardinal): Cardinal;
@@ -118,16 +115,7 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
   public
     R: array[0..15] of Cardinal;
     PSR, SPSR: Cardinal;
-    {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-  private
-    FNativeThumb: TObject;
-  public
-    {$ENDIF}
     constructor Create(Read: TARMRead; Write: TARMWrite);
-    {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-    destructor Destroy; override;
-    function NativeThumbCompiled: Integer;
-    {$ENDIF}
     procedure Reset;
     procedure InvalidateInstructionPage;
     procedure InvalidateMemoryPages;
@@ -175,7 +163,6 @@ function ARMShift(Value: Cardinal; Kind, Count: Integer; Immediate: Boolean; var
 procedure ARM7MultiplyCarry(Multiplicand, Multiplier: Cardinal; Accumulator: UInt64; LongResult, SignedResult: Boolean; out Carry: Cardinal; out Cycles: Integer);
 
 implementation
-
 
 function ARMRotateRight(Value: Cardinal; Count: Integer): Cardinal; inline;
 begin
@@ -419,32 +406,8 @@ begin
   FRead := Read;
   FWrite := Write;
   FDataPageLimit := $FFFFFFFF;
-  {$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-  if JitSupported then
-  begin
-    var Layout: TNativeThumbLayout;
-    Layout.Registers := NativeInt(@R[0]) - NativeInt(Self);
-    Layout.Status := NativeInt(@PSR) - NativeInt(Self);
-    FNativeThumb := TNativeThumbCache.TryCreate(Layout);
-  end;
-  {$ENDIF}
   Reset;
 end;
-
-{$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-destructor TARMProcessor.Destroy;
-begin
-  FNativeThumb.Free;
-  inherited;
-end;
-
-function TARMProcessor.NativeThumbCompiled: Integer;
-begin
-  Result := 0;
-  if FNativeThumb <> nil then
-    Result := TNativeThumbCache(FNativeThumb).CompiledCount;
-end;
-{$ENDIF}
 
 procedure TARMProcessor.Reset;
 begin
@@ -1639,15 +1602,6 @@ begin
   FFetchSequential := True;
 end;
 
-{$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-procedure TARMProcessor.StepThumb(Op: Word);
-begin
-  if (FNativeThumb <> nil) and TNativeThumbCache(FNativeThumb).TryRun(Self, Op) then
-    Exit;
-  StepThumbInterpreted(Op);
-end;
-{$ENDIF}
-
 function TARMProcessor.StepTwoStage(IRQ: Boolean): Integer;
 begin
   FBusCount := 0;
@@ -1788,11 +1742,7 @@ begin
   Result := ColdCycles + FBusCount + FInternalCycles;
 end;
 
-{$IFDEF RETROMUL_ARM_THUMB_NATIVE}
-procedure TARMProcessor.StepThumbInterpreted(Op: Word);
-{$ELSE}
 procedure TARMProcessor.StepThumb(Op: Word);
-{$ENDIF}
 begin
   var PC := R[15];
   var Next := ARMAdd(PC, 2);

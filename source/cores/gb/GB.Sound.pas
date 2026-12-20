@@ -217,12 +217,13 @@ type
     FHardware: array[0..3] of TGBHardwareChannel;
     FFrameStep, FSkipFrame: Integer;
     FIntegrated: array[0..3] of Double;
-    FIntegratedClocks: Integer;
+    FIntegratedClocks, FPendingClocks: Integer;
     procedure SetVolume(const Value: Single);
     procedure ClockFrameSequencer;
     procedure WriteHardware(Address: Integer; Value: Byte);
     function ReadHardware(Address: Integer): Byte;
     procedure Trigger(Index: Integer);
+    procedure AdvanceChannels;
     procedure ClockChannel(Index: Integer); {$IFNDEF CPUX86} inline;{$ENDIF}
     procedure UpdateOutput(Index: Integer);
     procedure SyncChannels;
@@ -742,6 +743,7 @@ end;
 procedure TGBSound.StartAudio;
 begin
   FSoundTimer := 0;
+  FPendingClocks := 0;
   FOutputPhase := 0;
   FSoundBufferIndex := 0;
   FFrameStep := 0;
@@ -774,6 +776,7 @@ const
     $80, $3F, $00, $FF, $BF, $FF, $3F, $00, $FF, $BF, $7F, $FF, $9F, $FF, $BF, $FF,
     $FF, $00, $00, $BF, $00, $00, $70, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF);
 begin
+  AdvanceChannels;
   if Address >= $FF30 then
   begin
     if FHardware[2].Enabled then
@@ -927,6 +930,7 @@ end;
 
 procedure TGBSound.ClockFrameSequencer;
 begin
+  AdvanceChannels;
   if (ReadRegister(NR52) and $80) = 0 then
     Exit;
 
@@ -1074,6 +1078,7 @@ end;
 
 procedure TGBSound.WriteHardware(Address: Integer; Value: Byte);
 begin
+  AdvanceChannels;
   if Address >= $FF30 then
   begin
     if FHardware[2].Enabled then
@@ -1191,30 +1196,60 @@ begin
   SyncChannels;
 end;
 
+// Between register accesses, frame sequencer edges and mixer samples the
+// four channels are independent. Advance each to its next timer or DAC edge.
+// The edge clock contributes the new level, just as in the single-clock path.
+procedure TGBSound.AdvanceChannels;
+begin
+  if FPendingClocks = 0 then
+    Exit;
+  for var i := 0 to 3 do
+  begin
+    var Remaining := FPendingClocks;
+    var Channel: ^TGBHardwareChannel;
+    Channel := @FHardware[i];
+    repeat
+      var Count := Min(Remaining, Min(Channel^.Timer, Channel^.DACCounter) - 1);
+      if Count > 0 then
+      begin
+        Dec(Channel^.Timer, Count);
+        Dec(Channel^.DACCounter, Count);
+        Channel^.WaveAccessClocks := Max(0, Channel^.WaveAccessClocks - Count);
+      end
+      else
+      begin
+        ClockChannel(i);
+        Count := 1;
+      end;
+      Dec(Remaining, Count);
+      if (i = 2) and ((ReadRegister(NR32) and $60) = 0) then
+        Continue;
+      {$IFDEF CPUX86}
+      var Value := (Channel^.Output * 2 - 15) * Channel^.DACVolume / 100;
+      {$ELSE}
+      var Value := DACLevels[(Channel^.Output * 2 - 15) * Channel^.DACVolume];
+      {$ENDIF}
+      // Keep the addition order for fractional DAC levels and saved samples.
+      for var Tick := 1 to Count do
+        FIntegrated[i] := FIntegrated[i] + Value;
+    until Remaining = 0;
+  end;
+  Inc(FIntegratedClocks, FPendingClocks);
+  FPendingClocks := 0;
+end;
+
 procedure TGBSound.UpdateSound(Cycle: Integer);
 const
   ClockRate = 4194304;
 begin
   for var Tick := 1 to Cycle do
   begin
-    for var i := 0 to 3 do
-    begin
-      ClockChannel(i);
-      {$IFDEF CPUX86}
-      // x87 division benchmarks faster than indexed Extended loads on Win32.
-      var Value := (FHardware[i].Output * 2 - 15) * FHardware[i].DACVolume / 100;
-      {$ELSE}
-      var Value := DACLevels[(FHardware[i].Output * 2 - 15) * FHardware[i].DACVolume];
-      {$ENDIF}
-      if (i = 2) and ((ReadRegister(NR32) and $60) = 0) then
-        Value := 0;
-      FIntegrated[i] := FIntegrated[i] + Value;
-    end;
-    Inc(FIntegratedClocks);
+    Inc(FPendingClocks);
     FSoundTimer := FSoundTimer + GB_AUDIO_INTERNAL_RATE;
     if FSoundTimer >= ClockRate then
     begin
       FSoundTimer := FSoundTimer - ClockRate;
+      AdvanceChannels;
       for var i := 0 to 3 do
       begin
         FChannelSamples[i] := FIntegrated[i] / FIntegratedClocks;
@@ -1254,6 +1289,7 @@ end;
 
 function TGBSound.ReadPCM(Address: Integer): Byte;
 begin
+  AdvanceChannels;
   if Address = $FF76 then
     Result := FHardware[0].Output or (FHardware[1].Output shl 4)
   else
@@ -1402,6 +1438,11 @@ end;
 
 procedure TGBSound.SerializeState(State: TStateArchive);
 begin
+  // Materialize the exact partial sample in the existing snapshot format.
+  if State.Loading then
+    FPendingClocks := 0
+  else
+    AdvanceChannels;
   State.Field(FHardware, SizeOf(FHardware));
   State.Field(FFrameStep, SizeOf(FFrameStep));
   State.Field(FSkipFrame, SizeOf(FSkipFrame));

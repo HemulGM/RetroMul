@@ -59,9 +59,16 @@ type
     FEC020: PEC020Control;
     FChipMask: Cardinal;
     FBus: TM68kReadWriteCallbacks;
+    FPrefetch: TM68kPrefetch;
+    FProgramRead: TMemoryReadCallback;
+    FFlush: TPrefetchFlushCallback;
     FChip, FSlow, FFast, FRom: TBytes;
+    FFastBase: Cardinal;
+    FConfigLow: Byte;
     FDisk: TAmigaDisk;
-    FRaster: TArray<TAlphaColor>;
+    FRaster, FSuperLine: TArray<TAlphaColor>;
+    FSuperStart: Integer;
+    FSpriteDMA: Byte;
     FClock, FLines, FX, FY: Integer;
     FCopperDelay, FTrackCells, FCellRate: Integer;
     FPlanes: array[0..7, 0..127] of Word;
@@ -69,6 +76,7 @@ type
     FColor: Word;
     procedure HorizontalWindow(out Start, Stop: Integer); inline;
     function PlaneCount: Integer; inline;
+    function PlaneResolution: Integer; inline;
     function PlayfieldColor(P, Planes: Integer): Cardinal;
     function PointerAt(R: Integer): Cardinal; inline;
     procedure SetPointer(R: Integer; Value: Cardinal); inline;
@@ -76,6 +84,8 @@ type
     function Chip(A: Cardinal): Word; inline;
     procedure PutChip(A: Cardinal; V: Word); inline;
     function PortA: Byte;
+    function ReadAutoConfig(A: Cardinal): Word;
+    procedure WriteAutoConfig(A: Cardinal; V: Word);
     function ReadCustom(R: Integer): Word;
     procedure WriteCustom(R: Integer; V: Word);
     procedure CopperSlot;
@@ -85,6 +95,7 @@ type
     procedure DiskSlot;
     procedure AudioTick;
     procedure SpriteSlot(N: Integer);
+    procedure FinishSuperLine(Offset, Stop: Integer);
     procedure Draw(var Pixels: TArray<TAlphaColor>; Offset: Integer);
     function GetFrame: UInt64;
     function GetRate: Double;
@@ -102,7 +113,7 @@ type
     procedure Mouse(DX, DY: Integer; Buttons: Byte);
     procedure Key(Scan: Byte; Pressed: Boolean);
     procedure RunFrame(var Pixels: TArray<TAlphaColor>; out Width, Height: Integer; var Samples: TArray<SmallInt>);
-    procedure TransferState(const Field: TAmigaField; Loading: Boolean);
+    procedure TransferState(const Field: TAmigaField; Loading: Boolean; Legacy: Boolean = False; LegacyFast: Boolean = False);
     property CPU: TM68kState read S.CPU;
     property FrameNumber: UInt64 read GetFrame;
     property FrameRate: Double read GetRate;
@@ -121,6 +132,8 @@ const
   Request = $9C div 2;
   Control = $9E div 2;
   DiskByte = $1A div 2;
+  // DMA has stopped but the last sample pair has not finished yet.
+  AudioDraining = -1;
   DskLen = $24 div 2;
   BplCon = $100 div 2;
   Color = $180 div 2;
@@ -134,9 +147,47 @@ begin
   Result := TAmigaMachine(User).ReadBus(A shl 1, H, L);
 end;
 
+procedure FlushPrefetch(User: Pointer);
+begin
+  TAmigaMachine(User).FPrefetch.Flush;
+end;
+
+procedure FetchRAM(M: TAmigaMachine; Addr: Cardinal; Sequential: Boolean); inline;
+begin
+  // Only speculate into contiguous RAM, never through an I/O register.
+  var Next := Addr shl 1;
+  if (Next < M.FChipMask) and not M.S.Overlay then
+    M.FPrefetch.Fetch(Addr, Sequential, M.FChip, Next)
+  else if (Next >= $C00000) and (Next + 3 < $C00000 + Cardinal(Length(M.FSlow))) then
+    M.FPrefetch.Fetch(Addr, Sequential, M.FSlow, Next - $C00000)
+  else if (M.FFastBase <> 0) and (Next >= M.FFastBase) and (Next - M.FFastBase + 3 < Cardinal(Length(M.FFast))) then
+    M.FPrefetch.Fetch(Addr, Sequential, M.FFast, Next - M.FFastBase)
+  else
+    M.FPrefetch.Flush;
+end;
+
+function ProgramRead(User: Pointer; Addr: Cardinal; Hi, Lo: Byte; Cycle: Cardinal; var Fault: Byte): Cardinal;
+begin
+  var M := TAmigaMachine(User);
+  var Sequential := M.FPrefetch.Address = Addr;
+  if Sequential then
+    Result := M.FPrefetch.Head
+  else
+    Result := M.ReadBus(Addr shl 1, Hi, Lo);
+  FetchRAM(M, Addr + 1, Sequential);
+end;
+
 procedure BusWrite(User: Pointer; A: Cardinal; H, L: Byte; Cycle: Cardinal; var Stop: Byte; V: Cardinal);
 begin
-  TAmigaMachine(User).WriteBus(A shl 1, H, L, Word(V));
+  var M := TAmigaMachine(User);
+  // A 68000 JSR fetches the first target word before pushing the return
+  // address. Preserve it when the stack write overlaps the destination.
+  if (M.S.CPU.InstructionRegister and $FFC0 = $4E80) and (M.FModel <> A1200) and
+    (M.S.CPU.ProgramCounter and $FFFFFF = A shl 1) then
+    FetchRAM(M, A, False);
+  M.WriteBus(A shl 1, H, L, Word(V));
+  if M.FPrefetch.Covers(A) then
+    M.FPrefetch.AfterWrite(A, M.S.CPU.InstructionRegister, M.ReadBus(A shl 1, 1, 1));
 end;
 
 procedure Acknowledge(User: Pointer);
@@ -180,7 +231,9 @@ begin
   else if ((Version = 39) and (Revision = 106)) or
     ((Version = 40) and ((Revision = 68) or (Revision = 70))) then
     raise EArgumentException.Create('This Kickstart requires a newer Amiga model.');
-  if (Model <> A500) and ((Length(ROM) <> $80000) or (Version < 37)) then
+  // An A600 ROM switcher can mirror the 256 KiB 1.3 ROM in both banks.
+  var FloppyROM := (Model = A600) and (Length(ROM) = $40000) and (Version = 34) and (Revision = 5);
+  if (Model <> A500) and not FloppyROM and ((Length(ROM) <> $80000) or (Version < 37)) then
     raise EArgumentException.Create('ECS requires a 512 KiB Kickstart 2.04 or later.');
   FModel := Model;
   if FModel in [A600, A1200] then
@@ -194,6 +247,11 @@ begin
   FChipMask := Length(FChip) - 2;
   SetLength(FSlow, SlowKiB * 1024);
   SetLength(FFast, FastKiB * 1024);
+  if FModel <> A1200 then
+  begin
+    FProgramRead := ProgramRead;
+    FFlush := FlushPrefetch;
+  end;
   FBus.UserData := Self;
   FBus.ReadCallback := BusRead;
   FBus.WriteCallback := BusWrite;
@@ -212,6 +270,9 @@ begin
   if FGayle <> nil then
     FGayle.Reset;
   S := Default(TAmigaState);
+  FFastBase := 0;
+  FConfigLow := 0;
+  FPrefetch.Flush;
   FControl := Default(TEC020Control);
   FAGA := Default(TAmigaAGA);
   if FModel = A1200 then
@@ -222,6 +283,7 @@ begin
   S.CIA[0].Reset;
   S.CIA[1].Reset;
   SelectTrack(False);
+  S.Reg[$15] := $8000; // VPOSW, long field
   S.Reg[$7E div 2] := $4489;
   S.Changed := True;
   S.Overlay := True;
@@ -254,9 +316,14 @@ begin
   S.Armed := False;
 end;
 
-procedure TAmigaMachine.TransferState(const Field: TAmigaField; Loading: Boolean);
+procedure TAmigaMachine.TransferState(const Field: TAmigaField; Loading, Legacy, LegacyFast: Boolean);
 begin
   Field(S, SizeOf(S));
+  if FModel <> A1200 then
+    if Loading and Legacy then
+      FPrefetch.Flush
+    else
+      Field(FPrefetch, SizeOf(FPrefetch));
   if FModel = A1200 then
   begin
     Field(FControl, SizeOf(FControl));
@@ -270,8 +337,23 @@ begin
   if Length(FSlow) > 0 then
     Field(FSlow[0], Length(FSlow));
   if Length(FFast) > 0 then
+  begin
     Field(FFast[0], Length(FFast));
-  if Loading and ((Cardinal(S.Cylinder) > 79) or (S.BitOffset >= 16) or (S.DiskCount >= 16) or
+    if Loading and LegacyFast then
+    begin
+      FFastBase := $200000;
+      FConfigLow := 0;
+    end
+    else
+    begin
+      Field(FFastBase, SizeOf(FFastBase));
+      Field(FConfigLow, SizeOf(FConfigLow));
+    end;
+    if Loading and ((FConfigLow > 15) or ((FFastBase <> 0) and (FFastBase <> High(Cardinal)) and
+      ((FFastBase < $200000) or (FFastBase > $A00000 - Cardinal(Length(FFast))) or (FFastBase and $FFFF <> 0)))) then
+      raise EArgumentException.Create('Invalid Amiga state.');
+  end;
+  if Loading and ((Cardinal(S.Cylinder) >= MaxDriveTracks div 2) or (S.BitOffset >= 16) or (S.DiskCount >= 16) or
     (Cardinal(S.AudioPhase) >= Cardinal(FClock)) or (Cardinal(S.Credit + 1024) > 1031) or
     (Cardinal(S.EClock) >= 5) or (Cardinal(S.DiskPhase) >= Cardinal(FClock)) or
     (Cardinal(S.BlitWidth) > 2048) or (Cardinal(S.BlitHeight) > 32768)) then
@@ -345,6 +427,47 @@ begin
     Result := Result and $DF;
 end;
 
+// Zorro II ExpansionRom. D15..12 carry successive nibbles, inverted except for er_Type.
+function TAmigaMachine.ReadAutoConfig(A: Cardinal): Word;
+begin
+  var Value: Byte := 0;
+  case A and $FFFC of
+    0:
+      Value := $E6 + Ord(Length(FFast) = $400000); // add to free memory, 2 or 4 MiB
+      4:
+      Value := 1;
+    8:
+      Value := $80; // 8 MiB expansion space
+      $10:
+      Value := $52; // synthetic RM board
+      $14:
+      Value := $4D;
+  end;
+  if A and $FFFC <> 0 then
+    Value := not Value;
+  if A and 2 <> 0 then
+    Value := Byte(Value shl 4);
+  Result := (Word(Value and $F0) shl 8) or $FFF;
+end;
+
+procedure TAmigaMachine.WriteAutoConfig(A: Cardinal; V: Word);
+begin
+  case A and $FFFE of
+    $4A:
+      FConfigLow := V shr 12;
+    $48:
+      begin
+        var Base := Cardinal((V shr 8) and $F0 or FConfigLow) shl 16;
+        if (Base >= $200000) and (Base <= $A00000 - Cardinal(Length(FFast))) then
+          FFastBase := Base
+        else
+          FFastBase := High(Cardinal);
+      end;
+    $4C:
+      FFastBase := High(Cardinal); // shut up until reset
+  end;
+end;
+
 function TAmigaMachine.ReadBus(A: Cardinal; HighByte, LowByte: Byte): Word;
 begin
   Result := $FFFF;
@@ -352,18 +475,26 @@ begin
     Exit(BigWord(FRom, A and Cardinal(Length(FRom) - 1)));
   if A < $200000 then
     Exit(Chip(A));
-  if A < $200000 + Cardinal(Length(FFast)) then
-    Exit(BigWord(FFast, A - $200000));
+  if (FFastBase <> 0) and (A >= FFastBase) and (A - FFastBase < Cardinal(Length(FFast))) then
+    Exit(BigWord(FFast, A - FFastBase));
+  if (A and $FF0000 = $E80000) and (FFastBase = 0) and (Length(FFast) > 0) then
+    Exit(ReadAutoConfig(A));
   if (A >= $C00000) and (A < $C00000 + Cardinal(Length(FSlow))) then
     Exit(BigWord(FSlow, A - $C00000));
   if (FGayle <> nil) and ((A and $FF0000 = $DA0000) or (A and $FF0000 = $DE0000)) then
     Exit(FGayle.Read(A));
   if (FModel in [A600, A1200]) and (A and $FFE000 = $BFE000) then
     S.Overlay := False;
-  if (A and $FFF000 = $BFE000) and (LowByte <> 0) then
-    Exit($FF00 or S.CIA[0].Read8520((A shr 8) and 15, PortA, S.CIA[0].Pins(1)));
-  if (A and $FFF000 = $BFD000) and (HighByte <> 0) then
-    Exit($FF or (Word(S.CIA[1].Read8520((A shr 8) and 15, S.CIA[1].Pins(0), S.CIA[1].Pins(1))) shl 8));
+  // Gary decodes the active-low CIA selects on A12/A13 throughout
+  // $A00000..$BFFFFF. Gayle narrows them to two pages in bank $BF.
+  if A and $E00000 = $A00000 then
+  begin
+    if (LowByte <> 0) and ((A and $FFF000 = $BFE000) or ((FGayle = nil) and (A and $1000 = 0))) then
+      Result := $FF00 or S.CIA[0].Read8520((A shr 8) and 15, PortA, S.CIA[0].Pins(1));
+    if (HighByte <> 0) and ((A and $FFF000 = $BFD000) or ((FGayle = nil) and (A and $2000 = 0))) then
+      Result := (Result and $FF) or (Word(S.CIA[1].Read8520((A shr 8) and 15, S.CIA[1].Pins(0), S.CIA[1].Pins(1))) shl 8);
+    Exit;
+  end;
   if ((A >= $C00000) and (A < $D80000)) or ((A >= $DE0000) and (A < $E00000)) then
     Exit(ReadCustom(A and $1FE));
 end;
@@ -384,34 +515,39 @@ begin
     if not S.Overlay then
       Store(FChip, A and FChipMask);
   end
-  else if A < $200000 + Cardinal(Length(FFast)) then
-    Store(FFast, A - $200000)
+  else if (FFastBase <> 0) and (A >= FFastBase) and (A - FFastBase < Cardinal(Length(FFast))) then
+    Store(FFast, A - FFastBase)
+  else if (A and $FF0000 = $E80000) and (HighByte <> 0) and (FFastBase = 0) and (Length(FFast) > 0) then
+    WriteAutoConfig(A, V)
   else if (A >= $C00000) and (A < $C00000 + Cardinal(Length(FSlow))) then
     Store(FSlow, A - $C00000)
   else if (FGayle <> nil) and ((A and $FF0000 = $DA0000) or (A and $FF0000 = $DE0000)) then
     FGayle.Write(A, V)
-  else if (A and $FFF000 = $BFE000) and (LowByte <> 0) then
+  else if A and $E00000 = $A00000 then
   begin
-    S.CIA[0].Write8520((A shr 8) and 15, Byte(V));
-    S.Overlay := not (FModel in [A600, A1200]) and (S.CIA[0].Pins(0) and 1 <> 0);
-  end
-  else if (A and $FFF000 = $BFD000) and (HighByte <> 0) then
-  begin
-    var Old := S.CIA[1].Pins(1);
-    S.CIA[1].Write8520((A shr 8) and 15, V shr 8);
-    var Pins := S.CIA[1].Pins(1);
-    if Pins and 8 = 0 then
+    if (LowByte <> 0) and ((A and $FFF000 = $BFE000) or ((FGayle = nil) and (A and $1000 = 0))) then
     begin
-      if Old and 8 <> 0 then
-        S.Motor := Pins and $80 = 0;
-      if (Old and 1 <> 0) and (Pins and 1 = 0) then
+      S.CIA[0].Write8520((A shr 8) and 15, Byte(V));
+      S.Overlay := not (FModel in [A600, A1200]) and (S.CIA[0].Pins(0) and 1 <> 0);
+    end;
+    if (HighByte <> 0) and ((A and $FFF000 = $BFD000) or ((FGayle = nil) and (A and $2000 = 0))) then
+    begin
+      var Old := S.CIA[1].Pins(1);
+      S.CIA[1].Write8520((A shr 8) and 15, V shr 8);
+      var Pins := S.CIA[1].Pins(1);
+      if (Pins and 8 = 0) and (Old and 8 <> 0) then
+        // /MTR can be released in the same CIAB write that asserts /SEL0.
+        S.Motor := Old and Pins and $80 = 0;
+      // The drive samples /STEP on release. Select and direction must
+      // already be stable during the low phase of the pulse.
+      if (Old and 9 = 0) and (Pins and 1 <> 0) then
       begin
-        S.Cylinder := EnsureRange(S.Cylinder + 1 - (Pins and 2), 0, 79);
+        S.Cylinder := EnsureRange(S.Cylinder + 1 - (Old and 2), 0, MaxDriveTracks div 2 - 1);
         S.Changed := FDisk = nil;
       end;
+      if (Old xor Pins) and 5 <> 0 then
+        SelectTrack(True);
     end;
-    if (Old xor Pins) and 5 <> 0 then
-      SelectTrack(True);
   end
   else if ((A >= $C00000) and (A < $D80000)) or ((A >= $DE0000) and (A < $E00000)) then
     WriteCustom(A and $1FE, V);
@@ -426,7 +562,9 @@ begin
   if S.Reg[Enable] and $4000 = 0 then
     Exit(0);
   var Pending := S.Reg[Enable] and S.Reg[Request];
-  if Pending and $2000 <> 0 then
+  // The undocumented INTREQ bit 14 shares level 6 with EXTER.
+  // INTENA bit 14 still gates every level.
+  if Pending and $6000 <> 0 then
     Exit(6);
   if Pending and $1800 <> 0 then
     Exit(5);
@@ -445,7 +583,7 @@ begin
     $02:
       Result := S.Reg[DMA] or (Ord(S.BlitZero) shl 13) or (Ord(S.BlitHeight > 0) shl 14);
     $04:
-      Result := $8000 or IfThen(FModel = A1200, $2300, Ord(FModel <> A500) shl 13) or (Ord(FLines = 262) shl 12) or (FY shr 8);
+      Result := (S.Reg[$15] and $8000) or IfThen(FModel = A1200, $2300, Ord(FModel <> A500) shl 13) or (Ord(FLines = 262) shl 12) or (FY shr 8);
     $06:
       Result := Word((FY shl 8) or FX);
     $08:
@@ -456,7 +594,7 @@ begin
       begin
         var H := (S.Pad shr 2) and 3;
         var V := (S.Pad and 3) xor H;
-        Result := ((H and 1) shl 9) or ((H and 2)) or ((V and 1) shl 8) or (V shr 1);
+        Result := (S.Reg[$36 div 2] and $FCFC) or ((H and 1) shl 9) or (H and 2) or ((V and 1) shl 8) or (V shr 1);
       end;
     $10:
       Result := S.Reg[Control];
@@ -492,6 +630,12 @@ begin
   var Index := R div 2;
   var Old := S.Reg[Index];
   case R of
+    $36:
+      begin
+        // JOYTEST loads bits 7..2 of all four counters, preserving quadrature inputs.
+        S.MouseX := (S.MouseX and 3) or (V and $FC);
+        S.MouseY := (S.MouseY and 3) or ((V shr 8) and $FC);
+      end;
     $96, $9A, $9C, $9E:
       begin
         if V and $8000 <> 0 then
@@ -505,7 +649,10 @@ begin
           begin
             var Mask := $200 or (1 shl N);
             if (Old and Mask <> Mask) and (V and Mask = Mask) then
-              S.Audio[N] := Default(TAudioChannel);
+              S.Audio[N] := Default(TAudioChannel)
+            else if (Old and Mask = Mask) and (V and Mask <> Mask) and
+              (S.Audio[N].LowByte or (S.Audio[N].Delay <> 0) or (S.Audio[N].Address <> 0)) then
+              S.Audio[N].Remaining := AudioDraining;
           end;
         end;
       end;
@@ -569,6 +716,8 @@ begin
     $AA, $BA, $CA, $DA:
       begin
         var N := (R - $AA) div 16;
+        if S.Audio[N].Remaining = AudioDraining then
+          S.Audio[N].Remaining := 0;
         S.Audio[N].Data := V;
         S.Audio[N].Manual := True;
         S.Audio[N].LowByte := False;
@@ -786,7 +935,7 @@ begin
   begin
     // The DSKBYTR latch, WORDSYNC comparator and DMA all sample the same
     // shift register. A match can fall between any two byte boundaries.
-    S.DiskData := Word(S.DiskData shl 1) or FDisk.ReadCell(Track, Position);
+    S.DiskData := Word(S.DiskData shl 1) or FDisk.ReadCell(Track, Position, Cardinal(S.Frame));
     S.DiskCount := (S.DiskCount + 1) and 15;
     if S.DiskCount and 7 = 0 then
     begin
@@ -796,14 +945,12 @@ begin
     var Writing := S.Active and (S.Reg[DskLen] and $4000 <> 0);
     var Match := not Writing and (S.DiskData = S.Reg[$3F]);
     if Match then
-    begin
       S.Reg[Request] := S.Reg[Request] or $1000;
-      if S.Reg[Control] and $400 <> 0 then
-        S.DiskCount := 0;
-    end;
-    if S.Active and (S.DiskCount = 0) and (S.Reg[DMA] and $210 = $210) then
+    // WORDSYNC realigns the next word. An off-boundary match does not
+    // complete a DMA word, even if a previous match already armed reads.
+    if S.Active and (S.Reg[DMA] and $210 = $210) then
     begin
-      if S.Synced then
+      if S.Synced and (S.DiskCount = 0) then
       begin
         if Writing then
           FDisk.WriteWord(Track, ((Position + Bits - 15) mod Bits) shr 4, Chip(PointerAt($20)))
@@ -820,6 +967,8 @@ begin
         S.Reg[Request] := S.Reg[Request] or 2;
       end;
     end;
+    if Match and (S.Reg[Control] and $400 <> 0) then
+      S.DiskCount := 0;
   end;
   Inc(Position);
   if Position >= Bits then
@@ -840,6 +989,25 @@ begin
     var Channel: ^TAudioChannel := @S.Audio[N];
     var Mask := $200 or (1 shl N);
     var Auto := S.Reg[DMA] and Mask = Mask;
+    if Channel.Remaining = AudioDraining then
+    begin
+      // Paula still clocks out the data register after DMACON is cleared.
+      // AUDx is requested at the next word boundary, with no DMA fetch.
+      if Channel.Delay > 0 then
+        Dec(Channel.Delay)
+      else if Channel.LowByte then
+      begin
+        Channel.Sample := ShortInt(Channel.Data);
+        Channel.LowByte := False;
+        Channel.Delay := (Integer(S.Reg[$53 + 8 * N]) - 1) and $FFFF;
+      end
+      else
+      begin
+        Channel^ := Default(TAudioChannel);
+        S.Reg[Request] := S.Reg[Request] or ($80 shl N);
+      end;
+      Continue;
+    end;
     if not Auto and not Channel.Manual then
     begin
       Channel.Sample := 0;
@@ -886,7 +1054,22 @@ begin
   var Words := 1;
   if FModel = A1200 then
     Words := FetchWords[(S.Reg[FModeReg] shr 2) and 3];
-  if (FY = 25) or (FY = S.SpriteStop[N]) then
+  // VSTOP=0 terminates a list. Ignore it during vertical blanking so
+  // a pointer supplied by the Copper is not consumed twice.
+  var First := IfThen(FLines = 312, 25, 20);
+  if FY < First then
+    Exit;
+  // VSTART is a comparator, not a range. A late control word cannot
+  // retroactively start DMA on a line that has already passed.
+  var Mask := 1 shl N;
+  if FY = S.SpriteStart[N] then
+    FSpriteDMA := FSpriteDMA or Mask;
+  var ControlWords := (FY = First) or (FY = S.SpriteStop[N]);
+  if ControlWords then
+    FSpriteDMA := FSpriteDMA and not Mask;
+  if S.Reg[DMA] and $220 <> $220 then
+    Exit;
+  if ControlWords then
   begin
     var Pos := Fetch(R, 2 * Words);
     var Ctl := Fetch(R, 2 * Words);
@@ -899,7 +1082,7 @@ begin
     S.SpriteStart[N] := (Pos shr 8) or ((Ctl and 4) shl 6);
     S.SpriteStop[N] := (Ctl shr 8) or ((Ctl and 2) shl 7);
   end
-  else if (FY >= S.SpriteStart[N]) and (FY < S.SpriteStop[N]) then
+  else if FSpriteDMA and Mask <> 0 then
   begin
     for var Channel := 0 to 1 do
     begin
@@ -908,6 +1091,13 @@ begin
         FAGA.Sprites[N, Channel, I] := Fetch(R);
     end;
   end;
+end;
+
+function TAmigaMachine.PlaneResolution: Integer;
+begin
+  if (FModel = A1200) and (S.Reg[BplCon] and $40 <> 0) then
+    Exit(2);
+  Result := S.Reg[BplCon] shr 15;
 end;
 
 function TAmigaMachine.PlaneCount: Integer;
@@ -980,6 +1170,36 @@ begin
       and not Odd(Width) and not Odd(Height);
 end;
 
+// Superhires can use alternating primary colors at the full Lisa dot clock.
+// Filter in approximate linear light before reducing the horizontal resolution.
+// The eight-sample aperture is centered on each output pair, within this run.
+procedure TAmigaMachine.FinishSuperLine(Offset, Stop: Integer);
+begin
+  var R := 0;
+  var G := 0;
+  var B := 0;
+  var First := FSuperStart * 2;
+  var Last := Stop * 2 - 1;
+  for var I := First - 3 to Last + 3 do
+  begin
+    var C := FSuperLine[EnsureRange(I, First, Last)];
+    Inc(R, Sqr(Integer(Byte(C shr 16))));
+    Inc(G, Sqr(Integer(Byte(C shr 8))));
+    Inc(B, Sqr(Integer(Byte(C))));
+    if I >= First + 5 then
+    begin
+      C := FSuperLine[Max(First, I - 8)];
+      Dec(R, Sqr(Integer(Byte(C shr 16))));
+      Dec(G, Sqr(Integer(Byte(C shr 8))));
+      Dec(B, Sqr(Integer(Byte(C))));
+    end;
+    if (I >= First + 4) and not Odd(I) then
+      FRaster[Offset + (I - 4) div 2] := $FF000000 or (Cardinal(Round(Sqrt(R * 0.125))) shl 16) or
+        (Cardinal(Round(Sqrt(G * 0.125))) shl 8) or Cardinal(Round(Sqrt(B * 0.125)));
+  end;
+  FSuperStart := -1;
+end;
+
 procedure TAmigaMachine.Draw(var Pixels: TArray<TAlphaColor>; Offset: Integer);
 
   function SpritePixel(N, X: Integer): Integer;
@@ -1000,42 +1220,51 @@ begin
   var X := FX * 2 - 129;
   var Con := S.Reg[BplCon];
   var Planes := PlaneCount;
-  var Hires := Con shr 15;
+  var Resolution := PlaneResolution;
+  var Super := Ord(Resolution = 2);
   var Start, Stop: Integer;
   HorizontalWindow(Start, Stop);
   var FetchStart := S.Reg[$49] and $FC;
-  var Origin := FetchStart * 2 + 17 - Hires * 8;
+  var Origin := FetchStart * 2 + 17;
   var Delay: array[0..1] of Integer;
   var Scroll := S.Reg[BplCon + 1];
   Delay[0] := Scroll and 15;
   Delay[1] := (Scroll shr 4) and 15;
+  if Resolution <> 0 then
+    Dec(Origin, 16 - (16 shr Resolution));
   if FModel = A1200 then
   begin
     // Lisa compares each playfield delay to the horizontal counter. The
     // counter wraps at the fetch width, even on an early DDFSTRT.
     var Words := FetchWords[S.Reg[FModeReg] and 3];
     var Mask := Words * 16 - 1;
-    var Phase := (FetchStart - $18) shl (1 + Hires);
-    if (Hires <> 0) and (Words > 1) then
-      Inc(Origin, 8);
+    var Phase := (FetchStart - $18) shl (1 + Resolution);
+    if Resolution <> 0 then
+      Inc(Origin, (Min(Words, 1 shl Resolution) - 1) * (16 shr Resolution));
     for var Field := 0 to 1 do
     begin
       var Fine := Scroll shr (8 + 4 * Field);
       var Coarse := Delay[Field] or ((Fine and 12) shl 2);
-      Delay[Field] := (((Coarse shl Hires) or ((Fine and 3) shr (2 - Hires))) - Phase) and Mask;
+      Delay[Field] := (((Coarse shl Resolution) or ((Fine and 3) shr (2 - Resolution))) - Phase) and Mask;
     end;
   end;
-  for var I := 0 to 3 do
+  var RasterX := (FX * 2 - RasterLeft) * 2;
+  if (Super <> 0) and (FSuperStart < 0) then
+    FSuperStart := RasterX
+  else if (Super = 0) and (FSuperStart >= 0) then
+    FinishSuperLine(Offset, RasterX);
+  for var I := 0 to (4 shl Super) - 1 do
   begin
-    var H := X + I div 2 + 129;
+    var H := X + (I shr (1 + Super)) + 129;
     var P := 0;
     var RGB := S.Reg[Color];
     var TrueColor := FAGA.Colors[0];
-    if (H >= Start) and (H < Stop) then
+    // ECS and AGA can end the display window after the horizontal counter wraps.
+    if ((H - Start) and $1FF) < ((Stop - Start) and $1FF) then
     begin
       for var N := 0 to Planes - 1 do
       begin
-        var Bit := ((H - Origin) shl Hires) + (I and Hires) - Delay[N and 1];
+        var Bit := ((H - Origin) shl Resolution) + (I and ((1 shl Resolution) - 1)) - Delay[N and 1];
         if (Bit >= 0) and (Bit < FCount[N] * 16) then
           P := P or (((FPlanes[N, Bit shr 4] shr (15 - (Bit and 15))) and 1) shl N);
       end;
@@ -1107,9 +1336,14 @@ begin
         Break;
       end;
     end;
+    if Super <> 0 then
+    begin
+      FSuperLine[RasterX * 2 + I] := TrueColor;
+      Continue;
+    end;
     var OutX := X * 2 + I;
     if FModel = A1200 then
-      Pixels[Offset + OutX + (129 - RasterLeft) * 2] := $FF000000 or TrueColor
+      Pixels[Offset + RasterX + I] := $FF000000 or TrueColor
     else if Cardinal(OutX) < 640 then
       Pixels[Offset + OutX] := $FF000000 or (((RGB shr 8) and 15) * $110000) or
         (((RGB shr 4) and 15) * $1100) or ((RGB and 15) * 17);
@@ -1127,11 +1361,15 @@ const
   end;
 
 begin
+  FSuperStart := -1;
+  FSpriteDMA := 0;
   Width := 640;
   Height := IfThen(FLines = 312, 256, 200);
   var AGA := FModel = A1200;
   if AGA then
   begin
+    if Length(FSuperLine) = 0 then
+      SetLength(FSuperLine, RasterWidth * 2);
     if Length(FRaster) = 0 then
       SetLength(FRaster, RasterWidth * FLines);
   end
@@ -1149,7 +1387,13 @@ begin
   WriteCustom($88, 0);
   S.Reg[Request] := S.Reg[Request] or $20;
   S.CIA[0].BinaryPulse;
-  for var Y := 0 to FLines - 1 do
+  var Lines := FLines;
+  if S.Reg[BplCon] and 4 <> 0 then
+  begin
+    S.Reg[$15] := S.Reg[$15] xor $8000;
+    Inc(Lines, S.Reg[$15] shr 15);
+  end;
+  for var Y := 0 to Lines - 1 do
   begin
     FY := Y;
     S.CIA[1].BinaryPulse;
@@ -1165,8 +1409,8 @@ begin
       Inc(S.EClock);
       if S.EClock = 5 then
       begin
-        S.CIA[0].Clock;
-        S.CIA[1].Clock;
+        S.CIA[0].Clock8520;
+        S.CIA[1].Clock8520;
         S.EClock := 0;
         if S.KeyDelay > 0 then
           Dec(S.KeyDelay)
@@ -1195,16 +1439,14 @@ begin
         Inc(Count, 2);
       end;
       var D := S.Reg[DMA];
+      if (X >= 21) and (X < 53) and (X and 3 = 1) then
+        SpriteSlot((X - 21) div 4);
       if D and $200 <> 0 then
       begin
         if (X >= 13) and (X < 21) and Odd(X) and (D and (1 shl ((X - 13) div 2)) <> 0) then
           Busy := True;
         if (D and $20 <> 0) and (X >= 21) and (X < 53) and Odd(X) then
-        begin
-          if X and 3 = 1 then
-            SpriteSlot((X - 21) div 4);
           Busy := True;
-        end;
         var Last := S.Reg[$48] shr 8;
         var Top := S.Reg[$47] shr 8;
         if S.ExtendedWindow then
@@ -1220,18 +1462,23 @@ begin
         // Fall back to the horizontal hard stop and finish the burst.
         if (FModel <> A500) and (Stop < Start) then
           Stop := $D4;
-        if (D and $100 <> 0) and (Y >= Top) and (Y < Last) and
-          (X >= Start) and (X < Stop + 8 * IfThen(FModel = A1200, FetchWords[S.Reg[FModeReg] and 3], 1)) then
+        if (D and $100 <> 0) and (Y >= Top) and (Y < Last) and (X >= Start) and (Stop >= Start) then
         begin
           var Words := 1;
           if FModel = A1200 then
             Words := FetchWords[S.Reg[FModeReg] and 3];
-          var Slots := (8 * Words) shr (S.Reg[BplCon] shr 15);
+          var Slots := (8 * Words) shr PlaneResolution;
+          // DDFSTOP completes the current fetch unit before a final eight
+          // slots. A wide AGA fetch can span more than one such group.
+          var Mask := Max(8, Slots) - 1;
+          Stop := Start + ((Stop - Start + Mask) and not Mask) + 8;
           var Phase := (X - Start) mod Slots;
           var N := FetchOrder[Phase and 7];
           if Slots = 4 then
-            N := HiOrder[Phase];
-          if (Phase < 8) and (N < PlaneCount) and (FCount[N] + Words <= 128) then
+            N := HiOrder[Phase]
+          else if Slots = 2 then
+            N := 1 - Phase;
+          if (X < Stop) and (Phase < 8) and (N < PlaneCount) and (FCount[N] + Words <= 128) then
           begin
             for var J := 1 to Words do
             begin
@@ -1265,17 +1512,21 @@ begin
         else if (X >= 64) and (X <= 224) then
           Draw(Pixels, (Y - FirstLine) * Width * 2);
       end;
-      // BLTPRI takes odd slots too when the CPU fetches from Chip RAM.
-      // Keep ROM and Fast RAM execution independent of the blitter.
-      if not Busy or ((AGA or Odd(X)) and ((D and $640 <> $640) or (S.BlitHeight = 0) or
-        (S.CPU.ProgramCounter and $FFFFFF >= $200000) or S.Overlay)) then
+      // Slow RAM uses the same bus as Chip RAM even though the blitter
+      // cannot address it. BLTPRI also stalls instruction fetches there.
+      var PC := S.CPU.ProgramCounter and $FFFFFF;
+      var SharedBus := ((PC < $200000) and not S.Overlay) or
+        ((PC >= $C00000) and (PC < $C00000 + Cardinal(Length(FSlow))));
+      if not Busy or ((AGA or Odd(X)) and ((D and $640 <> $640) or (S.BlitHeight = 0) or not SharedBus)) then
         Inc(S.Credit, IfThen(AGA, 4, 2));
       if S.Credit >= 8 then
       begin
         Clown68000Interrupt(S.CPU, IRQ);
-        Dec(S.Credit, Integer(Clown68000DoCycles(S.CPU, FBus, S.Credit, -1, nil, nil, FEC020)));
+        Dec(S.Credit, Integer(Clown68000DoCycles(S.CPU, FBus, S.Credit, -1, FProgramRead, FFlush, FEC020)));
       end;
     end;
+    if FSuperStart >= 0 then
+      FinishSuperLine(Y * RasterWidth, RasterWidth);
     // AGA programs can switch DIW in the middle of a field. Grow the
     // normal viewport only for visible lines that actually fetched planes.
     if Visible and AGA and (FCount[0] <> 0) then
@@ -1299,7 +1550,11 @@ begin
       if FCount[N] > 0 then
       begin
         var R := $E0 + N * 4;
-        SetPointer(R, Cardinal(Integer(PointerAt(R)) + SmallInt(S.Reg[$84 + (N and 1)])));
+        var Modulo := N and 1;
+        // AGA BSCAN2 alternates the modulo for all planes from the first display line.
+        if AGA and (S.Reg[FModeReg] and $4000 <> 0) then
+          Modulo := (Y xor (S.Reg[$47] shr 8)) and 1;
+        SetPointer(R, Cardinal(Integer(PointerAt(R)) + SmallInt(S.Reg[$84 + Modulo])));
       end;
   end;
   if AGA then

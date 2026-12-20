@@ -5092,6 +5092,10 @@ end;
 
 procedure TLibraryView.CancelPadPlatformTouch;
 begin
+  // Inactive views still receive input resets on every game tick. Only a
+  // gesture, animation or change of position requires laying out the strip.
+  var Position := EnsureRange(Double(Round(FPadPlatformPosition)), 0, FPadPlatformMaximum);
+  var NeedsLayout := FPadPlatformDown or FPadPlatformMoving or (Position <> FPadPlatformPosition);
   FPadPlatformDown := False;
   FPadPlatformHorizontal := False;
   FPadPlatformVertical := False;
@@ -5102,8 +5106,8 @@ begin
   if (LayoutPadPlatformTouchSurface <> nil) and (Root <> nil) and (Root.Captured <> nil) and
     (Root.Captured.GetObject = LayoutPadPlatformTouchSurface) then
     Root.SetCaptured(nil);
-  FPadPlatformPosition := EnsureRange(Double(Round(FPadPlatformPosition)), 0, FPadPlatformMaximum);
-  if not FClosing and not FBuilding then
+  FPadPlatformPosition := Position;
+  if NeedsLayout and not FClosing and not FBuilding then
     ArrangePadPlatforms;
 end;
 

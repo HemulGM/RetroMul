@@ -1281,6 +1281,10 @@ begin
   GlobalUseSkia := True;
   {$ENDIF}
   Application.Initialize;
+  {$IFDEF IOS}
+  // UIKit asks the FMX root controller for its mask before the first form is shown.
+  Application.FormFactor.Orientations := [TFormOrientation.Landscape, TFormOrientation.InvertedLandscape];
+  {$ENDIF}
   Application.CreateForm(TFormMain, FormMain);
   {$IF not Defined(ANDROID) and not Defined(IOS)}
   TThread.ForceQueue(nil,

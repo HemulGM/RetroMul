@@ -24,12 +24,15 @@ begin
     case Model of
       A500: // 1.2
         Name := 'RA8947A2C094B6C09';
+      A600: // 1.3, floppy only
+        Name := DefaultROM[A500];
       A1200: // 3.0
         Name := 'RA481F0A7DC27AC50';
     end;
   var Stream := OpenEmbeddedFirmware(HInstance, Name);
   try
-    if ((Model = A500) and (Stream.Size <> $40000)) or ((Model <> A500) and (Stream.Size <> $80000)) then
+    var SmallROM := (Model = A500) or ((Model = A600) and Legacy);
+    if (SmallROM and (Stream.Size <> $40000)) or (not SmallROM and (Stream.Size <> $80000)) then
       raise EReadError.Create('Select a 256 or 512 KiB Kickstart ROM.');
     SetLength(Result, Stream.Size);
     Stream.ReadBuffer(Result[0], Length(Result));

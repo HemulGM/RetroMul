@@ -176,9 +176,7 @@ type
     procedure DecodeVertex(Addr, VType: Cardinal; out V: TGEInVertex);
     procedure DecodeVertexWith(Addr, VType: Cardinal; out V: TGEInVertex; var LastU, LastV: Single; var LastN: TGEVec3);
     function TransformInParallel(Count: Integer; VType: Cardinal): Boolean;
-{$IFDEF CPU64BITS}
     procedure TransformRange(VType: Cardinal; First, Last: Integer; LastU, LastV: Single; const LastN: TGEVec3);
-{$ENDIF}
     function ReadVertex(Index: Integer; VType: Cardinal; out V: TGEInVertex): Boolean;
     procedure Skin(const V: TGEInVertex; VType: Cardinal; var P, N: TGEVec3);
     // MP: the model position (after skinning), WP: the world position.
@@ -244,7 +242,6 @@ implementation
 uses
   HW.HostFPU;
 
-{$IFDEF CPU64BITS}
 type
   // Workers that decode and transform ranges of a primitive's vertices
   // (TPSPGEEngine.TransformRange) while the GE's thread does its own share.
@@ -387,7 +384,6 @@ begin
   FWake.ResetEvent;
   Result := not FFailed;
 end;
-{$ENDIF}
 
 constructor TPSPGEEngine.Create(Memory: TPSPMemory);
 begin
@@ -404,7 +400,6 @@ begin
       end;
   end;
   FWorkers := TGEWorkers.Create(FMemory);
-{$IFDEF CPU64BITS}
   // Up to three workers, leaving the emulation, its sound and the front end
   // their cores.
   var Threads := Min(TThread.ProcessorCount - 3, 3);
@@ -413,7 +408,6 @@ begin
     Threads := Min(StrToIntDef(Setting, 0), 15);
   if Threads > 0 then
     FVertexPool := TGEVertexPool.Create(Threads);
-{$ENDIF}
   Reset;
 end;
 
@@ -3310,7 +3304,6 @@ end;
 function TPSPGEEngine.TransformInParallel(Count: Integer; VType: Cardinal): Boolean;
 begin
   Result := False;
-{$IFDEF CPU64BITS}
   if (FRAMBase = nil) or (((VType shr 18) and 7) <> 0) then
     Exit;
   if Length(FParIndex) < Count then
@@ -3337,10 +3330,8 @@ begin
       PrepareBones(Bones);
   end;
   Result := TGEVertexPool(FVertexPool).Run(Self, VType, Count, FLastU, FLastV, FLastN);
-{$ENDIF}
 end;
 
-{$IFDEF CPU64BITS}
 // Vertices First..Last of TransformInParallel's primitive, on a pool thread.
 procedure TPSPGEEngine.TransformRange(VType: Cardinal; First, Last: Integer; LastU, LastV: Single; const LastN: TGEVec3);
 var
@@ -3353,8 +3344,6 @@ begin
     TransformVertex(Raw, VType, FParOut[I]);
   end;
 end;
-
-{$ENDIF}
 
 function TPSPGEEngine.VertexIndex(I: Integer; VType: Cardinal): Integer;
 begin

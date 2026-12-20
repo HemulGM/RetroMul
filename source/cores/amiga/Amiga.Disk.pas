@@ -8,6 +8,7 @@ uses
 const
   ADFSize = 160 * 11 * 512;
   TrackWords = 6250;
+  MaxDriveTracks = 168; // UAE-1ADF and IPF can carry extra cylinders.
 
 type
   TAmigaField = procedure(var Value; Size: Integer) of object;
@@ -20,8 +21,8 @@ type
     FCells: TBytes;
     FRates: TArray<Integer>;
     FExtended: Boolean;
-    FRaw: array[0..159] of TBytes;
-    FBits: array[0..159] of Integer;
+    FRaw: array[0..MaxDriveTracks - 1] of TBytes;
+    FBits: array[0..MaxDriveTracks - 1] of Integer;
     FOrigin: Integer;
     FTrack: Integer;
     FWords: array[0..TrackWords - 1] of Word;
@@ -34,10 +35,11 @@ type
     function ReadWord(Track, Position: Integer): Word;
     function TrackBits(Track: Integer): Integer;
     function CellRate(Position, Cells: Integer): Integer; inline;
-    function ReadCell(Track, Position: Integer): Byte;
+    function ReadCell(Track, Position: Integer; SampleTime: Cardinal = 0): Byte;
     function ReadBits(Track, Position: Integer): Word;
     procedure WriteWord(Track, Position: Integer; Value: Word);
     procedure TransferTrack(const Field: TAmigaField; Loading: Boolean);
+    function BootVirusName: string;
     function SavedImage: TBytes;
     procedure LoadSavedImage(const Raw: TBytes; Modified: Boolean = False);
   end;
@@ -75,9 +77,9 @@ procedure TAmigaDisk.LoadExtended(const Data: TBytes);
 begin
   var Count := (Data[10] shl 8) or Data[11];
   var Offset := 12 + Count * 12;
-  if (Count < 160) or (Count > 168) or (Offset > Length(Data)) then
+  if (Count < 160) or (Count > MaxDriveTracks) or (Offset > Length(Data)) then
     raise EArgumentException.Create('Unsupported extended ADF track layout.');
-  SetLength(FImage, ADFSize);
+  SetLength(FImage, Count * 11 * 512);
   for var I := 0 to Count - 1 do
   begin
     var P := 12 + 12 * I;
@@ -86,16 +88,15 @@ begin
     if (Data[P + 2] <> 0) or (Data[P + 3] > 1) or (Size > 20000) or (Bits > Size * 8) or
       (Size > Length(Data) - Offset) or ((Data[P + 3] = 0) and (Size <> 11 * 512)) then
       raise EArgumentException.Create('Unsupported extended ADF track layout.');
-    if I < 160 then
-      if Data[P + 3] = 0 then
-        Move(Data[Offset], FImage[I * 11 * 512], Size)
-      else
-      begin
-        FBits[I] := Bits;
-        FRaw[I] := Copy(Data, Offset, (Bits + 7) div 8);
-        if Bits = 0 then
-          FBits[I] := -1;
-      end;
+    if Data[P + 3] = 0 then
+      Move(Data[Offset], FImage[I * 11 * 512], Size)
+    else
+    begin
+      FBits[I] := Bits;
+      FRaw[I] := Copy(Data, Offset, (Bits + 7) div 8);
+      if Bits = 0 then
+        FBits[I] := -1;
+    end;
     Inc(Offset, Size);
   end;
   FExtended := True;
@@ -119,7 +120,7 @@ begin
   if FPreserved then
     Exit;
   Field(FTrack, SizeOf(FTrack));
-  if Loading and ((FTrack < -1) or (FTrack >= 160)) then
+  if Loading and ((FTrack < -1) or (FTrack >= MaxDriveTracks)) then
     raise EArgumentException.Create('Invalid Amiga state.');
   Field(FWords, SizeOf(FWords));
 end;
@@ -143,6 +144,8 @@ var
 begin
   FTrack := Track;
   FillChar(FWords, SizeOf(FWords), $AA);
+  if Cardinal(Track) >= Cardinal(Length(FImage) div (11 * 512)) then
+    Exit;
   var Pos := 0;
   var Last := Cardinal(0);
   for var Sector := 0 to 10 do
@@ -196,7 +199,7 @@ begin
     else
     begin
       var Info := FIPF.Tracks[Track shr 1, Track and 1];
-      FCells := FIPF.Decode(Info);
+      FCells := FIPF.Decode(Info, True);
       Start := Info.StartBit;
       var Periods := FIPF.CellPeriods(Info);
       SetLength(FRates, Length(Periods));
@@ -225,7 +228,18 @@ begin
   Result := FRates[(Position + FOrigin) mod Length(FRates)];
 end;
 
-function TAmigaDisk.ReadCell(Track, Position: Integer): Byte;
+// Unstable IPF regions have no reproducible flux pattern. Sample them
+// against emulated time, so restoring a snapshot repeats the same read.
+function SampleCell(Cell: Byte; Position, SampleTime: Cardinal): Byte; inline;
+begin
+  if Cell <> IPFWeakCell then
+    Exit(Cell);
+  var Noise := Cardinal(UInt64(Position + 1) * $9E3779B1) xor SampleTime;
+  Noise := Cardinal(UInt64(Noise xor (Noise shr 16)) * $85EBCA6B);
+  Result := Ord(Noise shr 30 = 0);
+end;
+
+function TAmigaDisk.ReadCell(Track, Position: Integer; SampleTime: Cardinal): Byte;
 begin
   if FPreserved and not (FExtended and (FBits[Track] = 0)) then
   begin
@@ -236,7 +250,7 @@ begin
     var Index := FOrigin + Position;
     if Index >= Length(FCells) then
       Dec(Index, Length(FCells));
-    Exit(FCells[Index]);
+    Exit(SampleCell(FCells[Index], Index, SampleTime));
   end;
   if FTrack <> Track then
     Encode(Track);
@@ -261,7 +275,7 @@ begin
     Result := 0;
     for var I := 1 to 16 do
     begin
-      Result := (Result shl 1) or FCells[P];
+      Result := (Result shl 1) or SampleCell(FCells[P], P, 0);
       Inc(P);
       if P >= Length(FCells) then
         P := 0;
@@ -275,6 +289,71 @@ begin
   var Shift := Position and 15;
   if Shift <> 0 then
     Result := (Result shl Shift) or (FWords[(Index + 1) mod TrackWords] shr (16 - Shift));
+end;
+
+function TAmigaDisk.BootVirusName: string;
+var
+  Count, Origin: Integer;
+
+  function Cell(Index: Integer): Cardinal;
+  begin
+    var Pos := (Origin + 32 * Index) mod Count;
+    Result := ((Cardinal(ReadBits(0, Pos)) shl 16) or ReadBits(0, (Pos + 16) mod Count)) and DataMask;
+  end;
+
+  function BootLong(Offset: Integer): Cardinal;
+  begin
+    if not FPreserved or (FExtended and (FBits[0] = 0)) then
+      Exit((Cardinal(FImage[Offset]) shl 24) or (FImage[Offset + 1] shl 16) or
+        (FImage[Offset + 2] shl 8) or FImage[Offset + 3]);
+    // AmigaDOS data starts 14 longwords after the sync pair, odd bits first.
+    var Index := 14 + Offset div 4;
+    Result := (Cell(Index) shl 1) or Cell(Index + 128);
+  end;
+
+  function Identify: string;
+  begin
+    // Match the boot branch and entry code, independent of the disk name,
+    // message, copy count and boot checksum.
+    if (BootLong(12) = $6000003E) and (BootLong(76) = $48E77F7F) and
+      (BootLong(80) = $2C780004) and (BootLong(84) = $33FC4000) and
+      (BootLong(88) = $00DFF09A) and (BootLong(92) = $062E0001) and (BootLong(96) = $0126302E) then
+      Exit('Byte Bandit');
+    if (BootLong(12) = $41FAFFF2) and (BootLong(16) = $43F90007) and
+      (BootLong(20) = $EC00303C) and (BootLong(24) = $010022D8) and
+      (BootLong(28) = $51C8FFFC) and (BootLong(32) = $4EB90007) and (BootLong(36) = $EC8843FA) then
+      Exit('SCA');
+    Result := '';
+  end;
+
+begin
+  Result := '';
+  if not FPreserved or (FExtended and (FBits[0] = 0)) then
+    Exit(Identify);
+
+  Count := TrackBits(0);
+  if Count < 544 * 16 then
+    Exit;
+  // IPF and raw extended ADF can start anywhere in a sector, even inside sync.
+  var Window := Cardinal(0);
+  for var I := 0 to (Count + 30) div 16 do
+  begin
+    var Bits := ReadBits(0, I * 16 mod Count);
+    for var Bit := 15 downto 0 do
+    begin
+      Window := (Window shl 1) or ((Bits shr Bit) and 1);
+      if Window <> $44894489 then
+        Continue;
+      Origin := I * 16 + 16 - Bit;
+      var Header := (Cell(0) shl 1) or Cell(1);
+      if Header shr 8 = $FF0000 then
+      begin
+        Result := Identify;
+        if Result <> '' then
+          Exit;
+      end;
+    end;
+  end;
 end;
 
 procedure TAmigaDisk.WriteWord(Track, Position: Integer; Value: Word);
@@ -295,7 +374,7 @@ procedure TAmigaDisk.WriteWord(Track, Position: Integer; Value: Word);
   end;
 
 begin
-  if FPreserved or WriteProtected then
+  if FPreserved or WriteProtected or (Cardinal(Track) >= ADFSize div (11 * 512)) then
     Exit;
   if FTrack <> Track then
     Encode(Track);

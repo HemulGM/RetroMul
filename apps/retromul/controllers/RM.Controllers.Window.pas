@@ -48,6 +48,9 @@ uses
   System.SysUtils, System.Classes, System.Math, System.UITypes, FMX.Types,
   FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles,
   RM.Input.Runtime
+  {$IFDEF IOS}
+    , FMX.Helpers.iOS, iOSapi.UIKit
+  {$ENDIF}
   {$IFDEF ISMOBILE}
     , RM.Settings
   {$ENDIF}
@@ -114,6 +117,41 @@ begin
 end;
 {$ENDIF}
 
+{$IFDEF IOS}
+
+procedure ApplyIOSOrientations(const Orientations: TFormOrientations);
+begin
+  if not TOSVersion.Check(16) then
+  begin
+    // FMX checks the old mask before requesting rotation. Call the screen
+    // service before the FormFactor setter has already stored the new mask.
+    var ScreenService: IFMXScreenService;
+    if TPlatformServices.Current.SupportsPlatformService(IFMXScreenService, ScreenService) then
+    begin
+      ScreenService.SetSupportedScreenOrientations(Orientations);
+      Exit;
+    end;
+  end;
+  Application.FormFactor.Orientations := Orientations;
+  if not TOSVersion.Check(16) then
+    Exit;
+  var Window := SharedApplication.keyWindow;
+  if (Window = nil) or (Window.rootViewController = nil) then
+    Exit;
+  Window.rootViewController.setNeedsUpdateOfSupportedInterfaceOrientations;
+  if (Window.windowScene <> nil) and not (TFormOrientation.Portrait in Orientations) then
+  begin
+    var Prefs := TUIWindowSceneGeometryPreferencesIOS.Create;
+    try
+      Prefs.setInterfaceOrientations(UIInterfaceOrientationMaskLandscape);
+      Window.windowScene.requestGeometryUpdateWithPreferences(Prefs, nil);
+    finally
+      Prefs.release;
+    end;
+  end;
+end;
+{$ENDIF}
+
 procedure TWindowController.SyncLibrarySystemUI;
 begin
   if FApplyingSystemUI or (csDestroying in FView.ComponentState) then
@@ -121,23 +159,25 @@ begin
   {$IFDEF ISMOBILE}
   FApplyingSystemUI := True;
   try
-    // Browsing and application screens stay landscape. Gameplay follows the
-    // user's system rotation preference (FMX maps all orientations to USER).
+    var SettingsActive := FView.ScreenTabs.ActiveTab = FView.SettingsScreen;
     var Playing := (FState.Session.Emulation <> nil) and
       not FState.Session.EmulationFaulted and not FState.Session.OpeningRom and
       not FState.Browser.ViewingLibrary and (FState.Settings.View = nil) and
       (FState.Help.View = nil) and not FView.HelpPageActive and not FState.Session.Reporting;
     var Orientations: TFormOrientations;
-    if Playing then
+    if Playing or SettingsActive then
       Orientations := [TFormOrientation.Portrait, TFormOrientation.Landscape,
           TFormOrientation.InvertedPortrait, TFormOrientation.InvertedLandscape]
     else
       Orientations := [TFormOrientation.Landscape, TFormOrientation.InvertedLandscape];
     if Application.FormFactor.Orientations <> Orientations then
-      Application.FormFactor.Orientations := Orientations;
+      {$IFDEF IOS}
+      ApplyIOSOrientations(Orientations);
+      {$ELSE}
+    Application.FormFactor.Orientations := Orientations;
+      {$ENDIF}
     if not FView.Visible or not FView.IsHandleAllocated then
       Exit;
-    var SettingsActive := FView.ScreenTabs.ActiveTab = FView.SettingsScreen;
     var GamepadLibraryActive := FState.Browser.ViewingLibrary and (FState.Browser.View <> nil) and
       FState.Browser.View.GamepadMode and (FState.Settings.View = nil) and
       (FState.Help.View = nil) and not FView.HelpPageActive and not FState.Session.Reporting;

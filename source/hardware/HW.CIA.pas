@@ -10,10 +10,12 @@ type
     FTOD, FAlarm, FReadTOD: array[0..3] of Byte;
     FDivider, FPending, FMask, FTimerPins: Byte;
     FHalted, FLatched: Boolean;
+    function TickTimers: Boolean; inline;
     function TickTimer(Index: Integer; Enabled: Boolean): Boolean;
   public
     procedure Reset;
     procedure Clock;
+    procedure Clock8520;
     procedure TODPulse;
     procedure BinaryPulse;
     procedure Receive(Value: Byte);
@@ -63,11 +65,28 @@ begin
     FRegs[14 + Index] := Control and $FE;
 end;
 
+function TCIA.TickTimers: Boolean;
+begin
+  Result := TickTimer(0, FRegs[14] and $20 = 0);
+  var ModeB := (FRegs[15] shr 5) and 3;
+  TickTimer(1, (ModeB = 0) or ((ModeB >= 2) and Result));
+end;
+
 procedure TCIA.Clock;
 begin
-  var UnderflowA := TickTimer(0, FRegs[14] and $20 = 0);
-  var ModeB := (FRegs[15] shr 5) and 3;
-  TickTimer(1, (ModeB = 0) or ((ModeB >= 2) and UnderflowA));
+  TickTimers;
+end;
+
+procedure TCIA.Clock8520;
+begin
+  // The binary TOD does not need the 6526 prescaler. In an 8520 state
+  // it counts the two Timer A edges per serial bit, including one queued byte.
+  if TickTimers and (FDivider <> 0) then
+  begin
+    Dec(FDivider);
+    if FDivider and 15 = 0 then
+      FPending := FPending or 8;
+  end;
 end;
 
 // MOS 8520 uses a 24-bit event counter instead of the 6526 BCD clock.
@@ -95,7 +114,8 @@ function TCIA.Read8520(Address, PortA, PortB: Byte): Byte;
 begin
   if Address = 11 then
     Exit($FF);
-  if (Address = 10) and not FLatched then
+  // An 8520 read during alarm programming must not freeze the next TOD sample.
+  if (Address = 10) and not FLatched and (FRegs[15] and $80 = 0) then
   begin
     FReadTOD := FTOD;
     FLatched := True;
@@ -124,6 +144,22 @@ begin
       end;
     11:
       Exit;
+    12:
+      begin
+        WriteRegister(Address, Value);
+        if FRegs[14] and $40 <> 0 then
+        begin
+          if FDivider > 16 then
+            Exit;
+          Inc(FDivider, 16);
+        end;
+      end;
+    14:
+      begin
+        if (FRegs[14] xor Value) and $40 <> 0 then
+          FDivider := 0;
+        WriteRegister(Address, Value);
+      end;
   else
     WriteRegister(Address, Value);
   end;

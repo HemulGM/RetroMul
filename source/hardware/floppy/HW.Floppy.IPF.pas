@@ -3,7 +3,10 @@
 interface
 
 uses
-  System.SysUtils, System.Classes;
+  System.SysUtils, System.Classes, System.Math;
+
+const
+  IPFWeakCell = 2; // Only emitted when the drive requests unstable cells.
 
 type
   TIPFTrack = record
@@ -20,7 +23,7 @@ type
     Tracks: array[0..85, 0..1] of TIPFTrack;
     procedure Load(const Image: TBytes);
     function CellPeriods(const Track: TIPFTrack): TArray<Word>;
-    function Decode(const Track: TIPFTrack): TBytes;
+    function Decode(const Track: TIPFTrack; MarkWeak: Boolean = False): TBytes;
   end;
 
 implementation
@@ -57,6 +60,7 @@ begin
     Invalid;
   FillChar(Entries, SizeOf(Entries), 0);
   Zero := 0;
+  var HasData := False;
   var P := 0;
   while P < Length(FImage) do
   begin
@@ -116,11 +120,14 @@ begin
             Invalid;
           Track.Offset := P;
           Track.Size := Size;
+          // Data disks can intentionally leave cylinder zero unformatted.
+          if Track.Blocks > 0 then
+            HasData := True;
           Inc(P, Integer(Size));
         end;
     end;
   end;
-  if (FEncoder = 0) or (Self.Tracks[0, 0].Size = 0) then
+  if (FEncoder = 0) or not HasData then
     Invalid;
   for var Entry in Entries do
     if Entry.Known and not Entry.Found then
@@ -134,7 +141,7 @@ const
   Period: array[0..2] of Word = (1890, 1990, 2090);
 begin
   Result := nil;
-  if (Track.Density <> 3) and (Track.Density <> 4) then
+  if (Track.Density < 3) or (Track.Density > 9) then
     Exit;
   var EndData: TArray<Integer>;
   SetLength(EndData, Track.Blocks);
@@ -153,6 +160,53 @@ begin
   SetLength(Result, Total);
   for var I := 0 to High(Result) do
     Result[I] := 2000;
+  // Density profiles 5..9 (IMGE) affect data only. Gaps keep the nominal period.
+  if Track.Density >= 5 then
+  begin
+    var First := 0;
+    for var I := 0 to Track.Blocks - 1 do
+    begin
+      var Duration := 2000;
+      case Track.Density of
+        5:
+          if I = 5 then
+            Duration := 2100;
+        6:
+          case I of
+            1:
+              Duration := 2200;
+            2:
+              Duration := 1800;
+          end;
+        7:
+          if I = 1 then
+            Duration := 2100;
+        8:
+          case I of
+            1:
+              Duration := 2200;
+            2:
+              Duration := 2100;
+            4:
+              Duration := 1900;
+            5:
+              Duration := 1800;
+            6:
+              Duration := 1700;
+          end;
+        9:
+          if (I > 0) and (I <= 32) then
+            if BE32(Track.Offset + 24) and (Cardinal(1) shl (I - 1)) <> 0 then
+              Duration := 1900
+            else
+              Duration := 2100;
+      end;
+      for var K := First to EndData[I] - 1 do
+        Result[K] := Duration;
+      First := EndData[I] + Integer(BE32(Track.Offset + I * 32 + 4));
+    end;
+    Exit;
+  end;
   var Base := 0;
   if Track.Density = 3 then
     Base := 4;
@@ -172,7 +226,7 @@ begin
   end;
 end;
 
-function TIPFImage.Decode(const Track: TIPFTrack): TBytes;
+function TIPFImage.Decode(const Track: TIPFTrack; MarkWeak: Boolean): TBytes;
 const
   MaxCells = 1024 * 1024;
 type
@@ -298,6 +352,8 @@ var
     var Extra := Count - F - B;
     if Extra < 0 then
       Invalid;
+    var FinalGap := Cursor + Count = Length(Cells);
+    var Dual := (Length(ForwardList) > 0) and (Length(BackwardList) > 0);
     var Left := Extra;
     if Length(BackwardList) > 0 then
     begin
@@ -312,9 +368,17 @@ var
         else
           Left := 0;
     end;
+    // The final splice lies near the index, within the space left by
+    // both fixed descriptions. Keep the two MFM runs distinct even
+    // when the same pattern repeats on both sides of the splice.
+    if Dual and FinalGap and (Count >= 32) and (Track.StartBit >= 16) and (Track.StartBit <= Cardinal(Count - 16)) then
+      Left := EnsureRange(Count - Integer(Track.StartBit) - F, 0, Extra) and not 1;
     for var I := 0 to High(ForwardList) do
       GapPattern(ForwardList[I], ForwardList[I].Span + Ord(I = High(ForwardList)) * Left, False);
-    if (Length(ForwardList) = 0) and (Length(BackwardList) = 0) then
+    var Splice := -1;
+    if Dual then
+      Splice := Cursor
+    else if (Length(ForwardList) = 0) and (Length(BackwardList) = 0) then
     begin
       var DefaultSample: TGapSample;
       DefaultSample.Offset := Header + 27;
@@ -322,25 +386,24 @@ var
       // The unpaired cell belongs at the write splice. Anchor both
       // ends to the adjacent blocks so the suffix keeps its MFM phase.
       var Prefix := (Extra div 2) and not 1;
-      if (Cursor + Extra = Length(Cells)) and (Track.StartBit < Cardinal(Extra)) then
+      if FinalGap and (Track.StartBit < Cardinal(Extra)) then
       begin
         var Index := Extra - Integer(Track.StartBit);
         if (Index >= 16) and (Index <= Extra - 16) then
           Prefix := Index and not 1;
       end;
       GapPattern(DefaultSample, Prefix, False);
-      var Splice := Cursor;
+      Splice := Cursor;
       if Odd(Extra) then
         PutCell(0);
       GapPattern(DefaultSample, (Extra - Prefix) and not 1, True);
-      // The write splice of the last block breaks the continuous
-      // clock pattern. Model a short flux disturbance like a real join.
-      if (Cursor = Length(Cells)) and (Extra >= 16) then
-        for var K := Splice to Splice + 2 do
-          Cells[K] := Cells[K] xor 1;
     end;
     for var I := 0 to High(BackwardList) do
       GapPattern(BackwardList[I], BackwardList[I].Span + Ord(I = 0) * (Extra - Left), True);
+    // A short flux disturbance at the join breaks the clock pattern.
+    if FinalGap and (Count >= 16) and (Splice >= 0) and (Splice + 3 <= Cursor) then
+      for var K := Splice to Splice + 2 do
+        Cells[K] := Cells[K] xor 1;
   end;
 
 begin
@@ -391,7 +454,14 @@ begin
             2, 3:
               PutData(ImageBit(P, I));
             5:
-              PutData(0);
+              if MarkWeak then
+              begin
+                PutCell(IPFWeakCell);
+                PutCell(IPFWeakCell);
+                LastData := 0;
+              end
+              else
+                PutData(0);
           end;
         if Kind <> 5 then
           Inc(P, (N + 7) div 8);

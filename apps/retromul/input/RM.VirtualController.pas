@@ -4,7 +4,7 @@ interface
 
 uses
   System.Classes, System.Types, System.UITypes, System.Generics.Collections,
-  FMX.Types, FMX.Controls, FMX.Graphics;
+  FMX.Types, FMX.Controls, FMX.Graphics, FMX.TextLayout;
 
 const
   VirtualIconUp =
@@ -69,6 +69,7 @@ type
     FController: TVirtualController;
     FId, FCaption: string;
     FIconPath, FPaintPath: TPathData;
+    FLabelLayout: TTextLayout;
     FSide: TVirtualSide;
     FBounds: TRectF;
     FValues, FFeedback: TArray<Single>;
@@ -266,6 +267,7 @@ end;
 
 destructor TVirtualElement.Destroy;
 begin
+  FLabelLayout.Free;
   FPaintPath.Free;
   FIconPath.Free;
   inherited;
@@ -477,7 +479,10 @@ begin
   if IsNan(Value) or IsInfinite(Value) then
     raise EArgumentException.Create('Invalid feedback');
 
-  FFeedback[Part] := EnsureRange(Value, 0.0, 1.0);
+  Value := EnsureRange(Value, 0.0, 1.0);
+  if FFeedback[Part] = Value then
+    Exit;
+  FFeedback[Part] := Value;
   if FController <> nil then
     FController.Repaint;
 end;
@@ -501,12 +506,44 @@ end;
 
 procedure TVirtualElement.DrawLabel(Canvas: TCanvas; const R: TRectF; const Text: string; Alpha: Single);
 begin
-  Canvas.Fill.Color := TAlphaColors.White;
-  Canvas.Font.Size := Max(9, Min(R.Width, R.Height) * 0.3);
-  var TextWidth := Canvas.TextWidth(Text);
-  if TextWidth > R.Width - 8 then
-    Canvas.Font.Size := Max(6, Canvas.Font.Size * Max(1, R.Width - 8) / Max(1, TextWidth));
-  Canvas.FillText(R, Text, False, Alpha, [], TTextAlign.Center, TTextAlign.Center);
+  if Text = '' then
+    Exit;
+  // Retain shaped text, not the canvas pixels. Position and opacity may
+  // change on every paint without changing the glyph layout.
+  if (FLabelLayout = nil) or (FLabelLayout.LayoutCanvas <> Canvas) then
+  begin
+    FreeAndNil(FLabelLayout);
+    FLabelLayout := TTextLayoutManager.TextLayoutByCanvas(Canvas.ClassType).Create(Canvas);
+  end;
+  var Size := PointF(R.Width, R.Height);
+  if (FLabelLayout.Text <> Text) or (FLabelLayout.MaxSize <> Size) or
+    (FLabelLayout.Font.Family <> Canvas.Font.Family) or (FLabelLayout.Font.StyleExt <> Canvas.Font.StyleExt) then
+  begin
+    FLabelLayout.BeginUpdate;
+    try
+      FLabelLayout.Font.Assign(Canvas.Font);
+      FLabelLayout.Font.Size := Max(9, Min(R.Width, R.Height) * 0.3);
+      FLabelLayout.Text := Text;
+      FLabelLayout.MaxSize := TTextLayout.MaxLayoutSize;
+      FLabelLayout.Color := TAlphaColors.White;
+      FLabelLayout.HorizontalAlign := TTextAlign.Center;
+      FLabelLayout.VerticalAlign := TTextAlign.Center;
+    finally
+      FLabelLayout.EndUpdate;
+    end;
+    var Width := FLabelLayout.TextWidth;
+    FLabelLayout.BeginUpdate;
+    try
+      if Width > R.Width - 8 then
+        FLabelLayout.Font.Size := Max(6, FLabelLayout.Font.Size * Max(1, R.Width - 8) / Max(1, Width));
+      FLabelLayout.MaxSize := Size;
+    finally
+      FLabelLayout.EndUpdate;
+    end;
+  end;
+  FLabelLayout.TopLeft := R.TopLeft;
+  FLabelLayout.Opacity := Alpha;
+  FLabelLayout.RenderLayout(Canvas);
 end;
 
 function TVirtualButton.HitParts(const P: TPointF): TArray<Integer>;

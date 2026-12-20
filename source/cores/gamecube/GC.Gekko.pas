@@ -3117,8 +3117,17 @@ begin
   // Bits 5..11 index the same set before and after address translation.
   var LRU := JMem(jrSelf, NativeInt(@FInstructionLRU[(PC shr 5) and $7F]) - NativeInt(Self));
   FNative.Move(jw8, JT0, LRU);
+  {$IFDEF CPUARM64}
+  // AArch64 has byte loads but no byte register ALU. LDRB zero-extends
+  // both masks and the LRU value, so the 32-bit operations stay in range.
+  FNative.Move(jw8, JT1, JMem(jrT6, NativeInt(@Line^.ClearLRU) - NativeInt(Line)));
+  FNative.Alu(jaAnd, jw32, JT0, JT1);
+  FNative.Move(jw8, JT1, JMem(jrT6, NativeInt(@Line^.SetLRU) - NativeInt(Line)));
+  FNative.Alu(jaOr, jw32, JT0, JT1);
+  {$ELSE}
   FNative.Alu(jaAnd, jw8, JT0, JMem(jrT6, NativeInt(@Line^.ClearLRU) - NativeInt(Line)));
   FNative.Alu(jaOr, jw8, JT0, JMem(jrT6, NativeInt(@Line^.SetLRU) - NativeInt(Line)));
+  {$ENDIF}
   FNative.Move(jw8, LRU, JT0);
   FNative.Bind(SameLine);
 end;

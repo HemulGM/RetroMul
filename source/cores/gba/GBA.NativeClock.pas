@@ -1,6 +1,6 @@
 ﻿unit GBA.NativeClock;
 
-// Exact event-free clock updates for Android ARM64. All guards run before
+// Exact event-free clock updates for x64 and Android ARM64. All guards run before
 // any state is written. Event boundaries and unsupported states return to
 // TGBAConsole.Tick; devices retain their existing clock and sample timing.
 interface

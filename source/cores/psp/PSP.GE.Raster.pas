@@ -1002,7 +1002,6 @@ procedure Pixel5551_7(const S: TGERaster; X, Y: Integer; var F: TGEFragment);
 {$I PSP.GE.Pixel.inc}
 
 {$UNDEF GEPIX_5551}
-{$DEFINE GEPIX_4444}
 {$UNDEF GEPIX_TEXTURE}
 {$UNDEF GEPIX_BLEND}
 {$UNDEF GEPIX_DEPTH}
@@ -1051,7 +1050,6 @@ procedure Pixel4444_6(const S: TGERaster; X, Y: Integer; var F: TGEFragment);
 procedure Pixel4444_7(const S: TGERaster; X, Y: Integer; var F: TGEFragment);
 {$I PSP.GE.Pixel.inc}
 
-{$UNDEF GEPIX_4444}
 {$DEFINE GEPIX_8888}
 {$UNDEF GEPIX_TEXTURE}
 {$UNDEF GEPIX_BLEND}
@@ -1204,7 +1202,6 @@ procedure Pixel5551_7X(const S: TGERaster; X, Y: Integer; var F: TGEFragment);
 {$I PSP.GE.Pixel.inc}
 
 {$UNDEF GEPIX_5551}
-{$DEFINE GEPIX_4444}
 {$UNDEF GEPIX_TEXTURE}
 {$UNDEF GEPIX_BLEND}
 {$UNDEF GEPIX_DEPTH}
@@ -1253,7 +1250,6 @@ procedure Pixel4444_6X(const S: TGERaster; X, Y: Integer; var F: TGEFragment);
 procedure Pixel4444_7X(const S: TGERaster; X, Y: Integer; var F: TGEFragment);
 {$I PSP.GE.Pixel.inc}
 
-{$UNDEF GEPIX_4444}
 {$DEFINE GEPIX_8888}
 {$UNDEF GEPIX_TEXTURE}
 {$UNDEF GEPIX_BLEND}

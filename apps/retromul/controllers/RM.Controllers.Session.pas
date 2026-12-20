@@ -22,7 +22,8 @@ type
     FForceCloseOffered: Boolean;
     FLaunchPlatform: string;
     FFrameRateStatus: TEmulatorFrame;
-    FFrameRateTime: Int64;
+    FFrameRateTime, FLastRateDisplay: Int64;
+    FShowingFinished: Boolean;
     {$IFDEF ISMOBILE}
     FStartupMenuPending: Boolean;
     {$ENDIF}
@@ -51,6 +52,7 @@ type
     procedure EndCoreLoading;
     procedure CancelCoreLoading;
     procedure BeginGameLoading(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const PlatformId: string = ''; const PreferredPlatformId: string = ''; OfferAutosave: Boolean = False; const ConfigureCore: TProc<IEmulationCore> = nil);
+    procedure ConfirmMedia(const Virus: string; Proceed: TProc);
     procedure OfferAutosaveChoice(Core: IEmulationCore; FileName, DisplayName, Path, PlatformId: string; StartPaused: Boolean);
     procedure LaunchLoadedCore(const Core: IEmulationCore; const FileName, DisplayName, Snapshot, PlatformId: string; StartPaused: Boolean);
     procedure ChoosePlatform(const FileName, DisplayName: string; StartPaused: Boolean; const SnapshotName: string; const Platforms: TArray<TCorePlatformOption>; const FailedPlatformId, LoadError: string; OfferAutosave: Boolean);
@@ -674,7 +676,7 @@ begin
     FState.Session.Emulation.Pause;
   end;
   FView.ButtonReset.Enabled := (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom and
-    not FState.Session.PendingAutosaveChoice and not FState.Browser.ViewingLibrary and
+    not FState.Session.PendingLaunchChoice and not FState.Browser.ViewingLibrary and
     (FState.Settings.View = nil) and (FState.Help.View = nil);
   FView.GamePause.Enabled := (FState.Session.Emulation <> nil) and not FState.Session.EmulationFaulted and not FState.Session.OpeningRom;
   var UserPaused := (FState.Session.Emulation <> nil) and (FState.Session.UserPaused or FState.Session.AutoPaused);
@@ -978,7 +980,7 @@ end;
 
 procedure TSessionController.FinishFileSelection;
 begin
-  if FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
+  if FLoadingCore or FSelectingPlatform or FState.Session.PendingLaunchChoice then
     Exit;
 
   {$IFDEF ANDROID}
@@ -1007,7 +1009,7 @@ begin
   FCancelLoad := nil;
   FState.Session.PreserveOpeningAutosave := False;
   FLoadingCore := False;
-  FState.Session.OpeningRom := FState.Session.PendingAutosaveChoice or FSelectingPlatform;
+  FState.Session.OpeningRom := FState.Session.PendingLaunchChoice or FSelectingPlatform;
   CloseRetroLoading(FView);
   FinishFileSelection;
 end;
@@ -1064,10 +1066,42 @@ end;
 
 procedure TSessionController.LoadRom(const FileName: string; const DisplayName: string; StartPaused: Boolean; const SnapshotName, LibraryPlatformId: string);
 begin
-  if FState.Session.SnapshotBusy or FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
+  if FState.Session.SnapshotBusy or FLoadingCore or FSelectingPlatform or FState.Session.PendingLaunchChoice then
     Exit;
   Inc(FLoadGeneration);
   BeginGameLoading(FileName, DisplayName, StartPaused, SnapshotName, '', LibraryPlatformId, SnapshotName = '');
+end;
+
+procedure TSessionController.ConfirmMedia(const Virus: string; Proceed: TProc);
+begin
+  if Virus = '' then
+  begin
+    Proceed();
+    Exit;
+  end;
+
+  var IsAlive := FState.Session.CallbackAlive;
+  var Generation := FLoadGeneration;
+  FState.Session.PendingLaunchChoice := True;
+  try
+    ShowRetroConfirmation(FView, Format(Translate('The %s virus was detected on the boot disk. Launch the game anyway?'), [Virus]),
+      procedure(Confirmed: Boolean)
+      begin
+        if not IsAlive() or (Generation <> FLoadGeneration) then
+          Exit;
+        FState.Session.PendingLaunchChoice := False;
+        try
+          if Confirmed then
+            Proceed();
+        finally
+          FinishFileSelection;
+          FView.SyncActivity;
+        end;
+      end, 'Launch game', 'Cancel launch');
+  except
+    FState.Session.PendingLaunchChoice := False;
+    raise;
+  end;
 end;
 
 procedure TSessionController.OfferAutosaveChoice(Core: IEmulationCore; FileName, DisplayName, Path, PlatformId: string; StartPaused: Boolean);
@@ -1082,7 +1116,7 @@ begin
 
   var IsAlive := FState.Session.CallbackAlive;
   var Generation := FLoadGeneration;
-  FState.Session.PendingAutosaveChoice := True;
+  FState.Session.PendingLaunchChoice := True;
   FState.Session.OpeningRom := True;
   // Queue the choice before closing loading so the previous game stays paused
   // until the whole modal sequence ends.
@@ -1092,7 +1126,7 @@ begin
       begin
         if not IsAlive() or (Generation <> FLoadGeneration) then
           Exit;
-        FState.Session.PendingAutosaveChoice := False;
+        FState.Session.PendingLaunchChoice := False;
         try
           if Choice <> TRetroDialogChoice.Cancel then
           begin
@@ -1115,7 +1149,7 @@ begin
         end;
       end, 'Load autosave', 'Start new game', 'Cancel launch');
   except
-    FState.Session.PendingAutosaveChoice := False;
+    FState.Session.PendingLaunchChoice := False;
     raise;
   end;
 end;
@@ -1166,7 +1200,7 @@ end;
 procedure TSessionController.ResetConsole(Hard: Boolean);
 begin
   if (Hard and IsNetplayActive) or FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
-    FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice or FState.Browser.ViewingLibrary or
+    FLoadingCore or FSelectingPlatform or FState.Session.PendingLaunchChoice or FState.Browser.ViewingLibrary or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) then
     Exit;
   if Hard then
@@ -1196,7 +1230,7 @@ end;
 procedure TSessionController.HardRestart;
 begin
   if IsNetplayActive or FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or FState.Session.OpeningRom or
-    FLoadingCore or FSelectingPlatform or FState.Session.PendingAutosaveChoice then
+    FLoadingCore or FSelectingPlatform or FState.Session.PendingLaunchChoice then
     Exit;
 
   // Use the normal replacement path to preserve battery RAM and rebuild
@@ -1315,7 +1349,7 @@ begin
         ErrorText: string;
         Platforms: TArray<TCorePlatformOption>;
         FailedPlatformId, LoadError: string;
-        Autosave: string;
+        Autosave, Virus: string;
       begin
         var Scope := TStorage.BeginReadCancellation(CheckCancelled);
         try
@@ -1339,6 +1373,9 @@ begin
           finally
             Stream.Free;
           end;
+          var Media: IEmulationMediaCheck;
+          if Supports(Core, IEmulationMediaCheck, Media) then
+            Virus := Media.BootVirusName;
           var Info: IEmulationSnapshotLocation;
           if (Core <> nil) and OfferAutosave and Core.SupportsSnapshots and Supports(Core, IEmulationSnapshotLocation, Info) then
             Autosave := FindAutosave(Storage, Info.GetSnapshotDirectory);
@@ -1389,10 +1426,15 @@ begin
                 FState.Session.LastReportError := ErrorText;
                 ShowRetroMessage(FView, Translate('Unable to open game: ') + TranslateCoreMessage(ErrorText));
               end
-              else if Autosave <> '' then
-                OfferAutosaveChoice(Core, Path, Title, Autosave, TargetPlatform, Paused)
               else
-                LaunchLoadedCore(Core, Path, Title, Snapshot, TargetPlatform, Paused);
+                ConfirmMedia(Virus,
+                  procedure
+                  begin
+                    if Autosave <> '' then
+                      OfferAutosaveChoice(Core, Path, Title, Autosave, TargetPlatform, Paused)
+                    else
+                      LaunchLoadedCore(Core, Path, Title, Snapshot, TargetPlatform, Paused);
+                  end);
             finally
               EndCoreLoading;
             end;
@@ -1424,10 +1466,16 @@ begin
   FState.Session.Emulation := nil; // Join before replacing the session.
   FView.SyncMotionSensor;
   FState.Session.Emulation := NewEmulation;
+  FState.Session.PlatformTitle := Translate(NewEmulation.Name);
+  FState.Session.PausedTitle := Translate('Paused');
+  FState.Session.FinishedTitle := Translate('Emulation finished');
+  FShowingFinished := False;
+  FView.LabelPaused.Text := FState.Session.PausedTitle;
+  FLastRateDisplay := 0;
   FFrameRateStatus := Default(TEmulatorFrame);
   FState.Session.LastReportPlatform := NewEmulation.SystemId;
   FState.Session.PreserveOpeningAutosave := False;
-  FState.Session.PendingAutosaveChoice := False;
+  FState.Session.PendingLaunchChoice := False;
 
   var platform := TPlatformRegistry.Require(FState.Session.Emulation.SystemId);
   var InputSystem := platform.Id;
@@ -1484,7 +1532,7 @@ begin
         FView.SwitchFullScreen;
     end;
     FView.SyncActivity;
-    FView.SetStatus(Translate(FState.Session.Emulation.Name) + ' - ' + FState.Session.RomDisplayName);
+    FView.SetStatus(FState.Session.PlatformTitle + ' - ' + FState.Session.RomDisplayName);
   except
     FView.StopOnError;
     raise;
@@ -1596,7 +1644,7 @@ begin
     end;
     if FState.Browser.View <> nil then
       FView.LibraryBack(FView);
-    FState.Session.PendingAutosaveChoice := False;
+    FState.Session.PendingLaunchChoice := False;
     FState.Session.OpeningRom := False;
     FState.Session.RomLocation := '';
     FState.Session.RomMetadata := nil;
@@ -1785,11 +1833,20 @@ end;
 
 procedure TSessionController.UpdateFrameRate(const Frame: TEmulatorFrame);
 begin
+  // Stall detection needs every frame. Only refresh the caption four times
+  // per second, except for a new resolution or a resumed stream.
+  FFrameRateTime := TStopwatch.GetTimeStamp;
+  var Refresh := (FLastRateDisplay = 0) or (FFrameRateTime - FLastRateDisplay >= TStopwatch.Frequency div 4) or
+    (FFrameRateStatus.Width <> Frame.Width) or (FFrameRateStatus.Height <> Frame.Height) or
+    ((FFrameRateStatus.FramesPerSecond <= 0) and (Frame.FramesPerSecond > 0));
   FFrameRateStatus.Width := Frame.Width;
   FFrameRateStatus.Height := Frame.Height;
   FFrameRateStatus.FramesPerSecond := Frame.FramesPerSecond;
-  FFrameRateTime := TStopwatch.GetTimeStamp;
-  ShowFrameRate(FFrameRateStatus);
+  if Refresh then
+  begin
+    FLastRateDisplay := FFrameRateTime;
+    ShowFrameRate(FFrameRateStatus);
+  end;
 end;
 
 procedure TSessionController.ExpireFrameRate;
@@ -1810,7 +1867,7 @@ begin
     FState.Browser.GameFPS.Text := Format('%.1f FPS   ·   %s   ·   %d × %d',
       [Frame.FramesPerSecond, UpperCase(FState.Input.SystemId), Frame.Width, Frame.Height]);
   {$IFDEF ISMOBILE}
-  var FrameStatus := Format('%s - %.1f FPS', [Translate(FState.Session.Emulation.Name), Frame.FramesPerSecond]);
+  var FrameStatus := Format('%s - %.1f FPS', [FState.Session.PlatformTitle, Frame.FramesPerSecond]);
   if FView.LabelStatus.Text <> FrameStatus then
     FView.SetStatus(FrameStatus);
   {$ENDIF}
@@ -1859,16 +1916,24 @@ begin
   var Paused := (FState.Session.Emulation <> nil) and (FState.Session.UserPaused or FState.Session.AutoPaused or FState.Session.Emulation.IsPaused);
   var Completion: IEmulationCompletion;
   var Finished := Supports(FState.Session.Emulation, IEmulationCompletion, Completion) and Completion.IsFinished;
-  if Finished then
-    FView.LabelPaused.Text := Translate('Emulation finished')
-  else
-    FView.LabelPaused.Text := Translate('Paused');
+  if Finished <> FShowingFinished then
+  begin
+    FShowingFinished := Finished;
+    if Finished then
+      FView.LabelPaused.Text := FState.Session.FinishedTitle
+    else
+      FView.LabelPaused.Text := FState.Session.PausedTitle;
+  end;
   Paused := Paused or Finished;
   Paused := Paused and not FView.LayoutMobileMenuOverlay.Visible;
   FView.ImageCanvas.Opacity := IfThen(Paused, 0.5, 1);
-  FView.LabelPaused.Visible := Paused and not FState.Browser.ViewingLibrary and (FState.Help.View = nil) and (FState.Settings.View = nil);
-  if FView.LabelPaused.Visible then
-    FView.LabelPaused.BringToFront;
+  var ShowOverlay := Paused and not FState.Browser.ViewingLibrary and (FState.Help.View = nil) and (FState.Settings.View = nil);
+  if FView.LabelPaused.Visible <> ShowOverlay then
+  begin
+    FView.LabelPaused.Visible := ShowOverlay;
+    if ShowOverlay then
+      FView.LabelPaused.BringToFront;
+  end;
 end;
 
 procedure TSessionController.InsertCoinClick(Sender: TObject);

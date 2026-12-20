@@ -11,8 +11,8 @@ type
     FCPU: TM68kState;
     FBus: TM68kReadWriteCallbacks;
     FRAM, FROM: TBytes;
-    FROMBase, FPrefetchAddress: Cardinal;
-    FPrefetchWord, FPrefetchTail: Word;
+    FROMBase: Cardinal;
+    FPrefetch: TM68kPrefetch;
     FMonoMonitor: Boolean;
     FDisk: TSTDisk; // Drive A borrows the mounted image.
     FSTE, FVBL, FHBL, FFdcIRQ: Boolean;
@@ -137,7 +137,7 @@ end;
 
 procedure FlushPrefetch(User: Pointer);
 begin
-  TSTMachine(User).FPrefetchAddress := $FFFFFFFF;
+  TSTMachine(User).FPrefetch.Flush;
 end;
 
 // Keep two sequential words. BusWrite handles MOVE prefetches deferred until after the store.
@@ -145,22 +145,15 @@ function ProgramRead(User: Pointer; Addr: Cardinal; Hi, Lo: Byte; Cycle: Cardina
 begin
   var M := TSTMachine(User);
   var Next := (Addr + 1) shl 1;
-  var Sequential := (M.FPrefetchAddress = Addr) and
+  var Sequential := (M.FPrefetch.Address = Addr) and
     ((Addr >= $400) or (M.FCPU.StatusRegister and $2000 <> 0));
   if Sequential then
-    Result := M.FPrefetchWord
+    Result := M.FPrefetch.Head
   else
     Result := BusRead(User, Addr, Hi, Lo, Cycle, Fault);
-  M.FPrefetchAddress := $FFFFFFFF;
+  M.FPrefetch.Flush;
   if (Next >= 8) and (Next + 3 < Cardinal(Length(M.FRAM))) then
-  begin
-    if Sequential then
-      M.FPrefetchWord := M.FPrefetchTail
-    else
-      M.FPrefetchWord := Word(M.FRAM[Next]) shl 8 or M.FRAM[Next + 1];
-    M.FPrefetchTail := Word(M.FRAM[Next + 2]) shl 8 or M.FRAM[Next + 3];
-    M.FPrefetchAddress := Addr + 1;
-  end;
+    M.FPrefetch.Advance(Addr, Sequential, M.FRAM, Next);
 end;
 
 procedure BusWrite(User: Pointer; Addr: Cardinal; Hi, Lo: Byte; Cycle: Cardinal; var Fault: Byte; Value: Cardinal);
@@ -178,19 +171,8 @@ begin
       M.FRAM[A] := Byte(Value shr 8);
     if Lo <> 0 then
       M.FRAM[A + 1] := Byte(Value);
-    if (Addr >= M.FPrefetchAddress) and (Addr - M.FPrefetchAddress < 2) then
-    begin
-      // MOVE to -(An) prefetches both words before writing. Other MOVE
-      // destinations defer one fetch, or both for memory to absolute long.
-      var Op := M.FCPU.InstructionRegister;
-      if (Op shr 12 in [1..3]) and (Op and $1C0 <> $100) then
-      begin
-        if (Op and $1FC0 = $3C0) and (Op and $38 >= $10) and (Op and $3F <> $3C) then
-          FlushPrefetch(User)
-        else if Addr <> M.FPrefetchAddress then
-          M.FPrefetchTail := Word(M.FRAM[A]) shl 8 or M.FRAM[A + 1];
-      end;
-    end;
+    if M.FPrefetch.Covers(Addr) then
+      M.FPrefetch.AfterWrite(Addr, M.FCPU.InstructionRegister, Word(M.FRAM[A]) shl 8 or M.FRAM[A + 1]);
     Exit;
   end;
   var Clock := Integer(Cycle) + M.FCycleDebt;
@@ -294,9 +276,9 @@ procedure TSTMachine.TransferState(const Field: TYM2149StateField; Loading: Bool
 begin
   Field(FRAM[0], Length(FRAM));
   Field(FCPU, SizeOf(FCPU));
-  Field(FPrefetchAddress, SizeOf(FPrefetchAddress));
-  Field(FPrefetchWord, SizeOf(FPrefetchWord));
-  Field(FPrefetchTail, SizeOf(FPrefetchTail));
+  Field(FPrefetch.Address, SizeOf(FPrefetch.Address));
+  Field(FPrefetch.Head, SizeOf(FPrefetch.Head));
+  Field(FPrefetch.Tail, SizeOf(FPrefetch.Tail));
   Field(FVBL, SizeOf(FVBL));
   Field(FHBL, SizeOf(FHBL));
   Field(FFdcIRQ, SizeOf(FFdcIRQ));
@@ -420,7 +402,7 @@ begin
   FCPU := Default(TM68kState);
   FYM.Reset;
   Clown68000Reset(FCPU, FBus);
-  FPrefetchAddress := $FFFFFFFF;
+  FPrefetch.Flush;
   FRegs[$201] := 0;
   FPortA := $FF;
   FPending := 0;

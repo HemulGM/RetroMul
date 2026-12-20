@@ -15,15 +15,15 @@ implementation
 
 uses
   System.SysUtils, System.Classes, System.UITypes, System.StrUtils,
-  Core.Emulation, Core.Snapshots, Core.EmulatorRegistry, Core.Platforms,
-  Core.PlatformServices, Core.Archive.Container, Core.Platforms.Amiga.Adapter,
-  Core.Input.Keyboard, RM.Settings.Platform, RM.Settings.Builder,
-  RM.Settings.Catalog, RM.Settings.Devices, RM.Settings.Callouts,
-  RM.Settings.Runtime, RM.Platforms.Presentation, RM.Keyboard, RM.Keyboard.Input,
-  RM.Keyboard.Settings, RM.Keyboard.Window, RM.Keyboard.Session,
-  RM.Input.Runtime, RM.Session.Runtime, RM.Window.Layout, RM.Gamepad.Factory,
-  RM.Gamepad.Base, RM.VirtualController, RM.Input.Gamepads, RM.Input, FMXInput,
-  RM.ControlsHelp.Content, Amiga.Disk, Amiga.Gayle;
+  Core.Emulation, Core.Snapshots, Core.EmulatorRegistry, Core.IPF,
+  Core.Platforms, Core.PlatformServices, Core.Archive.Container,
+  Core.Platforms.Amiga.Adapter, Core.Input.Keyboard, RM.Settings.Platform,
+  RM.Settings.Builder, RM.Settings.Catalog, RM.Settings.Devices,
+  RM.Settings.Callouts, RM.Settings.Runtime, RM.Platforms.Presentation,
+  RM.Keyboard, RM.Keyboard.Input, RM.Keyboard.Settings, RM.Keyboard.Window,
+  RM.Keyboard.Session, RM.Input.Runtime, RM.Session.Runtime, RM.Window.Layout,
+  RM.Gamepad.Factory, RM.Gamepad.Base, RM.VirtualController, RM.Input.Gamepads,
+  RM.Input, FMXInput, RM.ControlsHelp.Content, Amiga.Disk, Amiga.Gayle;
 
 const
   AmigaIcon = 'M0,60 L28,2 L42,2 L70,60 L54,60 L35,20 L16,60 Z M27,52 L35,34 L43,52 Z';
@@ -67,9 +67,9 @@ begin
   Context.Heading('GroupAmigaMachine', 'System');
   Context.AddChoice('ChoiceAmigaModel', 'Model', Notice, 'Hardware', 'Model',
     SettingChoices(['Automatic', 'A500 · OCS · 512 KiB Chip RAM', 'A500+ · ECS · 1 MiB Chip RAM', 'A600 · ECS · 1 MiB Chip RAM', 'A1200 · AGA · 2 MiB Chip RAM',
-        'A500 · Kickstart 1.2', 'A1200 · Kickstart 3.0'], ['Auto', 'A500', 'A500+', 'A600', 'A1200', 'A500-1.2', 'A1200-3.0']), 'Auto', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+        'A500 · Kickstart 1.2', 'A1200 · Kickstart 3.0', 'A600 · Kickstart 1.3'], ['Auto', 'A500', 'A500+', 'A600', 'A1200', 'A500-1.2', 'A1200-3.0', 'A600-1.3']), 'Auto', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaRegion', 'Region', Notice, 'Hardware', 'Region',
-    SettingChoices(['PAL', 'NTSC'], ['PAL', 'NTSC']), 'PAL', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+    SettingChoices(['Automatic', 'PAL', 'NTSC'], ['Auto', 'PAL', 'NTSC']), 'Auto', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaSlow', 'Slow RAM (A500)', Notice, 'Hardware', 'SlowKiB',
     SettingChoices(['None', '512 KiB'], ['0', '512']), '512', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaFast', 'Fast RAM', Notice, 'Hardware', 'FastKiB',
@@ -178,23 +178,12 @@ begin
   end;
   if not AmigaMedia(Name, Context.Stream.Size) then
     Exit;
-  var Extended := Context.Signature(0, 'UAE-1ADF');
+  var Extended := SameText(ExtractFileExt(Name), '.adf') and Context.Signature(0, 'UAE-1ADF');
   if SameText(ExtractFileExt(Name), '.adf') and (Context.Stream.Size <> ADFSize) and not Extended then
     Exit;
   var IPF := SameText(ExtractFileExt(Name), '.ipf');
-  if IPF then
-  begin
-    var Header := Context.Prefix(88);
-    if (Length(Header) < 88) or not Context.Signature(0, 'CAPS') or not Context.Signature(12, 'INFO') then
-      Exit;
-    var Amiga := False;
-    for var I := 0 to 3 do
-      if (Header[72 + 4 * I] = 0) and (Header[73 + 4 * I] = 0) and (Header[74 + 4 * I] = 0) and
-        (Header[75 + 4 * I] = 1) then
-        Amiga := True;
-    if not Amiga then
-      Exit;
-  end;
+  if IPF and not MatchesIPF(Context, Context.Prefix(88), AmigaSystemId) then
+    Exit;
   var Archive: IArchiveContainer;
   if Context.Stream is TArchiveImageStream then
     Archive := TArchiveImageStream(Context.Stream).Container;
@@ -244,19 +233,27 @@ begin
   var Name := Archive.Entries[Best].Name;
   var Bytes: TBytes;
   Archive.Read(Best, Bytes);
-  var Input := TArchiveImageStream.Create(Bytes, Archive, Name);
-  try
-    var Probe := TCoreLoadContext.Create(Input, Context.Storage, Context.RomName, Name, True);
+  if SameText(ExtractFileExt(Name), '.ipf') then
+  begin
+    if not MatchesIPF(Context, Bytes, AmigaSystemId) then
+      Exit;
+  end
+  else
+  begin
+    var Input := TArchiveImageStream.Create(Bytes, Archive, Name);
     try
-      var Match := Recognize(Probe);
-      if Match = nil then
-        Exit;
-      Match.Free;
+      var Probe := TCoreLoadContext.Create(Input, Context.Storage, Context.RomName, Name, True);
+      try
+        var Match := Recognize(Probe);
+        if Match = nil then
+          Exit;
+        Match.Free;
+      finally
+        Probe.Free;
+      end;
     finally
-      Probe.Free;
+      Input.Free;
     end;
-  finally
-    Input.Free;
   end;
   var ArchiveName := Context.RomName;
   var Storage := Context.EffectiveStorage;

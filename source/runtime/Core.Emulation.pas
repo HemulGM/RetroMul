@@ -57,6 +57,8 @@ type
 
   IEmulationDiscControl = Core.Emulation.Types.IEmulationDiscControl;
 
+  IEmulationMediaCheck = Core.Emulation.Types.IEmulationMediaCheck;
+
   IEmulationSnapshotLocation = Core.Emulation.Types.IEmulationSnapshotLocation;
 
   IEmulationSnapshotOperation = Core.Emulation.Types.IEmulationSnapshotOperation;

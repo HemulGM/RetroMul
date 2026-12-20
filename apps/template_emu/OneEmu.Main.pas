@@ -123,7 +123,7 @@ implementation
 
 uses
   System.IniFiles, System.IOUtils, System.Math, System.StrUtils, FMX.Dialogs,
-  FMX.OpenDialog, FMX.Platform, FMX.Controls.Presentation, Core.Emulation.Types,
+  FMX.OpenDialog, FMX.Platform, Core.Emulation.Types,
   Core.EmulatorRegistry, Core.EmulatorFactory, Core.SavePaths,
   RM.Session.Runtime, RM.Settings.Runtime, RM.Settings.Catalog,
   RM.Platforms.Presentation, RM.Storage.Dialogs, RM.Styles, RM.Dialogs,
@@ -228,7 +228,7 @@ begin
   FGamepad.OnChange := PeripheralChanged;
   LayoutOverlay.BringToFront;
   ButtonFullscreenMenu.BringToFront;
-  {$IF Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID) or (Defined(MACOS) and not Defined(IOS))}
+  {$IF Defined(MSWINDOWS) or Defined(LINUX) or Defined(ANDROID) or Defined(MACOS) or Defined(IOS)}
   FInput := TGamepadInputManager.Create(CreateFMXInputBackend);
   {$ENDIF}
   FHost := TOneEmuHost.Create(Self);

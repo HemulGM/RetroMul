@@ -15,15 +15,15 @@ implementation
 
 uses
   System.SysUtils, System.Classes, System.UITypes, System.StrUtils,
-  Core.Emulation, Core.Snapshots, Core.EmulatorRegistry, Core.Platforms,
-  Core.PlatformServices, Core.Archive.Container, Core.Platforms.AtariST.Adapter,
-  Core.Input.Keyboard, RM.Settings.Platform, RM.Settings.Builder,
-  RM.Settings.Catalog, RM.Settings.Devices, RM.Settings.Callouts,
-  RM.Settings.Runtime, RM.Platforms.Presentation, RM.Keyboard, RM.Keyboard.Input,
-  RM.Keyboard.Settings, RM.Keyboard.Window, RM.Keyboard.Session,
-  RM.Input.Runtime, RM.Session.Runtime, RM.Window.Layout, RM.Gamepad.Factory,
-  RM.Gamepad.Base, RM.VirtualController, RM.Input.Gamepads, RM.Input, FMXInput,
-  RM.ControlsHelp.Content;
+  Core.Emulation, Core.Snapshots, Core.EmulatorRegistry, Core.IPF,
+  Core.Platforms, Core.PlatformServices, Core.Archive.Container,
+  Core.Platforms.AtariST.Adapter, Core.Input.Keyboard, RM.Settings.Platform,
+  RM.Settings.Builder, RM.Settings.Catalog, RM.Settings.Devices,
+  RM.Settings.Callouts, RM.Settings.Runtime, RM.Platforms.Presentation,
+  RM.Keyboard, RM.Keyboard.Input, RM.Keyboard.Settings, RM.Keyboard.Window,
+  RM.Keyboard.Session, RM.Input.Runtime, RM.Session.Runtime, RM.Window.Layout,
+  RM.Gamepad.Factory, RM.Gamepad.Base, RM.VirtualController, RM.Input.Gamepads,
+  RM.Input, FMXInput, RM.ControlsHelp.Content;
 
 const
   STIcon =
@@ -184,16 +184,7 @@ begin
   var Confidence := TCoreMatchConfidence.Hint;
   if SameText(ExtractFileExt(Name), '.ipf') then
   begin
-    var Header := Context.Prefix(88);
-    if (Length(Header) < 88) or not CompareMem(@Header[0], PAnsiChar(AnsiString('CAPS')), 4) or
-      not CompareMem(@Header[12], PAnsiChar(AnsiString('INFO')), 4) then
-      Exit;
-    var Atari := False;
-    for var I := 0 to 3 do
-      if (Header[72 + 4 * I] = 0) and (Header[73 + 4 * I] = 0) and (Header[74 + 4 * I] = 0) and
-        (Header[75 + 4 * I] = 2) then
-        Atari := True;
-    if not Atari then
+    if not MatchesIPF(Context, Context.Prefix(88), STSystemId) then
       Exit;
     Confidence := TCoreMatchConfidence.Signature;
   end;
@@ -250,19 +241,27 @@ begin
   var Name := Archive.Entries[Best].Name;
   var Bytes: TBytes;
   Archive.Read(Best, Bytes);
-  var Input := TArchiveImageStream.Create(Bytes, Archive, Name);
-  try
-    var Probe := TCoreLoadContext.Create(Input, Context.Storage, Context.RomName, Name, True);
+  if SameText(ExtractFileExt(Name), '.ipf') then
+  begin
+    if not MatchesIPF(Context, Bytes, STSystemId) then
+      Exit;
+  end
+  else
+  begin
+    var Input := TArchiveImageStream.Create(Bytes, Archive, Name);
     try
-      var Match := Recognize(Probe);
-      if Match = nil then
-        Exit;
-      Match.Free;
+      var Probe := TCoreLoadContext.Create(Input, Context.Storage, Context.RomName, Name, True);
+      try
+        var Match := Recognize(Probe);
+        if Match = nil then
+          Exit;
+        Match.Free;
+      finally
+        Probe.Free;
+      end;
     finally
-      Probe.Free;
+      Input.Free;
     end;
-  finally
-    Input.Free;
   end;
   var Storage := Context.EffectiveStorage;
   Result := TCoreMatch.Create(STCoreId,

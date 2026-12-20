@@ -2,12 +2,10 @@
 
 interface
 
-{$I ..\..\Core.Definitions.Inc}
-
 uses
   System.SysUtils, System.Classes, System.UITypes, Core.Snapshots,
-  Core.InputConfig, SNES.Cartridge, HW.W65C816, SNES.PPU, SNES.SPC
-  {$IFDEF SNES_PARALLEL_WORKERS}, System.SyncObjs{$ENDIF};
+  Core.InputConfig, SNES.Cartridge, HW.W65C816, SNES.PPU, SNES.SPC,
+  System.SyncObjs;
 
 {$SCOPEDENUMS ON}
 
@@ -50,7 +48,6 @@ type
     HDMAInitPosition: Integer;
   end;
 
-  {$IFDEF SNES_PARALLEL_WORKERS}
   TSnesAudioWorker = class(TThread)
   private
     FSPC: TSnesSPC;
@@ -68,7 +65,6 @@ type
     procedure Schedule(Target: Int64);
     procedure Finish;
   end;
-  {$ENDIF}
 
   TSnesConsole = class
   private
@@ -78,10 +74,8 @@ type
     FSPC: TSnesSPC;
     FClockedCartridge, FHasSA1, FCacheCoprocessorClock: Boolean;
     FMasterRate: Integer;
-    {$IFDEF SNES_PARALLEL_WORKERS}
     FAudioWorker: TSnesAudioWorker;
     FAudioWorkerChecked, FAudioParallel: Boolean;
-    {$ENDIF}
     FFastMode: Boolean;
     FQuietUntil, FCoprocessorClock: Int64;
     FState: TSnesSystemState;
@@ -89,9 +83,7 @@ type
     FDisconnectedPads: array[0..7] of Boolean;
     FMultitap: array[0..1] of Boolean;
     FDMAClocks: Integer;
-    {$IFDEF SNES_PARALLEL_WORKERS}
     procedure StartParallelAudio;
-    {$ENDIF}
     procedure LatchJoy;
     function ReadJoyPort(Port: Integer): Byte;
     function MasterRate: Integer; inline;
@@ -185,7 +177,6 @@ const
     (0, 0, 0, 0),
     (0, 0, 1, 1));
 
-{$IFDEF SNES_PARALLEL_WORKERS}
 constructor TSnesAudioWorker.Create(SPC: TSnesSPC; const Initialize: TProc);
 begin
   inherited Create(False);
@@ -296,7 +287,6 @@ begin
   end;
   FAudioParallel := Assigned(FAudioWorker);
 end;
-{$ENDIF}
 
 constructor TSnesConsole.Create(const Data: TBytes; const Extension: string; const Firmware, SufamiSlotA: TBytes);
 begin
@@ -317,9 +307,7 @@ end;
 
 destructor TSnesConsole.Destroy;
 begin
-  {$IFDEF SNES_PARALLEL_WORKERS}
   FAudioWorker.Free;
-  {$ENDIF}
   FCPU.Free;
   FSPC.Free;
   FPPU.Free;
@@ -393,11 +381,9 @@ procedure TSnesConsole.SyncSPC;
 begin
   // Audio never runs past an observed main CPU clock. A port access
   // completes any outstanding audio work before reading or writing it.
-  {$IFDEF SNES_PARALLEL_WORKERS}
   if FAudioParallel then
     FAudioWorker.CatchUp(SPCClock)
   else
-  {$ENDIF}
     FSPC.RunUntil(SPCClock);
 end;
 
@@ -848,10 +834,8 @@ begin
     begin
       FState.HBlank := True;
       FPPU.RenderUntil(FState.HClock, FState.Line, (FState.FrameNumber and 1) <> 0);
-      {$IFDEF SNES_PARALLEL_WORKERS}
       if FAudioParallel and (FState.Line and 15 = 15) then
         FAudioWorker.Schedule(SPCClock);
-      {$ENDIF}
     end;
 
     // HDMA also runs on the pre-render line0, preparing registers for visible line1.
@@ -1347,11 +1331,9 @@ procedure TSnesConsole.RunFrame;
 begin
   var Frame := FState.FrameNumber;
   FSPC.BeginFrame;
-  {$IFDEF SNES_PARALLEL_WORKERS}
   FPPU.StartParallelRender;
   try
     StartParallelAudio;
-  {$ENDIF}
     repeat
       if FClockedCartridge and
         (not FFastMode or not FCacheCoprocessorClock or (FCoprocessorClock <> FState.Clock)) then
@@ -1369,7 +1351,6 @@ begin
       FCoprocessorClock := FState.Clock;
       FCartridge.SyncDSP(FCoprocessorClock, FMasterRate, True);
     end;
-  {$IFDEF SNES_PARALLEL_WORKERS}
   finally
     try
       if FAudioParallel then
@@ -1381,7 +1362,6 @@ begin
       FPPU.FinishParallelRender;
     end;
   end;
-  {$ENDIF}
 end;
 
 procedure TSnesConsole.LatchJoy;

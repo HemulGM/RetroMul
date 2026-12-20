@@ -2,8 +2,6 @@
 
 interface
 
-{$I ..\..\Core.Definitions.Inc}
-
 uses
   System.SysUtils, System.Classes, System.SyncObjs, System.UITypes,
   Core.Snapshots;
@@ -61,7 +59,6 @@ type
 
   TSnesBackgroundRow = array[0..255] of Cardinal;
 
-  {$IFDEF SNES_PARALLEL_WORKERS}
   TSnesPPU = class;
 
   TSnesRenderJob = record
@@ -93,18 +90,15 @@ type
     procedure InvalidateVRAM;
     procedure Flush(var CGAddress: Word);
   end;
-  {$ENDIF}
 
   TSnesPPU = class
   private
     FFrame: TArray<TAlphaColor>;
     FRender: TSnesPPURenderState;
     FFastRendering: Boolean;
-    {$IFDEF SNES_PARALLEL_WORKERS}
     FWorker: TSnesRenderWorker;
     FWorkerEnabled, FWorkerChecked: Boolean;
     procedure FlushRender;
-    {$ENDIF}
     function VRAMIndex: Integer;
     procedure IncrementVRAM;
     function OAMIndex: Integer;
@@ -132,11 +126,9 @@ type
   public
     State: TSnesPPUState;
     constructor Create;
-    {$IFDEF SNES_PARALLEL_WORKERS}
     destructor Destroy; override;
     procedure StartParallelRender;
     procedure FinishParallelRender;
-    {$ENDIF}
     procedure Reset;
     procedure Write(Address: Word; Value: Byte; V: Integer = 0; H: Integer = 0);
     function Read(Address: Word; OpenBus: Byte; H, V: Integer; PAL, Odd: Boolean; LatchEnabled: Boolean = True): Byte;
@@ -189,7 +181,6 @@ begin
   Reset;
 end;
 
-{$IFDEF SNES_PARALLEL_WORKERS}
 constructor TSnesRenderWorker.Create(const Pixels: TArray<TAlphaColor>; const Initialize: TProc);
 begin
   inherited Create(False);
@@ -346,7 +337,6 @@ begin
     FWorkerEnabled := False;
   end;
 end;
-{$ENDIF}
 
 procedure TSnesPPU.Reset;
 begin
@@ -477,13 +467,11 @@ begin
       begin
         if CanAccessVRAM(V) then
         begin
-          {$IFDEF SNES_PARALLEL_WORKERS}
           if FWorkerEnabled then
           begin
             FlushRender;
             FWorker.InvalidateVRAM;
           end;
-          {$ENDIF}
           State.VRAM[(VRAMIndex + R - $18) and $FFFF] := Value;
         end;
         if ((R = $19) = ((State.Regs[$15] and $80) <> 0)) then
@@ -510,9 +498,7 @@ begin
           var A := State.CGAddress and $1FE;
           if not CanAccessCGRAM(H, V) then
           begin
-            {$IFDEF SNES_PARALLEL_WORKERS}
             FlushRender;
-            {$ENDIF}
             A := State.InternalCGAddress shl 1;
           end;
           State.CGRAM[A] := State.CGLatch;
@@ -791,9 +777,7 @@ begin
 
   if not FRender.FrameHires and (((State.Regs[5] and 7) in [5, 6]) or ((State.Regs[$33] and 8) <> 0)) then
   begin
-    {$IFDEF SNES_PARALLEL_WORKERS}
     FlushRender;
-    {$ENDIF}
     // Keep the frame stride consistent if a raster effect enables hires mid-frame.
     var LastY := FRender.Line - 1;
     if FRender.FrameInterlace then
@@ -853,7 +837,6 @@ begin
   if LastX < FRender.DrawX then
     Exit;
 
-  {$IFDEF SNES_PARALLEL_WORKERS}
   if FWorkerEnabled and (State.Regs[0] and $80 = 0) then
     FWorker.Queue(Self, V - 1, FRender.DrawX, LastX, Odd)
   else
@@ -861,9 +844,6 @@ begin
     FlushRender;
     RenderSpan(V - 1, FRender.DrawX, LastX, Odd);
   end;
-  {$ELSE}
-  RenderSpan(V - 1, FRender.DrawX, LastX, Odd);
-  {$ENDIF}
   FRender.DrawX := LastX + 1;
 end;
 
@@ -945,9 +925,7 @@ begin
         var A := State.CGAddress and $1FE;
         if not CanAccessCGRAM(H, V) then
         begin
-          {$IFDEF SNES_PARALLEL_WORKERS}
           FlushRender;
-          {$ENDIF}
           A := State.InternalCGAddress shl 1;
         end;
         Result := State.CGRAM[A or (State.CGAddress and 1)];

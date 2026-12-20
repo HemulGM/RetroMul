@@ -323,6 +323,12 @@ type
     function AchievementSetName: string;
   end;
 
+  // Inspect the mounted boot medium before the first frame, on the load worker.
+  IEmulationMediaCheck = interface
+    ['{C7725FC2-CE5F-4F4F-88F3-BB04090B42D7}']
+    function BootVirusName: string;
+  end;
+
   IEmulationSnapshotLocation = interface
     ['{E6C77DB0-6B7D-43F9-9C16-C9985DA992E9}']
     function GetSnapshotDirectory: string;

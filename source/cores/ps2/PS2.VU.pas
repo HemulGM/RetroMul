@@ -347,7 +347,7 @@ type
     RangeMadd: Boolean;
     DynamicMaddMask: Cardinal;
     EmitTransfer: TPS2VUTransfer;
-    PinZero: Boolean;
+    PinZero, PollMadd: Boolean;
     MaddRegions: TArray<PPS2VUMaddRegion>;
     ParallelMaddRegions: TArray<PPS2VUParallelMaddRegion>;
     LoadedMaddRegions: TArray<PPS2VULoadedMaddRegion>;
@@ -642,6 +642,7 @@ type
     FSavedControl: Cardinal;
     FPacketFence: Int64;
     FPacketBase: Cardinal;
+    FPollMadd: Pointer;
     procedure UpdatePacketFence; inline;
 {$ENDIF}
     procedure SetOnKick(Handler: TPS2VUKick);
@@ -9822,7 +9823,12 @@ begin
       J.Branch(jcNe, jw32, M(@S.ClipQCount), JImm(0), Ordinary);
       J.Branch(jcBelow, jw8, M(@S.Status), JImm($C0), Ordinary);
       StageFallback := -1;
-      EmitBody(FlagSeen, ClipSeen, False, False, True);
+      FBlockMap.PollMadd := Poll <> nil;
+      try
+        EmitBody(FlagSeen, ClipSeen, False, False, True);
+      finally
+        FBlockMap.PollMadd := False;
+      end;
       J.Bind(Ordinary);
     end;
     if Poll <> nil then
@@ -10094,6 +10100,17 @@ begin
     J.VectorBroadcast(jv2, JT0);
     J.VectorAlu(jvaXor, jv1, jv2);
   end;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if FBlockMap.PollMadd and (Kind = rkMadd) then
+  begin
+    // The auxiliary entry already requires native AVX-512. Keep ACC in
+    // xmm2 and supply both original arithmetic routines for the fallback.
+    EmitLoadVF(jv2, 32);
+    J.CallAt(JMem(jrSelf, Integer(NativeInt(@FPollMadd) - NativeInt(Self))),
+      [JAddr(jrSelf, Integer(NativeInt(@FMath[vrmAdd]) - NativeInt(Self)))]);
+  end
+  else
+{$ENDIF}
   if (FIndex = 1) and (Kind in [rkMadd, rkMsub, rkOpMsub]) and PS2VectorAVX2 then
   begin
     var Subtract := Kind in [rkMsub, rkOpMsub];
@@ -13862,6 +13879,10 @@ begin
     FMath[vrmMul] := PS2RegisterMathNativeFor(vrmMul, Mode);
     FAccMath[False] := PS2RegisterAccNative(False, Mode);
     FAccMath[True] := PS2RegisterAccNative(True, Mode);
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    if FIndex = 0 then
+      FPollMadd := PS2PollMaddNative(Mode);
+{$ENDIF}
     FAccMathCached[False] := PS2RegisterAccCachedNative(False, Mode);
     FAccMathCached[True] := PS2RegisterAccCachedNative(True, Mode);
   end;

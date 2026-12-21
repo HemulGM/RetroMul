@@ -180,6 +180,9 @@ function PS2RegisterAccNative(Subtract: Boolean; Mode: TRoundingMode): Pointer;
 // The cached form takes ACC in xmm2 and does not read Context.
 function PS2RegisterAccCachedNative(Subtract: Boolean; Mode: TRoundingMode): Pointer;
 
+// ACC in xmm2; Context points to the current vrmAdd and vrmMul entries.
+function PS2PollMaddNative(Mode: TRoundingMode): Pointer;
+
 function PS2SelectMaddRange(VF: PPS2Reg128; Registers: Cardinal; Original: Pointer): Pointer;
 
 function PS2MaddRangeValidMask(VF: PPS2Reg128; Registers: Cardinal; Original: Pointer): Cardinal;
@@ -1379,27 +1382,24 @@ asm
         vpsubd  ymm3, ymm2, [rip + CMulRangeStart]
         vptestmd k1, ymm2, ymm2
         vpcmpud k2, ymm3, [rip + CMulRangeWidth], 6
+        vptestnmd k4, xmm0, [rip + CMantissa]
         ktestw  k1, k2
         vzeroupper
         jnz     MulRegistersRZ
-        vmulps  xmm2, xmm0, xmm1
-  // The range check already supplied the eight nonzero bits. Fold the
-  // upper operand into the lower half, then mask powers of two there.
-        kshiftrw k3, k1, 4
-        vptestnmd k2, xmm0, [rip + CMantissa]
-        vmovdqa xmm0, xmm2
-        kandw   k1, k1, k2
-        ktestw  k1, k3
+        vmulps  xmm0, xmm0, xmm1
+  // Only a nonzero power of two in A can lose a bit. The low
+  // Booth digits reject both signed zeros of B without a mask shift.
+        ktestw  k1, k4
         jz      @@Plain
         cmp     byte ptr[rip + PS2MulLostBit], 0
         je      @@Plain
         vpslld  xmm3, xmm1, 1
         vpslld  xmm4, xmm1, 2
         vpternlogd xmm3, xmm4, xmm1, $2A
-        vptestmd k2, xmm3, [rip + COddBits]
-        kandw   k1, k1, k3
-        kandw   k1, k1, k2
-        vpmovm2d xmm4, k1
+        vptestmd k3, xmm3, [rip + COddBits]
+        kandw   k4, k4, k1
+        kandw   k4, k4, k3
+        vpmovm2d xmm4, k4
         vpaddd  xmm0, xmm0, xmm4
 @@Plain:
         XOR     eax, eax
@@ -1584,6 +1584,59 @@ asm
 
 @@No:
         jmp     RegisterAddExact
+end;
+
+// The fallback calls the same product and sum as the two-instruction
+// sequence. ACC arrives in xmm2; Context points to the add/mul table.
+function PollMaddSeparate(Context: Pointer): NativeUInt;
+asm
+        .       PARAMS 4
+        .       PUSHNV RBX
+        .       SAVENV XMM6
+        mov     rbx, rcx
+        vmovdqa xmm6, xmm2
+        xor     ecx, ecx
+        call    qword ptr [rbx + 8]
+        vmovdqa xmm1, xmm0
+        vmovdqa xmm0, xmm6
+        mov     rdx, [rbx]
+        mov     ebx, eax
+        xor     ecx, ecx
+        call    rdx
+        or      eax, ebx
+end;
+
+function PollMaddRZ(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+        vinserti128 ymm5, ymm0, xmm1, 1
+        vpslld  ymm5, ymm5, 1
+        vpsubd  ymm3, ymm5, [rip + CMulRangeStart]
+        vptestmd k1, ymm5, ymm5
+        vpcmpud k2, ymm3, [rip + CMulRangeWidth], 6
+        vptestnmd k4, xmm0, [rip + CMantissa]
+        ktestw  k1, k2
+        vzeroupper
+        jnz     PollMaddSeparate
+        vmulps  xmm5, xmm0, xmm1
+  // Only a nonzero power of two in A can lose a bit. The low
+  // Booth digits reject both signed zeros of B without a mask shift.
+        ktestw  k1, k4
+        jz      @@Plain
+        cmp     byte ptr[rip + PS2MulLostBit], 0
+        je      @@Plain
+        vpslld  xmm3, xmm1, 1
+        vpslld  xmm4, xmm1, 2
+        vpternlogd xmm3, xmm4, xmm1, $2A
+        vptestmd k3, xmm3, [rip + COddBits]
+        kandw   k4, k4, k1
+        kandw   k4, k4, k3
+        vpmovm2d xmm4, k4
+        vpaddd  xmm5, xmm5, xmm4
+@@Plain:
+        vmovdqa xmm1, xmm5
+        vmovdqa xmm0, xmm2
+        jmp     AddGuardRZ512
 end;
 
 // MulRegistersRZ and AddRegistersRZ where the host rounds to nearest: the
@@ -4993,6 +5046,18 @@ begin
       Result := @RegisterMsubExact
     else
       Result := @RegisterMaddExact;
+{$ENDIF}
+end;
+
+function PS2PollMaddNative(Mode: TRoundingMode): Pointer;
+begin
+  Result := nil;
+{$IFDEF PS2_VU_SSE}
+  if VectorAVX512 then
+    if Mode = rmTruncate then
+      Result := @PollMaddRZ
+    else
+      Result := @PollMaddSeparate;
 {$ENDIF}
 end;
 

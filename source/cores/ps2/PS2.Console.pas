@@ -102,6 +102,8 @@ type
     // one at FViewDone, the last up to its time).
     FViews: TArray<TPS2DomainView>;
     FViewPosted, FViewDone: Int64;
+    // EE only: first possible domain work in the current session.
+    FServiceBefore: Int64;
     // State from the start of the speculative session, restored on conflict.
     FCheckpoint: TPS2DomainCheckpoint;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
@@ -138,6 +140,7 @@ type
     procedure SaveDomain(var C: TPS2DomainCheckpoint);
     procedure RestoreDomain(const C: TPS2DomainCheckpoint);
     procedure RollBack(Applied: Int64);
+    function BeforeDomainWork(T: Int64): Boolean; inline;
     procedure WaitDomain(T: Int64);
     procedure ServeAhead(UpTo: Int64);
     procedure ApplyOutput(Kind: Integer; Value: Cardinal);
@@ -1222,6 +1225,10 @@ begin
     Result := DomainScheduler.NextDue;
   if FAheadThread <> nil then
     Result := Min(Min(Result, DMAC.PortEnd), Min(Min(FAheadThread.OutputHead, GIF.WorkHead), FAheadThread.ReadHead));
+  // Complete was sampled before the heads. Any later event the worker
+  // can publish is at or beyond this bound.
+  if VU1Domain.Ahead then
+    FServiceBefore := Result;
 end;
 
 function TPS2Console.CanGoAhead: Boolean;
@@ -1247,6 +1254,7 @@ begin
   for var N := DMAVIF1 to DMAGIF do
     DMAC.PortEndedAt[N] := PS2Never;
   SaveDomain(FCheckpoint);
+  FServiceBefore := -1;
   FAheadThread.TakenUpTo := Scheduler.Now;
   PostView(Scheduler.Now);
   VU1Domain.Ahead := True;
@@ -1451,10 +1459,24 @@ begin
   end;
 end;
 
+function TPS2Console.BeforeDomainWork(T: Int64): Boolean;
+begin
+  // Port ends can be scheduled on the EE side after taking the bound.
+  Result := (T < FServiceBefore) and VU1Domain.Ahead and (DMAC.PortEnd > T)
+    and (FAheadThread.ConflictAt = PS2Never) and not FAheadThread.Parked;
+end;
+
 // Running ahead: until the domain is complete past T (its outputs up to T
 // applied), or it stopped.
 procedure TPS2Console.WaitDomain(T: Int64);
 begin
+  if BeforeDomainWork(T) then
+  begin
+    if T > FAheadThread.TakenUpTo then
+      FAheadThread.TakenUpTo := T;
+    RetireViews(T, FastViewRetire);
+    Exit;
+  end;
   var Served: Int64 := -1;
   while VU1Domain.Ahead do
   begin

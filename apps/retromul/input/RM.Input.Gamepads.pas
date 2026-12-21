@@ -82,6 +82,8 @@ function StandardGamepadSource(const PhysicalId: string): string;
 
 function ResolveGamepadSource(Input: TInputManager; const Id: string): string;
 
+function XInputBindingCaption(const Binding: TInputBinding): string;
+
 function StandardGamepadCaption(const Binding: TInputBinding): string;
 
 // Constructors operate on opaque action IDs; console layouts belong to the
@@ -912,6 +914,35 @@ begin
   if StandardGamepadPort(Id) >= 0 then
     Exit('');
   Result := Id;
+end;
+
+function XInputBindingCaption(const Binding: TInputBinding): string;
+const
+  Buttons: array[TGamepadButton] of string = ('A', 'B', 'X', 'Y', 'LB', 'RB',
+    'LT', 'RT', 'Back', 'Start', 'LS', 'RS', 'Home', '↑', '↓', '←', '→');
+  Axes: array[TGamepadAxis] of string = ('LS X', 'LS Y', 'RS X', 'RS Y', 'LT', 'RT', 'D-pad X', 'D-pad Y');
+begin
+  Result := '';
+  if not Binding.DeviceId.StartsWith('windows:xinput:') then
+    Exit;
+  var Device := Default(TInputDevice);
+  Device.Id := Binding.DeviceId;
+  Device.Kind := TInputDeviceKind.Controller;
+  Device.Available := True;
+  var Value: TInputValue;
+  if not NormalizeGamepadValue(Device, TInputValue.Create(Device.Id, Binding.Kind,
+    Binding.Code, Binding.Direction), Value) then
+    Exit;
+  if Value.Kind = TInputElementKind.Button then
+    Result := Buttons[TGamepadButton(Value.Code)]
+  else if Value.Kind = TInputElementKind.Axis then
+  begin
+    Result := Axes[TGamepadAxis(Value.Code)];
+    if Binding.Direction < 0 then
+      Result := Result + ' (−)'
+    else if (Binding.Direction > 0) and (Binding.Code < 4) then
+      Result := Result + ' (+)';
+  end;
 end;
 
 function StandardGamepadCaption(const Binding: TInputBinding): string;

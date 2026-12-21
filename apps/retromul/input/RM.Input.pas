@@ -686,6 +686,9 @@ begin
       if B.DeviceId = SystemMouseId then
         Exit(Translate(MouseElementName(B.Kind, B.Code)));
 
+      Result := XInputBindingCaption(B);
+      if Result <> '' then
+        Exit;
       Result := Format('%s %d', [Translate('Button'), B.Code + 1]);
       if B.Kind = TInputElementKind.Axis then
         Result := Format(Translate('Axis %d (%d)'), [B.Code, B.Direction]);

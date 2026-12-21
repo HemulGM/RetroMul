@@ -45,6 +45,8 @@ type
     property SelectedLanguage: string read FSelectedLanguage;
   end;
 
+function SnapshotCaption(const Name: string): string;
+
 function PlatformKindCaption(Kind: TPlatformKind; Plural: Boolean = False): string;
 
 var
@@ -53,9 +55,19 @@ var
 implementation
 
 uses
-  System.TypInfo, FMX.Edit, FMX.ListBox, RM.Gamepad.Base, RM.Keyboard;
+  System.TypInfo, Core.SavePaths, FMX.Edit, FMX.ListBox, RM.Gamepad.Base, RM.Keyboard;
 
 {$R *.fmx}
+
+function SnapshotCaption(const Name: string): string;
+begin
+  if SameText(Name, SNAPSHOT_AUTOSAVE) or SameText(Name, 'austosave') then
+    Result := Translate('Autosave')
+  else if SameText(Name, 'Quick') or SameText(Name, 'Quick save') then
+    Result := Translate('Quick save')
+  else
+    Result := Name;
+end;
 
 function PlatformKindCaption(Kind: TPlatformKind; Plural: Boolean): string;
 const

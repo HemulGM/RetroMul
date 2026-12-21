@@ -116,7 +116,7 @@ type
     ImageCover: TImage;
     LayoutContinuePreview: TLayout;
     LabelContinueNoPreview: TLabel;
-    LabelContinueCaption, LabelContinuePlatform, LabelContinueLastPlayed, LabelContinueSave: TLabel;
+    LabelContinueCaption, LabelContinuePlatform, LabelContinueSave: TLabel;
     PathPlayIcon: TPath;
     VertScrollBoxPlatforms: TVertScrollBox;
     ButtonSidebarAll: TButton;
@@ -149,10 +149,6 @@ type
     LayoutHeader: TLayout;
     LayoutHeaderTools: TLayout;
     ButtonGamepadView: TButton;
-    ButtonListView: TButton;
-    PathListViewIcon: TPath;
-    ButtonGridView: TButton;
-    PathGridViewIcon: TPath;
     ButtonReloadLibrary: TButton;
     LayoutSearchHost: TLayout;
     LayoutCompactNavigation: TLayout;
@@ -322,6 +318,7 @@ type
     procedure AchievementListScrolled(Sender: TObject; const OldViewportPosition, NewViewportPosition: TPointF; const ContentSizeChanged: Boolean);
   private
     FPadMode, FPadStartPending: Boolean;
+    FCheckedStartupController: Boolean;
     FPadPageOpen: Boolean;
     FPadPageFocus, FPadPageSaveCount: Integer;
     FPadPageSaves: TArray<TButton>;
@@ -532,7 +529,6 @@ type
     procedure ArrangeCards;
     procedure UpdateLetterNavigation(const Games: TList<TLibraryGame>);
     procedure ArrangeLetterNavigation;
-    procedure UpdateViewIcons;
     procedure GridResize(Sender: TObject);
     procedure BodyResize(Sender: TObject);
     procedure ScrollViewportChanged(Sender: TObject; const OldPosition, NewPosition: TPointF; const ContentSizeChanged: Boolean);
@@ -568,7 +564,6 @@ type
     procedure SaveClick(Sender: TObject);
     procedure FavoriteClick(Sender: TObject);
     procedure HideClick(Sender: TObject);
-    procedure ViewClick(Sender: TObject);
     procedure MoreClick(Sender: TObject);
   protected
     procedure Resize; override;
@@ -961,8 +956,6 @@ begin
   ButtonFavorite.OnClick := FavoriteClick;
   ButtonHide.OnClick := HideClick;
   ButtonResume.OnClick := ResumeClick;
-  ButtonListView.OnClick := ViewClick;
-  ButtonGridView.OnClick := ViewClick;
   ButtonPreviousMore.OnClick := MoreClick;
   ButtonMore.OnClick := MoreClick;
   LayoutBody.OnResize := BodyResize;
@@ -1448,8 +1441,7 @@ begin
   if (FSidebarPlatformButtons.Count = 1) or (GroupByKind <> FSidebarGroupByKind) then
     BuildSidebarPlatforms(GroupByKind);
   ApplyScrapingPreferences;
-  UpdateViewIcons;
-  ButtonGamepadView.Hint := Translate('Gamepad');
+  ButtonGamepadView.Hint := Translate('Gamepad') + ' · F3';
   if FCards <> nil then
   begin
     BuildCards;
@@ -3658,7 +3650,7 @@ begin
     if LayoutContinue.Visible then
     begin
       var Stacked := ContentWidth < 520;
-      var CardHeight := IfThen(Stacked, 208, 154);
+      var CardHeight := IfThen(Stacked, 188, 134);
       FContinueExtent := CardHeight + 16;
       if LayoutBody.Height - LayoutHeader.Height - FContinueExtent < 274 then
         FContinueExtent := 0;
@@ -3679,7 +3671,7 @@ begin
       else
       begin
         ButtonResume.Align := TAlignLayout.Right;
-        ButtonResume.Margins.Rect := RectF(20, 80, 0, 2);
+        ButtonResume.Margins.Rect := RectF(20, 60, 0, 2);
       end;
       ArrangeContinuePreview;
     end;
@@ -3841,7 +3833,7 @@ begin
       FSaveImages[i].Visible := i < Length(Saves);
       if i < Length(Saves) then
       begin
-        FSaveButtons[i].Text := Saves[i].Name + sLineBreak + FormatDateTime('dd.mm.yyyy hh:nn', Saves[i].Modified);
+        FSaveButtons[i].Text := SnapshotCaption(Saves[i].Name) + sLineBreak + FormatDateTime('dd.mm.yyyy hh:nn', Saves[i].Modified);
         FSaveButtons[i].TagString := Saves[i].Location;
         LoadImage(FSaveImages[i], Saves[i].PreviewLocation);
       end;
@@ -4045,14 +4037,13 @@ begin
   LabelContinuePlatform.Text := LibrarySystemName(FRecent.SystemId);
   if FRecent.Genre <> '' then
     LabelContinuePlatform.Text := LabelContinuePlatform.Text + ' · ' + FRecent.Genre;
-  LabelContinueLastPlayed.Text := Translate('Last played: ') + LibraryDate(FRecent.LastPlayed);
   var Saves := Snapshots(FRecent);
   var Preview := '';
   if Length(Saves) > 0 then
   begin
     LabelContinueCaption.Text := Translate('Continue playing');
     ButtonResume.Text := Translate('Resume');
-    LabelContinueSave.Text := Translate('Save state: ') + Saves[0].Name + ' · ' + LibraryDate(Saves[0].Modified);
+    LabelContinueSave.Text := Translate('Save state: ') + SnapshotCaption(Saves[0].Name) + ' · ' + LibraryDate(Saves[0].Modified);
     if FStorage.Exists(Saves[0].PreviewLocation) then
       Preview := Saves[0].PreviewLocation;
   end
@@ -4464,37 +4455,6 @@ begin
     Resize;
 end;
 
-procedure TLibraryView.UpdateViewIcons;
-begin
-  if FListMode then
-  begin
-    PathListViewIcon.Stroke.Color := ThemeAccentTextColor;
-    PathGridViewIcon.Stroke.Color := ThemeTextColor;
-  end
-  else
-  begin
-    PathListViewIcon.Stroke.Color := ThemeTextColor;
-    PathGridViewIcon.Stroke.Color := ThemeAccentTextColor;
-  end;
-end;
-
-procedure TLibraryView.ViewClick(Sender: TObject);
-begin
-  FListMode := TButton(Sender).Tag = 1;
-  UpdateViewIcons;
-  var Ini := FStorage.ReadConfig(FStorage.ConfigFile('config'));
-  try
-    if FListMode then
-      Ini.WriteString('Library', 'View', 'list')
-    else
-      Ini.WriteString('Library', 'View', 'grid');
-    FStorage.WriteConfig(Ini);
-  finally
-    Ini.Free;
-  end;
-  ArrangeCards;
-end;
-
 procedure TLibraryView.MoreClick(Sender: TObject);
 
   function RowTop(Card: TLibraryCard): Single;
@@ -4669,7 +4629,19 @@ procedure TLibraryView.TogglePadView(Sender: TObject);
 begin
   if Sender <> nil then
     FNavigation.PointerUsed;
-  SetPadMode(not FPadMode, True);
+  if not FPadMode then
+  begin
+    SetPadMode(True, True);
+    Exit;
+  end;
+  {$IFNDEF ISMOBILE}
+  ShowRetroConfirmation(Self, Translate('Exit Big Picture mode?'),
+    procedure(Confirmed: Boolean)
+    begin
+      if Confirmed then
+        SetPadMode(False, True);
+    end);
+  {$ENDIF}
 end;
 
 procedure TLibraryView.EnsurePadSlots(Count: Integer);
@@ -5590,7 +5562,7 @@ begin
     if FPadGames.Count > 0 then
       FSelected := FPadGames[0];
   end;
-  ButtonGamepadView.Hint := Translate('Gamepad');
+  ButtonGamepadView.Hint := Translate('Gamepad') + ' · F3';
   ButtonPadDesktop.Text := 'B  ' + Translate('Back');
   ButtonPadSettings.Text := Translate('Settings');
   ButtonPadFavorite.Text := 'X  ' + Translate('Favorites');
@@ -5807,7 +5779,11 @@ begin
     FNavigation.PointerUsed;
   UpdatePadHints;
   Result := True;
-  if not FPadMode then
+  if Key = vkF3 then
+    TogglePadView(nil)
+  else if Key = vkF2 then
+    SettingsClick(Self)
+  else if not FPadMode then
     Result := False
   else
     case Key of
@@ -6210,7 +6186,7 @@ begin
     Button.TagString := '';
     if Button.Visible then
     begin
-      Button.Text := Saves[i].Name + '  ·  ' + FormatDateTime('dd.mm.yyyy hh:nn', Saves[i].Modified);
+      Button.Text := SnapshotCaption(Saves[i].Name) + '  ·  ' + FormatDateTime('dd.mm.yyyy hh:nn', Saves[i].Modified);
       Button.TagString := Saves[i].Location;
     end;
   end;
@@ -6457,6 +6433,22 @@ begin
       CancelPadTouch;
     FNavigation.Reset;
     Exit;
+  end;
+  if not FCheckedStartupController then
+  begin
+    FCheckedStartupController := True;
+    if not FPadMode then
+      for var Device in Input.Devices do
+        if Device.Available and (Device.Kind = TInputDeviceKind.Controller) then
+        begin
+          ShowRetroConfirmation(Self, Translate('Gamepad detected. Switch to gamepad mode?'),
+            procedure(Confirmed: Boolean)
+            begin
+              if Confirmed then
+                SetPadMode(True, True);
+            end);
+          Exit;
+        end;
   end;
   var Command := FNavigation.Poll(Input.Devices, Input.Values, TThread.GetTickCount64);
   if FPadHintDevice <> FNavigation.Device.Id then

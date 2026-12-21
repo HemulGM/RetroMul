@@ -15,7 +15,7 @@ uses
   RM.Settings.Builder, RM.Settings.Binding, RM.Settings.Session,
   RM.Settings.Rendering, RM.Settings.Template.Device, RM.Settings.Callouts,
   RM.Settings.Devices, RM.Settings.PalettePreview, RA.Account, RA.Protocol,
-  RM.ScreenScraper;
+  RM.ScreenScraper, RM.LibraryNavigation;
 
 const
   SETTINGS_CATEGORY_GENERAL = RM.Settings.platform.SETTINGS_CATEGORY_GENERAL;
@@ -137,6 +137,7 @@ type
     FPickingFilter, FPickingTitle: string;
     FPickingTranslation: Boolean;
     FInput: TInputManager; // Draft assignments owned by this view.
+    FNavigation: TLibraryNavigation;
     FHostInput: TInputManager; // Shared device snapshots; owned by the form.
     FContext: TSettingsPageBuilder;
     FSession: TSettingsSession;
@@ -293,6 +294,7 @@ type
     procedure PathClick(Sender: TObject);
     procedure DetectRomFoldersClick(Sender: TObject);
     procedure ApplyClick(Sender: TObject);
+    procedure Navigate(Command: Integer);
     procedure BackClick(Sender: TObject);
   protected
     procedure Resize; override;
@@ -319,6 +321,8 @@ type
     procedure Poll;
     procedure CancelCapture;
     property InputManager: TInputManager read FInput;
+    procedure FocusFirstSetting;
+    function HandleNavigationKey(Key: Word; Shift: TShiftState): Boolean;
     function HandleCaptureKeyDown(var Key: Word; var KeyChar: WideChar): Boolean;
     procedure ApplyLanguage(const PreviousLanguage: string);
     property OnAchievementAccountChanged: TNotifyEvent read FOnAchievementAccountChanged write FOnAchievementAccountChanged;
@@ -333,7 +337,7 @@ type
 implementation
 
 uses
-  RM.Version, RM.Settings.Template.Group, RM.Settings.Template.Row,
+  WinUI3.Form, RM.Version, RM.Settings.Template.Group, RM.Settings.Template.Row,
   RM.Settings.Template.Path, RM.Settings.Template.Interval,
   RM.Settings.Template.Volume, RM.Settings.Template.Track,
   RM.Settings.Template.Preview, RM.Settings.Template.Binding, System.Math,
@@ -346,6 +350,8 @@ uses
 {$R *.fmx}
 
 type
+  TSettingsButtonAccess = class(TButton);
+
   TSettingsLayoutAccess = class(TLayout);
 
   TSettingsScaledLayoutAccess = class(TScaledLayout);
@@ -583,6 +589,7 @@ begin
   FStorage := Storage;
   FAchievementAccount := AchievementAccount;
   FGameName := GameName;
+  FNavigation := TLibraryNavigation.Create;
   FHostInput := Input;
   if Input <> nil then
     FInput := TInputManager.Create(TSettingsInputBackend.Create(Input));
@@ -1110,6 +1117,7 @@ begin
   FDevices.Free;
   FGameFrame.Free;
   FSession.Free;
+  FNavigation.Free;
   FInput.Free;
   inherited;
 end;
@@ -3507,6 +3515,123 @@ begin
   KeyChar := #0;
 end;
 
+procedure TSettingsView.FocusFirstSetting;
+begin
+  Navigate(11);
+end;
+
+function TSettingsView.HandleNavigationKey(Key: Word; Shift: TShiftState): Boolean;
+begin
+  case Key of
+    vkEscape: Navigate(3);
+    vkPrior: Navigate(6);
+    vkNext: Navigate(7);
+    vkTab: Navigate(IfThen(ssShift in Shift, 10, 11));
+    vkReturn:
+      if ssCtrl in Shift then
+        Navigate(8)
+      else
+        Exit(False);
+  else
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+procedure TSettingsView.Navigate(Command: Integer);
+var
+  Items: TArray<TControl>;
+
+  procedure Collect(Parent: TControl);
+  begin
+    for var I := 0 to Parent.ControlsCount - 1 do
+    begin
+      var C := Parent.Controls[I];
+      if (C = VertScrollBoxScroll) or not C.Visible or not C.Enabled then
+        Continue;
+      if (C is TButton) or (C is TCheckBox) or (C is TComboBox) or
+        (C is TTrackBar) or (C is TCustomEdit) then
+      begin
+        if C.CanFocus then
+          Items := Items + [C];
+      end
+      else if not (C is TListBox) then
+        Collect(C);
+    end;
+  end;
+
+begin
+  if FBuilding or not Visible or (Root = nil) then
+    Exit;
+  var Form := Root.GetObject as TCustomForm;
+  if Form is TWinUIForm then
+    TWinUIForm(Form).FocusMode := Command <> 3;
+  case Command of
+    3:
+      begin
+        BackClick(Self);
+        Exit;
+      end;
+    6, 7:
+      SelectCategory(FCategory + IfThen(Command = 6, -1, 1));
+    8:
+      begin
+        if ButtonApply.Enabled and ButtonApply.IsVisible then
+        begin
+          ButtonApply.SetFocus;
+          ApplyClick(Self);
+        end;
+        Exit;
+      end;
+  end;
+
+  // Category changes should land on the first editable setting.
+  Collect(VertScrollBoxScroll);
+  Collect(Self);
+  if Length(Items) = 0 then
+    Exit;
+  var Index := -1;
+  for var I := 0 to High(Items) do
+    if Items[I].IsFocused then
+      Index := I;
+  if (Index >= 0) and (Command in [0, 1, 2]) then
+  begin
+    var C := Items[Index];
+    var Delta := IfThen(Command = 0, -1, 1);
+    if C is TComboBox then
+    begin
+      var Combo := TComboBox(C);
+      if Combo.Count > 0 then
+        Combo.ItemIndex := EnsureRange(Combo.ItemIndex + Delta, 0, Combo.Count - 1);
+    end
+    else if C is TCheckBox then
+      TCheckBox(C).IsChecked := not TCheckBox(C).IsChecked
+    else if C is TTrackBar then
+      TTrackBar(C).Value := TTrackBar(C).Value + Delta * Max(1.0, TTrackBar(C).Frequency)
+    else if C is TSpinBox then
+      TSpinBox(C).Value := TSpinBox(C).Value + Delta
+    else if (Command = 2) and (C is TButton) then
+      TSettingsButtonAccess(C).Click;
+    Exit;
+  end;
+
+  if (Index < 0) or (Command in [6, 7]) then
+    Index := 0
+  else if Command in [10, 11] then
+    Index := (Index + Length(Items) + IfThen(Command = 10, -1, 1)) mod Length(Items)
+  else
+    Exit;
+  var Target := Items[Index];
+  Target.SetFocus;
+  if VertScrollBoxScroll.IsChild(Target) then
+  begin
+    var Box := VertScrollBoxScroll;
+    var Y := Box.AbsoluteToLocal(Target.AbsoluteRect.TopLeft).Y;
+    var Offset := Min(0.0, Y - 8) + Max(0.0, Y + Target.Height + 8 - Box.Height);
+    Box.ViewportPosition := PointF(0, Max(0.0, Box.ViewportPosition.Y + Offset));
+  end;
+end;
+
 procedure TSettingsView.Poll;
 begin
   if FInput = nil then
@@ -3515,7 +3640,13 @@ begin
   FInput.Enabled := FHostInput.Enabled;
   FInput.Poll;
   if FCaptureButton = nil then
+  begin
+    var Command := FNavigation.Poll(FHostInput.Devices, FHostInput.Values, TThread.GetTickCount64);
+    if Command in [0, 1, 2, 3, 6, 7, 8, 10, 11] then
+      Navigate(Command);
     Exit;
+  end;
+  FNavigation.Reset;
 
   var Binding: TInputBinding;
   if FPendingButtonSet then

@@ -60,7 +60,7 @@ implementation
 uses
   System.SysUtils, System.Math, System.Generics.Collections,
   System.Generics.Defaults, FMX.Graphics, FMX.TextLayout, FMX.BehaviorManager,
-  RM.LibraryView, Core.Emulation, RM.Input, RM.Settings.Rendering, RM.Styles;
+  RM.LibraryView, Core.Emulation, RM.Input, RM.Input.Gamepads, RM.Settings.Rendering, RM.Styles;
 
 {$R *.fmx}
 
@@ -287,8 +287,17 @@ begin
   for var B in FInput.Bindings do
     if B.Action = Action then
     begin
-      var Caption := '';
-      if B.Kind = TInputElementKind.Key then
+      var Caption := XInputBindingCaption(B);
+      if Caption <> '' then
+      begin
+        for var D in FInput.Devices do
+          if D.Id = B.DeviceId then
+          begin
+            Caption := D.Name + ': ' + Caption;
+            Break;
+          end;
+      end
+      else if B.Kind = TInputElementKind.Key then
         Caption := InputKeyName(B.Code)
       else
       begin

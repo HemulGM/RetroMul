@@ -792,6 +792,13 @@ begin
     begin
       if FView.FullScreen then
         FView.SwitchFullScreen
+      else if FState.Session.Emulation <> nil then
+      begin
+        FView.LibraryBack(FView);
+        Key := 0;
+        KeyChar := #0;
+        Exit;
+      end;
     end
     else if (Code = vkO) and (ssCtrl in Shift) and not KeyboardActive then
       FView.OpenRom

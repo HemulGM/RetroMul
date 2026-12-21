@@ -194,6 +194,8 @@ begin
   FState.Settings.View.OnClose := FView.SettingsClose;
   FView.LayoutClient.Visible := False;
   FState.Settings.View.BringToFront;
+  if (Sender <> nil) and (Sender = FState.Browser.View) then
+    FState.Settings.View.FocusFirstSetting;
   FView.SyncActivity;
 
   {$IFDEF ISMOBILE}

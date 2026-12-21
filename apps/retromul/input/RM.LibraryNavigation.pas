@@ -20,6 +20,7 @@ type
   TLibraryNavigation = class
   private
     FPrevious: TDictionary<string, Cardinal>;
+    FStandardShoulders: TList<string>;
     FDevice: TInputDevice;
     FReady: Boolean;
     FHeld: Cardinal;
@@ -97,12 +98,14 @@ constructor TLibraryNavigation.Create(GamepadHintsByDefault: Boolean);
 begin
   inherited Create;
   FPrevious := TDictionary<string, Cardinal>.Create;
+  FStandardShoulders := TList<string>.Create;
   FGamepadHintsByDefault := GamepadHintsByDefault;
   PointerUsed;
 end;
 
 destructor TLibraryNavigation.Destroy;
 begin
+  FStandardShoulders.Free;
   FPrevious.Free;
   inherited;
 end;
@@ -400,12 +403,27 @@ begin
       begin
         Seen.Add(D.Id);
         var Mask: Cardinal := 0;
+        var LT: Single := 0;
         for var V in Values do
         begin
+          if V.DeviceId <> D.Id then
+            Continue;
+          if (V.Kind = TInputElementKind.Axis) and (V.Code = 4) then
+            LT := V.Value;
           var Action := Decode(D, V);
           if Action >= 0 then
             Mask := Mask or (Cardinal(1) shl Action);
         end;
+        // Some two-shoulder XInput pads send L as LB and R as a digital LT.
+        // A real RB or intermediate LT travel rules out this fallback until disconnect.
+        if (LT > 0) or (Mask and (1 shl 7) <> 0) then
+          if D.Id.StartsWith('windows:xinput:') and not FStandardShoulders.Contains(D.Id) then
+          begin
+            if (Mask and (1 shl 7) <> 0) or (LT < 1) then
+              FStandardShoulders.Add(D.Id)
+            else
+              Mask := Mask or (1 shl 7);
+          end;
         if Mask and $C00 = $C00 then
           Mask := Mask and not Cardinal($C00);
         // Opposing directions cancel; never select a direction by enum order.
@@ -429,6 +447,9 @@ begin
     for var Id in FPrevious.Keys.ToArray do
       if not Seen.Contains(Id) then
         FPrevious.Remove(Id);
+    for var I := FStandardShoulders.Count - 1 downto 0 do
+      if not Seen.Contains(FStandardShoulders[I]) then
+        FStandardShoulders.Delete(I);
     if not FReady then
     begin
       FReady := AllMasks = 0;
@@ -460,7 +481,7 @@ end;
 
 function TLibraryNavigation.Hint(Command: Integer): string;
 const
-  Keyboard: array[0..9] of string = ('Left', 'Right', 'Enter', 'Esc', 'X', 'Y', 'PgUp', 'PgDn', 'Space', '');
+  Keyboard: array[0..9] of string = ('Left', 'Right', 'Enter', 'Esc', 'X', 'Y', 'PgUp', 'PgDn', 'Space', 'F2');
   Xbox: array[0..9] of string = ('D-pad', 'D-pad', 'A', 'B', 'X', 'Y', 'LB', 'RB', 'Start', 'Back');
   Sony: array[0..9] of string = ('D-pad', 'D-pad', 'Cross', 'Circle', 'Square', 'Triangle', 'L1', 'R1', 'Options', 'Share');
   Generic: array[0..9] of string = ('D-pad', 'D-pad', '1', '2', '3', '4', '5', '6', '10', '9');

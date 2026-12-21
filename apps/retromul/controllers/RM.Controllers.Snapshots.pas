@@ -448,7 +448,7 @@ begin
               Result := CompareText(A.Location, B.Location);
           end));
         for var i := 0 to Min(8, Saves.Count) - 1 do
-          AddItem(Saves[i].Name, FView.RecentSnapshotClick, Saves[i].Location);
+          AddItem(SnapshotCaption(Saves[i].Name), FView.RecentSnapshotClick, Saves[i].Location);
         if Saves.Count > 0 then
           AddItem('-', nil);
       finally

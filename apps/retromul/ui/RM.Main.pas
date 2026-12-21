@@ -1779,6 +1779,12 @@ begin
   // Intercept before FMX dispatches to focused controls and handles Tab.
   if (State.Settings.View <> nil) and State.Settings.View.HandleCaptureKeyDown(Key, KeyChar) then
     Exit;
+  if (State.Settings.View <> nil) and State.Settings.View.HandleNavigationKey(Key, Shift) then
+  begin
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
   if Key = vkF11 then
   begin
     TMainControllers(FControllers).Input.FormKeyDown(Self, Key, KeyChar, Shift);
@@ -1786,7 +1792,7 @@ begin
       Exit;
   end;
   if (State.Settings.View = nil) and State.Browser.ViewingLibrary and
-    (State.Browser.View <> nil) and State.Browser.View.GamepadMode then
+    (State.Browser.View <> nil) and (State.Browser.View.GamepadMode or (Key in [vkF2, vkF3])) then
   begin
     // Library shortcuts and their input-source hints must precede focused edits/buttons.
     TMainControllers(FControllers).Input.FormKeyDown(Self, Key, KeyChar, Shift);

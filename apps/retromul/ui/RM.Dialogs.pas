@@ -95,7 +95,7 @@ implementation
 uses
   System.Math, System.StrUtils, System.Generics.Collections,
   System.Generics.Defaults, FMX.TextLayout, FMX.Graphics, FMX.Platform, RM.Icons,
-  RM.Styles, System.RegularExpressions, RM.LibraryNavigation,
+  WinUI3.Form, RM.Styles, System.RegularExpressions, RM.LibraryNavigation,
   RM.Controls.Lifetime;
 
 {$R *.fmx}
@@ -419,7 +419,11 @@ begin
   var Host := FindHost(Owner, False);
   Result := (Host <> nil) and (Host.FActive <> nil);
   if Result then
+  begin
+    if Owner is TWinUIForm then
+      TWinUIForm(Owner).FocusMode := True;
     Host.FDialog.HandleKey(Key, KeyChar);
+  end;
 end;
 
 function PollRetroDialogInput(Owner: TCustomForm; Input: TInputManager; Active: Boolean): Boolean;
@@ -435,7 +439,11 @@ begin
   end;
   var Command := Host.FNavigation.Poll(Input.Devices, Input.Values, TThread.GetTickCount64);
   if Command >= 0 then
+  begin
+    if Owner is TWinUIForm then
+      TWinUIForm(Owner).FocusMode := True;
     Host.FDialog.HandleGamepad(Command);
+  end;
 end;
 
 constructor TRetroDialog.Create(AOwner: TComponent);
@@ -727,6 +735,15 @@ procedure TRetroDialog.HandleKey(var Key: Word; var KeyChar: WideChar);
 begin
   if (Key = vkEscape) {$IFDEF ANDROID} or (Key = vkHardwareBack){$ENDIF} then
     CancelClick(Self)
+  else if (Key in [vkLeft, vkRight, vkUp, vkDown]) and not EditHiddenGameSearch.IsFocused then
+  begin
+    case Key of
+      vkLeft: HandleGamepad(0);
+      vkRight: HandleGamepad(1);
+      vkUp: HandleGamepad(10);
+      vkDown: HandleGamepad(11);
+    end;
+  end
   else if LayoutHiddenGames.Visible then
   begin
     if Key = vkReturn then
@@ -1082,6 +1099,8 @@ end;
 procedure TRetroDialogHost.EndModal;
 begin
   FModal := False;
+  if FForm is TWinUIForm then
+    TWinUIForm(FForm).FocusMode := False;
   FDialog.Visible := False;
   FDialog.FBusyIndicator.Enabled := False;
   if FDialog.LayoutHiddenGames.Visible then
@@ -1130,6 +1149,8 @@ begin
   FDialog.Visible := True;
   FDialog.BringToFront;
   FDialog.FocusDefault;
+  if FForm is TWinUIForm then
+    TWinUIForm(FForm).FocusMode := True;
 end;
 
 procedure TRetroDialogHost.Complete(Confirmed: Boolean; InvokeCallback, Alternative: Boolean);

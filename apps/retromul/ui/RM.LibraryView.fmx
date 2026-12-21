@@ -1024,8 +1024,8 @@ object LibraryView: TLibraryView
         Size.PlatformDefault = False
         object LayoutHeaderTools: TLayout
           Align = Right
-          Position.X = 305.000000000000000000
-          Size.Width = 192.000000000000000000
+          Position.X = 405.000000000000000000
+          Size.Width = 92.000000000000000000
           Size.Height = 50.000000000000000000
           Size.PlatformDefault = False
           object ButtonGamepadView: TButton
@@ -1057,74 +1057,6 @@ object LibraryView: TLibraryView
               Size.Height = 16.000000000000000000
               Size.PlatformDefault = False
               Stroke.Color = xFFE9E8F1
-              WrapMode = Fit
-            end
-          end
-          object ButtonListView: TButton
-            Tag = 1
-            Align = Right
-            Hint = 'List'
-            Margins.Left = 8.000000000000000000
-            Margins.Top = 8.000000000000000000
-            Margins.Bottom = 8.000000000000000000
-            Position.X = 100.000000000000000000
-            Position.Y = 8.000000000000000000
-            Size.Width = 42.000000000000000000
-            Size.Height = 34.000000000000000000
-            Size.PlatformDefault = False
-            TabOrder = 1
-            TextSettings.Trimming = Character
-            ParentShowHint = False
-            ShowHint = True
-            object PathListViewIcon: TPath
-              Align = Center
-              Data.Path = {
-                06000000000000000000004000008040010000000000B0410000804000000000
-                0000004000004041010000000000B0410000404100000000000000400000A041
-                010000000000B0410000A041}
-              Fill.Kind = None
-              HitTest = False
-              Size.Width = 16.000000000000000000
-              Size.Height = 16.000000000000000000
-              Size.PlatformDefault = False
-              Stroke.Color = xFFE9E8F1
-              Stroke.Thickness = 1.600000023841858000
-              WrapMode = Fit
-            end
-          end
-          object ButtonGridView: TButton
-            Align = Right
-            Hint = 'Covers'
-            Margins.Left = 8.000000000000000000
-            Margins.Top = 8.000000000000000000
-            Margins.Bottom = 8.000000000000000000
-            Position.X = 150.000000000000000000
-            Position.Y = 8.000000000000000000
-            Size.Width = 42.000000000000000000
-            Size.Height = 34.000000000000000000
-            Size.PlatformDefault = False
-            TabOrder = 2
-            TextSettings.Trimming = Character
-            ParentShowHint = False
-            ShowHint = True
-            object PathGridViewIcon: TPath
-              Align = Center
-              Data.Path = {
-                1400000000000000000000400000004001000000000020410000004001000000
-                0000204100002041010000000000004000002041030000000000004000000040
-                000000000000604100000040010000000000B04100000040010000000000B041
-                0000204101000000000060410000204103000000000060410000004000000000
-                000000400000604101000000000020410000604101000000000020410000B041
-                01000000000000400000B0410300000000000040000060410000000000006041
-                00006041010000000000B04100006041010000000000B0410000B04101000000
-                000060410000B041030000000000604100006041}
-              Fill.Kind = None
-              HitTest = False
-              Size.Width = 16.000000000000000000
-              Size.Height = 16.000000000000000000
-              Size.PlatformDefault = False
-              Stroke.Color = xFFE9E8F1
-              Stroke.Thickness = 1.600000023841858000
               WrapMode = Fit
             end
           end
@@ -1180,7 +1112,7 @@ object LibraryView: TLibraryView
         object LayoutSearchHost: TLayout
           Align = Client
           Margins.Right = 12.000000000000000000
-          Size.Width = 293.000000000000000000
+          Size.Width = 393.000000000000000000
           Size.Height = 50.000000000000000000
           Size.PlatformDefault = False
         end
@@ -1311,14 +1243,14 @@ object LibraryView: TLibraryView
       Padding.Bottom = 16.000000000000000000
       Margins.Bottom = 16.000000000000000000
       Size.Width = 620.000000000000000000
-      Size.Height = 154.000000000000000000
+      Size.Height = 134.000000000000000000
       Size.PlatformDefault = False
       Visible = False
       TabOrder = 2
       object PanelContinueBackground: TPanel
         Align = Contents
         Size.Width = 620.000000000000000000
-        Size.Height = 154.000000000000000000
+        Size.Height = 134.000000000000000000
         Size.PlatformDefault = False
         StyleLookup = 'retromul_card'
         TabOrder = 0
@@ -1327,7 +1259,7 @@ object LibraryView: TLibraryView
         Align = Left
         Margins.Right = 24.000000000000000000
         Size.Width = 176.000000000000000000
-        Size.Height = 130.000000000000000000
+        Size.Height = 102.000000000000000000
         Size.PlatformDefault = False
         Visible = False
         TabOrder = 1
@@ -1336,7 +1268,7 @@ object LibraryView: TLibraryView
           Fill.Color = xFF191920
           HitTest = False
           Size.Width = 176.000000000000000000
-          Size.Height = 130.000000000000000000
+          Size.Height = 102.000000000000000000
           Size.PlatformDefault = False
           Stroke.Kind = None
           XRadius = 10.000000000000000000
@@ -1349,7 +1281,7 @@ object LibraryView: TLibraryView
           Align = Contents
           HitTest = False
           Size.Width = 176.000000000000000000
-          Size.Height = 130.000000000000000000
+          Size.Height = 102.000000000000000000
           Size.PlatformDefault = False
         end
         object LabelContinueNoPreview: TLabel
@@ -1357,7 +1289,7 @@ object LibraryView: TLibraryView
           StyledSettings = []
           Opacity = 0.500000000000000000
           Size.Width = 176.000000000000000000
-          Size.Height = 130.000000000000000000
+          Size.Height = 102.000000000000000000
           Size.PlatformDefault = False
           TextSettings.FontColor = xFFE9E8F1
           TextSettings.HorzAlign = Center
@@ -1368,10 +1300,10 @@ object LibraryView: TLibraryView
       object ButtonResume: TButton
         Align = Right
         Margins.Left = 20.000000000000000000
-        Margins.Top = 80.000000000000000000
+        Margins.Top = 60.000000000000000000
         Margins.Bottom = 2.000000000000000000
         Position.X = 458.000000000000000000
-        Position.Y = 96.000000000000000000
+        Position.Y = 76.000000000000000000
         Size.Width = 144.000000000000000000
         Size.Height = 40.000000000000000000
         Size.PlatformDefault = False
@@ -1383,7 +1315,7 @@ object LibraryView: TLibraryView
       object LayoutContinueText: TLayout
         Align = Client
         Size.Width = 418.000000000000000000
-        Size.Height = 122.000000000000000000
+        Size.Height = 102.000000000000000000
         Size.PlatformDefault = False
         object LabelContinueCaption: TLabel
           Align = Top
@@ -1428,7 +1360,7 @@ object LibraryView: TLibraryView
           Text = 'FContinuePlatform'
           TabOrder = 4
         end
-        object LabelContinueLastPlayed: TLabel
+        object LabelContinueSave: TLabel
           Align = Top
           StyledSettings = []
           Opacity = 0.600000023841857900
@@ -1439,22 +1371,8 @@ object LibraryView: TLibraryView
           Size.PlatformDefault = False
           TextSettings.FontColor = xFFE9E8F1
           TextSettings.WordWrap = False
-          Text = 'FContinueLastPlayed'
-          TabOrder = 5
-        end
-        object LabelContinueSave: TLabel
-          Align = Top
-          StyledSettings = []
-          Opacity = 0.600000023841857900
-          Margins.Top = 2.000000000000000000
-          Position.Y = 98.000000000000000000
-          Size.Width = 418.000000000000000000
-          Size.Height = 18.000000000000000000
-          Size.PlatformDefault = False
-          TextSettings.FontColor = xFFE9E8F1
-          TextSettings.WordWrap = False
           Text = 'FContinueSave'
-          TabOrder = 6
+          TabOrder = 5
         end
       end
     end

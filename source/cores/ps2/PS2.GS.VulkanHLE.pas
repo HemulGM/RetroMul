@@ -199,6 +199,13 @@ type
 
   PPS2HLEDrawItem = ^TPS2HLEDrawItem;
 
+  TPS2HLEAlphaStep = record
+    Points: array[0..2] of UInt64;
+    Stamp: Cardinal;
+    Scale, Before: Byte;
+    Split: Boolean;
+  end;
+
   TPS2GSVulkanHLE = class(TVulkanHLERenderer)
   private
     const
@@ -298,8 +305,12 @@ type
     FAlphaTriangles: array[0..31] of TPS2HLETriangle;
     FAlphaBoxes: array[0..31] of UInt64;
     FAlphaCount: Integer;
+    FAlphaSteps: TArray<TPS2HLEAlphaStep>;
+    FAlphaFirst: TArray<Cardinal>;
+    FAlphaStamp, FAlphaNext, FAlphaPrior: Cardinal;
     FPassAlpha: Cardinal;
     FPassPrefix: Integer;
+    FFailPrefix: Integer;
     FTexSet: VkDescriptorSet;
     FSampledImage: VkImage;
     FScissor: VkRect2D;
@@ -513,6 +524,8 @@ type
     procedure BindResources(T: TPS2HLETarget; Blended: Boolean; Texture: VkDescriptorSet; const Scissor: VkRect2D);
     procedure BatchBounds(X1, Y1, X2, Y2: Integer); inline;
     procedure BatchAlpha(T: TPS2HLETarget; V: PPS2HLEVertex; Count: Integer);
+    procedure EmitRange(P, First, Count: Integer); inline;
+    procedure ContinueAlpha;
     procedure FinishBatch;
     procedure DrainBlends;
     procedure Emit(const D: TPS2GSDraw; V: PPS2HLEVertex; Count: Integer; X1, Y1, X2, Y2: Integer);
@@ -7007,38 +7020,106 @@ begin
   Result := Abs(EdgeSide(Tri.P[0], Tri.P[1], Tri.P[2])) > Tri.Right - Tri.Left + Tri.Bottom - Tri.Top + 1;
 end;
 
+// Compute the supporting line once for all three points. A vertex
+// exactly on a shared edge still follows the rasterizer tie rule.
+function OutsideFace(const Start, Stop: TPS2HLEPoint; const B: TPS2HLETriangle; Margin, Scale: Integer): Boolean; inline;
+begin
+  var DX := Stop.X - Start.X;
+  var DY := Stop.Y - Start.Y;
+  var Limit := DX * Start.Y - DY * Start.X - Margin;
+  var Shared := 0;
+  var OnSample := False;
+  if DX * B.P[2].Y - DY * B.P[2].X >= Limit then
+  begin
+    if ((B.P[2].X <> Start.X) or (B.P[2].Y <> Start.Y))
+      and ((B.P[2].X <> Stop.X) or (B.P[2].Y <> Stop.Y)) then
+      Exit(False);
+    Inc(Shared);
+    OnSample := OnSample or (((B.P[2].X * Scale) and 15) = 8) and (((B.P[2].Y * Scale) and 15) = 8);
+  end;
+  if DX * B.P[1].Y - DY * B.P[1].X >= Limit then
+  begin
+    if ((B.P[1].X <> Start.X) or (B.P[1].Y <> Start.Y))
+      and ((B.P[1].X <> Stop.X) or (B.P[1].Y <> Stop.Y)) then
+      Exit(False);
+    Inc(Shared);
+    OnSample := OnSample or (((B.P[1].X * Scale) and 15) = 8) and (((B.P[1].Y * Scale) and 15) = 8);
+  end;
+  if DX * B.P[0].Y - DY * B.P[0].X >= Limit then
+  begin
+    if ((B.P[0].X <> Start.X) or (B.P[0].Y <> Start.Y))
+      and ((B.P[0].X <> Stop.X) or (B.P[0].Y <> Stop.Y)) then
+      Exit(False);
+    Inc(Shared);
+    OnSample := OnSample or (((B.P[0].X * Scale) and 15) = 8) and (((B.P[0].Y * Scale) and 15) = 8);
+  end;
+  Result := (Shared = 2) or not OnSample;
+end;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+const
+  EdgeSigns: array[0..7] of SmallInt = (-1, 1, -1, 1, -1, 1, -1, 1);
+
+// Each lane is one edge. Coordinates and differences fit signed words,
+// and the sum of the two products fits a signed dword. Return bits 3..5 for
+// a strict separation and bits 0..2 for lines that need a tie check.
+function EdgeCandidates(const A, B: TPS2HLETriangle; Margin: Integer): Cardinal;
+asm
+        .       NOFRAME
+        vmovdqu xmm0, [rcx]
+        vmovq   xmm1, [rcx + 16]
+        vpackssdw xmm0, xmm0, xmm1
+        vmovdqu xmm2, [rdx]
+        vmovq   xmm3, [rdx + 16]
+        vpackssdw xmm2, xmm2, xmm3
+        vpshufd xmm1, xmm0, $C9
+        vpsubw  xmm1, xmm1, xmm0
+        vpshuflw xmm1, xmm1, $B1
+        vpshufhw xmm1, xmm1, $B1
+        vpsignw xmm1, xmm1, [rip + EdgeSigns]
+        vpshufd xmm3, xmm2, 0
+        vpshufd xmm4, xmm2, $55
+        vpshufd xmm5, xmm2, $AA
+        vpsubw  xmm3, xmm3, xmm0
+        vpsubw  xmm4, xmm4, xmm0
+        vpsubw  xmm5, xmm5, xmm0
+        vpmaddwd xmm3, xmm3, xmm1
+        vpmaddwd xmm4, xmm4, xmm1
+        vpmaddwd xmm5, xmm5, xmm1
+        vpmaxsd xmm3, xmm3, xmm4
+        vpmaxsd xmm3, xmm3, xmm5
+        neg     r8d
+        vmovd   xmm0, r8d
+        vpbroadcastd xmm0, xmm0
+        vpcmpgtd xmm1, xmm0, xmm3
+        vpxor   xmm2, xmm2, xmm2
+        vpcmpeqd xmm2, xmm2, xmm3
+        vmovmskps ecx, xmm1
+        vmovmskps eax, xmm2
+        and     eax, 7
+        and     ecx, 7
+        shl     ecx, 3
+        or      eax, ecx
+end;
+{$ENDIF}
+
 function SeparatingEdge(const A, B: TPS2HLETriangle; Margin, Scale: Integer): Boolean;
 begin
-  var K := 2;
-  for var I := 0 to 2 do
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if VulkanHLEHasAVX2 then
   begin
-    var Start := A.P[K];
-    var Stop := A.P[I];
-    K := I;
-    var Shared := 0;
-    var OnSample := False;
-    var Outside := True;
-    for var J := 0 to 2 do
-    begin
-      var P := B.P[J];
-      if EdgeSide(Start, Stop, P) < -Margin then
-        Continue;
-      if ((P.X = Start.X) and (P.Y = Start.Y)) or ((P.X = Stop.X) and (P.Y = Stop.Y)) then
-      begin
-        Inc(Shared);
-        OnSample := OnSample or (((P.X * Scale) and 15) = 8) and (((P.Y * Scale) and 15) = 8);
-      end
-      else
-      begin
-        Outside := False;
-        Break;
-      end;
-    end;
-    // Vulkan assigns a sample on a common edge to just one triangle.
-    if Outside and ((Shared = 2) or not OnSample) then
+    var Edges := EdgeCandidates(A, B, Margin);
+    if Edges >= 8 then
       Exit(True);
+    // A vertex on the line can only participate at a common endpoint.
+    Exit(((Edges and 1 <> 0) and OutsideFace(A.P[0], A.P[1], B, Margin, Scale))
+      or ((Edges and 2 <> 0) and OutsideFace(A.P[1], A.P[2], B, Margin, Scale))
+      or ((Edges and 4 <> 0) and OutsideFace(A.P[2], A.P[0], B, Margin, Scale)));
   end;
-  Result := False;
+{$ENDIF}
+  Result := OutsideFace(A.P[2], A.P[0], B, Margin, Scale)
+    or OutsideFace(A.P[0], A.P[1], B, Margin, Scale)
+    or OutsideFace(A.P[1], A.P[2], B, Margin, Scale);
 end;
 
 // A covered sample is a convex combination of the snapped vertices.
@@ -7124,6 +7205,59 @@ begin
   Query := UInt64(X0) or (UInt64(Y0) shl 16) or (UInt64(4096 - X1) shl 32) or (UInt64(4096 - Y1) shl 48);
 end;
 
+procedure TPS2GSVulkanHLE.EmitRange(P, First, Count: Integer);
+begin
+  var Item := NextJob;
+  Item.Bind := FBoundPass <> P;
+  if Item.Bind then
+  begin
+    Item.Pass := FPasses[P];
+    FBoundPass := P;
+  end;
+  Item.Barrier := (P = 1) and FDepthWrites;
+  Item.Count := Count;
+  Item.First := First;
+  PublishJob;
+  Inc(FStats.Draws);
+end;
+
+// Every sample belongs to at most one triangle in the certified suffix,
+// and its two alpha tests are complementary. Retain the second range so
+// the next group can start with the same test. At any shared sample the
+// older group still draws first. Only the passing range may write depth.
+procedure TPS2GSVulkanHLE.ContinueAlpha;
+begin
+  // One triangle cannot overlap a second triangle within its group,
+  // even when a clipped edge prevented a multi-triangle proof.
+  var Expected := 3 * Max(1, FAlphaCount);
+  if (FPassCount <> 2) or (FBlendCount <> 0) or FDelayBlend
+    or FBlended or FFeedback or FRecheckOwnRead or not FNextLocal or FLast.DATE
+    or ((FPasses[1].NativeKey and (UInt64(1) shl 18)) <> 0)
+    or ((FPasses[0].Push.AlphaTest shr 12) <> 1) or ((FPasses[1].Push.AlphaTest shr 12) <> 2)
+    or (FDrawCount - FPassPrefix - FFailPrefix <> Expected) then
+  begin
+    FinishBatch;
+    Exit;
+  end;
+  if FFailPrefix = 0 then
+  begin
+    EmitRange(0, FDrawFirst, FDrawCount);
+    Inc(FDrawFirst, FPassPrefix);
+    Dec(FDrawCount, FPassPrefix);
+    FFailPrefix := FDrawCount;
+    FPassPrefix := 0;
+  end
+  else
+  begin
+    EmitRange(1, FDrawFirst, FDrawCount);
+    Inc(FDrawFirst, FFailPrefix);
+    Dec(FDrawCount, FFailPrefix);
+    FPassPrefix := FDrawCount;
+    FFailPrefix := 0;
+  end;
+  FAlphaCount := 0;
+end;
+
 procedure TPS2GSVulkanHLE.BatchAlpha(T: TPS2HLETarget; V: PPS2HLEVertex; Count: Integer);
 begin
   // For constant vertex alpha, MODULATE and GEQUAL can rule out every
@@ -7145,7 +7279,9 @@ begin
   end;
   if Passing then
   begin
-    if FDrawCount <> FPassPrefix then
+    if FFailPrefix <> 0 then
+      ContinueAlpha
+    else if FDrawCount <> FPassPrefix then
       FinishBatch;
     FPassPrefix := FDrawCount + Count;
     Exit;
@@ -7156,29 +7292,88 @@ begin
   var Tri: TPS2HLETriangle;
   // Limit coordinates to 15 bits so the signed edge products fit in Integer.
   if (Count <> 3) or FFeedback or FRecheckOwnRead or not FNextLocal or (FScale > 2)
-    or (T.Width > 2048) or (T.Height > 2048) or (FCompute.Properties.limits.subPixelPrecisionBits < 8)
-    or not AlphaTriangle(T, V, Tri) then
+    or (T.Width > 2048) or (T.Height > 2048) or (FCompute.Properties.limits.subPixelPrecisionBits < 8) then
   begin
     if HasSuffix then
       FinishBatch;
     FAlphaCount := 0;
     Exit;
   end;
+  if not AlphaTriangle(T, V, Tri) then
+  begin
+    // Keep an isolated triangle as its own group. Neither its vertices
+    // nor its bounds participate in a later disjointness decision.
+    if HasSuffix then
+      ContinueAlpha;
+    FAlphaCount := 0;
+    Exit;
+  end;
   var Query: UInt64;
   var Box := SampleBox(Tri, FScale, Query);
-  if HasSuffix then
+  if HasSuffix and ((FAlphaCount = 0) or (FAlphaCount = Length(FAlphaTriangles))) then
+    ContinueAlpha;
+  if FDrawCount = FPassPrefix then
+    FAlphaCount := 0;
+  if FAlphaSteps = nil then
   begin
-    if (FAlphaCount = 0) or (FAlphaCount = Length(FAlphaTriangles)) then
-      FinishBatch
-    else
-      for var I := FAlphaCount - 1 downto 0 do
-        if (((FAlphaBoxes[I] - Query) and BoxBias) = BoxBias)
-          and not DisjointTriangles(FAlphaTriangles[I], Tri, FScale) then
-        begin
-          FinishBatch;
-          Break;
-        end;
+    SetLength(FAlphaSteps, 65536);
+    SetLength(FAlphaFirst, 32768);
   end;
+  // A match must cover the entire suffix in order. A hash selects only
+  // its first triangle. Later steps require the preceding serial number.
+  var Points := PUInt64(@Tri.P[0]);
+  var Index := 0;
+  if FAlphaCount = 0 then
+  begin
+    var H := Points[0] xor (Points[1] shl 11) xor (Points[2] shl 3);
+    Index := Integer((H xor (H shr 32) xor (H shr 17)) and UInt64(High(FAlphaFirst)));
+    FAlphaNext := FAlphaFirst[Index];
+  end;
+  var Step: ^TPS2HLEAlphaStep := @FAlphaSteps[FAlphaNext and Cardinal(High(FAlphaSteps))];
+  if (FAlphaNext <> 0) and (Step.Stamp = FAlphaNext) and (Step.Before = FAlphaCount) and (Step.Scale = FScale)
+    and ((FAlphaCount = 0) or (FAlphaPrior + 1 = FAlphaNext))
+    and (Step.Points[0] = Points[0]) and (Step.Points[1] = Points[1]) and (Step.Points[2] = Points[2]) then
+  begin
+    FAlphaPrior := FAlphaNext;
+    Inc(FAlphaNext);
+    if Step.Split then
+      ContinueAlpha;
+  end
+  else
+  begin
+    var Before := FAlphaCount;
+    var Split := False;
+    for var I := FAlphaCount - 1 downto 0 do
+      if (((FAlphaBoxes[I] - Query) and BoxBias) = BoxBias)
+        and not DisjointTriangles(FAlphaTriangles[I], Tri, FScale) then
+      begin
+        Split := True;
+        ContinueAlpha;
+        Break;
+      end;
+    FAlphaNext := 0;
+    if FAlphaStamp >= High(Cardinal) - 2 then
+    begin
+      FillChar(FAlphaSteps[0], Length(FAlphaSteps) * SizeOf(TPS2HLEAlphaStep), 0);
+      FillChar(FAlphaFirst[0], Length(FAlphaFirst) * SizeOf(Cardinal), 0);
+      FAlphaStamp := 0;
+      FAlphaPrior := High(Cardinal) - 1;
+    end;
+    Inc(FAlphaStamp);
+    Step := @FAlphaSteps[FAlphaStamp and Cardinal(High(FAlphaSteps))];
+    Step.Stamp := FAlphaStamp;
+    Move(Tri.P, Step.Points, SizeOf(Step.Points));
+    Step.Scale := FScale;
+    Step.Split := Split;
+    Step.Before := Before;
+    // Never link a new continuation to a different cached prefix.
+    if Before = 0 then
+      FAlphaFirst[Index] := FAlphaStamp
+    else if FAlphaPrior + 1 <> FAlphaStamp then
+      Step.Before := High(Byte);
+    FAlphaPrior := FAlphaStamp;
+  end;
+  // Keep the ordinary suffix for a mismatch at any later triangle.
   if FDrawCount = FPassPrefix then
     FAlphaCount := 0;
   FAlphaBoxes[FAlphaCount] := Box;
@@ -7235,25 +7430,19 @@ begin
       FDrawCount := Count;
     end;
   end;
-  for var P := 0 to FPassCount - 1 do
+  if FFailPrefix <> 0 then
   begin
-    if (P > 0) and (FPassPrefix = FDrawCount) then
-      Break;
-    var Item := NextJob;
-    Item.Bind := FBoundPass <> P;
-    if Item.Bind then
-    begin
-      Item.Pass := FPasses[P];
-      FBoundPass := P;
-    end;
-    Item.Barrier := (P = 1) and FDepthWrites;
-    var Skip := 0;
-    if P = 1 then
-      Skip := FPassPrefix;
-    Item.Count := FDrawCount - Skip;
-    Item.First := FDrawFirst + Skip;
-    PublishJob;
-    Inc(FStats.Draws);
+    EmitRange(1, FDrawFirst, FDrawCount);
+    if FDrawCount > FFailPrefix then
+      EmitRange(0, FDrawFirst + FFailPrefix, FDrawCount - FFailPrefix);
+    FFailPrefix := 0;
+  end
+  else
+  begin
+    if FPassCount <> 0 then
+      EmitRange(0, FDrawFirst, FDrawCount);
+    if (FPassCount = 2) and (FDrawCount > FPassPrefix) then
+      EmitRange(1, FDrawFirst + FPassPrefix, FDrawCount - FPassPrefix);
   end;
   FPassPrefix := 0;
   FDrawCount := 0;

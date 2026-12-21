@@ -173,6 +173,9 @@ type
     procedure StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte); virtual;
     // Dst := Dst op Src.
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); virtual; abstract;
+    // Signed 32-bit add/subtract into T0. Branch before committing an
+    // overflow, otherwise sign-extend the result. T1 is scratch.
+    procedure CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel); virtual;
     // Dst := Dst op Src for two memory operands containing IEEE doubles.
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); virtual;
     // Normal single add/sub/mul/div. T0,T1 are the input bits. Returns
@@ -467,6 +470,18 @@ end;
 procedure TJitAsm.StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte);
 begin
   raise EInvalidOpException.Create('JIT: indexed byte store unavailable');
+end;
+
+procedure TJitAsm.CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel);
+begin
+  Assert(Op in [jaAdd, jaSub]);
+  Move(jw32, JT1, Src);
+  SignExtend(jw32, jrT0);
+  SignExtend(jw32, jrT1);
+  Alu(Op, jw64, JT0, JT1);
+  Move(jw64, JT1, JT0);
+  SignExtend(jw32, jrT1);
+  Branch(jcNe, jw64, JT0, JT1, Overflow);
 end;
 
 procedure TJitAsm.AddWindow(Disp: Integer);
@@ -1074,6 +1089,7 @@ type
     procedure StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer); override;
     procedure StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte); override;
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); override;
+    procedure CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel); override;
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); override;
     function HasFusedDouble: Boolean; override;
     procedure FusedDouble(const Dst, A, B, C: TJitOp); override;
@@ -1408,6 +1424,18 @@ begin
     ModRM(W = jw64, [AluToRM[Op] + 2 - Ord(W = jw8)], A.Reg, W = jw8, B, False)
   else
     raise EInvalidOpException.Create('JIT: no such operation');
+end;
+
+procedure TJitAsmX64.CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel);
+begin
+  Assert(Op in [jaAdd, jaSub]);
+  // Both the register and immediate forms set OF for the guest width.
+  Alu(Op, jw32, JT0, Src);
+  Emit([$0F, $80]); // jo rel32
+  var Field := Offset;
+  D(0);
+  Fix(Field, Overflow);
+  SignExtend(jw32, jrT0);
 end;
 
 procedure TJitAsmX64.AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp);

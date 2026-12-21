@@ -1552,6 +1552,40 @@ asm
         jmp     RegisterAddExact
 end;
 
+function AddGuardRZ512(Context: Pointer): NativeUInt;
+asm
+        .       NOFRAME
+  // The larger magnitude must be zero or an ordinary value. With an
+  // exponent of at least 64 any denormal in the smaller lane is dropped
+  // by alignment alone. Leave pairs of denormals to the exact routine.
+        vpand   xmm2, xmm0, [rip + CAbsMask]
+        vpand   xmm3, xmm1, [rip + CAbsMask]
+        vpmaxud xmm4, xmm2, xmm3
+        vpsrld  xmm2, xmm2, 23
+        vpsrld  xmm3, xmm3, 23
+        vpcmpud k1, xmm4, [rip + C64Field], 1
+        vpcmpud k2, xmm4, [rip + C252Max], 6
+        vptestmd k3, xmm4, xmm4
+        korw    k1, k1, k2
+        ktestw  k1, k3
+        jnz     @@No
+        vpsubusw xmm5, xmm3, xmm2
+        vpsubusw xmm2, xmm2, xmm3
+        vmovdqu xmm4, [rip + CGuardSeed]
+        vpsllvd xmm3, xmm4, xmm5
+        vpsllvd xmm2, xmm4, xmm2
+        vpsrad  xmm3, xmm3, 8
+        vpsrad  xmm2, xmm2, 8
+        vpand   xmm0, xmm0, xmm3
+        vpand   xmm3, xmm1, xmm2
+        vaddps  xmm0, xmm0, xmm3
+        XOR     eax, eax
+        ret
+
+@@No:
+        jmp     RegisterAddExact
+end;
+
 // MulRegistersRZ and AddRegistersRZ where the host rounds to nearest: the
 // host result, then one unit toward zero where it was rounded away from
 // zero, is the truncated result. Exponents are kept where every value
@@ -6799,7 +6833,10 @@ begin
       vrmAdd:
         case Mode of
           rmTruncate:
-            Result := @AddRegistersRZ;
+            if VectorAVX512 then
+              Result := @AddGuardRZ512
+            else
+              Result := @AddRegistersRZ;
           rmNearest:
             if VectorAVX512 then
               Result := @AddRegistersRN512

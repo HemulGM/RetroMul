@@ -91,7 +91,7 @@ type
     // The GS drawing timeline: the EE cycle the GS is busy until, and the
     // pixel count it has been brought up to.
     FBusyUntil, FBusyPixels: Int64;
-    // Last deferred PATH1 range the kick thread has finished reading.
+    // Last deferred PATH1 or PATH2 range the kick thread has finished reading.
     FWorkReturned: Int64;
     // XGKICK packets on a thread of their own (Threaded; created with the
     // first, nil before).
@@ -146,7 +146,7 @@ type
     procedure DoWorkHere(const W: TPS2GIFWork; Data: PByte);
     procedure KickPacketHere(Data: PByte; Count: Integer; WorkStart: Int64);
     procedure TransferDirectHere(const Data: TPS2Reg128);
-    function TransferDirectRunHere(Data: PCardinal; Count: Integer): Integer;
+    function TransferDirectRunHere(Data: PCardinal; Count: Integer; WorkStart: Int64): Integer;
     procedure SetDeferWork(Value: Boolean);
     procedure UpdateBusy;
     procedure PackedWrite(var P: TPS2GIFPathState; Reg: Integer; const D: TPS2Reg128);
@@ -347,13 +347,13 @@ type
       // PATH2 quadwords of one time gathered into an entry before it goes.
       DirectBatch = 64;
     type
-      TSource = (ksPacket, ksDirect, ksWork, ksPort);
+      TSource = (ksPacket, ksDirect, ksWork, ksPort, ksDirectWork);
       TEntry = record
         Start, Now: Int64;
         Count: Integer;
         Control: Cardinal;
         case Source: TSource of
-          ksWork: (WorkEnd: Int64);
+          ksWork, ksDirectWork: (WorkEnd: Int64);
           ksPort: (Borrowed: PByte);
       end;
 
@@ -401,7 +401,7 @@ type
     procedure WaitThrough(Goal: Int64);
     procedure CheckFailure(Goal: Int64);
     procedure PutDirect(const Data: TPS2Reg128; Now: Int64);
-    procedure PutDirectRun(Data: PByte; Count: Integer; Now: Int64; Control: Cardinal);
+    procedure PutDirectRun(Data: PByte; Count: Integer; Now: Int64; Control: Cardinal; WorkStart: Int64);
     // Nothing given is still to draw.
     function Idle: Boolean; inline;
     procedure Join;
@@ -480,8 +480,8 @@ begin
         case E.Source of
           ksPacket, ksDirect:
             FGIF.DrawAt(@FData[E.Start and DataMask], E.Count, E.Source = ksDirect, False, E.Now);
-          ksWork:
-            FGIF.DrawAt(@FGIF.FWorkData[(E.WorkEnd - E.Count) and High(FGIF.FWorkData)], E.Count, False, False, E.Now);
+          ksWork, ksDirectWork:
+            FGIF.DrawAt(@FGIF.FWorkData[(E.WorkEnd - E.Count) and High(FGIF.FWorkData)], E.Count, E.Source = ksDirectWork, False, E.Now);
           ksPort:
             // A failed earlier entry cannot prove the live PATH3 cursor.
             if FCompletion.Failed = 0 then
@@ -489,17 +489,22 @@ begin
         end;
       except
         on X: Exception do
+        begin
+          // Exception dispatch can reset MXCSR. Even a matching next
+          // entry needs to install its control word again.
+          Control := High(Cardinal);
           if TInterlocked.CompareExchange(FCompletion.Failed, 2, 0) = 0 then
           begin
             FCompletion.FailedAt := Done + 1;
             FCompletion.Failure := X.ClassName + ': ' + X.Message;
             TInterlocked.Exchange(FCompletion.Failed, 1);
           end;
+        end;
       end;
       Inc(Done);
       // Only this worker advances DataCount. The following exchange
       // publishes both cursors before checking the producer's wait arm.
-      if E.Source = ksWork then
+      if E.Source in [ksWork, ksDirectWork] then
         StoreShared(FGIF.FWorkReturned, E.WorkEnd);
       if E.Source = ksPort then
         StoreShared(FCompletion.DataCount, E.Start)
@@ -619,7 +624,7 @@ begin
   FProducer.Open := True;
 end;
 
-procedure TPS2GIFKicker.PutDirectRun(Data: PByte; Count: Integer; Now: Int64; Control: Cardinal);
+procedure TPS2GIFKicker.PutDirectRun(Data: PByte; Count: Integer; Now: Int64; Control: Cardinal; WorkStart: Int64);
 begin
   while Count > 0 do
   begin
@@ -655,7 +660,18 @@ begin
     var Free := DataSize - Integer(Next - FProducer.DataDoneSeen);
     if N > Free then
       N := Free;
-    Move(Data^, FData[Next and DataMask], N * SizeOf(TPS2Reg128));
+    // Only an entire, immediately closed entry can borrow the work
+    // ring. Partial entries can still be extended by a later command.
+    if (WorkStart >= 0) and (N = DirectBatch) then
+    begin
+      E.Source := ksDirectWork;
+      E.WorkEnd := WorkStart + N;
+      StoreShared(FGIF.FWorkLoan, E.WorkEnd);
+    end
+    else
+      Move(Data^, FData[Next and DataMask], N * SizeOf(TPS2Reg128));
+    if WorkStart >= 0 then
+      Inc(WorkStart, N);
     Inc(E.Count, N);
     FProducer.DataWrite := Next + N;
     Inc(Data, N * SizeOf(TPS2Reg128));
@@ -1010,7 +1026,7 @@ begin
       begin
       // What the kick thread does not take goes as single quadwords (as
       // the VIF hands them over then).
-        var Taken := TransferDirectRunHere(PCardinal(Data), W.Count);
+        var Taken := TransferDirectRunHere(PCardinal(Data), W.Count, W.Start);
         for var K := Taken to W.Count - 1 do
           TransferDirectHere(PPS2Reg128(Data)[K]);
       end;
@@ -1068,6 +1084,18 @@ end;
 // its quadwords): its tags end with EOP within the Limit quadwords PATH1
 // takes of it and no A+D write reaches SIGNAL or FINISH (their events reach
 // the EE).
+// A nibble equal to E becomes zero. Adding seven to its low three
+// bits sets bit three for all other low values without carrying across
+// descriptors. Ignore unused high descriptors, including tag padding.
+function AddressedRegisters(Regs: UInt64; Count: Integer): UInt64; inline;
+const
+  LowBits = UInt64($7777777777777777);
+begin
+  var Diff := Regs xor UInt64($EEEEEEEEEEEEEEEE);
+  var Different := ((Diff and LowBits) + LowBits) or Diff;
+  Result := not Different and (UInt64($8888888888888888) shr ((16 - Count) * 4));
+end;
+
 function TPS2GIF.Detachable(Data: PByte; Limit: Integer; out Count: Integer): Boolean;
 begin
   Result := False;
@@ -1086,9 +1114,11 @@ begin
     case Flg of
       0:
         begin
-        // A+D descriptors only.
-          for var R := 0 to NReg - 1 do
-            if ((Tag.Hi shr (R * 4)) and $F) = $E then
+          var Mask := AddressedRegisters(Tag.Hi, NReg);
+          var R := 0;
+          while Mask <> 0 do
+          begin
+            if Mask and 8 <> 0 then
               for var L := 0 to NLoop - 1 do
               begin
                 var At := K + L * NReg + R;
@@ -1098,6 +1128,9 @@ begin
                 if (Reg = $60) or (Reg = $61) then
                   Exit;
               end;
+            Mask := Mask shr 4;
+            Inc(R);
+          end;
           Inc(K, NLoop * NReg);
         end;
       1:
@@ -1267,7 +1300,32 @@ begin
   Post(gwDirectRun, 2, False, PByte(Data), Count);
 end;
 
-function TPS2GIF.TransferDirectRunHere(Data: PCardinal; Count: Integer): Integer;
+// Only PACKED A+D can interrupt a direct run. An IMAGE tag has one
+// quadword per loop, with no register cursor or payload transition.
+function DirectPrefix(var P: TPS2GIFPathState; Q: PPS2Reg128; Count: Integer): Integer;
+begin
+  Result := 0;
+  while Result < Count do
+  begin
+    if P.Active and (P.Flg in [2, 3]) and (P.Loop >= 0) and (P.Loop < P.NLoop) then
+    begin
+      var N := P.NLoop - P.Loop;
+      if N > Count - Result then
+        N := Count - Result;
+      Inc(P.Loop, N);
+      P.Active := P.Loop < P.NLoop;
+      Inc(Result, N);
+    end
+    else
+    begin
+      if not NextDirect(P, Q[Result]) then
+        Break;
+      Inc(Result);
+    end;
+  end;
+end;
+
+function TPS2GIF.TransferDirectRunHere(Data: PCardinal; Count: Integer; WorkStart: Int64): Integer;
 var
   Source, Bytes: NativeUInt;
 
@@ -1301,14 +1359,13 @@ begin
   var K := TPS2GIFKicker(Kicker);
   var Q := PPS2Reg128(Data);
   var State := FDirectPath;
-  while (Result < Count) and NextDirect(State, Q[Result]) do
-    Inc(Result);
+  Result := DirectPrefix(State, Q, Count);
   if Result = 0 then
     Exit;
   FDirectPath := State;
   // No guest instruction or synchronous GS operation runs in this prefix.
   // Its EE time and control word are identical for every quadword.
-  K.PutDirectRun(PByte(Data), Result, FSchedulerClock^, ControlWord);
+  K.PutDirectRun(PByte(Data), Result, FSchedulerClock^, ControlWord, WorkStart);
 end;
 
 function TPS2GIF.DeferPort(const W: TPS2GIFWork; Data: PByte): Boolean;

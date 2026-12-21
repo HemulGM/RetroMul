@@ -507,6 +507,9 @@ type
     procedure Kick(DrawingKick: Boolean; EmptyNative: Boolean = False);
     function VertexOffset: UInt64; inline;
     procedure StripVertex(const Vertex: TPS2GSVertex; DrawingKick, EmptyNative: Boolean; Off: UInt64);
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+    procedure WritePackedStrip(Data: PPS2Reg128; Count: Integer);
+{$ENDIF}
     procedure SetupDraw;
     procedure DrawSpriteList(Data: PPS2Reg128; Count: Integer);
     function ShadowTriangle(const V0, V1, V2: TPS2GSVertex): PPS2GSCoverageMemo;
@@ -3116,7 +3119,12 @@ begin
     end;
     Entry := Cardinal(Bucket shr 32);
   end;
-  I := FCoverageWrite;
+  // Once full, replace the predicted row on a miss. The next triangle
+  // can still follow the old sequence, with the entire key checked.
+  if FCoverageUsed = Capacity then
+    I := FCoverageNext
+  else
+    I := FCoverageWrite;
   Result := @FCoverageMemo[I];
   Result.XY0 := K0;
   Result.XY1 := K1;
@@ -3627,12 +3635,131 @@ begin
   end;
 end;
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+var
+  ClutVectorEnabled: Boolean;
+
+const
+  PackedColors: array[0..3] of Cardinal = ($FF, $FF, $FF, $FF);
+  PackedCoords: array[0..3] of Cardinal = ($FFFF, $FFFF, $FFFFFF, $FF);
+  PackedShift: array[0..3] of Cardinal = (0, 0, 4, 4);
+
+// Store the raw vertex in the worker ring and its offset position in
+// the front queue. UV survives this tag. All STQ bits are copied verbatim.
+procedure DecodeStripVertex(Data: PPS2Reg128; var Raw, Front: TPS2GSVertex; Off, UV: UInt64);
+asm
+        .       NOFRAME
+        vmovdqu xmm0, [rcx + 32]
+        vmovdqu xmm1, [rcx + 16]
+        vmovq   xmm2, [rcx]
+        vmovd   xmm3, [rcx + 8]
+        vmovq   xmm4, [rsp + 40]
+        vmovq   xmm5, r9
+        vpsrlvd xmm0, xmm0, [rip + PackedShift]
+        vpand   xmm1, xmm1, [rip + PackedColors]
+        vpand   xmm0, xmm0, [rip + PackedCoords]
+        vmovdqu [rdx], xmm0
+        vpsubd  xmm0, xmm0, xmm5
+        vmovdqu [r8], xmm0
+        vmovdqu [rdx + 16], xmm1
+        vmovdqu [r8 + 16], xmm1
+        vmovq   [rdx + 32], xmm2
+        vmovq   [r8 + 32], xmm2
+        vmovd   [rdx + 40], xmm3
+        vmovd   [r8 + 40], xmm3
+        vmovq   [rdx + 44], xmm4
+        vmovq   [r8 + 44], xmm4
+end;
+
+procedure TPS2GSRaster.WritePackedStrip(Data: PPS2Reg128; Count: Integer);
+begin
+  var Worker := FWorker;
+  var Off := VertexOffset and UInt64($0000FFFF0000FFFF);
+  var UV := PUInt64(@FCurrent.U)^;
+  var CSR := HostControlWord;
+  var A, B, C: ^TPS2GSVertex;
+  A := @FQueue[0];
+  B := @FQueue[1];
+  C := @FQueue[2];
+  for var I := 1 to Count do
+  begin
+    var At := Integer(Worker.FWrite and TPS2GSWorker.RingMask);
+    var Raw: ^TPS2GSVertex := @Worker.FVertices[At];
+    var Target := C;
+    if FQueueCount < 2 then
+      Target := @FQueue[FQueueCount];
+    DecodeStripVertex(Data, Raw^, Target^, Off, UV);
+    var Drawing := (Data[2].UW[3] and $8000) = 0;
+    if Drawing then
+      Worker.FKinds[At] := TPS2GSWorker.EntryVertex
+    else
+      Worker.FKinds[At] := TPS2GSWorker.EntryVertexOnly;
+    Worker.FRing[At].Csr := CSR;
+    Inc(Worker.FWrite);
+    Worker.FDrained := 0;
+    // Both ADC states have their own final register image.
+    var Reg := GSRegXYZF2;
+    if not Drawing then
+      Reg := GSRegXYZF3;
+    Regs[Reg] := Cardinal(Raw.X or (Raw.Y shl 16)) or (UInt64(Raw.Z) shl 32) or (UInt64(Raw.F) shl 56);
+    if I = Count then
+    begin
+      Regs[GSRegST] := Data.Lo;
+      Regs[GSRegRGBAQ] := (UInt64(Data.UW[2]) shl 32) or Cardinal(Raw.R or (Raw.G shl 8) or
+        (Raw.B shl 16) or (Raw.A shl 24));
+      CopyVertex(Raw^, FCurrent);
+    end;
+    FNativeBounds := 0;
+    var Empty := False;
+    if FQueueCount < 2 then
+      Inc(FQueueCount)
+    else
+    begin
+      if Drawing then
+      begin
+        if FDrawDirty then
+          SetupDraw;
+        Draw(gpTriangle, A^, B^, C^, Empty);
+      end;
+      C := A;
+      A := B;
+      B := Target;
+    end;
+    Worker.CompleteVertex(Empty, FNativeBounds);
+    Inc(Data, 3);
+  end;
+  // Count >= 3 always finishes with two retained vertices. The spare
+  // slot is serialized as well and duplicates the most recent vertex.
+  if A = @FQueue[2] then
+    CopyVertex(FQueue[0], FQueue[1]);
+  if A <> @FQueue[0] then
+    CopyVertex(A^, FQueue[0]);
+  if B = @FQueue[2] then
+    CopyVertex(FQueue[2], FQueue[1])
+  else
+    CopyVertex(FQueue[1], FQueue[2]);
+end;
+{$ENDIF}
+
 function TPS2GSRaster.WritePackedVertices(Data: PPS2Reg128; Count: Integer): Boolean;
 begin
   Result := GsVertexQueue and FShadow and (FWorker <> nil) and
     (FAccelerator = nil) and (PrimLog = nil);
   if not Result then
     Exit;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  // Only detached input with space for the complete strip. Retain every
+  // original 64-entry publication and the pending write cursor per draw.
+  if ClutVectorEnabled and GsEmptyHints and (Count >= 3) and (Count <= $7FFF)
+    and (Regs[GSRegPRIM] and 7 = 4) and (FQueueCount in [0..2]) and (WatchX < 0) and not FUncounted
+    and (FWorker.FWrite - FWorker.FConsumedSeen + Count <= TPS2GSWorker.RingSize)
+    and ((NativeUInt(Data) >= NativeUInt(Self) + NativeUInt(InstanceSize))
+      or (NativeUInt(Data) + NativeUInt(Count) * 48 <= NativeUInt(Self))) then
+  begin
+    WritePackedStrip(Data, Count);
+    Exit;
+  end;
+{$ENDIF}
   for var I := 1 to Count do
   begin
     Regs[GSRegST] := Data.Lo;
@@ -3689,7 +3816,10 @@ begin
   begin
     // Repeated register writes still restart strips and reload palettes.
     // TEX2 also replaces fields of TEX0 even if TEX2 itself is unchanged.
-    FScopedFresh := False;
+    // PRIM also restarts the primitive queue below. With unchanged
+    // attributes it leaves the decoded state and the palette intact.
+    if (Index <> GSRegPRIM) or (Regs[Index] <> Value) then
+      FScopedFresh := False;
     if (Regs[Index] <> Value) or (Index in [GSRegTEX2_1, GSRegTEX2_2]) then
       FDrawDirty := True;
   end;
@@ -5948,9 +6078,6 @@ begin
 end;
 
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
-var
-  ClutVectorEnabled: Boolean;
-
 function HostClutAVX2: Boolean;
 asm
         .       NOFRAME

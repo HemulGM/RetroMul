@@ -406,6 +406,38 @@ asm
         jnz     @@Loop
 end;
 
+const
+  TripleMask: array[Boolean, 0..3] of Cardinal = (
+    ($FFFFFFFF, $FFFFFFFF, $FFFFFFFF, 0),
+    ($FFFF, $FFFF, $FFFF, 0)
+  );
+
+// V3-16 packs two vectors into three words. Overlap the two loads
+// inside those twelve bytes, then clear W before adding the row.
+procedure ExpandTriple16(Source: PCardinal; Target: PByte; Row, Mask: PCardinal; Pairs, Stride: Integer);
+asm
+        .       NOFRAME
+        vmovdqu xmm4, [r8]
+        vmovdqu xmm3, [r9]
+        mov     r10d, [rsp + 40]
+        mov     r11d, [rsp + 48]
+@@Loop:
+        vpmovsxwd xmm0, qword ptr[rcx]
+        vmovq   xmm1, qword ptr[rcx + 4]
+        vpsrldq xmm1, xmm1, 2
+        vpmovsxwd xmm1, xmm1
+        vpand   xmm0, xmm0, xmm3
+        vpand   xmm1, xmm1, xmm3
+        vpaddd  xmm0, xmm0, xmm4
+        vpaddd  xmm1, xmm1, xmm4
+        vmovdqu [rdx], xmm0
+        vmovdqu [rdx + r11], xmm1
+        lea     rdx, [rdx + r11 * 2]
+        add     rcx, 12
+        dec     r10d
+        jnz     @@Loop
+end;
+
 procedure ExpandTripleStride(Source: PCardinal; Target: PByte; Row: PCardinal; Count, StrideBytes: Integer);
 asm
         .       NOFRAME
@@ -1584,6 +1616,10 @@ begin
       begin
         var R2 := S.Row[2];
         var R3 := S.Row[3];
+        if Mask and $30 = $20 then
+          R2 := S.Col[0];
+        if Mask and $C0 = $80 then
+          R3 := S.Col[0];
         for var I := 0 to N - 1 do
         begin
           if Unsigned then
@@ -1596,6 +1632,11 @@ begin
             Target.SW[0] := PSmallInt(Data)[0];
             Target.SW[1] := PSmallInt(Data)[1];
           end;
+          // V2 repeats X and Y wherever the mask selects input data.
+          if Mask and $30 = 0 then
+            R2 := Target.UW[0];
+          if Mask and $C0 = 0 then
+            R3 := Target.UW[1];
           Target.UW[2] := R2;
           Target.UW[3] := R3;
           Inc(Data);
@@ -1670,7 +1711,17 @@ begin
         Exit;
     $5:
       if Mask <> $50 then
-        Exit;
+      begin
+        // X and Y take the data. A protected field or a changing column
+        // needs the ordinary per-vector mask lookup.
+        if (FIndex <> 1) or (S.Command <> $75) or (FDataMask <> $3FFF) or ((Mask and $F) <> 0)
+          or ((Mask and $30) = $30) or ((Mask and $C0) = $C0) then
+          Exit;
+        if ((Mask and $30) = $20) or ((Mask and $C0) = $80) then
+          for var I := 1 to Min(WL - 1, 3) do
+            if S.Col[I] <> S.Col[0] then
+              Exit;
+      end;
     $8:
       if (Mask <> 0) and (Mask <> $40) then
         Exit;
@@ -1691,6 +1742,15 @@ begin
   var TargetEnd := NativeUInt(Target) + NativeUInt(N * 16);
   if (NativeUInt(Data) < TargetEnd) and (NativeUInt(Target) < SourceEnd) then
     Exit;
+  if (Kind = $5) and (Mask <> $50) then
+  begin
+    var Owner := NativeUInt(Self);
+    var Past := Owner + NativeUInt(InstanceSize);
+    if ((NativeUInt(Target) < Past) and (Owner < TargetEnd)) or
+      ((NativeUInt(Data) < Past) and (Owner < SourceEnd) and
+      ((NativeUInt(Data) < NativeUInt(@S.Held[0])) or (SourceEnd > NativeUInt(@S.Held[0]) + SizeOf(S.Held)))) then
+      Exit;
+  end;
   WriteContiguous(Data, Target, Kind, Mask, N, WordsPerVector);
   Inc(S.UnpackAddr, N);
   Inc(S.UnpackCount, N);
@@ -2145,6 +2205,45 @@ begin
   if (WL > CL) and (CL > 0) then
     Exit;
   var Unsigned := (S.CODE and $4000) <> 0;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if (Cmd = $69) and (FIndex = 1) and (FDataMask = $3FFF) and (S.MODE <= 1)
+    and ((CL = WL) or ((WL = 1) and (CL > 1))) and (S.CycleWritten >= 0) and (S.CycleWritten < WL)
+    and (S.UnpackAddr >= 0) and (S.UnpackAddr < $100000) and (S.UnpackCount >= 0)
+    and (S.NUM <= 256) and (Count >= 6) and PS2VectorAVX2 then
+  begin
+    var Pairs := Min(Count div 3, (Integer(S.NUM) - S.UnpackCount) div 2);
+    var Stride := 1;
+    if CL <> WL then
+      Stride := CL;
+    var Offset := S.UnpackAddr and $3FF;
+    if (Pairs >= 2) and (Offset + (2 * Pairs - 1) * Stride < $400) then
+    begin
+      var Input := NativeUInt(Data);
+      var Target := NativeUInt(FData);
+      var Owner := NativeUInt(Self);
+      var Bytes := NativeUInt(Pairs * 12);
+      // Held words are immutable here. Aliased input still needs to
+      // observe the preceding vector store and decoder state changes.
+      if (Input <= High(NativeUInt) - Bytes) and (Target <= High(NativeUInt) - $4000)
+        and ((Input + Bytes <= Target) or (Input >= Target + $4000))
+        and ((Target + $4000 <= Owner) or (Target >= Owner + NativeUInt(InstanceSize)))
+        and ((Input + Bytes <= Owner) or (Input >= Owner + NativeUInt(InstanceSize))
+          or ((Input >= NativeUInt(@S.Held[0])) and (Input + Bytes <= NativeUInt(@S.Held[0]) + SizeOf(S.Held)))) then
+      begin
+        var Row: PCardinal := @ZeroRow[0];
+        if S.MODE = 1 then
+          Row := @S.Row[0];
+        ExpandTriple16(Data, FData + Offset * 16, Row, @TripleMask[Unsigned, 0], Pairs, Stride * 16);
+        Inc(S.UnpackAddr, 2 * Pairs * Stride);
+        Inc(S.UnpackCount, 2 * Pairs);
+        S.CycleWritten := (S.CycleWritten + 2 * Pairs) mod WL;
+        Result := 3 * Pairs;
+        Inc(Self.Words, Result);
+        Exit;
+      end;
+    end;
+  end;
+{$ENDIF}
   var ElemBits := 32 shr VL;
   var Mask := (Cardinal(1) shl ElemBits) - 1;
   var Sign := Cardinal(1) shl (ElemBits - 1);

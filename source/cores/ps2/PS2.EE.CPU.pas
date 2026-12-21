@@ -143,6 +143,7 @@ type
     // call instead, with Target as its argument, while Running^ is False;
     // nil: none.
     function MacroRoutine(Op: Cardinal; out Target: Pointer; out Running: PBoolean): Pointer; virtual;
+    function EmitIdleMacro(J: TJitAsm; Op: Cardinal; Arithmetic: Boolean; Slow: TJitLabel): Boolean; virtual;
     // A native arithmetic prefix, returning zero on completion or the
     // number of operations retired when ExitRequest becomes set.
     function MacroBatchRoutine(const Ops: array of Cardinal; out Count: Integer; out Target: Pointer; out Running: PBoolean): Pointer; virtual;
@@ -155,6 +156,12 @@ type
     // defer its remaining probes. End leaves the final transfer pending.
     function BeginVFTransfers: Boolean; virtual;
     procedure EndVFTransfers(Written, Last: Cardinal; Count: Integer); virtual;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    // A non-nil shadow is stable for the lifetime of the generated code.
+    // Only update observed destinations after BeginVFTransfers succeeds.
+    function VFTransferShadow: PPS2Reg128; virtual;
+    procedure EmitVFChanges(J: TJitAsm; Count: Integer; Last: Cardinal); virtual;
+{$ENDIF}
   end;
 
   // Called for SYSCALL with the HLE kernel (PC is already past it), and for
@@ -295,6 +302,8 @@ type
     CountKind, CountReg, CountReg2, CountBase, CountCmp: Byte;
     CountWide, CountAfter: Boolean;
     CountOffset: Cardinal;
+    // Kind 3: BGTZ with a negative word increment, possibly trapping.
+    CountStep: Word;
     // Counted inclusive word / exclusive halfword scans. The original
     // taken edge retires only complete mapped turns before the deadline.
     ScanKind, ScanSource, ScanTemp, ScanCounter, ScanDest, ScanValue, ScanPred: Byte;
@@ -425,9 +434,11 @@ type
     function JitEmitFloatRegion(B: PEEBlock; First: Integer): Integer;
     function SyncVFPair: Boolean;
     function JitReadVFPair(B: PEEBlock; First: Integer): Boolean;
+    function JitEmitStoreSpan(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
     function JitEmitVFTransfers(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
     function BeginVFRegisters: Boolean;
     function BeginVFTransfers(Base, Offset, Bytes: Integer): PByte;
+    function BeginVFAddress(Value: Cardinal; Offset, Bytes: Integer): PByte;
     procedure EndVFControl(Written: Cardinal; Count: Integer; I: PEEInst);
     procedure EndVFTransfers(Written, Last: Cardinal; Count: Integer);
     function JitMappedFloatPlan(B: PEEBlock; First: Integer; out Past: Integer): PEEFloatMappedPlan;
@@ -948,6 +959,11 @@ begin
   Result := nil;
 end;
 
+function TEECop2.EmitIdleMacro(J: TJitAsm; Op: Cardinal; Arithmetic: Boolean; Slow: TJitLabel): Boolean;
+begin
+  Result := False;
+end;
+
 function TEECop2.MacroRoutine(Op: Cardinal; out Target: Pointer; out Running: PBoolean): Pointer;
 begin
   Target := nil;
@@ -969,6 +985,17 @@ end;
 procedure TEECop2.EndVFTransfers(Written, Last: Cardinal; Count: Integer);
 begin
 end;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+function TEECop2.VFTransferShadow: PPS2Reg128;
+begin
+  Result := nil;
+end;
+
+procedure TEECop2.EmitVFChanges(J: TJitAsm; Count: Integer; Last: Cardinal);
+begin
+end;
+{$ENDIF}
 
 function TEECop2.RunningFlag: PBoolean;
 begin
@@ -7100,8 +7127,13 @@ end;
 
 function TEECPU.BeginVFTransfers(Base, Offset, Bytes: Integer): PByte;
 begin
+  Result := BeginVFAddress(Cardinal(S.GPR[Base].Lo), Offset, Bytes);
+end;
+
+function TEECPU.BeginVFAddress(Value: Cardinal; Offset, Bytes: Integer): PByte;
+begin
   Result := nil;
-  var A := Cardinal(Int64(Cardinal(S.GPR[Base].Lo)) + Offset) and not Cardinal(15);
+  var A := Cardinal(Int64(Value) + Offset) and not Cardinal(15);
   var P := FReadMap[A shr 12];
   if (P = nil) or (Integer(A and $FFF) + Bytes > 4096) then
     Exit;
@@ -7123,6 +7155,118 @@ begin
   FCop2.EndVFTransfers(Written, Last, Count);
 end;
 
+// A run of SDL/SDR with a common, unchanged base. Resolve the whole
+// span before the first change. Aliasing stores still read their aligned
+// doubleword at the original instruction, after any earlier store.
+function TEECPU.JitEmitStoreSpan(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
+begin
+  Result := 0;
+  var Base := B.Insts[First].S;
+  var Start := Integer(B.Insts[First].Imm) and not 7;
+  var Last := Start;
+  var Past := First;
+  var Stores := 0;
+  for var K := First to Min(First + 15, B.Count - 1) do
+  begin
+    var I := B.Insts + K;
+    if I.Flags <> 0 then
+      Break;
+    var H := I.Handler;
+    if (H = @TEECPU.OpSDL) or (H = @TEECPU.OpSDR) then
+    begin
+      if I.S <> Base then
+        Break;
+      var Offset := Integer(I.Imm) and not 7;
+      Start := Min(Start, Offset);
+      Last := Max(Last, Offset);
+      Inc(Stores);
+      Past := K + 1;
+    end
+    else if (H = @TEECPU.OpSLL) or (H = @TEECPU.OpSRL) or (H = @TEECPU.OpDSRL)
+      or (H = @TEECPU.OpMMIKernel) or (FMMIKernels and (H = @TEECPU.OpMMI)
+      and ((I.Op and $3F) = $30) and (I.Sa = 4)) then
+    begin
+      if I.D = Base then
+        Break;
+    end
+    else if (H = @TEECPU.OpANDI) or (H = @TEECPU.OpADDIU) then
+    begin
+      if I.T = Base then
+        Break;
+    end
+    else if H <> @TEECPU.OpNOP then
+      Break;
+  end;
+  var Bytes := Last - Start + 8;
+  if (Stores < 3) or (Bytes > 4096) then
+    Exit;
+
+  var J := FJit;
+  var O := EEJitOff;
+  var Original := J.NewLabel;
+  Done := J.NewLabel;
+  // An aligned base makes all masks and shifts compile-time constants.
+  J.Move(jw32, JT0, JMem(jrSelf, O.GPR + Base * SizeOf(TPS2Reg128)));
+  if Start <> 0 then
+    J.Alu(jaAdd, jw32, JT0, JImm(Start));
+  J.BranchTest(jcNe, jw32, JT0, JImm(7), Original);
+  J.Move(jw32, JT1, JT0);
+  J.Shift(jsShr, jw32, jrT1, 12);
+  J.Alu(jaAnd, jw32, JT0, JImm($FFF));
+  J.Branch(jcGt, jw32, JT0, JImm(4096 - Bytes), Original);
+  J.LoadIndexedPointer(jrS0, jrS4, jrT1);
+  J.BranchTest(jcEq, jw64, JS0, JS0, Original);
+  J.Move(jw64, JT2, JMem(jrSelf, O.WriteMap));
+  J.LoadIndexedPointer(jrT2, jrT2, jrT1);
+  J.Branch(jcNe, jw64, JS0, JT2, Original);
+  J.Move(jw64, JS1, JMem(jrSelf, O.GenMap));
+  J.LoadIndexedPointer(jrS1, jrS1, jrT1);
+  J.BranchTest(jcEq, jw64, JS1, JS1, Original);
+  J.Alu(jaAdd, jw64, JS0, JT0);
+  J.Call(@TEECPU.MappedMemoryStable, [JSelf, JS0, JImm(Bytes)]);
+  J.BranchTest(jcEq, jw8, JT0, JT0, Original);
+
+  var Registers := Default(TEEJitRegisters);
+  for var K := First to Past - 1 do
+  begin
+    var I := B.Insts + K;
+    if (I.Handler <> @TEECPU.OpSDL) and (I.Handler <> @TEECPU.OpSDR) then
+    begin
+      var Stop: TJitLabel := -1;
+      var Fallback: TEEJitFallback;
+      if not JitEmitOwn(I, Stop, Registers, 0, Fallback) or (Stop >= 0) then
+        raise Exception.Create('Unexpected instruction in partial stores');
+      Continue;
+    end;
+    var Target := JMem(jrS0, (Integer(I.Imm) and not 7) - Start);
+    var Bits := Integer(I.Imm and 7) * 8;
+    var Direction := jsShl;
+    if I.Handler = @TEECPU.OpSDL then
+    begin
+      Direction := jsShr;
+      Bits := 56 - Bits;
+    end;
+    J.Move(jw64, JT0, JMem(jrSelf, O.GPR + I.T * SizeOf(TPS2Reg128)));
+    if Bits <> 0 then
+    begin
+      var Keep: UInt64;
+      if Direction = jsShr then
+        Keep := High(UInt64) shl (64 - Bits)
+      else
+        Keep := High(UInt64) shr (64 - Bits);
+      J.Shift(Direction, jw64, jrT0, Bits);
+      J.Move(jw64, JT1, JImm(Int64(Keep)));
+      J.Alu(jaAnd, jw64, JT1, Target);
+      J.Alu(jaOr, jw64, JT0, JT1);
+    end;
+    J.Move(jw64, Target, JT0);
+    J.Alu(jaAdd, jw32, JMem(jrS1, 0), JImm(1));
+  end;
+  J.Jump(Done);
+  J.Bind(Original);
+  Result := Past;
+end;
+
 // Distinct VF destinations, with only non-trapping integer operations
 // between transfers. All loads use one stable page and one unchanged base.
 function TEECPU.JitEmitVFTransfers(B: PEEBlock; First: Integer; out Done: TJitLabel): Integer;
@@ -7132,6 +7276,8 @@ begin
   var Offset := 0;
   var Bytes := 0;
   var Modified: Cardinal := 0;
+  var SumAt := -1;
+  var SumDest := -1;
   var Written: Cardinal := 0;
   var Last: Cardinal := 0;
   var Count := 0;
@@ -7165,6 +7311,26 @@ begin
       if (Base <> I.S) or (Integer(I.Imm) <> Offset + Bytes) then
         Break;
     end
+    else if ((I.Handler = @TEECPU.OpADD) or (I.Handler = @TEECPU.OpADDI))
+      and (SumAt < 0) and (Count > 0) and (Bytes = 0) then
+    begin
+      // Only a sum of unchanged GPRs can be checked before the first
+      // transfer. Delay its write until the original instruction.
+      if (Modified and (Cardinal(1) shl I.S)) <> 0 then
+        Break;
+      if I.Handler = @TEECPU.OpADD then
+      begin
+        if (Modified and (Cardinal(1) shl I.T)) <> 0 then
+          Break;
+        SumDest := I.D;
+      end
+      else
+        SumDest := I.T;
+      if (SumDest <= 0) or (SumDest >= 32) then
+        Break;
+      SumAt := K;
+      Continue;
+    end
     else if (I.Handler = @TEECPU.OpMMIKernel) or (I.Handler = @TEECPU.OpADDU)
       or (I.Handler = @TEECPU.OpSLL) or (I.Handler = @TEECPU.OpSRL) or (I.Handler = @TEECPU.OpDSRL)
       or (FMMIKernels and (I.Handler = @TEECPU.OpMMI) and ((I.Op and $3F) = $09) and (I.Sa = 28)) then
@@ -7197,6 +7363,25 @@ begin
   var J := FJit;
   var Original := J.NewLabel;
   Done := J.NewLabel;
+  if SumAt >= Past then
+    SumAt := -1;
+  if SumAt >= 0 then
+  begin
+    var Add := B.Insts + SumAt;
+    J.Move(jw32, JS2, JMem(jrSelf, EEJitOff.GPR + Add.S * SizeOf(TPS2Reg128)));
+    J.SignExtend(jw32, jrS2);
+    if Add.Handler = @TEECPU.OpADD then
+    begin
+      J.Move(jw32, JT0, JMem(jrSelf, EEJitOff.GPR + Add.T * SizeOf(TPS2Reg128)));
+      J.SignExtend(jw32, jrT0);
+      J.Alu(jaAdd, jw64, JS2, JT0);
+    end
+    else
+      J.Alu(jaAdd, jw64, JS2, JImm(Int64(Integer(Add.Imm))));
+    J.Move(jw64, JT0, JS2);
+    J.SignExtend(jw32, jrT0);
+    J.Branch(jcNe, jw64, JS2, JT0, Original);
+  end;
   if Bytes = 0 then
   begin
     J.Call(@TEECPU.BeginVFRegisters, [JSelf]);
@@ -7204,15 +7389,31 @@ begin
   end
   else
   begin
-    J.Call(@TEECPU.BeginVFTransfers, [JSelf, JImm(Base), JImm(Offset), JImm(Bytes)]);
+    if (SumAt >= 0) and (Base = SumDest) then
+      J.Call(@TEECPU.BeginVFAddress, [JSelf, JS2, JImm(Offset), JImm(Bytes)])
+    else
+      J.Call(@TEECPU.BeginVFTransfers, [JSelf, JImm(Base), JImm(Offset), JImm(Bytes)]);
     J.BranchTest(jcEq, jw64, JT0, JT0, Original);
     J.Move(jw64, JS0, JT0);
   end;
   J.Move(jw64, JS1, JImm(Int64(NativeUInt(@FCop2.VF[0]))));
+  var Shadow := FCop2.VFTransferShadow;
+  var Delta := 0;
+  if Shadow <> nil then
+  begin
+    Delta := Integer(NativeInt(Shadow) - NativeInt(@FCop2.VF[0]));
+    // Only a trailing control write observes the final transfer.
+    J.Move(jw32, JS3, JImm(Count - 1 + Ord(ControlWrite)));
+  end;
   var Registers := Default(TEEJitRegisters);
   for var K := First to Past - 1 do
   begin
     var I := B.Insts + K;
+    if K = SumAt then
+    begin
+      J.Move(jw64, JMem(jrSelf, EEJitOff.GPR + SumDest * SizeOf(TPS2Reg128)), JS2);
+      Continue;
+    end;
     var From: TJitReg;
     var At, R: Integer;
     if I.Handler = @TEECPU.OpLQC2 then
@@ -7237,12 +7438,40 @@ begin
     end;
     J.VectorLoad(jv0, JMem(From, At));
     J.VectorStore(JMem(jrS1, R * 16), jv0);
+    if (Shadow <> nil) and (ControlWrite or (K < Past - 1)) then
+    begin
+      // Each destination occurs once. Compare the incoming bits directly,
+      // including signed zero and NaN payloads, before replacing the shadow.
+      var Previous := JMem(jrS1, Delta + R * 16);
+      J.VectorLoad(jv1, Previous);
+      J.EmitX64Bytes([$66, $0F, $76, $C8]); // pcmpeqd xmm1, xmm0
+      J.VectorStore(Previous, jv0);
+      J.VectorMask(jvmSign, jrT0, jv1);
+      // Only a four-lane match carries into bit four.
+      J.Alu(jaAdd, jw32, JT0, JImm(1));
+      J.Shift(jsShr, jw32, jrT0, 4);
+      J.Alu(jaSub, jw32, JS3, JT0);
+    end;
   end;
   if ControlWrite then
   begin
-    J.Call(@TEECPU.EndVFControl, [JSelf, JImm(Written), JImm(Count), JImm(Int64(NativeUInt(B.Insts + Past)))]);
+    if Shadow <> nil then
+    begin
+      FCop2.EmitVFChanges(J, Count + 1, 0);
+      // Only a plain VI1..15 write is admitted. Every VF has now
+      // been observed, including the last one before the control write.
+      var Control := B.Insts + Past;
+      var Index := Integer((Control.Op shr 11) and 31);
+      J.Move(jw32, JT0, JMem(jrSelf, EEJitOff.GPR + Control.T * SizeOf(TPS2Reg128)));
+      J.Alu(jaAnd, jw32, JT0, JImm($FFFF));
+      J.Move(jw32, JMem(jrS1, Integer(NativeInt(@FCop2.VI[Index]) - NativeInt(@FCop2.VF[0]))), JT0);
+    end
+    else
+      J.Call(@TEECPU.EndVFControl, [JSelf, JImm(Written), JImm(Count), JImm(Int64(NativeUInt(B.Insts + Past)))]);
     Inc(Past);
   end
+  else if Shadow <> nil then
+    FCop2.EmitVFChanges(J, Count, Last)
   else
     J.Call(@TEECPU.EndVFTransfers, [JSelf, JImm(Written xor Last), JImm(Last), JImm(Count)]);
   J.Jump(Done);
@@ -7256,18 +7485,24 @@ end;
 function TEECPU.JitEmitMacroBatch(B: PEEBlock; First: Integer; const Stops: TArray<TJitLabel>; out Done: TJitLabel): Integer;
 var
   Ops: array[0..31] of Cardinal;
+  Positions: array[0..31] of Integer;
   Count: Integer;
   Target: Pointer;
   Running: PBoolean;
 begin
   Result := 0;
   var Available := 0;
-  while (First + Available < B.Count) and (Available < Length(Ops)) do
+  for var K := First to B.Count - 1 do
   begin
-    var I := B.Insts + First + Available;
-    if (I.Handler <> @TEECPU.OpCOP2) or ((I.Op and $02000000) = 0)
-      or ((I.Flags and (IFSlot or IFBranch or IFEnd or IFLikely)) <> 0) then
+    var I := B.Insts + K;
+    if (Available = Length(Ops)) or (I.Flags <> 0) then
       Break;
+    // A plain NOP consumes a guest cycle but cannot observe the VU.
+    if (I.Op = 0) and (I.Handler = @TEECPU.OpNOP) then
+      Continue;
+    if (I.Handler <> @TEECPU.OpCOP2) or ((I.Op and $02000000) = 0) then
+      Break;
+    Positions[Available] := K;
     Ops[Available] := I.Op;
     Inc(Available);
   end;
@@ -7285,14 +7520,14 @@ begin
   J.Call(Routine, [JImm(Int64(NativeUInt(Target))), JAddr(jrSelf, O.ExitRequest)]);
   J.BranchTest(jcEq, jw32, JT0, JT0, Done);
   J.Move(jw8, JMem(jrSelf, O.Stop), JImm(StopLeave));
-  // A batched macro and its scalar fallback share each precise exit.
+  // Map the retired macro count back to the original EE instruction.
   for var K := 0 to Count - 1 do
-    Stops[First + K] := J.NewLabel;
+    Stops[Positions[K]] := J.NewLabel;
   for var K := 1 to Count - 1 do
-    J.Branch(jcEq, jw32, JT0, JImm(K), Stops[First + K - 1]);
-  J.Jump(Stops[First + Count - 1]);
+    J.Branch(jcEq, jw32, JT0, JImm(K), Stops[Positions[K - 1]]);
+  J.Jump(Stops[Positions[Count - 1]]);
   J.Bind(Original);
-  Result := First + Count;
+  Result := Positions[Count - 1] + 1;
 end;
 
 function TEECPU.JitCompile(B: PEEBlock): Pointer;
@@ -7468,6 +7703,9 @@ begin
       if not FJitDiagnostics and (MappedPast = 0) and (MacroPast = 0)
         and ((B.Insts[K].Handler = @TEECPU.OpLQC2) or (B.Insts[K].Handler = @TEECPU.OpCOP2)) then
         MappedPast := JitEmitVFTransfers(B, K, MappedDone);
+      if not FJitDiagnostics and (MappedPast = 0) and (MacroPast = 0) and J.Has(jrS4)
+        and ((B.Insts[K].Handler = @TEECPU.OpSDL) or (B.Insts[K].Handler = @TEECPU.OpSDR)) then
+        MappedPast := JitEmitStoreSpan(B, K, MappedDone);
       if FloatEnabled and (MappedPast = 0) then
       begin
         var Plan := JitMappedFloatPlan(B, K, MappedPast);
@@ -7562,13 +7800,24 @@ begin
       if ((I.Op shr 26) = $12) and ((I.Op and $02000000) <> 0) then
         Routine := FCop2.MacroRoutine(I.Op, Target, Running);
       var Done := J.NewLabel;
-      if Routine <> nil then
+      var Handler := J.NewLabel;
+      var Direct := False;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+      // Only a single macro with no live EE register allocation can lend
+      // the frame to VU0. Keep the existing handler and precise stop exit.
+      if (I.Op shr 25 = $25) and not FJitDiagnostics and (Kept = 0)
+        and (MappedPast = 0) and (MacroPast = 0) then
+        Direct := FCop2.EmitIdleMacro(J, I.Op, Routine <> nil, Handler);
+{$ENDIF}
+      if Direct or (Routine <> nil) then
       begin
-        var Handler := J.NewLabel;
-        J.Move(jw64, JT1, JImm(Int64(NativeUInt(Running))));
-        J.Move(jw8, JT0, JMem(jrT1, 0));
-        J.BranchTest(jcNe, jw8, JT0, JT0, Handler);
-        J.Call(Routine, [JImm(Int64(NativeUInt(Target)))]);
+        if not Direct then
+        begin
+          J.Move(jw64, JT1, JImm(Int64(NativeUInt(Running))));
+          J.Move(jw8, JT0, JMem(jrT1, 0));
+          J.BranchTest(jcNe, jw8, JT0, JT0, Handler);
+          J.Call(Routine, [JImm(Int64(NativeUInt(Target)))]);
+        end;
         J.Move(jw8, JT0, JMem(jrSelf, O.ExitRequest));
         J.BranchTest(jcEq, jw8, JT0, JT0, Done);
         J.Move(jw8, JMem(jrSelf, O.Stop), JImm(StopLeave));
@@ -7799,13 +8048,10 @@ begin
   J.Move(jw64, JT3, JMem(jrT3, 0));
   J.BranchTest(jcEq, jw64, JT3, JT3, Alternatives);
   J.Branch(jcNe, jw32, JMem(jrT3, O.BPC), JT0, Alternatives);
-  // Its code pages unchanged since it was found valid (else JitLink checks).
+  // The primary link has a single code generation. Check both in the shared dispatcher.
   J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr));
   J.Move(jw32, JT4, JMem(jrT4, 0));
   J.Branch(jcNe, jw32, JT4, JMem(jrT3, O.BGen), Link);
-  J.Move(jw64, JT4, JMem(jrT3, O.BGenPtr2));
-  J.Move(jw32, JT4, JMem(jrT4, 0));
-  J.Branch(jcNe, jw32, JT4, JMem(jrT3, O.BGen2), Link);
   B.ChainExits[K].Checked := J.Here;
   // RunBlocks's PC history.
   J.Move(jw32, JT5, JMem(jrSelf, O.HistoryPos));
@@ -7891,6 +8137,13 @@ begin
       Remember(Next, True);
       Exit;
     end;
+  // A delay slot can reach a second page. Keep those targets on the
+  // path that validates both counters before entering the native block.
+  if Next.GenPtr <> Next.GenPtr2 then
+  begin
+    Remember(Next, True);
+    Exit;
+  end;
   Remember(B.Chain[K], True);
   B.Chain[K] := Next;
 end;
@@ -8170,6 +8423,42 @@ var
     SlowCall(Slow, Done);
   end;
 
+  // Store left/right reads and writes one aligned word or doubleword.
+  // Use the handler for separate mappings, including read-only and device
+  // pages, before reading any guest data or changing the generation.
+  procedure MergeStore(W: TJitWidth; LastByte: Integer; Direction: TJitShift);
+  begin
+    var Slow := J.NewLabel;
+    var Done := J.NewLabel;
+    Address(O.ReadMap, 0, $FFFFFFFF, Slow, True);
+    J.Move(jw64, JT3, JMem(jrSelf, O.WriteMap));
+    J.LoadIndexedPointer(jrT3, jrT3, jrT1);
+    J.Branch(jcNe, jw64, JT2, JT3, Slow);
+    J.Move(jw64, JT4, JMem(jrSelf, O.GenMap));
+    J.LoadIndexedPointer(jrT4, jrT4, jrT1);
+    J.BranchTest(jcEq, jw64, JT4, JT4, Slow);
+
+    // T0 is the byte offset. Shift an all-ones value by the same count
+    // as the source, then invert it to select the original memory bytes.
+    J.Move(jw32, JT1, JT0);
+    J.Alu(jaAnd, jw32, JT0, JImm(not LastByte));
+    J.Alu(jaAdd, jw64, JT2, JT0);
+    J.Alu(jaAnd, jw32, JT1, JImm(LastByte));
+    if Direction = jsShr then
+      J.Alu(jaXor, jw32, JT1, JImm(LastByte));
+    J.Shift(jsShl, jw32, jrT1, 3);
+    J.Move(W, JT3, JImm(-1));
+    J.Move(W, JT0, G(I.T));
+    J.ShiftVariable(Direction, W, jrT3);
+    J.ShiftVariable(Direction, W, jrT0);
+    J.Alu(jaXor, W, JT3, JImm(-1));
+    J.Alu(jaAnd, W, JT3, JMem(jrT2, 0));
+    J.Alu(jaOr, W, JT0, JT3);
+    J.Move(W, JMem(jrT2, 0), JT0);
+    J.Alu(jaAdd, jw32, JMem(jrT4, 0), JImm(1));
+    SlowCall(Slow, Done);
+  end;
+
   // A halfword load (LH, LHU): its two bytes, little-endian.
   procedure Load16(Sign: Boolean);
   begin
@@ -8351,6 +8640,14 @@ begin
     Load(jw8, True, 0)
   else if H = @TEECPU.OpLBU then
     Load(jw8, False, 0)
+  else if H = @TEECPU.OpSWL then
+    MergeStore(jw32, 3, jsShr)
+  else if H = @TEECPU.OpSWR then
+    MergeStore(jw32, 3, jsShl)
+  else if H = @TEECPU.OpSDL then
+    MergeStore(jw64, 7, jsShr)
+  else if H = @TEECPU.OpSDR then
+    MergeStore(jw64, 7, jsShl)
   else if H = @TEECPU.OpSW then
     Store(jw32, 3)
   else if H = @TEECPU.OpSD then
@@ -8362,10 +8659,19 @@ begin
     var Slow := J.NewLabel;
     var Done := J.NewLabel;
     Address(O.ReadMap, 0, not Cardinal(15), Slow);
-    J.Move(jw64, JT0, JMem(jrT2, 0));
-    J.Move(jw64, G(I.T), JT0);
-    J.Move(jw64, JT0, JMem(jrT2, 8));
-    J.Move(jw64, GHi(I.T), JT0);
+    // A retained low half lives in a host integer register until spill.
+    if J.HasVectors and (Registers[I.T] = jrSelf) then
+    begin
+      J.VectorLoad(jv0, JMem(jrT2, 0));
+      J.VectorStore(G(I.T), jv0);
+    end
+    else
+    begin
+      J.Move(jw64, JT0, JMem(jrT2, 0));
+      J.Move(jw64, G(I.T), JT0);
+      J.Move(jw64, JT0, JMem(jrT2, 8));
+      J.Move(jw64, GHi(I.T), JT0);
+    end;
     SlowCall(Slow, Done);
   end
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
@@ -8533,37 +8839,22 @@ begin
     Shift64(jsShr, True)
   else if H = @TEECPU.OpDSRAV then
     Shift64(jsSar, True)
-  else if (H = @TEECPU.OpADD) or (H = @TEECPU.OpSUB) then
+  else if (H = @TEECPU.OpADD) or (H = @TEECPU.OpSUB) or (H = @TEECPU.OpADDI) then
   begin
     var Slow := J.NewLabel;
     var Done := J.NewLabel;
+    var Dest := I.D;
     J.Move(jw32, JT0, G(I.S));
-    J.SignExtend(jw32, jrT0);
-    J.Move(jw32, JT1, G(I.T));
-    J.SignExtend(jw32, jrT1);
-    if H = @TEECPU.OpADD then
-      J.Alu(jaAdd, jw64, JT0, JT1)
+    if H = @TEECPU.OpADDI then
+    begin
+      Dest := I.T;
+      J.CheckedAddSub32(jaAdd, Imm32, Slow);
+    end
+    else if H = @TEECPU.OpSUB then
+      J.CheckedAddSub32(jaSub, G(I.T), Slow)
     else
-      J.Alu(jaSub, jw64, JT0, JT1);
-    J.Move(jw64, JT1, JT0);
-    J.SignExtend(jw32, jrT1);
-    J.Branch(jcNe, jw64, JT0, JT1, Slow);
-    J.Move(jw64, G(I.D), JT0);
-    SlowCall(Slow, Done);
-  end
-  else if H = @TEECPU.OpADDI then
-  begin
-    // The 64-bit sum of the sign-extended operands, unless it is not its
-    // own sign extension from 32 bits (overflow: the handler raises it).
-    var Slow := J.NewLabel;
-    var Done := J.NewLabel;
-    J.Move(jw32, JT0, G(I.S));
-    J.SignExtend(jw32, jrT0);
-    J.Alu(jaAdd, jw64, JT0, Imm32);
-    J.Move(jw64, JT1, JT0);
-    J.SignExtend(jw32, jrT1);
-    J.Branch(jcNe, jw64, JT0, JT1, Slow);
-    J.Move(jw64, G(I.T), JT0);
+      J.CheckedAddSub32(jaAdd, G(I.T), Slow);
+    J.Move(jw64, G(Dest), JT0);
     SlowCall(Slow, Done);
   end
   else if H = @TEECPU.OpLWC1 then
@@ -8750,10 +9041,19 @@ begin
     var Slow := J.NewLabel;
     var Done := J.NewLabel;
     Address(O.WriteMap, 0, not Cardinal(15), Slow);
-    J.Move(jw64, JT3, G(I.T));
-    J.Move(jw64, JMem(jrT2, 0), JT3);
-    J.Move(jw64, JT3, GHi(I.T));
-    J.Move(jw64, JMem(jrT2, 8), JT3);
+    // A retained low half lives in a host integer register until spill.
+    if J.HasVectors and (Registers[I.T] = jrSelf) then
+    begin
+      J.VectorLoad(jv0, G(I.T));
+      J.VectorStore(JMem(jrT2, 0), jv0);
+    end
+    else
+    begin
+      J.Move(jw64, JT3, G(I.T));
+      J.Move(jw64, JMem(jrT2, 0), JT3);
+      J.Move(jw64, JT3, GHi(I.T));
+      J.Move(jw64, JMem(jrT2, 8), JT3);
+    end;
     Generation;
     SlowCall(Slow, Done);
   end
@@ -9377,6 +9677,18 @@ begin
   if OtherCount = 1 then
   begin
     var I := B.Insts + Others[0];
+    if (Br.Handler = @TEECPU.OpBGTZ) and (I.S = Tested) and (I.T = Tested) and (Tested in [1..31])
+      and ((I.Handler = @TEECPU.OpADDI) or ((I.Handler = @TEECPU.OpADDIU) and (I.Imm <> $FFFFFFFF)))
+      and (Integer(I.Imm) < 0) then
+    begin
+      B.CountKind := 3;
+      B.CountReg := Tested;
+      B.CountStep := -Integer(I.Imm);
+      B.CountCmp := 255;
+      B.CountWide := False;
+      B.CountAfter := Others[0] = B.Count - 1;
+      Exit;
+    end;
     if ((I.Handler <> @TEECPU.OpADDIU) and (I.Handler <> @TEECPU.OpDADDIU)) or (I.Imm <> $FFFFFFFF) or
       (I.S <> I.T) or (I.T = 0) or (I.T > 31) then
       Exit;
@@ -9462,7 +9774,16 @@ begin
   end;
   // Turns up to and with the one that leaves the loop.
   var Turns: Int64;
-  if B.CountCmp = 255 then
+  if B.CountKind = 3 then
+  begin
+    // The first iteration already executed. Subtracting a signed 16-bit
+    // step from a positive word cannot overflow. Leave the exit iteration
+    // to the CPU, including the decrement in a possible delay slot.
+    if C0 <= 0 then
+      Exit;
+    Turns := (C0 - 1) div B.CountStep + 1 + Ord(B.CountAfter);
+  end
+  else if B.CountCmp = 255 then
   begin
     if B.CountAfter then
     begin
@@ -9505,7 +9826,14 @@ begin
   var K := Min(Turns - 1, Allowed);
   if K <= 0 then
     Exit;
-  if B.CountKind = 2 then
+  if B.CountKind = 3 then
+  begin
+    S.GPR[B.CountReg].Lo := UInt64(C0 - K * B.CountStep);
+    // Only the last lap of the history ring needs stores.
+    if K > Length(PCHistory) then
+      PCHistoryPos := Integer(Add32(Cardinal(PCHistoryPos), Cardinal(K - Length(PCHistory))));
+  end
+  else if B.CountKind = 2 then
   begin
     var C := Sub32(Cardinal(C0), Cardinal(K));
     PCardinal(P + (A and $FFF))^ := C;

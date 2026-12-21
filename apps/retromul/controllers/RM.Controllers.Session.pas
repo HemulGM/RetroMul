@@ -24,6 +24,7 @@ type
     FFrameRateStatus: TEmulatorFrame;
     FFrameRateTime, FLastRateDisplay: Int64;
     FShowingFinished: Boolean;
+    FControlsHintUntil: UInt64;
     {$IFDEF ISMOBILE}
     FStartupMenuPending: Boolean;
     {$ENDIF}
@@ -102,12 +103,12 @@ type
 implementation
 
 uses
-  RM.Version, System.SyncObjs, System.UITypes, RM.Input, System.IOUtils,
-  System.Diagnostics, System.Net.URLClient, FMX.Forms, FMX.Objects,
-  FMX.OpenDialog, Core.Storage, Core.EmulatorFactory, Core.InputConfig,
-  Core.Platforms, Core.CD.Physical, RM.Gamepad, RM.Dialogs, RM.Styles,
-  Core.SavePaths, Core.PlatformServices, NES.Types, RA.Account, RA.Console,
-  RA.Hash, RA.Runtime, RA.Session,
+  RM.Version, RM.Input.Runtime, System.SyncObjs, System.UITypes, RM.Input,
+  System.IOUtils, System.Diagnostics, System.Net.URLClient, FMX.Forms,
+  FMX.Objects, FMX.OpenDialog, Core.Storage, Core.EmulatorFactory,
+  Core.InputConfig, Core.Platforms, Core.CD.Physical, RM.Gamepad, RM.Dialogs,
+  RM.Styles, Core.SavePaths, Core.PlatformServices, NES.Types, RA.Account,
+  RA.Console, RA.Hash, RA.Runtime, RA.Session,
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ELSE}
@@ -774,7 +775,7 @@ begin
   begin
     FStartupMenuPending := False;
     if FState.Session.UserPaused and not FState.Session.EmulationFaulted then
-      FView.OpenMobileGameMenu;
+      FView.OpenGameMenu;
   end;
   {$ENDIF}
 end;
@@ -783,7 +784,7 @@ procedure TSessionController.FormCloseQuery(Sender: TObject; var CanClose: Boole
 begin
   if not CanClose then
     Exit;
-  {$IFDEF MSWINDOWS}
+  {$IFNDEF ISMOBILE}
   if not FState.Session.SnapshotBusy then
   begin
     FState.Window.WindowStateSaveAttempted := True;
@@ -1163,6 +1164,9 @@ begin
   {$IFDEF ISMOBILE}
   // The autosave choice and explicit snapshot selection converge here.
   StartPaused := (SnapshotName <> '') and FState.Preferences.StartPaused;
+  {$ELSE}
+  if (FState.Browser.View <> nil) and FState.Browser.View.GamepadMode then
+    StartPaused := False;
   {$ENDIF}
   var platform := PlatformId;
   var Generation := FLoadGeneration;
@@ -1484,6 +1488,7 @@ begin
 
   FState.Session.UserPaused := StartPaused;
   FState.Session.AutoPaused := False;
+  FState.Session.AutoPaused := False;
 
   var VideoIni := FState.Session.Storage.ReadConfig(FState.Session.Emulation.Config.FileName);
   try
@@ -1528,8 +1533,10 @@ begin
       FView.LayoutClient.Visible := True;
       FState.Browser.ViewingLibrary := False;
       FView.LayoutClient.SetFocus;
+      {$IFNDEF ISMOBILE}
       if FState.Preferences.StartFullscreen and not FView.FullScreen then
         FView.SwitchFullScreen;
+      {$ENDIF}
     end;
     FView.SyncActivity;
     FView.SetStatus(FState.Session.PlatformTitle + ' - ' + FState.Session.RomDisplayName);
@@ -1537,11 +1544,6 @@ begin
     FView.StopOnError;
     raise;
   end;
-
-  {$IFDEF ISMOBILE}
-  if not FView.FullScreen then
-    FView.SwitchFullScreen;
-  {$ENDIF}
 end;
 
 procedure TSessionController.ButtonCloseRomClick(Sender: TObject);
@@ -1603,13 +1605,8 @@ begin
     Exit;
   FStopping := True;
   try
-    if FView.FullScreen then
-    try
-      FView.SwitchFullScreen;
-    except
-      on E: Exception do
-        RememberError(E);
-    end;
+    // Closing may be synchronous or resumed after the autosave callback.
+    var Closing := FCloseAfterStop or (TFmxFormState.Closing in FView.FormState);
 
     try
       FView.FormDeactivate(FView);
@@ -1642,7 +1639,7 @@ begin
           RememberError(E);
       end;
     end;
-    if FState.Browser.View <> nil then
+    if not Closing and (FState.Browser.View <> nil) then
       FView.LibraryBack(FView);
     FState.Session.PendingLaunchChoice := False;
     FState.Session.OpeningRom := False;
@@ -1925,6 +1922,24 @@ begin
       FView.LabelPaused.Text := FState.Session.PausedTitle;
   end;
   Paused := Paused or Finished;
+  {$IFNDEF ISMOBILE}
+  if (FControlsHintUntil = 0) and not Paused and (FState.Session.Emulation <> nil) and
+    not FState.Session.OpeningRom and not FState.Browser.ViewingLibrary and
+    (FState.Browser.View <> nil) and FState.Browser.View.GamepadMode then
+  begin
+    var Context := Default(TInputRuntimeContext);
+    Context.Host := FPlatformHost;
+    var HelpKey := PlatformInputHandler(FState.Input.SystemId).KeyPolicy(Context).ControlsHelpKey;
+    FView.LabelControlsHint.Text := Translate('Hold Start 1 s') + '  ·  ' + Translate('Game menu') + sLineBreak +
+      HelpKey + '  ·  ' + Translate('Controls') + '       Home  ·  ' + Translate('Library');
+    FView.LayoutControlsHint.Visible := True;
+    FView.LayoutControlsHint.BringToFront;
+    FControlsHintUntil := TThread.GetTickCount64 + 5000;
+  end;
+  if FView.LayoutControlsHint.Visible and (Paused or FState.Browser.ViewingLibrary or
+    (FState.Session.Emulation = nil) or (TThread.GetTickCount64 >= FControlsHintUntil)) then
+    FView.LayoutControlsHint.Visible := False;
+  {$ENDIF}
   Paused := Paused and not FView.LayoutMobileMenuOverlay.Visible;
   FView.ImageCanvas.Opacity := IfThen(Paused, 0.5, 1);
   var ShowOverlay := Paused and not FState.Browser.ViewingLibrary and (FState.Help.View = nil) and (FState.Settings.View = nil);

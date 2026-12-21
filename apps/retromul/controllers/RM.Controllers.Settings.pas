@@ -12,6 +12,8 @@ type
   TSettingsController = class(TMainController)
   private
     function RuntimeContext: TSettingsRuntimeContext;
+    procedure SelectCurrentConfig;
+    procedure ControlsApplied(Sender: TObject);
     procedure LibraryCatalogChanged(Sender: TObject);
     procedure LaunchHiddenGame(Sender: TObject; const Game: THiddenLibraryGame);
     procedure CloseSettings(const AfterClose: TProc = nil);
@@ -31,9 +33,9 @@ implementation
 
 uses
   System.Classes, System.Math, System.UITypes, FMX.Types, RM.Gamepad,
-  RM.Settings, RM.ControlsHelp, RM.Styles, RM.Dialogs, RM.Gamepad.Base,
-  RM.Main.State, Core.Emulation, Core.Storage, Core.Audio.Output,
-  PCM.Audio.Backend, RA.Account, RA.Protocol;
+  RM.Controls.Lifetime, RM.Input.Runtime, RM.Settings, RM.ControlsHelp,
+  RM.Styles, RM.Dialogs, RM.Gamepad.Base, RM.Main.State, Core.Emulation,
+  Core.Storage, Core.Audio.Output, PCM.Audio.Backend, RA.Account, RA.Protocol;
 
 function TSettingsController.RuntimeContext: TSettingsRuntimeContext;
 begin
@@ -98,9 +100,10 @@ begin
       Ini.ReadInteger('General', 'GamepadScale', 100), 50, 200) / 100;
     TVirtualGamepadControl.TouchHapticsEnabled := Ini.ReadBool('General', 'TouchHaptics', True);
     FState.Preferences.PauseOnFocusLoss := Ini.ReadBool('General', 'PauseOnFocusLoss', True);
-    FState.Preferences.StartFullscreen := Ini.ReadBool('General', 'StartFullscreen', False);
     {$IFDEF ISMOBILE}
     FState.Preferences.StartPaused := Ini.ReadBool('General', 'StartPaused', False);
+    {$ELSE}
+    FState.Preferences.StartFullscreen := Ini.ReadBool('General', 'StartFullscreen', False);
     {$ENDIF}
     FState.Preferences.HideVirtualPeripheral := Ini.ReadBool('General', 'HideVirtualPeripheral', False);
     var GamepadVisibility := Ini.ReadString('General', 'VirtualGamepadVisibility', 'auto').Trim.ToLower;
@@ -140,8 +143,9 @@ begin
     Exit;
   end;
 
+  var Picture := (FState.Browser.View <> nil) and FState.Browser.View.GamepadMode;
   {$IFNDEF ISMOBILE}
-  if FView.FullScreen then
+  if FView.FullScreen and not Picture then
     FView.SwitchFullScreen;
   {$ENDIF}
   if FState.Session.SnapshotBusy or (FState.Settings.View <> nil) or FState.Session.OpeningRom then
@@ -170,8 +174,11 @@ begin
   end;
   FState.Settings.View := TSettingsView.CreateSettings(FView, FState.Session.Storage, FState.Input.Manager,
     GameName, GameLocation, GameSettingsId, '', FState.AchievementAccount);
-  if (GameSettingsId <> '') and FState.Session.HasPresentedFrame then
-    FState.Settings.View.SetGamePreview(PlatformPresentation(FState.Input.SystemId).SettingsPageId, FView.ImageCanvas);
+  // A paused library session has a live frame but is not a per-game settings editor.
+  if FState.Session.HasPresentedFrame and (FState.Session.Emulation <> nil) and
+    not FState.Session.EmulationFaulted and not Finished and ((GameSettingsId <> '') or Picture) then
+    FState.Settings.View.SetGamePreview(PlatformPresentation(FState.Input.SystemId).SettingsPageId,
+      FState.Session.RomDisplayName, FView.ImageCanvas);
   FState.Settings.View.OnLaunchHiddenGame := LaunchHiddenGame;
   if FState.Browser.View <> nil then
   begin
@@ -194,6 +201,8 @@ begin
   FState.Settings.View.OnClose := FView.SettingsClose;
   FView.LayoutClient.Visible := False;
   FState.Settings.View.BringToFront;
+  if Picture then
+    FState.Settings.View.EnablePicture(FState.Browser.View);
   if (Sender <> nil) and (Sender = FState.Browser.View) then
     FState.Settings.View.FocusFirstSetting;
   FView.SyncActivity;
@@ -221,14 +230,7 @@ begin
   if FState.Session.Emulation <> nil then
   begin
     var Config := FState.Session.Emulation.Config;
-    var Location: IEmulatorConfigLocation;
-    if Supports(Config, IEmulatorConfigLocation, Location) then
-    begin
-      var Path := GameConfigFile(FState.Session.Storage, FState.Session.Emulation.SystemId, FState.Session.RomLocation);
-      if not FState.Session.Storage.Exists(Path) then
-        Path := FState.Session.Storage.ConfigFile(FState.Session.Emulation.SystemId);
-      Location.SetConfigFileName(Path);
-    end;
+    SelectCurrentConfig;
     var Ini := FState.Session.Storage.ReadConfig(Config.FileName);
     try
       PlatformSettingsHandler(FState.Input.SystemId).Apply(RuntimeContext, Ini);
@@ -345,6 +347,25 @@ begin
     end);
 end;
 
+procedure TSettingsController.SelectCurrentConfig;
+begin
+  var Core := FState.Session.Emulation;
+  var Location: IEmulatorConfigLocation;
+  if Supports(Core.Config, IEmulatorConfigLocation, Location) then
+  begin
+    var Path := GameConfigFile(FState.Session.Storage, Core.SystemId, FState.Session.RomLocation);
+    if not FState.Session.Storage.Exists(Path) then
+      Path := FState.Session.Storage.ConfigFile(Core.SystemId);
+    Location.SetConfigFileName(Path);
+  end;
+end;
+
+procedure TSettingsController.ControlsApplied(Sender: TObject);
+begin
+  SelectCurrentConfig;
+  FView.ReloadHostInputBindings;
+end;
+
 procedure TSettingsController.ControlsHelpClick(Sender: TObject);
 begin
   if FState.Help.View <> nil then
@@ -367,6 +388,14 @@ begin
     FState.Help.View.Align := TAlignLayout.Contents;
     FState.Help.View.OnClose := FView.ControlsHelpClose;
     FState.Help.View.OnSettings := FView.ControlsHelpSettings;
+    if (FState.Browser.View <> nil) and FState.Browser.View.GamepadMode then
+    begin
+      var Context := Default(TInputRuntimeContext);
+      Context.Host := FPlatformHost;
+      FState.Help.View.EnablePicture(FState.Session.Emulation.SystemId, FState.Session.RomLocation,
+        FState.Session.RomDisplayName, PlatformInputHandler(FState.Input.SystemId).KeyPolicy(Context).ControlsHelpKey,
+        ControlsApplied, FState.Browser.View.PictureMotion);
+    end;
     FState.Help.View.BringToFront;
   except
     FreeAndNil(FState.Help.View);
@@ -402,7 +431,13 @@ begin
       if not Alive() then
         Exit;
 
-      FreeAndNil(FState.Help.View);
+      var Help := FState.Help.View;
+      FState.Help.View := nil;
+      if Help <> nil then
+      begin
+        Help.DetachInput;
+        RetireControl(Help);
+      end;
       FState.Help.Closing := False;
       if (FState.Session.Emulation <> nil) and
         not FState.Help.WasPaused and

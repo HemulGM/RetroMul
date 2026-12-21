@@ -4,17 +4,57 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Types, System.UITypes, FMX.Types,
-  FMX.Controls, FMX.Forms, FMX.Layouts, FMX.Objects, FMX.StdCtrls,
-  FMX.Controls.Presentation, FMX.Edit, FMX.ListBox, FMXInput, RM.ScreenScraper;
+  FMX.Graphics, FMX.Controls, FMX.Forms, FMX.Menus, FMX.Layouts, FMX.Objects,
+  FMX.StdCtrls, FMX.Controls.Presentation, FMX.Edit, FMX.ListBox, FMXInput,
+  RM.ScreenScraper, Core.Storage.Types, RM.LibraryNavigation;
 
 type
   TRetroDialogKind = (Information, Warning, Error, Confirmation, Loading, PlatformChoice, OpticalDriveChoice, HiddenGames);
 
   TRetroDialogChoice = (Accept, Alternative, Cancel);
 
+  {$SCOPEDENUMS ON}
+  TSnapshotCommand = (Slot, Load, Overwrite, Rename, Delete, Cancel, ConfirmOverwrite, ConfirmDelete);
+  {$SCOPEDENUMS OFF}
+
+  TSnapshotMenuItem = class(TMenuItem)
+  public
+    Snapshot: TStorageSnapshot;
+    Command: TSnapshotCommand;
+    OnExpand: TNotifyEvent;
+  end;
+
+  TPictureKeyboard = record
+    const
+      NameLimit = 40;
+  private
+    Alternate, Portuguese, Upper, Selected, Typing: Boolean;
+    Layer: Integer;
+    Aim: Single;
+    function Columns: Integer;
+    function KeyLabel(Index: Integer): string;
+    function Cell(Index: Integer): TRectF;
+    procedure MoveCursor(Delta: Integer);
+    procedure Navigate(Code: Integer);
+    procedure SwitchLayer(Value: Integer);
+  public
+    Source: TStorageSnapshot;
+    Text, Error, Hint: string;
+    Cursor, Focus: Integer;
+    Password: Boolean;
+    procedure Init(const Value: string; Masked: Boolean = False);
+    procedure PointAt(Index: Integer);
+    procedure Edit(const Value: string);
+    function Command(Code: Integer): Integer;
+    function KeyCode(Key: Word; KeyChar: WideChar): Integer;
+    procedure Paint(Canvas: TCanvas; W, H: Single; const Title: string; Hover: Integer; out Rects: TArray<TRectF>);
+  end;
+
   TRetroDialog = class(TFrame)
     RectangleBackdrop: TRectangle;
     PanelCard: TPanel;
+    ImageDialogBackground: TImage;
+    PaintBoxPictureDialog: TPaintBox;
     RectangleAccent: TRectangle;
     CircleBadge: TCircle;
     LabelBadge, LabelTitle, LabelMessage: TLabel;
@@ -32,6 +72,9 @@ type
   private
     FReady, FConfirmation, FLoading, FCustomActions, FArranging: Boolean;
     FBusyIndicator: TAniIndicator;
+    FGameMenu: TPopupMenu;
+    FGamePath: TArray<TMenuItem>;
+    FGamePreview: string;
     FHiddenGames: TArray<THiddenLibraryGame>;
     FOnUnhideGame, FOnPlayHiddenGame: TProc<THiddenLibraryGame>;
     FOnResult: TProc<Boolean>;
@@ -47,9 +90,38 @@ type
     procedure AlternativeClick(Sender: TObject);
     procedure CopyErrorClick(Sender: TObject);
     procedure Arrange;
+    function PictureLibrary: TControl;
+    procedure SelectGameMenu(ParentItem: TMenuItem; Previous: TMenuItem = nil);
+    procedure GameMenuBack;
+    procedure RefreshSearch;
+    procedure BeginRename(const Snapshot: TStorageSnapshot);
+    procedure EndKeyboard(Apply: Boolean);
+    procedure KeyboardCommand(Command: Integer);
+    procedure KeyboardKey(Key: Word; KeyChar: WideChar);
+    procedure UpdateGamePreview;
+    procedure ConfigurePicture(GameFrame: TBitmap);
+    function PictureHit(X, Y: Single): Integer;
+    procedure PictureDraw(Sender: TObject; Canvas: TCanvas);
+    procedure ScrollTick(Sender: TObject);
+    procedure PictureDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure PictureMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure PictureLeave(Sender: TObject);
+    procedure PictureMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure PictureWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
   protected
     procedure Resize; override;
   public
+    Keyboard: TPictureKeyboard;
+    GameSearch: Boolean;
+    LastSearch: string;
+    PictureButtons: TArray<TButton>;
+    PictureItems: TArray<TMenuItem>;
+    PictureRects: TArray<TRectF>;
+    PictureChoice, PictureHover, PictureScroll, PictureScrollMax: Integer;
+    PictureGesture: TPictureScroll;
+    PictureExit: Boolean;
+    function KeyboardActive: Boolean;
+    function PictureCount: Integer;
     constructor Create(AOwner: TComponent); override;
     procedure Configure(const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; const AlternativeText: string = ''; const OnAlternative: TProc = nil);
     procedure ConfigurePlatforms(const Names: TArray<string>);
@@ -59,7 +131,13 @@ type
     procedure HandleGamepad(Command: Integer);
   end;
 
+procedure ShowGameSearch(Owner: TControl; const Query: string);
+
+procedure ShowSnapshotKeyboard(Owner: TControl; const Snapshot: TStorageSnapshot);
+
 // All dialogs are asynchronous and belong to the host form. Call on the UI thread.
+procedure ShowRetroGameMenu(Form: TCustomForm; Menu: TPopupMenu; Frame: TBitmap; const Title: string);
+
 procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDialogKind = TRetroDialogKind.Error; const AlternativeText: string = ''; const OnAlternative: TProc = nil);
 
 // Core messages remain language-neutral on the worker. Translate their
@@ -94,15 +172,21 @@ implementation
 
 uses
   System.Math, System.StrUtils, System.Generics.Collections,
-  System.Generics.Defaults, FMX.TextLayout, FMX.Graphics, FMX.Platform, RM.Icons,
-  WinUI3.Form, RM.Styles, System.RegularExpressions, RM.LibraryNavigation,
-  RM.Controls.Lifetime;
+  System.Generics.Defaults, FMX.TextLayout, RM.LibraryView, FMX.Platform,
+  RM.Icons, WinUI3.Form, RM.Styles, System.RegularExpressions,
+  RM.Controls.Lifetime, Core.SavePaths;
 
 {$R *.fmx}
+
+{$I RM.PictureKeyboard.inc}
 
 type
   TDialogRequest = class
     Requester: TComponent;
+    GameMenu: TPopupMenu;
+    GameFrame: TBitmap;
+    GameSearch: Boolean;
+    RenameSave: TStorageSnapshot;
     Text: string;
     AcceptText, CancelText, AlternativeText: string;
     OnAlternative: TProc;
@@ -126,6 +210,7 @@ type
     FPreviousFocus: TControl;
     FCompleting, FModal: Boolean;
     FOnActivity: TNotifyEvent;
+    procedure UpdateFocusMode;
     procedure BeginModal;
     procedure EndModal;
     procedure ShowNext;
@@ -302,6 +387,51 @@ begin
   Result := Text;
 end;
 
+procedure ShowGameSearch(Owner: TControl; const Query: string);
+begin
+  var Host := FindHost(OwnerForm(Owner), True);
+  if (Host = nil) or Host.FModal then
+    Exit;
+  var Request := TDialogRequest.Create;
+  Request.Requester := Owner;
+  Request.GameSearch := True;
+  Request.Kind := TRetroDialogKind.Information;
+  Request.Text := Query;
+  Owner.FreeNotification(Host);
+  Host.FQueue.Add(Request);
+  Host.ShowNext;
+end;
+
+procedure ShowSnapshotKeyboard(Owner: TControl; const Snapshot: TStorageSnapshot);
+begin
+  var Host := FindHost(OwnerForm(Owner), True);
+  if (Host = nil) or Host.FModal then
+    Exit;
+  var Request := TDialogRequest.Create;
+  Request.Requester := Owner;
+  Request.RenameSave := Snapshot;
+  Request.Kind := TRetroDialogKind.Information;
+  Request.Text := Translate('Rename save');
+  Owner.FreeNotification(Host);
+  Host.FQueue.Add(Request);
+  Host.ShowNext;
+end;
+
+procedure ShowRetroGameMenu(Form: TCustomForm; Menu: TPopupMenu; Frame: TBitmap; const Title: string);
+begin
+  var Host := FindHost(Form, True);
+  if (Host = nil) or Host.FModal or (Menu.ItemsCount = 0) then
+    Exit;
+  // The form owns the menu for the lifetime of this modal interaction.
+  var Request := TDialogRequest.Create;
+  Request.GameMenu := Menu;
+  Request.GameFrame := Frame;
+  Request.Kind := TRetroDialogKind.Information;
+  Request.Text := Title;
+  Host.FQueue.Add(Request);
+  Host.ShowNext;
+end;
+
 procedure ShowRetroMessage(Owner: TComponent; const Text: string; Kind: TRetroDialogKind; const AlternativeText: string; const OnAlternative: TProc);
 begin
   var Host := FindHost(OwnerForm(Owner), True);
@@ -420,8 +550,7 @@ begin
   Result := (Host <> nil) and (Host.FActive <> nil);
   if Result then
   begin
-    if Owner is TWinUIForm then
-      TWinUIForm(Owner).FocusMode := True;
+    Host.UpdateFocusMode;
     Host.FDialog.HandleKey(Key, KeyChar);
   end;
 end;
@@ -440,8 +569,7 @@ begin
   var Command := Host.FNavigation.Poll(Input.Devices, Input.Values, TThread.GetTickCount64);
   if Command >= 0 then
   begin
-    if Owner is TWinUIForm then
-      TWinUIForm(Owner).FocusMode := True;
+    Host.UpdateFocusMode;
     Host.FDialog.HandleGamepad(Command);
   end;
 end;
@@ -450,6 +578,15 @@ constructor TRetroDialog.Create(AOwner: TComponent);
 begin
   inherited;
   Visible := False;
+  PaintBoxPictureDialog.CanFocus := True;
+  PictureGesture.Init(Self, ScrollTick);
+  PaintBoxPictureDialog.OnPaint := PictureDraw;
+  PaintBoxPictureDialog.AutoCapture := True;
+  PaintBoxPictureDialog.OnMouseDown := PictureDown;
+  PaintBoxPictureDialog.OnMouseMove := PictureMove;
+  PaintBoxPictureDialog.OnMouseLeave := PictureLeave;
+  PaintBoxPictureDialog.OnMouseUp := PictureMouseUp;
+  PaintBoxPictureDialog.OnMouseWheel := PictureWheel;
   ButtonAccept.OnClick := AcceptClick;
   ButtonCancel.OnClick := CancelClick;
   ButtonAlternative.OnClick := AlternativeClick;
@@ -475,6 +612,9 @@ const
     'Choose target platform', 'Open optical disc', 'Hidden games');
   Symbols: array[TRetroDialogKind] of string = ('i', '!', '!', '?', '', '?', '?', '');
 begin
+  PaintBoxPictureDialog.Visible := False;
+  PanelCard.Visible := True;
+  RectangleBackdrop.Visible := True;
   FOnResult := OnResult;
   FOnAlternative := OnAlternative;
   LayoutPlatform.Visible := Kind in [TRetroDialogKind.PlatformChoice, TRetroDialogKind.OpticalDriveChoice];
@@ -514,6 +654,7 @@ begin
     ButtonAccept.Text := Translate(AcceptText);
   if CancelText <> '' then
     ButtonCancel.Text := Translate(CancelText);
+  PictureExit := (AcceptText = 'Exit Big Picture') and (AlternativeText = 'Exit');
   ButtonAlternative.Visible := AlternativeText <> '';
   ButtonAlternative.Enabled := True;
   ButtonAlternative.Text := Translate(AlternativeText);
@@ -677,8 +818,402 @@ begin
     Clipboard.SetClipboard(LabelMessage.Text);
 end;
 
+function TRetroDialog.PictureLibrary: TControl;
+begin
+  Result := nil;
+  if not (Owner is TRetroDialogHost) then
+    Exit;
+  var Form := TRetroDialogHost(Owner).FForm;
+  for var I := 0 to Form.ComponentCount - 1 do
+    if Form.Components[I] is TLibraryView then
+    begin
+      var LibraryView := TLibraryView(Form.Components[I]);
+      if (FGameMenu <> nil) or (LibraryView.GamepadMode and LibraryView.ParentedVisible) then
+        Exit(LibraryView);
+    end;
+end;
+
+function TRetroDialog.PictureCount: Integer;
+begin
+  if FGameMenu <> nil then
+    Result := Length(PictureItems)
+  else
+    Result := Length(PictureButtons);
+end;
+
+procedure TRetroDialog.SelectGameMenu(ParentItem, Previous: TMenuItem);
+begin
+  if (ParentItem <> nil) and (Previous = nil) then
+    FGamePath := FGamePath + [ParentItem];
+  PictureGesture.Stop;
+  PictureItems := nil;
+  PictureRects := nil;
+  PictureChoice := 0;
+  PictureHover := -1;
+  PictureScroll := 0;
+  if ParentItem = nil then
+    LabelTitle.Text := Translate('Game')
+  else
+    LabelTitle.Text := ParentItem.Text;
+  var Count := FGameMenu.ItemsCount;
+  if ParentItem <> nil then
+    Count := ParentItem.ItemsCount;
+  for var I := 0 to Count - 1 do
+  begin
+    var Item: TMenuItem;
+    if ParentItem = nil then
+      Item := FGameMenu.Items[I]
+    else
+      Item := ParentItem.Items[I];
+    if not Item.Visible or not Item.Enabled or (Item.Text = '-') then
+      Continue;
+    if Item = Previous then
+      PictureChoice := Length(PictureItems);
+    PictureItems := PictureItems + [Item];
+  end;
+  if (Length(PictureItems) = 2) and (PictureItems[1] is TSnapshotMenuItem) then
+    case TSnapshotMenuItem(PictureItems[1]).Command of
+      TSnapshotCommand.ConfirmDelete:
+        LabelTitle.Text := Translate('Delete save?');
+      TSnapshotCommand.ConfirmOverwrite:
+        LabelTitle.Text := Translate('Overwrite save?');
+    end;
+  UpdateGamePreview;
+  PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.UpdateGamePreview;
+begin
+  if (Length(PictureItems) = 0) or not (PictureItems[0] is TSnapshotMenuItem) then
+    Exit;
+  var Index := PictureChoice;
+  if (PictureHover >= 0) and (PictureHover < Length(PictureItems)) then
+    Index := PictureHover;
+  var Item := PictureItems[Index];
+  var Location := '';
+  if Item is TSnapshotMenuItem then
+    Location := TSnapshotMenuItem(Item).Snapshot.PreviewLocation;
+  // Keep the frame while moving from a slot to its actions and confirmation.
+  if Location = FGamePreview then
+    Exit;
+  var View := TLibraryView(PictureLibrary);
+  if View <> nil then
+  begin
+    FGamePreview := Location;
+    View.LoadPicturePreview(Location, PaintBoxPictureDialog);
+  end;
+end;
+
+function TRetroDialog.KeyboardActive: Boolean;
+begin
+  Result := GameSearch or (Keyboard.Source.Location <> '');
+end;
+
+procedure TRetroDialog.RefreshSearch;
+begin
+  if GameSearch and (PictureLibrary <> nil) and
+    ((Keyboard.Hint = '') or (LastSearch <> Keyboard.Text)) then
+  begin
+    LastSearch := Keyboard.Text;
+    Keyboard.Hint := TLibraryView(PictureLibrary).SearchSummary(LastSearch.Trim);
+  end;
+  PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.BeginRename(const Snapshot: TStorageSnapshot);
+begin
+  Keyboard.Init(SnapshotCaption(Snapshot.Name));
+  Keyboard.Source := Snapshot;
+  Keyboard.Selected := True;
+  Keyboard.Upper := True;
+  PictureHover := -1;
+  PictureRects := nil;
+  PictureScrollMax := 0;
+  PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.EndKeyboard(Apply: Boolean);
+
+  procedure UpdateSlot(Item: TMenuItem; const Snapshot: TStorageSnapshot);
+  begin
+    if Item is TSnapshotMenuItem then
+    begin
+      var Entry := TSnapshotMenuItem(Item);
+      Entry.Snapshot := Snapshot;
+      Entry.TagString := Snapshot.Location;
+      if Entry.Command = TSnapshotCommand.Slot then
+        Entry.Text := SnapshotCaption(Snapshot.Name);
+    end;
+    for var I := 0 to Item.ItemsCount - 1 do
+      UpdateSlot(Item.Items[I], Snapshot);
+  end;
+
+begin
+  if GameSearch then
+  begin
+    if Apply and (PictureLibrary <> nil) then
+      TLibraryView(PictureLibrary).ApplyPictureSearch(Keyboard.Text.Trim);
+    CancelClick(Self);
+    Exit;
+  end;
+  var Changed := Apply and (Keyboard.Text.Trim <> SnapshotCaption(Keyboard.Source.Name));
+  if Changed then
+  try
+    var View := TLibraryView(PictureLibrary);
+    if View = nil then
+      Exit;
+    var Updated := View.RenamePictureSave(Keyboard.Source, Keyboard.Text.Trim, FGameMenu <> nil);
+    if FGameMenu <> nil then
+    begin
+      // Keep the emulator paused. The expanded row and every nested action
+      // must use the new path before the next input event.
+      UpdateSlot(FGamePath[High(FGamePath)], Updated);
+      if SameFileName(Keyboard.Source.Name, 'Quick') then
+      begin
+        var Quick := FGameMenu.FindComponent('MenuItemQuickSave') as TMenuItem;
+        if Quick <> nil then
+          for var I := 0 to Quick.ItemsCount - 1 do
+            Quick.Items[I].Visible := False;
+      end;
+    end;
+  except
+    on E: Exception do
+    begin
+      Keyboard.Error := TranslateCoreMessage(E.Message);
+      PaintBoxPictureDialog.Repaint;
+      Exit;
+    end;
+  end;
+  Keyboard := Default(TPictureKeyboard);
+  PictureRects := nil;
+  PictureHover := -1;
+  if FGameMenu = nil then
+    CancelClick(Self)
+  else if Changed then
+    GameMenuBack
+  else
+    PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.KeyboardCommand(Command: Integer);
+begin
+  PictureHover := -1;
+  case Keyboard.Command(Command) of
+    2:
+      EndKeyboard(True);
+    3:
+      EndKeyboard(False);
+  else
+    RefreshSearch;
+  end;
+end;
+
+procedure TRetroDialog.KeyboardKey(Key: Word; KeyChar: WideChar);
+begin
+  var Code := Keyboard.KeyCode(Key, KeyChar);
+  if Code >= 0 then
+    KeyboardCommand(Code)
+  else
+    RefreshSearch;
+end;
+
+procedure TRetroDialog.GameMenuBack;
+begin
+  if Length(FGamePath) = 0 then
+  begin
+    CancelClick(Self);
+    Exit;
+  end;
+  // FMX may parent menu items to an internal container. Follow the actual
+  // navigation path and reselect the item that opened the submenu.
+  var Previous := FGamePath[High(FGamePath)];
+  SetLength(FGamePath, High(FGamePath));
+  if Length(FGamePath) = 0 then
+    SelectGameMenu(nil, Previous)
+  else
+    SelectGameMenu(FGamePath[High(FGamePath)], Previous);
+end;
+
+procedure TRetroDialog.ConfigurePicture(GameFrame: TBitmap);
+begin
+  var View := PictureLibrary;
+  // The searchable hidden games editor needs native text input.
+  var UsePicture := (View <> nil) and not LayoutHiddenGames.Visible;
+  PaintBoxPictureDialog.Visible := UsePicture;
+  PanelCard.Visible := not UsePicture;
+  RectangleBackdrop.Visible := not UsePicture;
+  PictureGesture.Stop;
+  PictureButtons := nil;
+  PictureRects := nil;
+  ImageDialogBackground.Bitmap := nil;
+  if not UsePicture then
+    Exit;
+  if FGameMenu = nil then
+  begin
+    var Background := TLibraryView(View).PictureBackground;
+    try
+      ImageDialogBackground.Bitmap.Assign(Background);
+    finally
+      Background.Free;
+    end;
+  end
+  else if (GameFrame <> nil) and not GameFrame.IsEmpty then
+  begin
+    var Background := ImageDialogBackground.Bitmap;
+    Background.SetSize(320, EnsureRange(Round(320 * Height / Max(1, Width)), 1, 512));
+    if Background.Canvas.BeginScene then
+    try
+      Background.Canvas.Clear($FF080B17);
+      Background.Canvas.DrawBitmap(GameFrame, GameFrame.BoundsF,
+        GameFrame.BoundsF.FitInto(Background.BoundsF), 1);
+    finally
+      Background.Canvas.EndScene;
+    end;
+    SoftenLibraryBackdrop(Background);
+  end;
+  PictureScroll := 0;
+  PictureScrollMax := 0;
+  PictureHover := -1;
+  PictureChoice := 0;
+  if FGameMenu <> nil then
+  begin
+    FGamePreview := '';
+    SelectGameMenu(nil);
+  end
+  else if PictureExit then
+    PictureButtons := [ButtonCancel, ButtonAccept, ButtonAlternative]
+  else if LayoutPlatform.Visible then
+  begin
+    // Keep the combo's sorted indices and the host's original selection callback.
+    var Count := ComboBoxPlatform.Items.Count;
+    SetLength(PictureButtons, Count + 1);
+    for var I := 0 to Count - 1 do
+      PictureButtons[I] := ButtonAccept;
+    PictureButtons[Count] := ButtonCancel;
+  end
+  else
+    for var Button in [ButtonAccept, ButtonAlternative, ButtonCancel, ButtonCopyError] do
+      if Button.Visible and Button.Enabled then
+      begin
+        if Button = ButtonCancel then
+          PictureChoice := Length(PictureButtons);
+        PictureButtons := PictureButtons + [Button];
+      end;
+  PaintBoxPictureDialog.BringToFront;
+  PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.PictureDraw(Sender: TObject; Canvas: TCanvas);
+begin
+  var View := PictureLibrary;
+  if View <> nil then
+    TLibraryView(View).PicturePaint(Sender, Canvas);
+end;
+
+function TRetroDialog.PictureHit(X, Y: Single): Integer;
+begin
+  for var I := 0 to High(PictureRects) do
+    if PictureRects[I].Contains(PointF(X, Y)) then
+      Exit(I);
+  Result := -1;
+end;
+
+procedure TRetroDialog.ScrollTick(Sender: TObject);
+begin
+  var Previous := PictureChoice;
+  PictureGesture.Tick(PictureChoice, PictureScroll);
+  if Previous <> PictureChoice then
+    UpdateGamePreview;
+  PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.PictureDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+begin
+  if (Button = TMouseButton.mbLeft) and not KeyboardActive then
+    PictureGesture.Press(X, Y, PictureScroll);
+end;
+
+procedure TRetroDialog.PictureMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+begin
+  if PictureGesture.Move(X, Y, PictureChoice, PictureScroll) then
+  begin
+    PictureHover := -1;
+    UpdateGamePreview;
+    PaintBoxPictureDialog.Repaint;
+  end;
+  if PictureGesture.Active then
+    Exit;
+  var Index := PictureHit(X, Y);
+  if PictureHover = Index then
+    Exit;
+  PictureHover := Index;
+  if not KeyboardActive then
+    UpdateGamePreview;
+  if Index < 0 then
+    PaintBoxPictureDialog.Cursor := crDefault
+  else
+    PaintBoxPictureDialog.Cursor := crHandPoint;
+  PaintBoxPictureDialog.Repaint;
+end;
+
+procedure TRetroDialog.PictureLeave(Sender: TObject);
+begin
+  if not PictureGesture.Active then
+    PictureMove(Sender, [], -1, -1);
+end;
+
+procedure TRetroDialog.PictureMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+begin
+  if Button <> TMouseButton.mbLeft then
+    Exit;
+  if PictureGesture.Active then
+  begin
+    PictureMove(Sender, Shift, X, Y);
+    var View := TLibraryView(PictureLibrary);
+    if PictureGesture.Release((View <> nil) and View.PictureMotion) then
+    begin
+      PaintBoxPictureDialog.Repaint;
+      Exit;
+    end;
+  end;
+  var Index := PictureHit(X, Y);
+  if Index < 0 then
+    Exit;
+  if KeyboardActive then
+  begin
+    Keyboard.PointAt(Index);
+    KeyboardCommand(2);
+    Exit;
+  end;
+  var Count := PictureCount;
+  if Index >= Count + 2 then
+    HandleGamepad(Index - Count)
+  else if Index >= Count then
+    HandleGamepad(6 + Index - Count)
+  else
+  begin
+    PictureChoice := Index;
+    HandleGamepad(2);
+  end;
+end;
+
+procedure TRetroDialog.PictureWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+begin
+  if WheelDelta <> 0 then
+    if PictureGesture.WheelText and not KeyboardActive then
+      HandleGamepad(IfThen(WheelDelta > 0, 6, 7))
+    else
+      HandleGamepad(IfThen(WheelDelta > 0, 10, 11));
+  Handled := True;
+end;
+
 procedure TRetroDialog.FocusDefault;
 begin
+  if PaintBoxPictureDialog.Visible then
+  begin
+    PaintBoxPictureDialog.SetFocus;
+    Exit;
+  end;
   if LayoutHiddenGames.Visible then
   begin
     if ListBoxHiddenGames.Count > 0 then
@@ -733,15 +1268,50 @@ end;
 
 procedure TRetroDialog.HandleKey(var Key: Word; var KeyChar: WideChar);
 begin
+  if KeyboardActive then
+  begin
+    KeyboardKey(Key, KeyChar);
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
+  if PaintBoxPictureDialog.Visible then
+  begin
+    case Key of
+      vkLeft:
+        HandleGamepad(0);
+      vkRight, vkTab:
+        HandleGamepad(1);
+      vkUp:
+        HandleGamepad(10);
+      vkDown:
+        HandleGamepad(11);
+      vkPrior, vkQ:
+        HandleGamepad(6);
+      vkNext, vkE:
+        HandleGamepad(7);
+      vkReturn, vkSpace, vkA:
+        HandleGamepad(2);
+      vkEscape, vkBack, vkB {$IFDEF ANDROID}, vkHardwareBack{$ENDIF}:
+        HandleGamepad(3);
+    end;
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
   if (Key = vkEscape) {$IFDEF ANDROID} or (Key = vkHardwareBack){$ENDIF} then
     CancelClick(Self)
   else if (Key in [vkLeft, vkRight, vkUp, vkDown]) and not EditHiddenGameSearch.IsFocused then
   begin
     case Key of
-      vkLeft: HandleGamepad(0);
-      vkRight: HandleGamepad(1);
-      vkUp: HandleGamepad(10);
-      vkDown: HandleGamepad(11);
+      vkLeft:
+        HandleGamepad(0);
+      vkRight:
+        HandleGamepad(1);
+      vkUp:
+        HandleGamepad(10);
+      vkDown:
+        HandleGamepad(11);
     end;
   end
   else if LayoutHiddenGames.Visible then
@@ -813,9 +1383,66 @@ procedure TRetroDialog.HandleGamepad(Command: Integer);
   end;
 
 begin
+  PictureGesture.Stop;
+  if KeyboardActive then
+  begin
+    KeyboardCommand(Command);
+    Exit;
+  end;
   if Command = 3 then
   begin
-    CancelClick(Self);
+    if FGameMenu <> nil then
+      GameMenuBack
+    else
+      CancelClick(Self);
+    Exit;
+  end;
+  if PaintBoxPictureDialog.Visible then
+  begin
+    var Count := PictureCount;
+    if Count = 0 then
+      Exit;
+    if Command in [2, 8] then
+    begin
+      if FGameMenu <> nil then
+      begin
+        var Item := PictureItems[PictureChoice];
+        if (Item is TSnapshotMenuItem) and (TSnapshotMenuItem(Item).Command = TSnapshotCommand.Rename) then
+        begin
+          BeginRename(TSnapshotMenuItem(Item).Snapshot);
+          Exit;
+        end;
+        if (Item is TSnapshotMenuItem) and (Item.ItemsCount = 0) and
+          Assigned(TSnapshotMenuItem(Item).OnExpand) then
+          TSnapshotMenuItem(Item).OnExpand(Item);
+        if (Item.ItemsCount > 0) and (not Assigned(Item.OnClick) or Item.Items[0].Visible) then
+          SelectGameMenu(Item)
+        else if not Assigned(Item.OnClick) then
+          GameMenuBack
+        else
+          AcceptClick(Self);
+        Exit;
+      end;
+      var Button := PictureButtons[PictureChoice];
+      if LayoutPlatform.Visible and (Button = ButtonAccept) then
+      begin
+        ComboBoxPlatform.ItemIndex := PictureChoice;
+        PlatformChanged(ComboBoxPlatform);
+      end;
+      if Button.Enabled and Assigned(Button.OnClick) then
+        Button.OnClick(Button);
+      Exit;
+    end;
+    var Delta := IfThen(Command in [0, 6, 10], -1, 1);
+    if (Command in [6, 7]) or ((Count = 1) and (Command in [10, 11])) then
+      PictureScroll := EnsureRange(PictureScroll + 3 * Delta, 0, PictureScrollMax)
+    else if Command in [0, 1, 10, 11] then
+    begin
+      PictureChoice := (PictureChoice + Count + Delta) mod Count;
+      PictureHover := -1;
+      UpdateGamePreview;
+    end;
+    PaintBoxPictureDialog.Repaint;
     Exit;
   end;
   if Command in [2, 8] then
@@ -1067,6 +1694,13 @@ begin
     Complete(False, False);
 end;
 
+procedure TRetroDialogHost.UpdateFocusMode;
+begin
+  // Big Picture draws focus on the selected action inside a full-window paint box.
+  if FForm is TWinUIForm then
+    TWinUIForm(FForm).FocusMode := not FDialog.PaintBoxPictureDialog.Visible;
+end;
+
 procedure TRetroDialogHost.BeginModal;
 begin
   if FModal then
@@ -1101,6 +1735,7 @@ begin
   FModal := False;
   if FForm is TWinUIForm then
     TWinUIForm(FForm).FocusMode := False;
+  FDialog.PictureGesture.Stop;
   FDialog.Visible := False;
   FDialog.FBusyIndicator.Enabled := False;
   if FDialog.LayoutHiddenGames.Visible then
@@ -1146,11 +1781,22 @@ begin
     FDialog.ConfigurePlatforms(FActive.Platforms)
   else if FActive.Kind = TRetroDialogKind.HiddenGames then
     FDialog.ConfigureHiddenGames(FActive.HiddenGames, FActive.OnUnhideGame, FActive.OnPlayHiddenGame);
+  FDialog.FGameMenu := FActive.GameMenu;
+  FDialog.Keyboard := Default(TPictureKeyboard);
+  FDialog.GameSearch := FActive.GameSearch;
+  FDialog.ConfigurePicture(FActive.GameFrame);
+  if FActive.GameSearch then
+  begin
+    FDialog.Keyboard.Init(FActive.Text);
+    FDialog.Keyboard.Selected := True;
+    FDialog.RefreshSearch;
+  end
+  else if FActive.RenameSave.Location <> '' then
+    FDialog.BeginRename(FActive.RenameSave);
   FDialog.Visible := True;
   FDialog.BringToFront;
   FDialog.FocusDefault;
-  if FForm is TWinUIForm then
-    TWinUIForm(FForm).FocusMode := True;
+  UpdateFocusMode;
 end;
 
 procedure TRetroDialogHost.Complete(Confirmed: Boolean; InvokeCallback, Alternative: Boolean);
@@ -1158,6 +1804,15 @@ begin
   if (FActive = nil) or FCompleting then
     Exit;
 
+  var Action: TMenuItem := nil;
+  if FActive.GameMenu <> nil then
+  begin
+    if Confirmed and InvokeCallback then
+      Action := FDialog.PictureItems[FDialog.PictureChoice];
+    FDialog.PictureItems := nil;
+    FDialog.FGameMenu := nil;
+    FDialog.FGamePath := nil;
+  end;
   var Callback := FActive.OnResult;
   var AlternativeCallback := FActive.OnAlternative;
   var PlatformCallback := FActive.OnPlatform;
@@ -1185,6 +1840,10 @@ begin
     FCompleting := False;
     ShowNext;
   end;
+  // Restore focus and the previous pause state before entering settings,
+  // starting a snapshot or returning to the library.
+  if (Action <> nil) and Assigned(Action.OnClick) then
+    Action.OnClick(Action);
 end;
 
 procedure TRetroDialogHost.RemoveRequests(Requester: TComponent; Kind: TRetroDialogKind);

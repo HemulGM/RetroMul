@@ -277,9 +277,9 @@ implementation
 
 uses
   System.Math, System.Diagnostics, System.Hash, System.IOUtils, System.StrUtils,
-  RM.Platforms.PS2, Core.SavePaths, System.Generics.Collections, PS2.ELF,
-  PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster, Core.Archive.Container,
-  Core.ArchiveStorage, Core.PerformanceHints, HW.JIT;
+  RM.Platforms.PS2, Core.SavePaths, System.Generics.Collections,
+  System.Generics.Defaults, PS2.ELF, PS2.IOP.MemoryCard, PS2.BIOS, PS2.GS.Raster,
+  Core.Archive.Container, Core.ArchiveStorage, Core.PerformanceHints, HW.JIT;
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -1436,12 +1436,32 @@ begin
   finally
     BIOS.Free;
   end;
+  var NVMPath := '';
+  var MECPath := '';
+  if Path.StartsWith('content://', True) then
+  begin
+    // A BIOS selected as a single document does not grant sibling access.
+    // Only use sidecars if the configured folder contains this same BIOS.
+    var Directory := TStorageFolder.Open(FStorage, FStorage.RomFolder(ROM_SYSTEM_PS2));
+    for var Item in Directory.Files do
+      if SameStorageDocument(Item.Location, Path) then
+      begin
+        NVMPath := Directory.FindFile(ChangeFileExt(Item.Name, '.nvm'));
+        MECPath := Directory.FindFile(ChangeFileExt(Item.Name, '.mec'));
+        Break;
+      end;
+  end
+  else
+  begin
+    NVMPath := ChangeFileExt(Path, '.nvm');
+    MECPath := ChangeFileExt(Path, '.mec');
+  end;
   if FStorage.Exists(FNVMFile) then
     FNVM := FStorage.ReadBytes(FNVMFile)
-  else if FStorage.Exists(ChangeFileExt(Path, '.nvm')) then
-    FNVM := FStorage.ReadBytes(ChangeFileExt(Path, '.nvm'));
-  if FStorage.Exists(ChangeFileExt(Path, '.mec')) then
-    FMechacon := FStorage.ReadBytes(ChangeFileExt(Path, '.mec'));
+  else if (NVMPath <> '') and FStorage.Exists(NVMPath) then
+    FNVM := FStorage.ReadBytes(NVMPath);
+  if (MECPath <> '') and FStorage.Exists(MECPath) then
+    FMechacon := FStorage.ReadBytes(MECPath);
 end;
 
 function TPS2CoreAdapter.FindBIOS(const RomName: string): string;
@@ -1454,20 +1474,21 @@ begin
     TPS2Region.Europe:
       Wanted := 'E';
   end;
-  var Folders: TArray<string> := [FStorage.RomFolder(ROM_SYSTEM_PS2), TPath.Combine(FStorage.Root, 'bios')];
-  if not RomName.StartsWith('content://', True) then
-    Folders := [ExtractFilePath(RomName)] + Folders;
-  for var Folder in Folders do
+  for var Folder in [LocalParentFolder(RomName), FStorage.RomFolder(ROM_SYSTEM_PS2), TPath.Combine(FStorage.Root, 'bios')] do
   begin
-    if (Folder = '') or not FStorage.FolderExists(Folder) then
-      Continue;
-    var Names := FStorage.Files(Folder);
-    TArray.Sort<string>(Names);
-    for var Name in Names do
+    var Directory := TStorageFolder.Open(FStorage, Folder);
+    var Items := Directory.Files;
+    TArray.Sort<TStorageFile>(Items, TComparer<TStorageFile>.Construct(
+      function(const Left, Right: TStorageFile): Integer
+      begin
+        Result := CompareStr(Left.Name, Right.Name);
+      end));
+    for var Item in Items do
     begin
-      var Ext := ExtractFileExt(Name).ToLower;
-      if ((Ext <> '.bin') and (Ext <> '.rom')) or (FStorage.Describe(Name).Size <> PS2BIOSSize) then
+      var Ext := ExtractFileExt(Item.Name).ToLower;
+      if ((Ext <> '.bin') and (Ext <> '.rom')) or (Item.Size <> PS2BIOSSize) then
         Continue;
+      var Name := Item.Location;
       var Data := FStorage.ReadBytes(Name);
       if not TPS2BIOS.IsBIOS(Data) then
         Continue;

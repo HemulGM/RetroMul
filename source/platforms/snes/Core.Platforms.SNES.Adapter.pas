@@ -178,13 +178,10 @@ end;
 
 function ReadSufamiBIOS(const Storage: IStorage; const RomName: string): TBytes;
 begin
-  var Directory := ExtractFileDir(RomName);
-  for var Folder in [Directory, Storage.RomFolder(ROM_SYSTEM_SNES), TPath.Combine(Storage.Root, 'bios')] do
+  for var Folder in [LocalParentFolder(RomName), Storage.RomFolder(ROM_SYSTEM_SNES), TPath.Combine(Storage.Root, 'bios')] do
   begin
-    if Folder = '' then
-      Continue;
-    var Path := TPath.Combine(Folder, 'STBIOS.bin');
-    if not Storage.Exists(Path) then
+    var Path := TStorageFolder.Open(Storage, Folder).FindFile('STBIOS.bin');
+    if Path = '' then
       Continue;
     var Input := Storage.OpenRead(Path);
     try

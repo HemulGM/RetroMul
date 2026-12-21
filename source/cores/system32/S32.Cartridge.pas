@@ -44,11 +44,12 @@ begin
   var Cache := TDictionary<Cardinal, TBytes>.Create;
   try
     Parents.Add(Archive);
+    var Siblings := TStorageFolder.ForMedia(S, Name, 'system32');
     var Parent := FSet.Parent;
     while (Parent <> '') and not Seen.Contains(Parent) do
     begin
       Seen.Add(Parent);
-      var Path := FindMediaArchive(S, ExtractFilePath(Name.Replace('/', PathDelim)) + Parent);
+      var Path := Siblings.FindArchive(Parent);
       if Path <> '' then
       begin
         var Input := S.OpenRead(Path);

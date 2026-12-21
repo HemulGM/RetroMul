@@ -615,27 +615,15 @@ begin
       var DiscName := 'kokoroj';
       if FCart.RomSet.Name = 'kokoroj2' then
         DiscName := 'cdp-00146';
-      var Parent := ExtractFilePath(RomName.Replace('/', PathDelim));
+      var Parent := TStorageFolder.ForMedia(S, RomName, 'system32');
+      var SetFolder := TStorageFolder.Open(S, Parent.FindFolder(FCart.RomSet.Name));
       for var Extension in ['.chd', '.cue', '.iso'] do
       begin
-        var Candidate := TPath.Combine(TPath.Combine(Parent, FCart.RomSet.Name), DiscName + Extension);
-        if not S.Exists(Candidate) then
-          Candidate := TPath.Combine(Parent, DiscName + Extension);
-        if S.Exists(Candidate) then
-        begin
-          Location := Candidate;
+        Location := SetFolder.FindFile(DiscName + Extension);
+        if Location = '' then
+          Location := Parent.FindFile(DiscName + Extension);
+        if Location <> '' then
           Break;
-        end;
-        if RomName.StartsWith('content://', True) then
-        begin
-          Candidate := CDSibling(S, RomName, DiscName + Extension);
-          if Candidate <> '' then
-            if S.Exists(Candidate) then
-            begin
-              Location := Candidate;
-              Break;
-            end;
-        end;
       end;
     end;
     if Location <> '' then

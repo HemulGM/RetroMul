@@ -215,12 +215,16 @@ end;
 
 procedure TBKCoreAdapter.LoadFirmware(const RomName: string);
 var
-  BIOS, Folder: string;
+  BIOS: string;
+  platform, Siblings: TStorageFolder;
 
   function ReadFirmware(Index, Size: Integer): TBytes;
   begin
     var Name := BKFirmwareNames[Index];
     var Location := '';
+    if RomName.StartsWith('content://', True) then
+      Location := Siblings.FindFile(Name)
+    else
     try
       Location := CDSibling(FStorage, RomName, Name);
     except
@@ -228,28 +232,11 @@ var
         Location := '';
     end;
     if Location = '' then
-      for var Candidate in [Folder, TPath.Combine(BIOS, BKPlatformId), BIOS] do
-      begin
-        if Candidate = '' then
-          Continue;
-        if Candidate.StartsWith('content://', True) then
-        begin
-          for var Item in FStorage.Files(Candidate) do
-            if SameText(FStorage.Describe(Item).Name, Name) then
-            begin
-              Location := Item;
-              Break;
-            end;
-        end
-        else
-        begin
-          var Path := TPath.Combine(Candidate, Name);
-          if FStorage.Exists(Path) then
-            Location := Path;
-        end;
-        if Location <> '' then
-          Break;
-      end;
+      Location := platform.FindFile(Name);
+    if Location = '' then
+      Location := TStorageFolder.Open(FStorage, TPath.Combine(BIOS, BKPlatformId)).FindFile(Name);
+    if Location = '' then
+      Location := TStorageFolder.Open(FStorage, BIOS).FindFile(Name);
     var Input: TStream;
     if Location = '' then
     begin
@@ -268,7 +255,9 @@ var
 
 begin
   BIOS := TPath.Combine(FStorage.Root, 'bios');
-  Folder := FStorage.RomFolder(BKPlatformId);
+  platform := TStorageFolder.Open(FStorage, FStorage.RomFolder(BKPlatformId));
+  if RomName.StartsWith('content://', True) then
+    Siblings := platform.ContainingDocument(RomName);
   if FDiskImage <> nil then
     FDiskROM := ReadFirmware(High(BKFirmwareNames), $1000);
   case FModel of

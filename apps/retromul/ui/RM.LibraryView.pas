@@ -7,17 +7,33 @@ interface
 uses
   System.SysUtils, System.Classes, System.Types, System.UITypes,
   System.DateUtils, System.Generics.Collections, System.IniFiles, FMX.Types,
-  FMX.Controls, FMX.Forms, FMX.Layouts, FMX.StdCtrls, FMX.Edit, FMX.Objects,
-  Core.Storage, FMX.Controls.Presentation, FMX.ListBox, FMXInput,
-  RM.LibraryNavigation, FMX.Ani, Core.RomMetadata, RA.Account, RA.GameData,
-  RM.ScreenScraper;
+  FMX.Graphics, FMX.TextLayout, FMX.Controls, FMX.Forms, FMX.Layouts,
+  FMX.StdCtrls, FMX.Edit, FMX.Objects, Core.Storage, FMX.Controls.Presentation,
+  FMX.ListBox, FMXInput, RM.LibraryNavigation, FMX.DisplayLink, FMX.Ani,
+  Core.RomMetadata, RA.Account, RA.GameData, RM.ScreenScraper;
 
 type
+  TPicturePanel = (None, Preferences, SaveList, SaveActions, CopySave, ConfirmCopy,
+    ConfirmCurrent, ConfirmDelete, Details, Awards, Award, Help, RunningGame);
+
+  TStoreCurrentSnapshot = function(const Snapshot: TStorageSnapshot; Execute: Boolean): Boolean of object;
+
+  TPictureGlyph = class(TPathData)
+  public
+    Destination: TRectF;
+  end;
+
+  TPictureLocation = record
+    Panel: TPicturePanel;
+    Choice, Scroll: Integer;
+  end;
+
   TLibraryGame = class
   public
     FileInfo: TStorageFile;
-    SystemId, Title, Cover, BoxCover, Description, Developer, Genre, Players: string;
+    SystemId, Title, Cover, BoxCover, Logo, Year, Description, Developer, Genre, Players: string;
     ScrapeJob: TScraperJob;
+    NeedsMetadata: Boolean;
     Favorite, Hidden: Boolean;
     AchievementHash: string;
     AchievementChecked: Boolean;
@@ -100,11 +116,10 @@ type
     PathCancelScrapingIcon: TPath;
     VertScrollBoxDetailScroll: TVertScrollBox;
     LayoutInspectorColumns, LayoutInspectorOverview, LayoutInspectorDetails: TLayout;
-    LayoutInspectorSaves, LayoutPadPageSaves, LayoutInspectorDescription: TLayout;
+    LayoutInspectorSaves, LayoutInspectorDescription: TLayout;
     ButtonToggleInspectorDescription: TButton;
     LayoutInspectorAchievements, LayoutInspectorAchievementBadges: TLayout;
-    LayoutPadPageAchievements, LayoutPadPageAchievementBadges: TLayout;
-    LabelInspectorAchievementStatus, LabelPadPageAchievementStatus: TLabel;
+    LabelInspectorAchievementStatus: TLabel;
     LayoutAchievementsOverlay, LayoutAchievementList: TLayout;
     PanelAchievements: TRectangle;
     VertScrollBoxAchievements: TVertScrollBox;
@@ -173,141 +188,50 @@ type
     LayoutEmptyMessage: TLayout;
     ButtonConfigureLibrary: TButton;
     LayoutGamepadLibrary: TLayout;
-    LayoutPadBackdrop: TLayout;
-    ImagePadBackdrop: TImage;
-    ImagePadBackdropNext: TImage;
-    LayoutPadHeaderSection: TLayout;
-    TextPadClock: TText;
-    PathPadBrandIcon: TPath;
-    LabelPadBrand: TLabel;
-    LayoutPadPlatforms: TLayout;
-    ButtonPadPreviousPlatform: TButton;
-    LayoutKeyButtonPadPreviousPlatform: TLayout;
-    CircleKeyButtonPadPreviousPlatform: TCircle;
-    PathKeyButtonPadPreviousPlatform: TPath;
-    TextKeyButtonPadPreviousPlatform: TText;
-    ButtonPadFilter: TButton;
-    LayoutKeyButtonPadFilter: TLayout;
-    CircleKeyButtonPadFilter: TCircle;
-    PathKeyButtonPadFilter: TPath;
-    TextKeyButtonPadFilter: TText;
-    TextCaptionButtonPadFilter: TText;
-    ButtonPadNextPlatform: TButton;
-    LayoutKeyButtonPadNextPlatform: TLayout;
-    CircleKeyButtonPadNextPlatform: TCircle;
-    PathKeyButtonPadNextPlatform: TPath;
-    TextKeyButtonPadNextPlatform: TText;
-    LayoutPadPlatformViewport: TLayout;
-    LayoutPadPlatformTrack: TLayout;
-    ButtonPadPlatform: TButton;
-    LayoutPadPlatformTouchSurface: TLayout;
-    ImagePadPrevious: TImage;
-    TimerPadTransition: TTimer;
-    TimerPadPlatforms: TTimer;
-    TimerPadLayout: TTimer;
-    TimerPadBackdrop: TTimer;
-    LayoutPadActionsSection: TLayout;
-    LayoutPadFooter: TLayout;
-    LayoutPadNavigationSection: TLayout;
-    RectanglePadNavDivider: TRectangle;
-    TextPadNavigationHint: TText;
-    ButtonPadPlay: TButton;
-    RectanglePadPlayBackground: TRectangle;
-    LayoutKeyButtonPadPlay: TLayout;
-    CircleKeyButtonPadPlay: TCircle;
-    PathKeyButtonPadPlay: TPath;
-    TextKeyButtonPadPlay: TText;
-    TextCaptionButtonPadPlay: TText;
-    LayoutPadBackSection: TLayout;
-    RectanglePadBackDivider: TRectangle;
-    ButtonPadDesktop: TButton;
-    LayoutKeyButtonPadDesktop: TLayout;
-    CircleKeyButtonPadDesktop: TCircle;
-    PathKeyButtonPadDesktop: TPath;
-    TextKeyButtonPadDesktop: TText;
-    TextCaptionButtonPadDesktop: TText;
-    LayoutPadFavoriteSection: TLayout;
-    RectanglePadFavoriteDivider: TRectangle;
-    ButtonPadFavorite: TButton;
-    LayoutKeyButtonPadFavorite: TLayout;
-    CircleKeyButtonPadFavorite: TCircle;
-    PathKeyButtonPadFavorite: TPath;
-    TextKeyButtonPadFavorite: TText;
-    TextCaptionButtonPadFavorite: TText;
-    ButtonPadSettings: TButton;
-    LayoutKeyButtonPadSettings: TLayout;
-    CircleKeyButtonPadSettings: TCircle;
-    PathKeyButtonPadSettings: TPath;
-    TextKeyButtonPadSettings: TText;
-    TextCaptionButtonPadSettings: TText;
-    LayoutPadShelf: TLayout;
-    LayoutPadTitle: TLayout;
-    LayoutPadScrapingIndicator: TLayout;
-    FloatAnimationPadScraping: TFloatAnimation;
-    LabelPadScrapingPlatform: TLabel;
-    ButtonPadCancelScraping: TButton;
-    PathPadCancelScrapingIcon: TPath;
-    LabelPadCount: TLabel;
-    LabelPadTitle: TLabel;
-    LabelPadSubtitle: TLabel;
-    LayoutPadBottomSection: TLayout;
-    LayoutPadInfo: TLayout;
-    LayoutPadMetaColumns: TLayout;
-    LabelPadInfo: TLabel;
-    LabelPadCaptionGenre: TLabel;
-    LabelPadGenre: TLabel;
-    LabelPadDeveloper: TLabel;
-    LabelPadCaptionPlayers: TLabel;
-    LabelPadPlayers: TLabel;
-    LabelPadDescription: TLabel;
-    LayoutPadProgress: TLayout;
-    LayoutPadProgressTrack: TLayout;
-    LayoutPadProgressOffset: TLayout;
-    RectanglePadProgressThumb: TRectangle;
-    LayoutPadCarousel: TLayout;
-    RectanglePadCover0: TRectangle;
-    LabelPadCover0: TLabel;
-    ImagePadCover0: TImage;
-    LabelPadShelfTitle0: TLabel;
-    RectanglePadCover1: TRectangle;
-    LabelPadCover1: TLabel;
-    ImagePadCover1: TImage;
-    LabelPadShelfTitle1: TLabel;
-    RectanglePadCover2: TRectangle;
-    LabelPadCover2: TLabel;
-    ImagePadCover2: TImage;
-    LabelPadShelfTitle2: TLabel;
-    RectanglePadCover3: TRectangle;
-    LabelPadCover3: TLabel;
-    ImagePadCover3: TImage;
-    LabelPadShelfTitle3: TLabel;
-    RectanglePadCover4: TRectangle;
-    LabelPadCover4: TLabel;
-    ImagePadCover4: TImage;
-    LabelPadShelfTitle4: TLabel;
-    RectanglePadCover5: TRectangle;
-    LabelPadCover5: TLabel;
-    ImagePadCover5: TImage;
-    LabelPadShelfTitle5: TLabel;
-    RectanglePadCover6: TRectangle;
-    LabelPadCover6: TLabel;
-    ImagePadCover6: TImage;
-    LabelPadShelfTitle6: TLabel;
-    LayoutPadTouchSurface: TLayout;
-    LayoutPadGamePage: TLayout;
-    LabelPadPageTitle: TLabel;
-    LayoutPadPageActions: TLayout;
-    RectanglePadPageArt: TRectangle;
+    ImagePictureDusk: TImage;
+    ImagePictureOcean: TImage;
+    ImagePictureAmber: TImage;
+    ImagePictureAurora: TImage;
+    ImagePictureEmber: TImage;
+    ImagePictureLagoon: TImage;
+    ImagePictureForest: TImage;
+    ImagePictureRose: TImage;
+    ImagePictureIndigo: TImage;
+    ImagePictureGold: TImage;
+    ImagePictureIris: TImage;
+    ImagePictureAzure: TImage;
+    ImagePictureCobalt: TImage;
+    ImagePictureApricot: TImage;
+    ImagePictureViolet: TImage;
+    PathPictureDesktop: TPath;
+    PathPictureConfirm: TPath;
+    PathPictureUp: TPath;
+    PathPictureDown: TPath;
+    PathPictureBack: TPath;
+    PathPictureCopy: TPath;
+    PathPictureRestart: TPath;
+    ImagePictureBrand: TImage;
+    PathPictureSearch: TPath;
+    PathPictureSettings: TPath;
+    PathPicturePower: TPath;
+    PathPicturePlay: TPath;
+    PathPictureHeart: TPath;
+    PathPictureTrophy: TPath;
+    PathPictureSave: TPath;
+    PathPictureKeyboard: TPath;
+    PathPictureInfo: TPath;
+    PathPictureClose, PathPictureHistory, PathPictureFullscreen, PathPictureMotion: TPath;
+    PaintBoxPicturePanel: TPaintBox;
+    PathPictureFavorite: TPath;
+    PaintBoxPictureHeader: TPaintBox;
+    PaintBoxPicturePlatforms: TPaintBox;
+    PaintBoxPictureShelf: TPaintBox;
+    PaintBoxPictureHero: TPaintBox;
+    LayoutPictureAssets, LayoutPictureRows, LayoutPictureFooter, LayoutPadShelf: TLayout;
+    PaintBoxPictureSky, PaintBoxPictureHints: TPaintBox;
+    TimerPadTransition, TimerPadPlatforms, TimerPadLayout, TimerPictureEffects, TimerPictureClock: TTimer;
     ImagePadPageCover: TImage;
-    ButtonPadPagePlay: TButton;
-    ButtonPadPageFavorite: TButton;
-    VertScrollBoxPadPage: TVertScrollBox;
-    LayoutPadPageContent: TLayout;
-    LabelPadPageMetadata: TLabel;
-    LabelPadPageDescription: TLabel;
-    LabelPadPageSaves: TLabel;
-    LabelPadPageSavesEmpty: TLabel;
-    LayoutPadPageSaveList: TLayout;
+    ImagePictureSnapshot: TImage;
     LayoutInspectorOverlay: TLayout;
     ButtonInspectorBack: TButton;
     LayoutInspectorContent: TLayout;
@@ -319,60 +243,88 @@ type
   private
     FPadMode, FPadStartPending: Boolean;
     FCheckedStartupController: Boolean;
-    FPadPageOpen: Boolean;
-    FPadPageFocus, FPadPageSaveCount: Integer;
-    FPadPageSaves: TArray<TButton>;
-    FPadBackdropStarted, FPadBackdropDue: UInt64;
-    FPadBackdropRequested, FPadBackdropFallback: string;
-    FPadBackdropPending, FPadBackdropFading: Boolean;
-    FPadTextRounding: Boolean;
-    procedure PadTextResize(Sender: TObject);
-    procedure RoundPadTextSizes(Node: TFmxObject);
-    procedure PadBackdropReady(const Location: string; Success: Boolean);
-    procedure UpdatePadBackdrop;
-    procedure LoadPadBackdrop;
-    procedure ArrangePadBackdrop;
-    procedure PadBackdropTick(Sender: TObject);
+    FGamepadStartup: string;
     procedure SelectPadTab(const Id: string);
-    function ActivePadTab: string;
-    procedure OpenPadGamePage;
-    procedure ClosePadGamePage;
-    procedure UpdatePadGamePage;
-    procedure ResizePadGamePage;
-    procedure MovePadPageFocus(Delta: Integer);
-    procedure PadPageAction(Sender: TObject);
   private
     FOrientationKnown, FOrientationLandscape, FOrientationPending: Boolean;
     FNavigation: TLibraryNavigation;
     FPadHintDevice: string;
     FPadGames: TList<TLibraryGame>;
     FPadCovers: TArray<TImage>;
-    FPadCoverSize, FPadPageCoverSize: TSize;
-    FPadSlots: TArray<TRectangle>;
-    FPadLabels: TArray<TLabel>;
-    FPadSystemButtons: TArray<TButton>;
-    FPadSystemSignature: string;
-    FPadSystemFirst, FPadWheelDelta: Integer;
+    FPadCoverSize: TSize;
+    FPadLogos: TArray<TImage>;
+    FPicturePanel: TPicturePanel;
+    FPictureBackdrop, FRunningFrame: TBitmap;
+    FRunningTitle: string;
+    FOnResumeGame: TNotifyEvent;
+    FPictureChoice: Integer;
+    FPictureSaves: TArray<TStorageSnapshot>;
+    FPictureSave, FPictureDestination: Integer;
+    FPictureCanStore: Boolean;
+    FOnStoreCurrentSnapshot: TStoreCurrentSnapshot;
+    FPictureHistory: TArray<TPictureLocation>;
+    FPictureBadgeIcons: array[0..6] of TLibraryAchievementIcon;
+    FPictureAward, FPictureScroll, FPictureScrollMax: Integer;
+    FPictureScrollUp, FPictureScrollDown: TRectF;
+    FPanelGesture: TPictureScroll;
+    FPictureHints: array[0..1] of TRectF;
+    FPictureHover: TPaintBox;
+    FPictureHoverIndex: Integer;
+    FPictureHoverTick, FPictureSkyTick, FPictureSkyPending: UInt64;
+    FPictureSky, FPicturePreviousSky: Integer;
+    FPictureSkies: TArray<TImage>;
+    FPictureDescription: string;
+    FPictureDescriptionWidth: Single;
+    FPictureLines: array[0..1] of string;
+    procedure PictureEffects(Sender: TObject);
+    procedure PanelScrollTick(Sender: TObject);
+    procedure PanelScrollChanged(Previous: Integer);
+    procedure PicturePanelDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure PictureMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure PictureMouseLeave(Sender: TObject);
+    procedure ScrollPicture(Delta: Integer);
+    function PictureSaveSlot(Index: Integer): Integer;
+    procedure PreviewPictureSave(Index: Integer);
+    procedure ReloadPictureSaves(const Preferred: string);
+    procedure PictureSaveCommand;
+    procedure PictureBack;
+    procedure UpdatePictureAwards;
+  private
+    FPictureChoices: TArray<TRectF>;
+    FPictureMotion, FPictureRemember: Boolean;
+    FPictureQuery: string;
+    FPadRow, FPadHeader, FPadAction, FPadWheelDelta: Integer;
     FPadScrollFirst, FPadAppearanceIndex: Integer;
+    FPadUnit: Single;
+    FPadRects: array[0..4] of TArray<TRectF>;
+    FPadClock, FPadError: string;
+    FPadSystemSignature: string;
     FPadArranging: Boolean;
     FPadTouchDown, FPadTouchHorizontal, FPadTouchVertical: Boolean;
     FPadTouchStart: TPointF;
     FPadTouchOrigin: Double;
-    FPadTouchLastX: Single;
+    FPadTouchLastX, FPadTouchPreview: Single;
     FPadTouchLastTick: UInt64;
     FPadTouchInterrupted, FPadKeyScrolling: Boolean;
+    FShelfKey: Word;
+    FShelfPressedAt, FShelfRepeatAt: UInt64;
     FPadTouchScrolling, FPadScrollArranging, FPadScrollSnapping: Boolean;
     FPadScrollPosition, FPadScrollVelocity: Double;
     FPadScrollTick: UInt64;
+    FPadFrameLink: IFMXDisplayLinkService;
+    FPadSubscribed, FPadTransitionActive: Boolean;
     FPadScrollTarget: Double;
     FPadTouchIndex: Integer;
     FPadSystems: TArray<string>;
+    FPadSystemNames, FPadLabels: TDictionary<string, string>;
+    FPadText: array[0..4] of TObjectList<TTextLayout>;
+    FPadGlyphs: TObjectDictionary<FMX.Objects.TPath, TPictureGlyph>;
     FPadPlatformPosition, FPadPlatformVelocity, FPadPlatformTarget, FPadPlatformOrigin: Double;
     FPadPlatformPitch, FPadPlatformLastX: Single;
     FPadPlatformMaximum: Double;
     FPadPlatformTick, FPadPlatformLastTick: UInt64;
     FPadPlatformDown, FPadPlatformHorizontal, FPadPlatformVertical, FPadPlatformInterrupted: Boolean;
-    FPadPlatformMoving, FPadPlatformSnapping, FPadPlatformArranging: Boolean;
+    FPadPlatformMoving, FPadPlatformSnapping: Boolean;
     FPadPlatformStart: TPointF;
     FPadPlatformHit: Integer;
     procedure ArrangePadPlatforms;
@@ -383,6 +335,8 @@ type
     procedure PadPlatformTick(Sender: TObject);
     procedure BindPadScrollSlots(First: Integer);
     procedure LayoutPadScroll;
+    procedure UpdatePictureSky;
+    procedure AdvancePictureSky(Tick: UInt64);
     procedure SetPadScrollPosition(Value: Double);
     procedure EndPadScroll;
     procedure CancelPadTouch;
@@ -394,12 +348,30 @@ type
     procedure PadReflowTick(Sender: TObject);
     procedure EnsurePadSlots(Count: Integer);
     procedure UpdatePadPlatforms(KeepActiveVisible: Boolean = False);
-    procedure PadPlatformClick(Sender: TObject);
+    procedure PictureMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure PictureClock(Sender: TObject);
+    procedure PictureHelp;
+    procedure PictureActivate;
+    procedure PictureFocus(Row: Integer);
+    procedure PictureSection(Index: Integer);
+    procedure SetPicturePanel(Panel: TPicturePanel);
+    function PictureChoiceCount: Integer;
+    procedure PicturePanelCommand(Command: Integer);
+    procedure PictureGameAction(Action: Integer);
+    function PictureSearchIndex: Integer;
+    function PictureHeaderCount: Integer;
+    function PicturePlatform: Integer;
+    function PictureLabel(const Key: string): string;
+    function PictureActionCaption(Index: Integer): string;
+    procedure LoadPictureArt(Image: TImage; const Location, Fallback: string; const Size: TSize; Tile: Boolean = False);
     procedure PadMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
-    procedure UpdatePadCardAppearance(Image: TImage);
-    procedure LoadPadCover(Image: TImage; Game: TLibraryGame; const Size: TSize; ResizeOnly: Boolean = False);
+    procedure LoadPadCover(Image: TImage; Game: TLibraryGame; const Size: TSize);
     procedure UpdatePadCoverSize(AfterResize: Boolean);
   private
+    procedure SetPadTransition(Active: Boolean);
+    procedure UpdatePadFrameClock;
+    procedure PadFrame(const Time, DeltaTime: Double);
+    procedure AdvancePadTransition(DT: Double);
     procedure PadTransitionTick(Sender: TObject);
     procedure FinishPadSelection;
     procedure LayoutPadSlots;
@@ -411,7 +383,7 @@ type
     procedure ResizePadView;
     procedure SetPadMode(Enabled, Persist: Boolean);
     procedure TogglePadView(Sender: TObject);
-    procedure PadAction(Sender: TObject);
+    function ShelfActive: Boolean;
     procedure PadCommand(Command: Integer);
     procedure ChangePadPlatform(Delta: Integer);
   private
@@ -426,17 +398,18 @@ type
     FScrapePending: Boolean;
     FScrapeRetryAt: UInt64;
     FScrapeGames: TDictionary<string, TLibraryGame>;
-    FScrapeAttempted: THashSet<string>;
+    FScrapeAttempted, FLogoAttempted: THashSet<string>;
     FStopAchievementScan, FStopAchievementSchedule: TProc;
     FVisibleAchievementCatalogs: TArray<TPair<Cardinal, TLibraryAchievementCatalog>>;
     FScanAchievementROMs, FAchievementsEnabled: Boolean;
     FAchievementAccount: IRAAccount;
     FAchievementCatalog, FAchievementDefinitions: TArray<TRAAchievementDefinition>;
     FAchievementUnlocks, FAchievementNewUnlocks: THashSet<Cardinal>;
+    FAchievementEarnedCount: Integer;
     FAchievementUnlockDates: TDictionary<Cardinal, Int64>;
     FAchievementProgressLoading, FAchievementProgressKnown: Boolean;
     FAchievementBadges: TDictionary<string, TBytes>;
-    FInspectorAchievementTiles, FPadAchievementTiles: TArray<TLibraryAchievementTile>;
+    FInspectorAchievementTiles: TArray<TLibraryAchievementTile>;
     FAchievementRows: TArray<TLibraryAchievementRow>;
     FAchievementDetailsKey, FAchievementStatus, FAchievementUser, FAchievementToken: string;
     FLastAchievementUser: string;
@@ -474,7 +447,7 @@ type
     FInspectorLayoutWidth: Single;
     FCardWidth: Integer;
     FContinueCollapse, FContinueExtent: Single;
-    FOnPlay, FOnSettings, FOnOpen, FOnPresentationChanged: TNotifyEvent;
+    FOnPlay, FOnCloseGame, FOnFullscreen, FOnSettings, FOnOpen, FOnPresentationChanged: TNotifyEvent;
     FOnOpenOpticalDisc: TNotifyEvent;
     procedure OpenOpticalDiscClick(Sender: TObject);
     procedure StartScraping;
@@ -506,9 +479,7 @@ type
     procedure ResizeAchievementsOverlay;
     procedure RequestVisibleAchievementBadges;
     procedure ScrollAchievements(Delta: Single; Animate: Boolean = True);
-    function PadAchievementPreviewButton: TButton;
     procedure UpdateCardStatus(Host: TLayout; Game: TLibraryGame);
-    procedure UpdatePadCardStatus(Slot: TRectangle);
     procedure SaveState;
     procedure LoadContinueDisc;
     procedure WriteContinueDisc;
@@ -518,8 +489,9 @@ type
     procedure ReloadClick(Sender: TObject);
     function Matches(Game: TLibraryGame): Boolean;
     function GetSelected: TLibraryGame;
+    function SnapshotDirectory(Game: TLibraryGame): string;
     function Snapshots(Game: TLibraryGame): TArray<TStorageSnapshot>;
-    procedure LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean> = nil; FitWidth: Integer = 320; FitHeight: Integer = 400; KeepPreview: Boolean = False);
+    procedure LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean> = nil; FitWidth: Integer = 320; FitHeight: Integer = 400; KeepPreview: Boolean = False; Tile: Boolean = False);
     function PreviewSize(const W, H: Single): TSize;
     procedure UpdateCardCovers(Sender: TObject);
     procedure LoadCardCover(Card: TLibraryCard; const Size: TSize);
@@ -561,6 +533,7 @@ type
     {$ENDIF}
     procedure PlayClick(Sender: TObject);
     procedure ResumeClick(Sender: TObject);
+    procedure PlaySnapshot(const Location: string);
     procedure SaveClick(Sender: TObject);
     procedure FavoriteClick(Sender: TObject);
     procedure HideClick(Sender: TObject);
@@ -572,6 +545,7 @@ type
     constructor CreateLibrary(AOwner: TComponent; const Storage: IStorage; const AchievementAccount: IRAAccount = nil);
     destructor Destroy; override;
     procedure PollLibraryInput(Input: TInputManager; Active: Boolean);
+    procedure LibraryKeyUp(Key: Word);
     function LibraryKey(Key: Word; PhysicalKeyboard: Boolean = True): Boolean;
     property GamepadMode: Boolean read FPadMode;
     procedure ApplyOrientationPresentation(Landscape: Boolean);
@@ -585,12 +559,28 @@ type
     procedure RecordAchievementUnlock(const Digest, UserName: string; AchievementId: Cardinal);
     procedure ApplyLanguage(const PreviousLanguage: string);
     procedure RecordSession(const FileName, SnapshotDirectory: string; const SystemId: string = ''; const DisplayName: string = ''; const Metadata: IRomMetadata = nil);
-    procedure RefreshSnapshots;
+    procedure PictureReturned;
+    procedure PicturePaint(Sender: TObject; Canvas: TCanvas);
+    function PictureBackground: TBitmap;
+    function SnapshotFiles(const Directory: string): TArray<TStorageSnapshot>;
+    procedure LoadPicturePreview(const Location: string; Target: TControl);
+    function PictureSky(Index: Integer): TBitmap;
+    function SettingsSky: Integer;
+    procedure SavePictureOptions(Sky: Integer; Motion, Remember: Boolean);
+    property PictureMotion: Boolean read FPictureMotion;
+    property PictureRemember: Boolean read FPictureRemember;
+    function SearchSummary(const Query: string): string;
+    procedure ApplyPictureSearch(const Query: string);
+    function RenamePictureSave(const Source: TStorageSnapshot; const NewName: string; InGame: Boolean): TStorageSnapshot;
+    procedure RefreshSnapshots(const PreferredSave: string = '');
     procedure RecordSnapshotDirectory(const FileName, Directory: string);
     function CloseDetails: Boolean;
     property Selected: TLibraryGame read GetSelected;
     property SnapshotName: string read FSnapshotName;
     property OnPresentationChanged: TNotifyEvent read FOnPresentationChanged write FOnPresentationChanged;
+    property OnFullscreen: TNotifyEvent read FOnFullscreen write FOnFullscreen;
+    procedure SetRunningGame(const Title: string; Frame: TBitmap; ResumeAction, CloseAction: TNotifyEvent);
+    property OnStoreCurrentSnapshot: TStoreCurrentSnapshot read FOnStoreCurrentSnapshot write FOnStoreCurrentSnapshot;
     property OnPlay: TNotifyEvent read FOnPlay write FOnPlay;
     property OnSettings: TNotifyEvent read FOnSettings write FOnSettings;
     property OnOpen: TNotifyEvent read FOnOpen write FOnOpen;
@@ -601,6 +591,10 @@ function LibrarySystemFullName(const Id: string): string;
 
 function LibrarySystemName(const Id: string): string;
 
+function PictureTextLines(Canvas: TCanvas; const Text: string; MaxWidth: Single): TArray<string>;
+
+procedure SoftenLibraryBackdrop(Bitmap: FMX.Graphics.TBitmap);
+
 implementation
 
 {$R *.fmx}
@@ -608,15 +602,14 @@ implementation
 uses
   RM.Version,
   {$IFDEF ANDROID}
-  Core.Storage.Android,
+  Core.Storage.Android, FMX.Platform,
   {$ENDIF}
   System.IOUtils, System.Math, System.Math.Vectors, System.Hash,
-  System.Character, System.Generics.Defaults, FMX.Graphics, FMX.BehaviorManager,
-  Core.GameList, FMX.Image, FMX.TextLayout, Core.Platforms, Core.SavePaths,
-  Core.CD.Physical, RM.Icons, RM.SearchEdit, RM.Styles, RM.Controls.Lifetime,
-  RM.Dialogs, RM.Settings.Platform, System.JSON, System.SyncObjs,
-  Core.Emulation.Types, Core.PlatformServices, RA.Connection, RA.Hash, RA.Http,
-  RA.Info, RA.Protocol;
+  System.Character, System.Generics.Defaults, FMX.BehaviorManager, Core.GameList,
+  FMX.Image, FMX.Surfaces, Core.Platforms, Core.SavePaths, Core.CD.Physical,
+  RM.Icons, RM.SearchEdit, RM.Styles, RM.Controls.Lifetime, RM.Dialogs,
+  RM.Settings.Platform, System.JSON, System.SyncObjs, Core.Emulation.Types,
+  Core.PlatformServices, RA.Connection, RA.Hash, RA.Http, RA.Info, RA.Protocol;
 
 const
   CardPageSize = 48;
@@ -687,40 +680,6 @@ begin
     Result := Translate(Info.ShortName)
   else
     Result := Id;
-end;
-
-function AdvanceLibraryScroll(var Position, Velocity, Target: Double; var Snapping: Boolean; DT, Pitch, Maximum: Double): Boolean;
-begin
-  Result := False;
-  if not Snapping then
-  begin
-    var Decay := Exp(-8.5 * DT);
-    var Next := Position + Velocity * (1 - Decay) / (8.5 * Pitch);
-    Velocity := Velocity * Decay;
-    if (Next < 0) or (Next > Maximum) then
-      Velocity := 0;
-    Position := EnsureRange(Next, 0, Maximum);
-    if Abs(Velocity) < 70 then
-    begin
-      Snapping := True;
-      Target := EnsureRange(Double(Round(Position)), 0, Maximum);
-    end;
-  end
-  else
-  begin
-    var Distance := Position - Target;
-    var V := Velocity / Pitch;
-    var C := V + 28 * Distance;
-    var Decay := Exp(-28 * DT);
-    Velocity := (V - 28 * C * DT) * Decay * Pitch;
-    Position := EnsureRange(Target + (Distance + C * DT) * Decay, 0, Maximum);
-    Result := (Abs(Position - Target) * Pitch < 0.12) and (Abs(Velocity) < 4);
-    if Result then
-    begin
-      Position := Target;
-      Velocity := 0;
-    end;
-  end;
 end;
 
 function LibrarySystemFullName(const Id: string): string;
@@ -814,7 +773,6 @@ begin
   FBuilding := True;
   inherited Create(AOwner);
   LabelBrandVersion.Text := RetroMulVersionLabel;
-  LabelPadBrand.Text := LabelBrand.Text + ' ' + RetroMulVersionLabel;
   FStorage := Storage;
   FAchievementAccount := AchievementAccount;
   FAchievementBadges := TDictionary<string, TBytes>.Create;
@@ -826,7 +784,11 @@ begin
   {$ELSE}
   var IsMobile := False;
   {$ENDIF}
+  FPanelGesture.Init(Self, PanelScrollTick);
   FNavigation := TLibraryNavigation.Create(IsMobile);
+  FPadLabels := TDictionary<string, string>.Create;
+  FPadSystemNames := TDictionary<string, string>.Create;
+  FPadGlyphs := TObjectDictionary<FMX.Objects.TPath, TPictureGlyph>.Create([doOwnsValues]);
   FPadGames := TList<TLibraryGame>.Create;
   FGames := TObjectList<TLibraryGame>.Create;
   FCards := TList<TLibraryCard>.Create;
@@ -837,6 +799,7 @@ begin
   FTimerCoverResize.OnTimer := UpdateCardCovers;
   FScrapeGames := TDictionary<string, TLibraryGame>.Create;
   FScrapeAttempted := THashSet<string>.Create;
+  FLogoAttempted := THashSet<string>.Create;
   FTimerScraping := TTimer.Create(Self);
   FTimerScraping.Name := 'TimerScraping';
   FTimerScraping.Interval := ScraperUpdateInterval;
@@ -848,6 +811,8 @@ begin
   FSidebarPlatformButtons := TList<TButton>.Create;
   FSidebarPlatformBorders := TList<TRectangle>.Create;
   FState := FStorage.ReadConfig(FStorage.ConfigFile('library'));
+  FPictureMotion := FState.ReadBool('View', 'PictureMotion', True);
+  FPictureRemember := FState.ReadBool('View', 'PictureRemember', True);
   LoadContinueDisc;
   FCardEnd := CardPageSize;
 
@@ -974,6 +939,10 @@ begin
   {$ENDIF}
   FBuilding := False;
   ApplyPreferences;
+  {$IFNDEF ISMOBILE}
+  if FGamepadStartup <> 'remember' then
+    FPadMode := False;
+  {$ENDIF}
   FPadStartPending := FPadMode;
   Reload;
 end;
@@ -989,6 +958,8 @@ destructor TLibraryView.Destroy;
 
 begin
   FClosing := True;
+  UpdatePadFrameClock;
+  FPanelGesture.Stop;
   if FTimerScraping <> nil then
     FTimerScraping.Enabled := False;
   if FScraper <> nil then
@@ -996,11 +967,12 @@ begin
   FreeAndNil(FScraper);
   FScrapeGames.Free;
   FScrapeAttempted.Free;
+  FLogoAttempted.Free;
   if Assigned(FStopAchievementDetails) then
     FStopAchievementDetails();
   ResetAchievementScan;
   FBuilding := True;
-  for var Timer in [TimerPadTransition, TimerPadPlatforms, TimerPadLayout, TimerPadBackdrop, FTimerCoverResize] do
+  for var Timer in [TimerPadTransition, TimerPadPlatforms, TimerPadLayout, TimerPictureEffects, TimerPictureClock, FTimerCoverResize] do
     if Timer <> nil then
     begin
       Timer.Enabled := False;
@@ -1008,8 +980,19 @@ begin
     end;
   CancelPadTouch;
   CancelImages(Self);
+  FPictureBackdrop.Free;
+  for var Pool in FPadText do
+    Pool.Free;
+  FPadSystemNames.Free;
+  FPadLabels.Free;
+  FPadGlyphs.Free;
+  FRunningFrame.Free;
+  FOnResumeGame := nil;
   DisconnectControl(Self);
+  FOnStoreCurrentSnapshot := nil;
   FOnPlay := nil;
+  FOnCloseGame := nil;
+  FOnFullscreen := nil;
   FOnSettings := nil;
   FOnOpen := nil;
   FOnOpenOpticalDisc := nil;
@@ -1236,6 +1219,10 @@ begin
               if (Box <> '') and (DocumentFolder or FStorage.Exists(Box)) then
                 Item.BoxCover := Box;
             end;
+            var Logo := MetadataPath(Folder, Entry.Logo);
+            if (Logo <> '') and (DocumentFolder or FStorage.Exists(Logo)) then
+              Item.Logo := Logo;
+            Item.Year := Copy(Entry.ReleaseDate, 1, 4);
             Item.Cover := MetadataPath(Folder, Entry.Image);
             if Item.Cover.IsEmpty then
               Item.Cover := Item.BoxCover;
@@ -1246,7 +1233,8 @@ begin
             Item.Favorite := Entry.Favorite;
             Item.Hidden := Entry.Hidden;
           end;
-          if (Folder <> '') and ((Entry = nil) or not Entry.HasMetadata) then
+          Item.NeedsMetadata := (Entry = nil) or not Entry.HasMetadata;
+          if Folder <> '' then
           begin
             var ScreenSystem := ScreenScraperSystem(platform, FileInfo.Name);
             if ScreenSystem <> '' then
@@ -1336,9 +1324,10 @@ end;
 procedure TLibraryView.Reload;
 begin
   ResetAchievementDetails;
-  FPadPageOpen := False;
-  LayoutPadGamePage.Visible := False;
+  SetPicturePanel(TPicturePanel.None);
+  PaintBoxPictureSky.Visible := True;
   LayoutPadShelf.Visible := True;
+  FPadError := '';
   CancelPadTouch;
   FinishPadSelection;
   if FLoadThread <> nil then
@@ -1414,7 +1403,7 @@ begin
     LayoutLibraryEmptyState.Visible := True;
     ButtonConfigureLibrary.Visible := False;
     if FPadMode then
-      LabelPadTitle.Text := LabelEmpty.Text;
+      FPadError := LabelEmpty.Text;
   end;
 end;
 
@@ -1427,6 +1416,7 @@ begin
     FAchievementsEnabled := Ini.ReadBool(RAAchievementsSection, 'Enabled', False);
     FLastAchievementUser := ReadRALastProgressUser(Ini);
     FListMode := Ini.ReadString('Library', 'View', 'grid') = 'list';
+    FGamepadStartup := Ini.ReadString('Library', 'GamepadStartup', 'remember');
     FShowPlatform := Ini.ReadBool('Library', 'ShowPlatform', True);
     FShowLetters := Ini.ReadBool('Library', 'ShowLetters', False);
     FShowHiddenGames := Ini.ReadBool('Library', 'ShowHiddenGames', False);
@@ -1467,8 +1457,10 @@ begin
       FScraperOptions := Options;
       if FManualScraperOptions.Enabled then
       begin
+        var LogosOnly := FManualScraperOptions.LogosOnly;
         FManualScraperOptions := Options;
         FManualScraperOptions.Enabled := True;
+        FManualScraperOptions.LogosOnly := LogosOnly;
       end;
       FScrapePending := FManualScraperOptions.Enabled or (Options.Enabled and not FScrapeStopped);
       FScrapeRetryAt := 0;
@@ -1492,7 +1484,7 @@ end;
 
 function TLibraryView.HasScrapeJob(Game: TLibraryGame): Boolean;
 begin
-  Result := not FScrapeAttempted.Contains(Game.ScrapeJob.Key);
+  Result := Game.NeedsMetadata and not FScrapeAttempted.Contains(Game.ScrapeJob.Key);
 end;
 
 function TLibraryView.GetScrapingPlatforms(out IDs: TArray<string>): Boolean;
@@ -1527,6 +1519,7 @@ begin
   end;
   FManualScraperOptions := Options;
   FManualScraperOptions.Enabled := True;
+  FLogoAttempted.Clear;
   FScrapeTarget := SystemId;
   FScrapeStopped := False;
   FScrapePending := True;
@@ -1543,9 +1536,21 @@ begin
   var Jobs := TList<TScraperJob>.Create;
   try
     for var Game in FScrapeGames.Values do
-      if ((FScrapeTarget = '') or SameText(FScrapeTarget, Game.ScrapeJob.SystemId)) and
-        HasScrapeJob(Game) then
-        Jobs.Add(Game.ScrapeJob);
+    begin
+      var Job := Game.ScrapeJob;
+      if (FScrapeTarget <> '') and not SameText(FScrapeTarget, Job.SystemId) then
+        Continue;
+      if FManualScraperOptions.LogosOnly then
+      begin
+        if FLogoAttempted.Contains(Job.Key) then
+          Continue;
+        // File checks belong to the worker, including for previously loaded artwork.
+        Job.LogoLocation := Game.Logo;
+      end
+      else if not HasScrapeJob(Game) then
+        Continue;
+      Jobs.Add(Job);
+    end;
     FScrapePending := False;
     if Jobs.Count = 0 then
     begin
@@ -1577,12 +1582,8 @@ begin
   FScrapeSystemId := SystemId;
   var Caption := Translate('Scanning library for metadata...');
   if SystemId <> '' then
-  begin
-    LabelPadScrapingPlatform.Text := LibrarySystemName(SystemId);
-    Caption := LabelPadScrapingPlatform.Text + '  ·  ' + Caption;
-  end
-  else
-    LabelPadScrapingPlatform.Text := '';
+    Caption := LibrarySystemName(SystemId) + '  ·  ' + Caption;
+  PaintBoxPictureHeader.Repaint;
   LabelLibraryScan.Text := Caption;
 end;
 
@@ -1601,10 +1602,13 @@ procedure TLibraryView.SetScrapingActive(const Value: Boolean);
 begin
   if Value then
     SetScrapingPlatform('');
+  if (PanelLibraryScan.Visible <> Value) and (FPadHeader >= 3) then
+    FPadHeader := Max(3, FPadHeader + IfThen(Value, 1, -1));
   PanelLibraryScan.Visible := Value;
   AniIndicatorLibraryScan.Enabled := Value;
-  LayoutPadScrapingIndicator.Visible := Value;
-  FloatAnimationPadScraping.Enabled := Value;
+  FPadHeader := Min(FPadHeader, PictureHeaderCount - 1);
+  TimerPictureEffects.Enabled := True;
+  UpdatePadHints;
 end;
 
 procedure TLibraryView.ScrapingFinished(Sender: TObject);
@@ -1635,11 +1639,27 @@ begin
         if (FLoadThread <> nil) or not FScrapeGames.TryGetValue(Update.Job.Key, Game) or
           (Game.ScrapeJob.XMLFile <> Update.Job.XMLFile) then
           Continue;
-        FScrapeAttempted.Add(Update.Job.Key);
+        if Update.LogosOnly then
+          FLogoAttempted.Add(Update.Job.Key)
+        else
+          FScrapeAttempted.Add(Update.Job.Key);
         if not Update.Found then
           Continue;
+        if Update.Logo <> '' then
+        begin
+          Game.Logo := Update.Logo;
+          Changed.Add(Game);
+          // A deleted file may have been restored at exactly the old path.
+          for var Image in FPadLogos do
+            if Image.TagString = Game.Logo then
+              Image.TagString := '';
+        end;
+        if Update.LogosOnly then
+          Continue;
+        Game.NeedsMetadata := False;
         TitlesChanged := TitlesChanged or (Game.Title <> Update.Title);
         Game.Title := Update.Title;
+        Game.Year := Copy(Update.ReleaseDate, 1, 4);
         Game.Description := Update.Description;
         Game.Developer := Update.Developer;
         Game.Genre := Update.Genre;
@@ -1679,8 +1699,8 @@ begin
       begin
         FPadScrollFirst := -1;
         UpdatePadView(TitlesChanged);
-        if SelectedChanged then
-          UpdatePadGamePage;
+        if SelectedChanged and PaintBoxPicturePanel.Visible then
+          PaintBoxPicturePanel.Repaint;
       end
       else
       begin
@@ -1723,8 +1743,7 @@ begin
   end;
   for var Card in FCards do
     UpdateCardStatus(Card.TitleLayout, TLibraryGame(Card.TagObject));
-  for var Slot in FPadSlots do
-    UpdatePadCardStatus(Slot);
+  PaintBoxPictureShelf.Repaint;
   RefreshAchievementDetails;
   if ScanChanged then
   begin
@@ -1737,6 +1756,8 @@ end;
 
 procedure TLibraryView.ApplyLanguage(const PreviousLanguage: string);
 begin
+  FPadSystemNames.Clear;
+  FPadLabels.Clear;
   FormStyles.RelocalizeUI(Self, PreviousLanguage);
   if PanelLibraryScan.Visible then
     SetScrapingPlatform(FScrapeSystemId);
@@ -1754,11 +1775,7 @@ begin
   BuildCards;
   UpdateInspector;
   UpdateContinue;
-  if FPadPageOpen then
-  begin
-    UpdatePadGamePage;
-    ResizePadGamePage;
-  end;
+  PaintBoxPicturePanel.Repaint;
 end;
 
 function TLibraryView.FindGame(const Location: string): TLibraryGame;
@@ -1959,7 +1976,8 @@ begin
     (FShowHiddenGames or not Game.Hidden) and
     ((FSystemFilter = '') or (Game.SystemId = FSystemFilter)) and
     ((FMode <> 1) or (Game.LastPlayed > 0)) and ((FMode <> 2) or Game.Favorite) and
-    ((FSearch.Text = '') or Game.Title.ToLower.Contains(FSearch.Text.ToLower));
+    ((FPadMode and ((FPictureQuery = '') or Game.Title.ToLower.Contains(FPictureQuery.ToLower))) or
+    (not FPadMode and ((FSearch.Text = '') or Game.Title.ToLower.Contains(FSearch.Text.ToLower))));
 end;
 
 function TLibraryView.GetSelected: TLibraryGame;
@@ -1967,27 +1985,35 @@ begin
   Result := FSelected;
 end;
 
+function TLibraryView.SnapshotDirectory(Game: TLibraryGame): string;
+begin
+  if Game = nil then
+    Exit('');
+  if Game = FContinueDisc then
+    Exit(FContinueDiscSnapshotDirectory);
+  Result := FState.ReadString('Snapshots', Game.Key, '');
+end;
+
 function TLibraryView.Snapshots(Game: TLibraryGame): TArray<TStorageSnapshot>;
 begin
   Result := nil;
-  if Game = nil then
-    Exit;
-
-  var Directory := FContinueDiscSnapshotDirectory;
-  if Game <> FContinueDisc then
-    Directory := FState.ReadString('Snapshots', Game.Key, '');
+  var Directory := SnapshotDirectory(Game);
   if Directory = '' then
     Exit;
-  if not SnapshotDirectoryHasFiles(FStorage, Directory) then
-  begin
+  Result := SnapshotFiles(Directory);
+  if Length(Result) = 0 then
     RecordSnapshotDirectory(Game.FileInfo.Location, '');
-    Exit;
-  end;
+end;
 
+function TLibraryView.SnapshotFiles(const Directory: string): TArray<TStorageSnapshot>;
+begin
+  Result := nil;
+  if (Directory = '') or not FStorage.FolderExists(Directory) then
+    Exit;
   var Items := TList<TStorageSnapshot>.Create;
   try
     for var Location in FStorage.Files(Directory) do
-      if SameText(ExtractFileExt(Location), SNAPSHOT_EXTENSION) then
+      if SameText(ExtractFileExt(Location), SNAPSHOT_EXTENSION) and FStorage.Exists(Location) then
       begin
         var Item := Default(TStorageSnapshot);
         Item.Name := ChangeFileExt(ExtractFileName(Location), '');
@@ -2011,15 +2037,22 @@ begin
   end;
 end;
 
-procedure TLibraryView.LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean>; FitWidth, FitHeight: Integer; KeepPreview: Boolean);
+procedure PreparePictureTile(Bitmap: TBitmapSurface); forward;
+
+procedure TLibraryView.LoadImage(Image: TImage; const Location: string; OnDone: TProc<Boolean>; FitWidth, FitHeight: Integer; KeepPreview, Tile: Boolean);
 begin
   Image.Bitmap.RemoveCallback(Image);
   if not KeepPreview then
     Image.Bitmap := nil;
   try
-    if (Location <> '') and FStorage.Exists(Location) then
+    // Opening the file on the worker also detects missing files. In particular,
+    // a synchronous Exists here would query Android's document provider on every step.
+    if Location <> '' then
     begin
-      Image.Bitmap.LoadFromFileAsync(Image, Location, FitWidth, FitHeight, OnDone, FStorage);
+      var Transform: TSurfaceTransform := nil;
+      if Tile then
+        Transform := PreparePictureTile;
+      Image.Bitmap.LoadFromFileAsync(Image, Location, FitWidth, FitHeight, OnDone, FStorage, Transform);
       Exit;
     end;
   except
@@ -2088,14 +2121,18 @@ begin
   Card.ArrangeArtwork(nil);
 end;
 
-procedure TLibraryView.RefreshSnapshots;
+procedure TLibraryView.RefreshSnapshots(const PreferredSave: string);
 begin
+  if FPicturePanel = TPicturePanel.SaveList then
+  begin
+    var Preferred := PreferredSave;
+    if (Preferred = '') and (FPictureChoice < Length(FPictureSaves)) then
+      Preferred := FPictureSaves[FPictureChoice].Location;
+    ReloadPictureSaves(Preferred);
+  end;
   UpdateInspector;
   UpdateContinue;
-  if FPadPageOpen then
-    UpdatePadGamePage
-  else
-    UpdatePadView;
+  UpdatePadView;
   Resize;
 end;
 
@@ -2187,8 +2224,7 @@ begin
     Games[Index].AchievementHash := Digests[Index];
   for var Card in FCards do
     UpdateCardStatus(Card.TitleLayout, TLibraryGame(Card.TagObject));
-  for var Slot in FPadSlots do
-    UpdatePadCardStatus(Slot);
+  PaintBoxPictureShelf.Repaint;
   RefreshAchievementDetails;
 end;
 
@@ -2250,13 +2286,14 @@ begin
   if FPadMode then
   begin
     Add(FSelected);
-    if not FPadPageOpen then
+    if FPicturePanel = TPicturePanel.None then
     begin
-      var Viewport := LayoutPadTouchSurface.AbsoluteRect;
-      for var Slot in FPadSlots do
-        if Slot.ParentedVisible and Slot.AbsoluteRect.IntersectsWith(Viewport) and
-          (Slot.Tag >= 0) and (Slot.Tag < FPadGames.Count) then
-          Add(FPadGames[Slot.Tag]);
+      for var I := 0 to High(FPadCovers) do
+      begin
+        var Index := I + FPadScrollFirst;
+        if (Index >= 0) and (Index < FPadGames.Count) then
+          Add(FPadGames[Index]);
+      end;
     end;
   end
   else
@@ -2421,6 +2458,7 @@ begin
   FAchievementStatus := '';
   FAchievementCatalog := nil;
   FAchievementDefinitions := nil;
+  FAchievementEarnedCount := 0;
   FAchievementProgressLoading := False;
   FAchievementProgressKnown := False;
   FAchievementUnlocks.Clear;
@@ -2438,7 +2476,7 @@ begin
   var ProgressUser := '';
   var Credentials := Default(TRACredentials);
   if FAchievementsEnabled and (FSelected <> nil) and (FLoadThread = nil) and
-    ((FPadMode and FPadPageOpen) or (not FPadMode and PanelInspector.Visible)) and
+    (FPadMode or PanelInspector.Visible) and
     (FSelected.AchievementHash <> '') then
   begin
     Key := FSelected.SystemId + ':' + FSelected.AchievementHash;
@@ -2602,15 +2640,19 @@ begin
   SetLength(FAchievementDefinitions, Length(FAchievementCatalog));
   var Index := 0;
   for var Unlocked := True downto False do
+  begin
     for var Entry in FAchievementCatalog do
       if FAchievementUnlocks.Contains(Entry.ID) = Unlocked then
       begin
         FAchievementDefinitions[Index] := Entry;
         Inc(Index);
       end;
+    // Unlocks may include IDs outside the current game's visible achievement set.
+    if Unlocked then
+      FAchievementEarnedCount := Index;
+  end;
   RenderAchievementPreviews;
-  if FPadPageOpen then
-    MovePadPageFocus(0);
+  UpdatePictureAwards;
   if LayoutAchievementsOverlay.Visible then
   begin
     PopulateAchievementRows;
@@ -2731,28 +2773,24 @@ end;
 
 procedure TLibraryView.RenderAchievementPreviews;
 begin
+  if FPadMode then
+  begin
+    PaintBoxPictureHero.Repaint;
+    if FPicturePanel in [TPicturePanel.Awards, TPicturePanel.Award] then
+      PaintBoxPicturePanel.Repaint;
+  end;
   if FRenderingAchievementPreviews or (LayoutInspectorAchievements = nil) then
     Exit;
   FRenderingAchievementPreviews := True;
   try
     var Visible := FAchievementsEnabled and (FAchievementDetailsKey <> '');
     var InspectorVisible := Visible and not FPadMode and PanelInspector.Visible;
-    var PadVisible := Visible and FPadMode and FPadPageOpen;
-    var Changed := (LayoutInspectorAchievements.Visible <> InspectorVisible) or
-      (LayoutPadPageAchievements.Visible <> PadVisible);
+    var Changed := LayoutInspectorAchievements.Visible <> InspectorVisible;
     LayoutInspectorAchievements.Visible := InspectorVisible;
-    LayoutPadPageAchievements.Visible := PadVisible;
     RenderAchievementPreview(LayoutInspectorAchievementBadges, LabelInspectorAchievementStatus,
       FInspectorAchievementTiles);
-    RenderAchievementPreview(LayoutPadPageAchievementBadges, LabelPadPageAchievementStatus,
-      FPadAchievementTiles);
-    if Changed then
-    begin
-      if PadVisible then
-        ResizePadGamePage
-      else if not FPadMode and PanelInspector.Visible then
-        ArrangeInspector;
-    end;
+    if Changed and not FPadMode and PanelInspector.Visible then
+      ArrangeInspector;
   finally
     FRenderingAchievementPreviews := False;
   end;
@@ -2822,9 +2860,8 @@ begin
       for var Tile in FInspectorAchievementTiles do
         if Tile.Button.Visible and (Tile.Icon.Image.TagString = URL) then
           SetAchievementIcon(Tile.Icon, URL, Tile.Icon.Image.Tag <> 0);
-      for var Tile in FPadAchievementTiles do
-        if Tile.Button.Visible and (Tile.Icon.Image.TagString = URL) then
-          SetAchievementIcon(Tile.Icon, URL, Tile.Icon.Image.Tag <> 0);
+      if FPicturePanel in [TPicturePanel.Awards, TPicturePanel.Award] then
+        PaintBoxPicturePanel.Repaint;
       if LayoutAchievementsOverlay.Visible then
         for var Row in FAchievementRows do
           if Row.Panel.Visible and (Row.Icon.Image.TagString = URL) then
@@ -2973,7 +3010,6 @@ begin
   if not LayoutAchievementsOverlay.Visible then
     Exit;
   var Total := Length(FAchievementDefinitions);
-  var Earned := 0;
   for var Index := 0 to Total - 1 do
   begin
     var Entry := FAchievementDefinitions[Index];
@@ -2983,7 +3019,6 @@ begin
     Row.Panel.Hint := Entry.Title + sLineBreak + Entry.Description;
     if Unlocked then
     begin
-      Inc(Earned);
       var Awarded: Int64;
       if FAchievementUnlockDates.TryGetValue(Entry.ID, Awarded) then
         Row.Status.Text := DateToStr(UnixToDateTime(Awarded, False))
@@ -3000,7 +3035,7 @@ begin
   LabelAchievementsProgress.ShowHint := not FAchievementProgressKnown;
   LabelAchievementsProgress.Hint := '';
   if FAchievementProgressKnown then
-    LabelAchievementsProgress.Text := Format('%d / %d', [Earned, Total])
+    LabelAchievementsProgress.Text := Format('%d / %d', [FAchievementEarnedCount, Total])
   else
   begin
     LabelAchievementsProgress.Text := #$2014 + ' / ' + IntToStr(Total);
@@ -3068,14 +3103,6 @@ begin
       Ceil(VertScrollBoxAchievements.Height / AchievementRowHeight) + 1);
 end;
 
-function TLibraryView.PadAchievementPreviewButton: TButton;
-begin
-  Result := nil;
-  if LayoutPadPageAchievements.Visible and (Length(FPadAchievementTiles) > 0) and
-    FPadAchievementTiles[0].Button.Visible then
-    Result := FPadAchievementTiles[0].Button;
-end;
-
 procedure TLibraryView.UpdateCardStatus(Host: TLayout; Game: TLibraryGame);
 begin
   var Status := Host.FindComponent('LayoutCardStatus') as TLayout;
@@ -3099,36 +3126,8 @@ begin
   Status.Visible := True;
 end;
 
-procedure TLibraryView.UpdatePadCardStatus(Slot: TRectangle);
-begin
-  if not string(Slot.Name).StartsWith('RectanglePadCover') or
-    (Slot.Tag < 0) or (Slot.Tag >= FPadGames.Count) then
-    Exit;
-  var Host := Slot.FindComponent('LayoutPadCardStatusHost') as TLayout;
-  var Game := FPadGames[Slot.Tag];
-  if Host = nil then
-  begin
-    if not Game.Favorite and (not FAchievementsEnabled or (Game.AchievementHash = '')) then
-      Exit;
-    var Overlay := TLayout.Create(Slot);
-    Overlay.Name := 'LayoutPadCardStatusOverlay';
-    Overlay.Align := TAlignLayout.Contents;
-    Overlay.HitTest := False;
-    Overlay.Parent := Slot;
-    Host := TLayout.Create(Slot);
-    Host.Name := 'LayoutPadCardStatusHost';
-    Host.Align := TAlignLayout.Top;
-    Host.Height := 20;
-    Host.Margins.Rect := RectF(4, 4, 4, 0);
-    Host.HitTest := False;
-    Host.Parent := Overlay;
-  end;
-  UpdateCardStatus(Host, Game);
-end;
-
 function TLibraryView.FirstCardIndex: Integer;
 begin
-  // FCardEnd is exclusive. A short final page displaces only the excess cards.
   Result := Max(0, FCardEnd - MaxLibraryCards);
 end;
 
@@ -3529,6 +3528,9 @@ begin
   if (csLoading in ComponentState) or FBuilding or FLayouting or (LayoutBody = nil) then
     Exit;
   ScheduleAchievementScan;
+  TimerPictureClock.Enabled := FPadMode;
+  if FPadMode and PanelLibraryScan.Visible then
+    TimerPictureEffects.Enabled := True;
   LayoutGamepadLibrary.Visible := FPadMode;
   if FPadMode then
   begin
@@ -4114,6 +4116,26 @@ begin
     FOnOpenOpticalDisc(Sender);
 end;
 
+function TLibraryView.SettingsSky: Integer;
+begin
+  Result := EnsureRange(FState.ReadInteger('View', 'SettingsSky', 0), 0, High(FPictureSkies));
+end;
+
+procedure TLibraryView.SavePictureOptions(Sky: Integer; Motion, Remember: Boolean);
+begin
+  FPictureMotion := Motion;
+  FPictureRemember := Remember;
+  FState.WriteInteger('View', 'SettingsSky', Sky);
+  FState.WriteBool('View', 'PictureMotion', Motion);
+  FState.WriteBool('View', 'PictureRemember', Remember);
+  SaveState;
+end;
+
+function TLibraryView.PictureSky(Index: Integer): TBitmap;
+begin
+  Result := FPictureSkies[EnsureRange(Index, 0, High(FPictureSkies))].Bitmap;
+end;
+
 procedure TLibraryView.SettingsClick(Sender: TObject);
 begin
   if Assigned(FOnSettings) then
@@ -4401,7 +4423,12 @@ end;
 
 procedure TLibraryView.SaveClick(Sender: TObject);
 begin
-  FSnapshotName := TButton(Sender).TagString;
+  PlaySnapshot(TButton(Sender).TagString);
+end;
+
+procedure TLibraryView.PlaySnapshot(const Location: string);
+begin
+  FSnapshotName := Location;
   if Assigned(FOnPlay) then
     FOnPlay(Self);
 end;
@@ -4492,55 +4519,51 @@ end;
 
 procedure TLibraryView.InitializePadView;
 begin
-  LayoutPadTouchSurface.AutoCapture := True;
-  LayoutPadTouchSurface.OnMouseDown := PadTouchDown;
-  LayoutPadTouchSurface.OnMouseMove := PadTouchMove;
-  LayoutPadTouchSurface.OnMouseUp := PadTouchUp;
-  LayoutPadTouchSurface.OnMouseWheel := PadMouseWheel;
-  LayoutPadPlatformTouchSurface.AutoCapture := True;
-  LayoutPadPlatformTouchSurface.OnMouseDown := PadPlatformDown;
-  LayoutPadPlatformTouchSurface.OnMouseMove := PadPlatformMove;
-  LayoutPadPlatformTouchSurface.OnMouseUp := PadPlatformUp;
+  PaintBoxPictureShelf.AutoCapture := True;
+  PaintBoxPictureShelf.OnMouseDown := PadTouchDown;
+  PaintBoxPictureShelf.OnMouseMove := PadTouchMove;
+  PaintBoxPictureShelf.OnMouseUp := PadTouchUp;
+  PaintBoxPictureShelf.OnMouseWheel := PadMouseWheel;
+  PaintBoxPicturePlatforms.AutoCapture := True;
+  PaintBoxPicturePlatforms.OnMouseDown := PadPlatformDown;
+  PaintBoxPicturePlatforms.OnMouseMove := PadPlatformMove;
+  PaintBoxPicturePlatforms.OnMouseUp := PadPlatformUp;
   TimerPadPlatforms.OnTimer := PadPlatformTick;
   TimerPadTransition.OnTimer := PadTransitionTick;
   TimerPadLayout.OnTimer := PadReflowTick;
-  TimerPadBackdrop.OnTimer := PadBackdropTick;
-  ButtonPadPagePlay.OnClick := PadPageAction;
-  ButtonPadPageFavorite.OnClick := PadPageAction;
-  FPadSlots := TArray<TRectangle>.Create(
-    RectanglePadCover0, RectanglePadCover1, RectanglePadCover2, RectanglePadCover3,
-    RectanglePadCover4, RectanglePadCover5, RectanglePadCover6);
-  FPadCovers := TArray<TImage>.Create(
-    ImagePadCover0, ImagePadCover1, ImagePadCover2, ImagePadCover3,
-    ImagePadCover4, ImagePadCover5, ImagePadCover6);
-  FPadLabels := TArray<TLabel>.Create(
-    LabelPadCover0, LabelPadCover1, LabelPadCover2, LabelPadCover3,
-    LabelPadCover4, LabelPadCover5, LabelPadCover6);
-  var ShelfTitles := TArray<TLabel>.Create(
-    LabelPadShelfTitle0, LabelPadShelfTitle1, LabelPadShelfTitle2, LabelPadShelfTitle3,
-    LabelPadShelfTitle4, LabelPadShelfTitle5, LabelPadShelfTitle6);
-  FPadSystemFirst := -1;
+  TimerPictureEffects.OnTimer := PictureEffects;
+  FPictureHoverIndex := -1;
+  FPictureSkies := [ImagePictureDusk, ImagePictureOcean, ImagePictureAmber,
+      ImagePictureAurora, ImagePictureEmber, ImagePictureLagoon,
+      ImagePictureForest, ImagePictureRose, ImagePictureIndigo,
+      ImagePictureGold, ImagePictureIris, ImagePictureAzure,
+      ImagePictureCobalt, ImagePictureApricot, ImagePictureViolet];
+  FPadRow := 2;
   FPadScrollFirst := -1;
   FPadAppearanceIndex := -1;
-  SetLength(FPadSystemButtons, 1);
-  FPadSystemButtons[0] := ButtonPadPlatform;
-  ButtonPadPlatform.OnClick := PadPlatformClick;
-  OnMouseWheel := PadMouseWheel;
-  LayoutPadPlatformViewport.OnResize := PadViewportResize;
-  LayoutPadCarousel.OnResize := PadViewportResize;
-  for var i := 0 to High(FPadSlots) do
+  FPadClock := FormatDateTime('hh:nn', Now);
+  TimerPictureClock.OnTimer := PictureClock;
+  for var Surface in [PaintBoxPictureSky, PaintBoxPictureHeader, PaintBoxPicturePlatforms, PaintBoxPictureShelf, PaintBoxPictureHero, PaintBoxPictureHints, PaintBoxPicturePanel] do
   begin
-    FPadSlots[i].OnClick := PadAction;
-    FPadCovers[i].TagObject := ShelfTitles[i];
+    Surface.OnPaint := PicturePaint;
+    Surface.OnMouseLeave := PictureMouseLeave;
+    if not Assigned(Surface.OnMouseMove) then
+      Surface.OnMouseMove := PictureMouseMove;
   end;
+  for var Surface in [PaintBoxPictureHeader, PaintBoxPictureHero, PaintBoxPictureHints, PaintBoxPicturePanel] do
+    Surface.OnMouseUp := PictureMouseUp;
+  PaintBoxPicturePanel.AutoCapture := True;
+  PaintBoxPicturePanel.OnMouseDown := PicturePanelDown;
+  OnMouseWheel := PadMouseWheel;
+  PaintBoxPictureShelf.OnResize := PadViewportResize;
   ButtonGamepadView.OnClick := TogglePadView;
-  for var Button in TArray<TButton>.Create(ButtonPadDesktop, ButtonPadPreviousPlatform, ButtonPadNextPlatform, ButtonPadFilter, ButtonPadPlay, ButtonPadFavorite, ButtonPadSettings) do
-    Button.OnClick := PadAction;
 end;
 
 procedure TLibraryView.SelectPadStartPage;
 begin
   FPadStartPending := False;
+  FPadRow := 2;
+  FPadAction := 0;
   FMode := 0;
   FSystemFilter := '';
   FLetterFilter := '';
@@ -4550,6 +4573,7 @@ begin
       FSelected := Game;
   if FSelected <> nil then
     FMode := 1;
+  FPadHeader := FMode;
   // An old desktop search must not hide the history/default catalog on entry.
   var Change := FSearch.OnChangeTracking;
   FSearch.OnChangeTracking := nil;
@@ -4584,9 +4608,11 @@ begin
   if FPadMode = Enabled then
     Exit;
   CancelPadTouch;
-  if FPadPageOpen then
-    ClosePadGamePage;
+  SetPicturePanel(TPicturePanel.None);
   FPadMode := Enabled;
+  UpdatePadFrameClock;
+  FPictureQuery := '';
+  TimerPictureClock.Enabled := Enabled;
   FNavigation.Reset;
   FInspectorOpen := False;
   if Persist then
@@ -4594,16 +4620,8 @@ begin
     FState.WriteBool('View', 'Gamepad', FPadMode);
     SaveState;
   end;
-  if not FPadMode then
-  begin
-    TimerPadBackdrop.Enabled := False;
-    FPadBackdropPending := False;
-    FPadBackdropFading := False;
-    FPadBackdropRequested := '';
-    ImagePadBackdropNext.Visible := False;
-    ImagePadBackdropNext.Bitmap.RemoveCallback(ImagePadBackdropNext);
-    ImagePadBackdropNext.TagString := '';
-  end;
+  PictureMouseLeave(FPictureHover);
+  TimerPictureEffects.Enabled := Enabled and PanelLibraryScan.Visible;
   if not FPadMode then
     FCardEnd := Max(CardPageSize, FPadGames.IndexOf(FSelected) + 1);
   FinishPadSelection;
@@ -4635,290 +4653,32 @@ begin
     Exit;
   end;
   {$IFNDEF ISMOBILE}
-  ShowRetroConfirmation(Self, Translate('Exit Big Picture mode?'),
-    procedure(Confirmed: Boolean)
+  ShowRetroChoice(Self, Translate('Return to the standard library or close RetroMul?'),
+    procedure(Choice: TRetroDialogChoice)
     begin
-      if Confirmed then
-        SetPadMode(False, True);
-    end);
+      case Choice of
+        TRetroDialogChoice.Accept:
+          SetPadMode(False, True);
+        TRetroDialogChoice.Alternative:
+          // Let the dialog release focus before the main form runs its close query.
+          TThread.ForceQueue(nil,
+            procedure
+            begin
+              if Application.MainForm <> nil then
+                Application.MainForm.Close;
+            end);
+      end;
+    end, 'Exit Big Picture', 'Exit', 'Stay');
   {$ENDIF}
 end;
 
-procedure TLibraryView.EnsurePadSlots(Count: Integer);
-begin
-  if Count <= Length(FPadSlots) then
-    Exit;
-  var First := Length(FPadSlots);
-  SetLength(FPadSlots, Count);
-  SetLength(FPadCovers, Count);
-  SetLength(FPadLabels, Count);
-  FPadScrollFirst := -1;
-  LayoutPadCarousel.BeginUpdate;
-  try
-    for var i := First to Count - 1 do
-    begin
-      var Slot := TRectangle.Create(Self);
-      Slot.Name := 'RectanglePadCover' + IntToStr(i);
-      Slot.Parent := LayoutPadCarousel;
-      Slot.Align := TAlignLayout.Left;
-      Slot.ClipChildren := True;
-      Slot.Fill.Kind := TBrushKind.None;
-      Slot.Stroke.Kind := TBrushKind.None;
-      Slot.XRadius := 10;
-      Slot.YRadius := 10;
-      Slot.OnClick := PadAction;
-      Slot.OnMouseWheel := PadMouseWheel;
-      FPadSlots[i] := Slot;
-      var Image := TImage.Create(Self);
-      Image.Name := 'ImagePadCover' + IntToStr(i);
-      Image.Parent := Slot;
-      Image.Align := TAlignLayout.Client;
-      Image.Margins.Rect := RectF(4, 4, 4, 4);
-      Image.WrapMode := TImageWrapMode.Fit;
-      Image.HitTest := False;
-      FPadCovers[i] := Image;
-      var Caption := TLabel.Create(Self);
-      Caption.Name := 'LabelPadCover' + IntToStr(i);
-      Caption.Parent := Slot;
-      Caption.Align := TAlignLayout.Client;
-      Caption.Margins.Rect := RectF(12, 12, 12, 12);
-      Caption.StyledSettings := [];
-      Caption.TextSettings.Font.Size := 12.8;
-      Caption.TextSettings.HorzAlign := TTextAlign.Center;
-      Caption.TextSettings.VertAlign := TTextAlign.Center;
-      Caption.TextSettings.WordWrap := True;
-      Caption.TextSettings.Trimming := TTextTrimming.Character;
-      Caption.Visible := False;
-      Caption.HitTest := False;
-      FPadLabels[i] := Caption;
-      var ShelfTitle := TLabel.Create(Self);
-      ShelfTitle.Name := 'LabelPadShelfTitle' + IntToStr(i);
-      ShelfTitle.Parent := Slot;
-      ShelfTitle.Align := TAlignLayout.Bottom;
-      ShelfTitle.Height := 24;
-      ShelfTitle.Margins.Rect := RectF(6, 4, 6, 0);
-      ShelfTitle.HitTest := False;
-      ShelfTitle.StyledSettings := [];
-      ShelfTitle.TextSettings.Font.Size := 11.2;
-      ShelfTitle.TextSettings.WordWrap := False;
-      ShelfTitle.TextSettings.Trimming := TTextTrimming.Character;
-      ShelfTitle.Visible := False;
-      Image.TagObject := ShelfTitle;
-    end;
-  finally
-    LayoutPadCarousel.EndUpdate;
-  end;
-end;
 
-procedure TLibraryView.UpdatePadCardAppearance(Image: TImage);
-begin
-  // The previous-image prefetch has no card or caption.
-  if not (Image.Parent is TRectangle) then
-    Exit;
-  var Slot := TRectangle(Image.Parent);
-  var Missing := Image.Bitmap.IsEmpty;
-  var Selected := string(Slot.Name).StartsWith('RectanglePadCover') and (Slot.Tag >= 0) and (Slot.Tag < FPadGames.Count) and
-    (FPadGames[Slot.Tag] = FSelected);
-  Slot.Stroke.Kind := TBrushKind.None;
-  Slot.Fill.Kind := TBrushKind.Solid;
-  if Selected then
-    Slot.Fill.Color := ThemeAccentTextColor
-  else if Missing then
-    Slot.Fill.Color := ThemeRaisedColor
-  else
-    Slot.Fill.Color := $9934343E;
-  Image.Visible := not Missing;
-  var ShelfTitle := TLabel(Image.TagObject);
-  if ShelfTitle <> nil then
-  begin
-    ShelfTitle.Visible := not Missing;
-    if ShelfTitle.Visible then
-      ShelfTitle.ApplyStyleLookup;
-    if (Slot.Tag >= 0) and (Slot.Tag < FPadGames.Count) then
-      ShelfTitle.Text := FPadGames[Slot.Tag].Title;
-    if Selected then
-      ShelfTitle.TextSettings.FontColor := ThemeBackgroundColor
-    else
-      ShelfTitle.TextSettings.FontColor := ThemeTextColor;
-  end;
-  for var i := 0 to Slot.ControlsCount - 1 do
-    if (Slot.Controls[i] is TLabel) and (Slot.Controls[i] <> ShelfTitle) then
-    begin
-      var Caption := TLabel(Slot.Controls[i]);
-      Caption.Visible := Missing;
-      if Selected then
-        Caption.TextSettings.FontColor := ThemeBackgroundColor
-      else
-        Caption.TextSettings.FontColor := ThemeTextColor;
-    end;
-  RoundPadTextSizes(Slot);
-end;
 
-procedure TLibraryView.LoadPadCover(Image: TImage; Game: TLibraryGame; const Size: TSize; ResizeOnly: Boolean);
-begin
-  if Image.Parent is TRectangle then
-    for var i := 0 to TRectangle(Image.Parent).ControlsCount - 1 do
-      if TRectangle(Image.Parent).Controls[i] is TLabel then
-        TLabel(TRectangle(Image.Parent).Controls[i]).Text := Game.Title;
-  var Location := Game.GamepadCover;
-  var SameCover := Image.TagString = Location;
-  if SameCover and not ResizeOnly then
-  begin
-    UpdatePadCardAppearance(Image);
-    Exit;
-  end;
-  Image.TagString := Location;
-  Image.Bitmap.RemoveCallback(Image);
-  if not SameCover then
-    Image.Bitmap := nil;
-  UpdatePadCardAppearance(Image);
-  if Location = '' then
-    Exit;
-  var Fallback := Game.Cover;
-  Image.Bitmap.LoadFromFileAsync(Image, Location, Size.cx, Size.cy,
-    procedure(Success: Boolean)
-    begin
-      // Capture paths, not a catalog object which can be replaced during reload.
-      if FClosing or (Image.TagString <> Location) then
-        Exit;
-      if not Success and (Fallback <> '') and (Fallback <> Location) then
-        Image.Bitmap.LoadFromFileAsync(Image, Fallback, Size.cx, Size.cy,
-          procedure(FallbackSuccess: Boolean)
-          begin
-            if not FClosing and (Image.TagString = Location) then
-              UpdatePadCardAppearance(Image);
-          end, FStorage)
-      else
-        UpdatePadCardAppearance(Image);
-    end, FStorage);
-end;
-
-procedure TLibraryView.UpdatePadCoverSize(AfterResize: Boolean);
-begin
-  // Slots animate up to the focused size. Use that size for the whole pool.
-  var H := Min(290, Max(1, LayoutPadCarousel.Height));
-  var Margins := ImagePadCover0.Margins;
-  var Title := LabelPadShelfTitle0;
-  var Size := PreviewSize(H * 0.68 - Margins.Left - Margins.Right,
-    H - Margins.Top - Margins.Bottom - Title.Height - Title.Margins.Top - Title.Margins.Bottom);
-  if Size = FPadCoverSize then
-    Exit;
-  if FPadCoverSize.IsZero then
-  begin
-    FPadCoverSize := Size;
-    Exit;
-  end;
-  if not AfterResize then
-  begin
-    FTimerCoverResize.Enabled := True;
-    Exit;
-  end;
-  FPadCoverSize := Size;
-  for var I := 0 to High(FPadSlots) do
-  begin
-    if FPadCovers[I].TagString = '' then
-      Continue;
-    var Index := FPadSlots[I].Tag;
-    if FPadSlots[I].Visible and (Index >= 0) and (Index < FPadGames.Count) then
-      LoadPadCover(FPadCovers[I], FPadGames[Index], Size, True)
-    else
-    begin
-      FPadCovers[I].Bitmap.RemoveCallback(FPadCovers[I]);
-      FPadCovers[I].Bitmap := nil;
-      FPadCovers[I].TagString := '';
-    end;
-  end;
-  ImagePadPrevious.Bitmap.RemoveCallback(ImagePadPrevious);
-  ImagePadPrevious.Bitmap := nil;
-  ImagePadPrevious.TagString := '';
-end;
-
-procedure TLibraryView.ResizePadView;
-
-  procedure ResizeFooterButton(Button: TButton; Caption: TText; ButtonWidth: Single);
-  begin
-    var ShowCaption := Width >= 650;
-    Button.Width := IfThen(ShowCaption, ButtonWidth, 38);
-    Button.Margins.Right := 8;
-    Caption.Visible := ShowCaption;
-    Caption.TextSettings.Font.Size := 11.2;
-  end;
-
-begin
-  if (LayoutPadCarousel = nil) or FPadArranging then
-    Exit;
-  FPadArranging := True;
-  try
-    var Side := IfThen(Width < 700, 18, IfThen(Width < 1200, 32, 54));
-    var Short := Height < 500;
-    LayoutGamepadLibrary.BeginUpdate;
-    try
-      LayoutGamepadLibrary.Padding.Rect := RectF(Side, IfThen(Short, 10, 24), Side, IfThen(Short, 8, 16));
-      LayoutPadHeaderSection.Visible := True;
-      LayoutPadHeaderSection.Height := IfThen(Short, 34, 42);
-      LayoutPadPlatforms.Height := IfThen(Short, 34, 42);
-      LabelPadBrand.Visible := Width >= 760;
-      LabelPadBrand.Width := IfThen(Width < 1100, 144, 164);
-      TextPadClock.Visible := Width >= 650;
-      TextPadClock.Width := 58;
-      PathPadBrandIcon.Visible := Width >= 600;
-      LayoutPadShelf.Visible := not FPadPageOpen;
-      LayoutPadShelf.Height := Min(Max(0, Height - IfThen(Short, 100, 132)),
-        EnsureRange(Height * 0.44, 240.0, 430.0));
-      LayoutPadTitle.Height := IfThen(Short, 54, 68);
-      LabelPadTitle.TextSettings.Font.Size := IfThen(Short, 23, IfThen(Width < 1000, 28, 34));
-      LabelPadSubtitle.TextSettings.Font.Size := IfThen(Short, 10.4, 12.8);
-      LayoutPadBottomSection.Height := IfThen(Short, 32, 44);
-      LayoutPadInfo.Margins.Rect := TRectF.Empty;
-      LayoutPadMetaColumns.Visible := False;
-      LabelPadDescription.Height := 20;
-      LabelPadDescription.TextSettings.Font.Size := IfThen(Short, 10.4, 12.8);
-      LayoutPadProgress.Height := 10;
-      LayoutPadProgressTrack.Width := Min(440, Max(100, Width * 0.32));
-      LayoutPadActionsSection.Height := IfThen(Short, 36, 44);
-      LayoutPadFooter.Height := IfThen(Short, 32, 36);
-      LayoutPadFooter.Margins.Top := 0;
-      LayoutPadNavigationSection.Width := IfThen(Width < 780, 28, 94);
-      TextPadNavigationHint.Visible := Width >= 780;
-      LayoutPadBackSection.Width := IfThen(Width < 650, 42, 100);
-      LayoutPadFavoriteSection.Width := IfThen(Width < 650, 42, IfThen(FPadPageOpen, 186, 140));
-      ResizeFooterButton(ButtonPadDesktop, TextCaptionButtonPadDesktop, 100);
-      ResizeFooterButton(ButtonPadFavorite, TextCaptionButtonPadFavorite, IfThen(FPadPageOpen, 178, 132));
-      ResizeFooterButton(ButtonPadSettings, TextCaptionButtonPadSettings, 116);
-      ButtonPadPlay.Width := IfThen(Width < 650, 94, 118);
-      TextCaptionButtonPadPlay.TextSettings.Font.Size := 11.2;
-      RectanglePadNavDivider.Visible := False;
-      RectanglePadBackDivider.Visible := False;
-      RectanglePadFavoriteDivider.Visible := False;
-      LayoutPadPlatforms.Enabled := not FPadPageOpen;
-    finally
-      LayoutGamepadLibrary.EndUpdate;
-    end;
-    EnsurePadSlots(Max(8, Ceil(LayoutPadCarousel.Width / Max(24, PadTouchStep)) + 7));
-    UpdateCardCovers(nil);
-    if FPadTouchScrolling then
-      LayoutPadScroll
-    else
-      LayoutPadSlots;
-    UpdatePadPlatforms;
-    var Track := LayoutPadProgressTrack;
-    var Thumb := RectanglePadProgressThumb;
-    Track.Visible := FPadGames.Count > 0;
-    Thumb.Width := IfThen(FPadGames.Count <= 1, Track.Width, Min(48, Max(18, Track.Width / Max(1, FPadGames.Count))));
-    LayoutPadProgressOffset.Width := Max(0, FPadScrollPosition) /
-      Max(1, FPadGames.Count - 1) * Max(0, Track.Width - Thumb.Width);
-    ArrangePadBackdrop;
-    if FPadPageOpen then
-      ResizePadGamePage;
-    RoundPadTextSizes(LayoutGamepadLibrary);
-  finally
-    FPadArranging := False;
-  end;
-end;
+{$I RM.LibraryView.Picture.inc}
 
 procedure TLibraryView.PadViewportResize(Sender: TObject);
 begin
-  if FPadArranging or FPadScrollArranging or FPadPlatformArranging then
+  if FPadArranging or FPadScrollArranging then
     Exit;
   CancelPadTouch;
   if FClosing or FBuilding or (TimerPadLayout = nil) then
@@ -4941,7 +4701,10 @@ begin
       Exit;
     end;
     FOrientationPending := False;
-    SetPadMode(FOrientationLandscape, False);
+    if FOrientationLandscape then
+      SetPadMode(True, False)
+    else if FPadMode then
+      TogglePadView(nil);
   end;
   if FPadMode then
   begin
@@ -4957,111 +4720,6 @@ begin
   end;
 end;
 
-procedure TLibraryView.UpdatePadPlatforms(KeepActiveVisible: Boolean);
-begin
-  var Signature := ActivePadTab + '|' + string.Join(',', FConfiguredPlatforms.ToArray) + '|' +
-    IntToStr(Round(LayoutPadPlatformViewport.Width)) + '|' + FormStyles.Lang.Lang;
-  if (Signature = FPadSystemSignature) and not KeepActiveVisible then
-    Exit;
-  var Initialized := Length(FPadSystems) > 0;
-  var OldPitch := FPadPlatformPitch;
-  CancelPadPlatformTouch;
-  FPadSystemSignature := Signature;
-  FPadSystems := ['', '@recent', '@favorites'] + FConfiguredPlatforms.ToArray;
-  FPadPlatformPitch := Min(IfThen(Width < 1000, 92, 112), Max(1, LayoutPadPlatformViewport.Width));
-  FPadPlatformMaximum := Max(0, Length(FPadSystems) - LayoutPadPlatformViewport.Width / FPadPlatformPitch);
-  var Active := 0;
-  for var i := 0 to High(FPadSystems) do
-    if FPadSystems[i] = ActivePadTab then
-      Active := i;
-  var VisibleCount := Max(1, Floor(LayoutPadPlatformViewport.Width / FPadPlatformPitch));
-  FPadPlatformTarget := EnsureRange(Double(Active - Min(2, VisibleCount - 1)), 0, FPadPlatformMaximum);
-  FPadPlatformPosition := EnsureRange(FPadPlatformPosition, 0, FPadPlatformMaximum);
-  if KeepActiveVisible or not Initialized or not SameValue(OldPitch, FPadPlatformPitch) then
-    FPadPlatformPosition := FPadPlatformTarget;
-  FPadPlatformMoving := Abs(FPadPlatformPosition - FPadPlatformTarget) > 0.001;
-  FPadPlatformSnapping := True;
-  FPadPlatformVelocity := 0;
-  FPadPlatformTick := TThread.GetTickCount64;
-  ArrangePadPlatforms;
-  TimerPadPlatforms.Enabled := FPadPlatformMoving;
-end;
-
-procedure TLibraryView.ArrangePadPlatforms;
-begin
-  if FPadPlatformArranging or (FPadPlatformPitch <= 0) then
-    Exit;
-  FPadPlatformArranging := True;
-  LayoutPadPlatformTrack.BeginUpdate;
-  try
-    var Count := Min(Length(FPadSystems), Ceil(Max(0, LayoutPadPlatformViewport.Width) / FPadPlatformPitch) + 3);
-    var OldCount := Length(FPadSystemButtons);
-    if OldCount < Count then
-    begin
-      SetLength(FPadSystemButtons, Count);
-      for var i := OldCount to Count - 1 do
-      begin
-        var B := TButton.Create(Self);
-        B.Name := 'ButtonPadSystem' + IntToStr(i);
-        B.Parent := LayoutPadPlatformTrack;
-        B.Align := TAlignLayout.Left;
-        B.StyledSettings := [];
-        B.TextSettings.Font.Size := (16) * 0.8;
-        B.OnClick := PadPlatformClick;
-        FPadSystemButtons[i] := B;
-      end;
-    end;
-    var First := Max(0, Floor(FPadPlatformPosition) - 1);
-    FPadSystemFirst := First;
-    var Offset := (FPadPlatformPosition - First) * FPadPlatformPitch;
-    // The track must cover its pooled children even when the leading slot is
-    // outside a narrow viewport; otherwise FMX culls the entire track.
-    LayoutPadPlatformTrack.Width := Count * FPadPlatformPitch;
-    LayoutPadPlatformTrack.Margins.Rect := RectF(-Offset, 0, 0, 0);
-    for var i := 0 to High(FPadSystemButtons) do
-    begin
-      var B := FPadSystemButtons[i];
-      var Index := First + i;
-      B.Visible := (i < Count) and (Index < Length(FPadSystems));
-      if not B.Visible then
-        Continue;
-      B.Enabled := True;
-      B.Opacity := 1;
-      B.Width := FPadPlatformPitch - 8;
-      B.Margins.Right := 8;
-      B.Position.X := i * 1000;
-      B.Tag := Index;
-      B.TagString := FPadSystems[Index];
-      B.Text := LibrarySystemName(B.TagString);
-      if B.TagString = '@recent' then
-        B.Text := Translate('Recent');
-      if B.TagString = '@favorites' then
-        B.Text := Translate('Favorites');
-      var Style := 'buttonstyle_subtle';
-      var Color: TAlphaColor := ThemeSecondaryTextColor;
-      if B.TagString = ActivePadTab then
-      begin
-        Style := 'buttonstyle_accent';
-        Color := ThemeBackgroundColor;
-        ButtonPadPlatform := B;
-      end;
-      if B.StyleLookup <> Style then
-        B.StyleLookup := Style;
-      B.TextSettings.FontColor := Color;
-    end;
-  finally
-    LayoutPadPlatformTrack.EndUpdate;
-    FPadPlatformArranging := False;
-  end;
-  // Pooled buttons can acquire their scene/style after the parent alignment pass.
-  for var B in FPadSystemButtons do
-    if B.Visible then
-    begin
-      B.ApplyStyleLookup;
-      RoundPadTextSizes(B);
-    end;
-end;
-
 procedure TLibraryView.CancelPadPlatformTouch;
 begin
   // Inactive views still receive input resets on every game tick. Only a
@@ -5075,8 +4733,8 @@ begin
   FPadPlatformMoving := False;
   if TimerPadPlatforms <> nil then
     TimerPadPlatforms.Enabled := False;
-  if (LayoutPadPlatformTouchSurface <> nil) and (Root <> nil) and (Root.Captured <> nil) and
-    (Root.Captured.GetObject = LayoutPadPlatformTouchSurface) then
+  if (PaintBoxPicturePlatforms <> nil) and (Root <> nil) and (Root.Captured <> nil) and
+    (Root.Captured.GetObject = PaintBoxPicturePlatforms) then
     Root.SetCaptured(nil);
   FPadPlatformPosition := Position;
   if NeedsLayout and not FClosing and not FBuilding then
@@ -5101,17 +4759,23 @@ begin
   FPadPlatformOrigin := FPadPlatformPosition;
   FPadPlatformLastTick := TThread.GetTickCount64;
   FPadPlatformHit := -1;
-  var Point := LayoutPadPlatformTouchSurface.LocalToAbsolute(PointF(X, Y));
-  for var B in FPadSystemButtons do
-    if B.Visible and B.AbsoluteRect.Contains(Point) then
+  for var I := High(FPadRects[1]) downto 0 do
+    if FPadRects[1][I].Contains(PointF(X, Y)) then
     begin
-      FPadPlatformHit := B.Tag;
+      FPadPlatformHit := I;
+      // The stationary shoulder buttons remain clickable while tabs are sliding.
+      if I >= Length(FPadSystems) then
+      begin
+        FPadPlatformInterrupted := False;
+        FPadPlatformMoving := False;
+      end;
       Break;
     end;
 end;
 
 procedure TLibraryView.PadPlatformMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
 begin
+  PictureMouseMove(Sender, Shift, X, Y);
   if not FPadPlatformDown then
     Exit;
   var DX := Abs(X - FPadPlatformStart.X);
@@ -5159,12 +4823,17 @@ begin
   end
   else if not FPadPlatformVertical and not FPadPlatformInterrupted and
     (Abs(X - FPadPlatformStart.X) < 12) and (Abs(Y - FPadPlatformStart.Y) < 12) and
-    (FPadPlatformHit >= 0) and (FPadPlatformHit < Length(FPadSystems)) then
+    (FPadPlatformHit >= 0) then
   begin
-    var Id := FPadSystems[FPadPlatformHit];
     CancelPadTouch;
     FNavigation.PointerUsed;
-    SelectPadTab(Id);
+    PictureFocus(1);
+    if FPadPlatformHit = Length(FPadSystems) then
+      ChangePadPlatform(-1)
+    else if FPadPlatformHit > Length(FPadSystems) then
+      ChangePadPlatform(1)
+    else
+      SelectPadTab(FPadSystems[FPadPlatformHit]);
   end;
 end;
 
@@ -5187,19 +4856,14 @@ begin
   end;
 end;
 
-procedure TLibraryView.PadPlatformClick(Sender: TObject);
-begin
-  CancelPadTouch;
-  FinishPadSelection;
-  SelectPadTab(TButton(Sender).TagString);
-end;
-
 procedure TLibraryView.PadMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 begin
-  if FPadMode and FPadPageOpen and (WheelDelta <> 0) then
+  if FPicturePanel <> TPicturePanel.None then
   begin
-    var Scroll := VertScrollBoxPadPage;
-    Scroll.ViewportPosition := PointF(0, Max(0, Scroll.ViewportPosition.Y - WheelDelta * 0.5));
+    if FPanelGesture.WheelText then
+      ScrollPicture(-Sign(WheelDelta) * 3)
+    else if WheelDelta <> 0 then
+      PicturePanelCommand(IfThen(WheelDelta > 0, 10, 11));
     Handled := True;
     Exit;
   end;
@@ -5207,6 +4871,7 @@ begin
     Exit;
   FNavigation.PointerUsed;
   Handled := True;
+  PictureFocus(2);
   Inc(FPadWheelDelta, WheelDelta);
   while Abs(FPadWheelDelta) >= 120 do
   begin
@@ -5226,12 +4891,14 @@ end;
 procedure TLibraryView.CancelPadTouch;
 begin
   CancelPadPlatformTouch;
+  if FPadTouchDown and (FPadTouchPreview <> 0) and not FClosing then
+    PaintBoxPictureShelf.Repaint;
   FPadTouchDown := False;
   FPadTouchHorizontal := False;
   FPadTouchVertical := False;
   FPadTouchIndex := -1;
-  if (LayoutPadTouchSurface <> nil) and (Root <> nil) and
-    (Root.Captured <> nil) and (Root.Captured.GetObject = LayoutPadTouchSurface) then
+  if (PaintBoxPictureShelf <> nil) and (Root <> nil) and
+    (Root.Captured <> nil) and (Root.Captured.GetObject = PaintBoxPictureShelf) then
     Root.SetCaptured(nil);
   if FPadTouchScrolling then
   begin
@@ -5241,139 +4908,19 @@ begin
   end;
 end;
 
-function TLibraryView.PadTouchStep: Single;
-begin
-  // The physical pitch must equal the rendered small card plus its gap.
-  Result := Min(290, Max(1, LayoutPadCarousel.Height)) * 0.68 * 0.90 + 18;
-end;
-
-procedure TLibraryView.BindPadScrollSlots(First: Integer);
-begin
-  for var i := 0 to High(FPadSlots) do
-  begin
-    var Index := First + i;
-    var Visible := (Index >= 0) and (Index < FPadGames.Count);
-    if Visible then
-    begin
-      var Cover := FPadGames[Index].GamepadCover;
-      // Keep every still-visible image alive while the pool gains leading slots.
-      var Reuse := -1;
-      for var J := i to High(FPadSlots) do
-        if (FPadSlots[J].Tag = Index) and (FPadCovers[J].TagString = Cover) then
-        begin
-          Reuse := J;
-          Break;
-        end;
-      if Reuse < 0 then
-        for var J := i to High(FPadSlots) do
-        begin
-          var OldIndex := FPadSlots[J].Tag;
-          if (OldIndex < First) or (OldIndex >= First + Length(FPadSlots)) or
-            (OldIndex >= FPadGames.Count) or
-            ((OldIndex >= 0) and (FPadCovers[J].TagString <> FPadGames[OldIndex].GamepadCover)) then
-          begin
-            Reuse := J;
-            Break;
-          end;
-        end;
-      if Reuse < 0 then
-        Reuse := i;
-      var Slot := FPadSlots[i];
-      FPadSlots[i] := FPadSlots[Reuse];
-      FPadSlots[Reuse] := Slot;
-      var Image := FPadCovers[i];
-      FPadCovers[i] := FPadCovers[Reuse];
-      FPadCovers[Reuse] := Image;
-      var Caption := FPadLabels[i];
-      FPadLabels[i] := FPadLabels[Reuse];
-      FPadLabels[Reuse] := Caption;
-      FPadSlots[i].Tag := Index;
-      UpdatePadCardStatus(FPadSlots[i]);
-      if (FPadCovers[i].TagString <> Cover) and
-        (ImagePadPrevious.TagString = Cover) and not ImagePadPrevious.Bitmap.IsEmpty then
-      begin
-        FPadCovers[i].Bitmap.RemoveCallback(FPadCovers[i]);
-        FPadCovers[i].Bitmap.Assign(ImagePadPrevious.Bitmap);
-        FPadCovers[i].TagString := Cover;
-      end
-      else
-        LoadPadCover(FPadCovers[i], FPadGames[Index], FPadCoverSize);
-      FPadLabels[i].Text := FPadGames[Index].Title;
-    end;
-    FPadSlots[i].Visible := Visible;
-  end;
-end;
-
-procedure TLibraryView.LayoutPadScroll;
-begin
-  if not FPadTouchScrolling or FPadScrollArranging then
-    Exit;
-  FPadScrollArranging := True;
-  LayoutPadCarousel.BeginUpdate;
-  try
-    var Base := Floor(FPadScrollPosition);
-    var First := Max(0, Base - 3);
-    var Rebound := FPadScrollFirst <> First;
-    if Rebound then
-    begin
-      BindPadScrollSlots(First);
-      FPadScrollFirst := First;
-    end;
-    var SelectedIndex := FPadGames.IndexOf(FSelected);
-    var AppearanceChanged := Rebound or (FPadAppearanceIndex <> SelectedIndex);
-    var H := Min(290, Max(1, LayoutPadCarousel.Height));
-    var Large := H * 0.68;
-    var Small := Large * 0.90;
-    var Fraction := FPadScrollPosition - Base;
-    var Blend := Fraction * Fraction * (3 - 2 * Fraction);
-    var Offset := (FPadScrollPosition - First - Min(2.0, FPadScrollPosition)) * PadTouchStep;
-    LayoutPadCarousel.Margins.Rect := RectF(-Offset, 0, Offset, 0);
-    for var i := 0 to High(FPadSlots) do
-    begin
-      var Focus: Single := 0;
-      if FPadSlots[i].Tag = Base then
-        Focus := 1 - Blend
-      else if FPadSlots[i].Tag = Base + 1 then
-        Focus := Blend;
-      FPadSlots[i].Width := Small + (Large - Small) * Focus;
-      FPadSlots[i].Margins.Top := H * 0.035 * (1 - Focus);
-      FPadSlots[i].Margins.Bottom := Max(0, LayoutPadCarousel.Height - H + H * 0.07 * (1 - Focus));
-      FPadSlots[i].Margins.Right := 18;
-      if Rebound then
-        FPadSlots[i].Position.X := i * 1000;
-      FPadSlots[i].Opacity := 1;
-      if AppearanceChanged then
-        UpdatePadCardAppearance(FPadCovers[i]);
-    end;
-    FPadAppearanceIndex := SelectedIndex;
-    var Track := LayoutPadProgressTrack;
-    var Thumb := RectanglePadProgressThumb;
-    LayoutPadProgressOffset.Width :=
-      FPadScrollPosition / Max(1, FPadGames.Count - 1) * Max(0, Track.Width - Thumb.Width);
-  finally
-    LayoutPadCarousel.EndUpdate;
-    FPadScrollArranging := False;
-  end;
-  // Complete rounding after parent alignment, including newly visible styles.
-  RoundPadTextSizes(LayoutPadCarousel);
-  ScheduleAchievementScan;
-end;
-
 procedure TLibraryView.SetPadScrollPosition(Value: Double);
 begin
   FPadScrollPosition := EnsureRange(Value, 0, Max(0, FPadGames.Count - 1));
   var Index := EnsureRange(Round(FPadScrollPosition), 0, Max(0, FPadGames.Count - 1));
-  if not FPadKeyScrolling and (FPadGames.Count > 0) and (FSelected <> FPadGames[Index]) then
-  begin
+  // LayoutPadScroll already updates the details, artwork and hints.
+  if not FPadKeyScrolling and (FPadGames.Count > 0) then
     FSelected := FPadGames[Index];
-    UpdatePadView(False);
-  end;
   LayoutPadScroll;
 end;
 
 procedure TLibraryView.EndPadScroll;
 begin
-  TimerPadTransition.Enabled := False;
+  SetPadTransition(False);
   FPadScrollVelocity := 0;
   FPadTouchScrolling := False;
   FPadKeyScrolling := False;
@@ -5389,38 +4936,44 @@ procedure TLibraryView.PadTouchDown(Sender: TObject; Button: TMouseButton; Shift
 begin
   if (Button <> TMouseButton.mbLeft) or not FPadMode or FClosing or (FLoadThread <> nil) then
     Exit;
+  var PreviousDevice := FNavigation.Device.Kind;
   FNavigation.PointerUsed;
-  UpdatePadHints;
+  FShelfKey := 0;
   FPadTouchInterrupted := FPadTouchScrolling;
   if not FPadTouchScrolling then
   begin
     FinishPadSelection;
     FPadScrollPosition := Max(0, FPadGames.IndexOf(FSelected));
   end;
-  TimerPadTransition.Enabled := False;
+  SetPadTransition(False);
   FPadScrollVelocity := 0;
   FPadTouchOrigin := FPadScrollPosition;
   FPadKeyScrolling := False;
   FPadTouchDown := True;
   FPadTouchHorizontal := False;
   FPadTouchVertical := False;
+  FPadTouchPreview := 0;
   FPadTouchStart := PointF(X, Y);
   FPadTouchLastX := X;
   FPadTouchLastTick := TThread.GetTickCount64;
   FPadTouchIndex := -1;
-  var Point := LayoutPadTouchSurface.LocalToAbsolute(FPadTouchStart);
-  for var Slot in FPadSlots do
-    if Slot.Visible and Slot.AbsoluteRect.Contains(Point) then
-    begin
-      FPadTouchIndex := Slot.Tag;
-      Break;
-    end;
+  for var I := 0 to High(FPadRects[2]) do
+    if FPadRects[2][I].Contains(PointF(X, Y)) then
+      FPadTouchIndex := FPadScrollFirst + I;
+  // Do not submit a duplicate frame before the first movement of a swipe.
+  if FPadRow <> 2 then
+    PictureFocus(2)
+  else if PreviousDevice <> FNavigation.Device.Kind then
+    UpdatePadHints;
 end;
 
 procedure TLibraryView.PadTouchMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
 begin
   if not FPadTouchDown then
+  begin
+    PictureMouseMove(Sender, Shift, X, Y);
     Exit;
+  end;
   var DX := Abs(X - FPadTouchStart.X);
   var DY := Abs(Y - FPadTouchStart.Y);
   if not FPadTouchHorizontal and not FPadTouchVertical and (Max(DX, DY) >= 12) then
@@ -5429,8 +4982,23 @@ begin
     FPadTouchVertical := DY > DX * 1.2;
   end;
   if not FPadTouchHorizontal then
+  begin
+    // Follow the finger before the gesture crosses the tap threshold. Until
+    // then only the drawing moves, never the selected game or the art pool.
+    var Preview: Single := 0;
+    if not FPadTouchVertical and (DX > DY * 1.2) then
+      Preview := FPadTouchStart.X - X;
+    if Preview <> FPadTouchPreview then
+    begin
+      FPadTouchPreview := Preview;
+      PaintBoxPictureShelf.Repaint;
+    end;
     Exit;
+  end;
+  FPadTouchPreview := 0;
   FNavigation.PointerUsed;
+  if not FPadTouchScrolling then
+    PictureMouseLeave(PaintBoxPictureShelf);
   FPadTouchScrolling := True;
   var Now := TThread.GetTickCount64;
   var DT := (Now - FPadTouchLastTick) / 1000.0;
@@ -5455,6 +5023,8 @@ begin
     Exit;
   PadTouchMove(Sender, Shift, X, Y);
   FPadTouchDown := False;
+  if FPadTouchPreview <> 0 then
+    PaintBoxPictureShelf.Repaint;
   if FPadTouchScrolling then
   begin
     if TThread.GetTickCount64 - FPadTouchLastTick > 100 then
@@ -5462,13 +5032,19 @@ begin
     FPadScrollSnapping := Abs(FPadScrollVelocity) < 70;
     FPadScrollTarget := Round(FPadScrollPosition);
     FPadScrollTick := TThread.GetTickCount64;
-    TimerPadTransition.Enabled := True;
+    SetPadTransition(True);
   end
   else if not FPadTouchVertical and not FPadTouchInterrupted and
     (Abs(X - FPadTouchStart.X) < 12) and (Abs(Y - FPadTouchStart.Y) < 12) and
     (FPadTouchIndex >= 0) and (FPadTouchIndex < FPadGames.Count) then
   begin
     FNavigation.PointerUsed;
+    if FSelected = FPadGames[FPadTouchIndex] then
+    begin
+      FPadTouchIndex := -1;
+      PlayClick(Self);
+      Exit;
+    end;
     FSelected := FPadGames[FPadTouchIndex];
     UpdatePadView(False);
     UpdatePadHints;
@@ -5498,14 +5074,50 @@ begin
   end;
 end;
 
+procedure TLibraryView.SetPadTransition(Active: Boolean);
+begin
+  FPadTransitionActive := Active;
+  UpdatePadFrameClock;
+  TimerPadTransition.Enabled := Active and not FPadSubscribed;
+end;
+
+procedure TLibraryView.UpdatePadFrameClock;
+begin
+  // Android's delayed timer restarts after the callback. Follow presentation
+  // timestamps instead, and unsubscribe as soon as the last animation ends.
+  var Active := not FClosing and FPadMode and (FPadTransitionActive or (FPictureSkyTick <> 0));
+  {$IFDEF ANDROID}
+  if Active and (FPadFrameLink = nil) then
+    FMX.platform.TPlatformServices.Current.SupportsPlatformService(IFMXDisplayLinkService, FPadFrameLink);
+  {$ENDIF}
+  if (FPadFrameLink = nil) or (Active = FPadSubscribed) then
+    Exit;
+  if Active then
+    FPadFrameLink.Subscribe(PadFrame)
+  else
+    FPadFrameLink.Unsubscribe(PadFrame);
+  FPadSubscribed := Active;
+end;
+
+procedure TLibraryView.PadFrame(const Time, DeltaTime: Double);
+begin
+  if FPadTransitionActive then
+    AdvancePadTransition(Min(0.05, DeltaTime));
+  if FPictureSkyTick <> 0 then
+    AdvancePictureSky(TThread.GetTickCount64);
+end;
+
 procedure TLibraryView.PadTransitionTick(Sender: TObject);
 begin
-  if not FPadTouchScrolling or FPadTouchDown then
-    Exit;
   var Now := TThread.GetTickCount64;
   var DT := Min(0.05, (Now - FPadScrollTick) / 1000.0);
   FPadScrollTick := Now;
-  if DT <= 0 then
+  AdvancePadTransition(DT);
+end;
+
+procedure TLibraryView.AdvancePadTransition(DT: Double);
+begin
+  if not FPadTouchScrolling or FPadTouchDown or (DT <= 0) then
     Exit;
   if FPadKeyScrolling then
     DT := DT * 3.2;
@@ -5524,13 +5136,7 @@ begin
     Exit;
   if FLoadThread <> nil then
   begin
-    LabelPadTitle.Text := Translate('Loading...');
-    LabelPadInfo.Text := '';
-    LabelPadDescription.Text := '';
-    LabelPadCount.Text := '';
-    for var i := 0 to High(FPadSlots) do
-      FPadSlots[i].Visible := False;
-    ButtonPadPlay.Enabled := False;
+    LayoutPadShelf.Repaint;
     Exit;
   end;
   ScheduleAchievementScan;
@@ -5558,82 +5164,26 @@ begin
   if Index < 0 then
   begin
     FSelected := nil;
-    Index := 0;
     if FPadGames.Count > 0 then
       FSelected := FPadGames[0];
   end;
-  ButtonGamepadView.Hint := Translate('Gamepad') + ' · F3';
-  ButtonPadDesktop.Text := 'B  ' + Translate('Back');
-  ButtonPadSettings.Text := Translate('Settings');
-  ButtonPadFavorite.Text := 'X  ' + Translate('Favorites');
-  case FMode of
-    1:
-      ButtonPadFilter.Text := 'Y  ' + Translate('Recent');
-    2:
-      ButtonPadFilter.Text := 'Y  ' + Translate('Favorites');
-  else
-    ButtonPadFilter.Text := 'Y  ' + Translate('All');
-  end;
-  ButtonPadPlay.Text := 'A  ' + Translate('Play');
-  ButtonPadPlay.Enabled := FSelected <> nil;
-  RectanglePadPlayBackground.Opacity := IfThen(ButtonPadPlay.Enabled, 1, 0.45);
-  LabelPadCount.Text := Format('%d / %d', [Min(Index + 1, FPadGames.Count), FPadGames.Count]);
-  LabelPadTitle.Text := Translate('No games found');
-  LabelPadInfo.Text := '';
-  LabelPadGenre.Text := '';
-  LabelPadDeveloper.Text := '';
-  LabelPadPlayers.Text := '';
-  LabelPadDescription.Text := Translate('Open settings and choose a ROM folder.');
-  if FGames.Count > 0 then
-    LabelPadDescription.Text := Translate('Change your search or filter.');
-  LayoutPadMetaColumns.Visible := False;
-  if FSelected <> nil then
-  begin
-    LabelPadTitle.Text := FSelected.Title;
-    LabelPadInfo.Text := LibrarySystemFullName(FSelected.SystemId);
-    LabelPadGenre.Text := FSelected.Genre;
-    LabelPadDeveloper.Text := FSelected.Developer;
-    LabelPadPlayers.Text := FSelected.Players;
-    LabelPadDescription.Text := FSelected.Description.Replace(#13, ' ').Replace(#10, ' ');
-  end;
-  if not FPadTouchScrolling then
-    FPadScrollPosition := Index;
-  var Subtitle := LibrarySystemFullName(FSystemFilter);
-  if FSelected <> nil then
-  begin
-    Subtitle := LibrarySystemFullName(FSelected.SystemId);
-    if FSelected.Genre <> '' then
-      Subtitle := Subtitle + '  ·  ' + FSelected.Genre;
-    if FSelected.LastPlayed > 0 then
-      Subtitle := Subtitle + '  ·  ' + Translate('Last played: ') + LibraryDate(FSelected.LastPlayed);
-  end;
-  LabelPadSubtitle.Text := Subtitle;
-  UpdatePadBackdrop;
-  UpdatePadHints;
   if RebuildGames then
-  begin
-    ResizePadView;
-    if Index > 0 then
-      LoadPadCover(ImagePadPrevious, FPadGames[Index - 1], FPadCoverSize);
-  end
-  else
-  begin
-    if not FPadTouchScrolling then
-      LayoutPadSlots;
-    RoundPadTextSizes(LayoutPadTitle);
-    RoundPadTextSizes(LayoutPadInfo);
-  end;
+    ResizePadView
+  else if not FPadTouchScrolling then
+    LayoutPadSlots;
+  if (FSelected = nil) and (FPadRow > 1) then
+    FPadRow := 1;
+  UpdatePadHints;
+  PaintBoxPictureHero.Repaint;
 end;
 
 procedure TLibraryView.ChangePadPlatform(Delta: Integer);
 begin
   FinishPadSelection;
-  var Tabs := TArray<string>.Create('', '@recent', '@favorites') + FConfiguredPlatforms.ToArray;
-  var Index := 0;
-  for var i := 0 to High(Tabs) do
-    if Tabs[i] = ActivePadTab then
-      Index := i;
-  SelectPadTab(Tabs[(Index + Delta + Length(Tabs)) mod Length(Tabs)]);
+  if Length(FPadSystems) = 0 then
+    Exit;
+  var N := Length(FPadSystems);
+  SelectPadTab(FPadSystems[(PicturePlatform + Delta + N * 2) mod N]);
 end;
 
 procedure TLibraryView.PadCommand(Command: Integer);
@@ -5650,107 +5200,108 @@ begin
     end;
     Exit;
   end;
-  if FPadPageOpen then
+  if FPicturePanel <> TPicturePanel.None then
   begin
-    case Command of
-      0, 10:
-        MovePadPageFocus(-1);
-      1, 11:
-        MovePadPageFocus(1);
-      2:
-        if FPadPageFocus = 0 then
-          PlayClick(Self)
-        else if FPadPageFocus = 1 then
-          PadPageAction(ButtonPadPageFavorite)
-        else if FPadPageFocus - 2 < FPadPageSaveCount then
-          SaveClick(FPadPageSaves[FPadPageFocus - 2])
-        else if PadAchievementPreviewButton <> nil then
-          OpenAchievementsClick(PadAchievementPreviewButton);
-      3:
-        ClosePadGamePage;
-      4, 5:
-        PadPageAction(ButtonPadPageFavorite);
-      6, 7:
-        begin
-          var Scroll := VertScrollBoxPadPage;
-          Scroll.ViewportPosition := PointF(0, Max(0, Scroll.ViewportPosition.Y + IfThen(Command = 6, -1, 1) * Scroll.Height * 0.6));
-        end;
-      8:
-        PlayClick(Self);
-      9:
-        SettingsClick(Self);
-    end;
+    PicturePanelCommand(Command);
     Exit;
-  end;
-  if FPadMode and (Command in [0, 1]) and FPadKeyScrolling then
-    CancelPadPlatformTouch
-  else
-  begin
-    CancelPadTouch;
-    FinishPadSelection;
   end;
   if not FPadMode then
     Exit;
+  if (FPadRow = 2) and (Command in [0, 1]) and FPadKeyScrolling then
+    CancelPadPlatformTouch
+  else
+    CancelPadTouch;
   if Command = 3 then
   begin
-    TogglePadView(nil);
+    if FPictureQuery <> '' then
+      ApplyPictureSearch('')
+    else if (FSelected = nil) and ((FMode <> 0) or (FSystemFilter <> '')) then
+    begin
+      FMode := 0;
+      SelectPadTab('');
+      PictureFocus(2);
+    end
+    else if (FPadRow = 2) or (FSelected = nil) then
+      TogglePadView(nil)
+    else
+      PictureFocus(2);
+    Exit;
+  end;
+  if Command = 9 then
+  begin
+    SettingsClick(Self);
     Exit;
   end;
   if FLoadThread <> nil then
     Exit;
   case Command of
     0, 1:
-      if FPadGames.Count > 0 then
       begin
-        var Index := Max(0, FPadGames.IndexOf(FSelected));
-        Index := EnsureRange(Index + IfThen(Command = 0, -1, 1), 0, FPadGames.Count - 1);
-        if FSelected <> FPadGames[Index] then
-        begin
-          FSelected := FPadGames[Index];
-          AnimatePadSelection(IfThen(Command = 0, -1, 1));
+        var Delta := IfThen(Command = 0, -1, 1);
+        case FPadRow of
+          0:
+            PictureSection((FPadHeader + Delta + PictureHeaderCount) mod PictureHeaderCount);
+          1:
+            ChangePadPlatform(Delta);
+          2:
+            if FPadGames.Count > 1 then
+            begin
+              var Index := FPadGames.IndexOf(FSelected);
+              var Target := (Index + Delta + FPadGames.Count) mod FPadGames.Count;
+              FSelected := FPadGames[Target];
+              if FPictureMotion and (Abs(Target - Index) = 1) then
+                AnimatePadSelection(Delta)
+              else
+              begin
+                SetPadTransition(False);
+                FPadKeyScrolling := False;
+                FPadTouchScrolling := False;
+                UpdatePadView(False);
+              end;
+            end;
+          3:
+            begin
+              FPadAction := (FPadAction + Delta + 5) mod 5;
+              PictureFocus(3);
+            end;
         end;
       end;
     2:
-      PlayClick(Self);
+      PictureActivate;
     4:
-      OpenPadGamePage;
+      SetPicturePanel(TPicturePanel.Details);
     5:
+      if FSelected <> nil then
       begin
-        FMode := (FMode + 1) mod 3;
-        FLetterFilter := '';
-        UpdatePadView;
+        FavoriteClick(Self);
+        PaintBoxPictureShelf.Repaint;
+        PaintBoxPictureHero.Repaint;
+        UpdatePadHints;
       end;
-    6:
-      ChangePadPlatform(-1);
-    7:
-      ChangePadPlatform(1);
+    6, 7, 16, 17:
+      begin
+        if FPadRow = 0 then
+          PictureFocus(1);
+        ChangePadPlatform(IfThen(Command in [6, 16], -1, 1) * IfThen(Command >= 16, 2, 1));
+      end;
     8:
       PlayClick(Self);
-    9:
-      SettingsClick(Self);
-    16:
-      ChangePadPlatform(-2);
-    17:
-      ChangePadPlatform(2);
+    10, 11:
+      PictureFocus(FPadRow + IfThen(Command = 10, -1, 1));
   end;
 end;
 
-procedure TLibraryView.PadAction(Sender: TObject);
+function TLibraryView.ShelfActive: Boolean;
 begin
-  FinishPadSelection;
-  FNavigation.PointerUsed;
-  if Sender is TRectangle then
-  begin
-    var Index := TRectangle(Sender).Tag;
-    if (Index >= 0) and (Index < FPadGames.Count) then
-    begin
-      FSelected := FPadGames[Index];
-      UpdatePadView(False);
-    end;
-  end
-  else
-    PadCommand(TControl(Sender).Tag);
-  UpdatePadHints;
+  Result := FPadMode and (FPadRow = 2) and (FPicturePanel = TPicturePanel.None) and
+    not LayoutAchievementsOverlay.Visible and (FLoadThread = nil) and
+    not FClosing and (FPadGames.Count > 1) and not FPadTouchDown;
+end;
+
+procedure TLibraryView.LibraryKeyUp(Key: Word);
+begin
+  if Key = FShelfKey then
+    FShelfKey := 0;
 end;
 
 function TLibraryView.LibraryKey(Key: Word; PhysicalKeyboard: Boolean): Boolean;
@@ -5758,7 +5309,7 @@ begin
   if LayoutAchievementsOverlay.Visible then
   begin
     case Key of
-      vkEscape:
+      vkEscape, vkB:
         CloseAchievementsClick(Self);
       vkUp:
         ScrollAchievements(-AchievementRowHeight);
@@ -5773,6 +5324,17 @@ begin
     end;
     Exit(True);
   end;
+  if (Key in [vkLeft, vkRight]) and ShelfActive then
+  begin
+    // KeyDown autorepeat varies by OS. Use the same clock as controller input.
+    if Key = FShelfKey then
+      Exit(True);
+    FShelfKey := Key;
+    FShelfPressedAt := TThread.GetTickCount64;
+    FShelfRepeatAt := FShelfPressedAt + 400;
+  end
+  else
+    FShelfKey := 0;
   if PhysicalKeyboard then
     FNavigation.KeyboardUsed
   else
@@ -5787,26 +5349,30 @@ begin
     Result := False
   else
     case Key of
+      vkF4:
+        ShowGameSearch(Self, FPictureQuery);
       vkUp:
         PadCommand(10);
-      vkDown:
+      vkDown, vkTab:
         PadCommand(11);
       vkLeft:
         PadCommand(0);
       vkRight:
         PadCommand(1);
-      vkReturn:
+      vkReturn, vkA:
         PadCommand(2);
-      vkEscape:
+      vkEscape, vkBack, vkB:
         PadCommand(3);
       vkX:
         PadCommand(4);
       vkY:
         PadCommand(5);
-      vkPrior:
+      vkPrior, vkQ:
         PadCommand(6);
-      vkNext:
+      vkNext, vkE:
         PadCommand(7);
+      vkF1, vkH:
+        PictureHelp;
       vkSpace:
         PadCommand(8);
     else
@@ -5834,37 +5400,17 @@ begin
     FPadScrollTick := TThread.GetTickCount64;
   UpdatePadView(False);
   LayoutPadScroll;
-  TimerPadTransition.Enabled := True;
-end;
-
-function TLibraryView.ActivePadTab: string;
-begin
-  Result := FSystemFilter;
-  if FMode = 1 then
-    Result := '@recent';
-  if FMode = 2 then
-    Result := '@favorites';
+  SetPadTransition(True);
 end;
 
 procedure TLibraryView.SelectPadTab(const Id: string);
 begin
   FPadStartPending := False;
-  FMode := 0;
+  FPadAction := 0;
   FSystemFilter := Id;
-  if Id.StartsWith('@') then
-  begin
-    FSystemFilter := '';
-    if Id = '@recent' then
-      FMode := 1;
-    if Id = '@favorites' then
-      FMode := 2;
-  end;
   FLetterFilter := '';
   UpdatePadView;
 end;
-
-type
-  TLibraryControlAccess = class(TControl);
 
 procedure SoftenLibraryBackdrop(Bitmap: FMX.Graphics.TBitmap);
 const
@@ -5945,490 +5491,18 @@ begin
   end;
 end;
 
-procedure TLibraryView.PadTextResize(Sender: TObject);
-begin
-  if FClosing or FPadTextRounding or not (Sender is TText) then
-    Exit;
-  var Text := TText(Sender);
-  if csDestroying in Text.ComponentState then
-    Exit;
-  // Integral cache surfaces stay inside the aligned parent. Fractional
-  // positions are retained so dragging and carousel animation stay smooth.
-  var W := Max(0, Floor(Text.Width + 0.001));
-  var H := Max(0, Floor(Text.Height + 0.001));
-  if SameValue(Text.Width, W, 0.001) and SameValue(Text.Height, H, 0.001) then
-    Exit;
-  FPadTextRounding := True;
-  var Parent: TLibraryControlAccess := nil;
-  var WasAligning := False;
-  if Text.Parent is TControl then
-  begin
-    Parent := TLibraryControlAccess(Text.Parent);
-    WasAligning := Parent.FDisableAlign;
-    // SetBounds requests parent alignment before raising OnResize. Suppress
-    // that nested request, otherwise Client alignment restores the fraction.
-    Parent.FDisableAlign := True;
-  end;
-  try
-    Text.SetBounds(Text.Position.X, Text.Position.Y, W, H);
-  finally
-    if Parent <> nil then
-      Parent.FDisableAlign := WasAligning;
-    FPadTextRounding := False;
-  end;
-end;
-
-procedure TLibraryView.RoundPadTextSizes(Node: TFmxObject);
-begin
-  if FClosing then
-    Exit;
-  if (Node is TControl) and not TControl(Node).Visible then
-    Exit;
-  if Node is TStyledControl then
-    TStyledControl(Node).ApplyStyleLookup;
-  if Node is TText then
-  begin
-    var Text := TText(Node);
-    // Do not replace existing custom handlers in designer/user styles.
-    if not Assigned(Text.OnResize) then
-      Text.OnResize := PadTextResize;
-    PadTextResize(Text);
-  end;
-  for var i := 0 to Node.ChildrenCount - 1 do
-    RoundPadTextSizes(Node.Children[i]);
-end;
-
-procedure TLibraryView.PadBackdropReady(const Location: string; Success: Boolean);
-begin
-  if FClosing or not FPadMode or FPadBackdropPending or
-    (FPadBackdropRequested <> Location) or (ImagePadBackdropNext.TagString <> Location) then
-    Exit;
-  if not Success then
-  begin
-    ImagePadBackdrop.Visible := False;
-    Exit;
-  end;
-  SoftenLibraryBackdrop(ImagePadBackdropNext.Bitmap);
-  ArrangePadBackdrop;
-  ImagePadBackdropNext.Opacity := 0;
-  ImagePadBackdropNext.Visible := True;
-  FPadBackdropStarted := TThread.GetTickCount64;
-  FPadBackdropFading := True;
-  TimerPadBackdrop.Enabled := True;
-end;
-
-procedure TLibraryView.ArrangePadBackdrop;
-begin
-  var Backdrop := LayoutPadBackdrop;
-  for var Image in [ImagePadBackdrop, ImagePadBackdropNext] do
-    if (Image <> nil) and not Image.Bitmap.IsEmpty then
-    begin
-      var Scale := Max(Backdrop.Width / Image.Bitmap.Width, Backdrop.Height / Image.Bitmap.Height);
-      var X := (Backdrop.Width - Image.Bitmap.Width * Scale) * 0.5;
-      var Y := (Backdrop.Height - Image.Bitmap.Height * Scale) * 0.5;
-      Image.Margins.Rect := RectF(X, Y, X, Y);
-    end;
-end;
-
-procedure TLibraryView.UpdatePadBackdrop;
-begin
-  var Location := '';
-  var Fallback := '';
-  if FSelected <> nil then
-  begin
-    Location := FSelected.GamepadCover;
-    Fallback := FSelected.Cover;
-  end;
-  if FPadBackdropRequested = Location then
-    Exit;
-  FPadBackdropRequested := Location;
-  FPadBackdropFallback := Fallback;
-  FPadBackdropDue := TThread.GetTickCount64 + 240;
-  FPadBackdropPending := True;
-  // Keep the displayed backdrop/crossfade, but cancel stale decoding. During
-  // rapid scrolling only the last settled game should be read and blurred.
-  ImagePadBackdropNext.Bitmap.RemoveCallback(ImagePadBackdropNext);
-  TimerPadBackdrop.Enabled := True;
-end;
-
-procedure TLibraryView.LoadPadBackdrop;
-begin
-  var Location: string := FPadBackdropRequested;
-  var Fallback: string := FPadBackdropFallback;
-  FPadBackdropPending := False;
-  ImagePadBackdropNext.TagString := Location;
-  ImagePadBackdropNext.Visible := False;
-  ImagePadBackdropNext.Bitmap := nil;
-  if Location = '' then
-  begin
-    ImagePadBackdrop.Visible := False;
-    Exit;
-  end;
-  ImagePadBackdropNext.Bitmap.LoadFromFileAsync(ImagePadBackdropNext, Location, 640, 450,
-    procedure(Success: Boolean)
-    begin
-      if FClosing or (ImagePadBackdropNext.TagString <> Location) then
-        Exit;
-      if not Success and (Fallback <> '') and (Fallback <> Location) then
-        ImagePadBackdropNext.Bitmap.LoadFromFileAsync(ImagePadBackdropNext, Fallback, 640, 450,
-          procedure(FallbackSuccess: Boolean)
-          begin
-            PadBackdropReady(Location, FallbackSuccess);
-          end, FStorage)
-      else
-        PadBackdropReady(Location, Success);
-    end, FStorage);
-end;
-
-procedure TLibraryView.PadBackdropTick(Sender: TObject);
-begin
-  if FClosing or not FPadMode then
-  begin
-    TimerPadBackdrop.Enabled := False;
-    Exit;
-  end;
-  var Tick := TThread.GetTickCount64;
-  if FPadBackdropFading then
-  begin
-    var T := Min(1.0, (Tick - FPadBackdropStarted) / 180.0);
-    ImagePadBackdropNext.Opacity := T * T * (3 - 2 * T);
-    if T >= 1 then
-    begin
-      FPadBackdropFading := False;
-      ImagePadBackdrop.Bitmap.Assign(ImagePadBackdropNext.Bitmap);
-      ImagePadBackdrop.Visible := True;
-      ImagePadBackdropNext.Visible := False;
-      ArrangePadBackdrop;
-    end;
-  end;
-  if FPadBackdropPending and not FPadBackdropFading and (Tick >= FPadBackdropDue) and
-    not FPadTouchScrolling and not FPadTouchDown then
-    LoadPadBackdrop;
-  TimerPadBackdrop.Enabled := FPadBackdropPending or FPadBackdropFading;
-end;
-
-procedure TLibraryView.OpenPadGamePage;
-begin
-  if FSelected = nil then
-    Exit;
-  CancelPadTouch;
-  FinishPadSelection;
-  FPadPageOpen := True;
-  FPadPageFocus := 0;
-  LayoutPadGamePage.Visible := True;
-  VertScrollBoxPadPage.ViewportPosition := TPointF.Zero;
-  UpdatePadGamePage;
-  UpdatePadHints;
-  ResizePadView;
-end;
-
-procedure TLibraryView.ClosePadGamePage;
-begin
-  FPadPageOpen := False;
-  RefreshAchievementDetails;
-  LayoutPadGamePage.Visible := False;
-  LayoutPadShelf.Visible := True;
-  UpdatePadView;
-end;
-
-procedure TLibraryView.UpdatePadGamePage;
-begin
-  if not FPadPageOpen or (FSelected = nil) then
-    Exit;
-  ScheduleAchievementScan;
-  RefreshAchievementDetails;
-  LabelPadPageTitle.Text := FSelected.Title;
-  var Metadata := LibrarySystemFullName(FSelected.SystemId);
-  if FSelected.Genre <> '' then
-    Metadata := Metadata + '  ·  ' + FSelected.Genre;
-  if FSelected.Developer <> '' then
-    Metadata := Metadata + '  ·  ' + FSelected.Developer;
-  if FSelected.Players <> '' then
-    Metadata := Metadata + '  ·  ' + Translate('Players: ') + FSelected.Players;
-  LabelPadPageMetadata.Text := Metadata;
-  var Description := LabelPadPageDescription;
-  Description.Text := FSelected.Description;
-  if Description.Text = '' then
-    Description.Text := FSelected.Genre;
-  ButtonPadPagePlay.Text := Translate('Play');
-  var Favorite := ButtonPadPageFavorite;
-  Favorite.Text := Translate('Add to favorites');
-  if FSelected.Favorite then
-    Favorite.Text := Translate('Remove from favorites');
-  LabelPadPageSaves.Text := Translate('Save states');
-  var Saves := Snapshots(FSelected);
-  FPadPageSaveCount := Length(Saves);
-  var OldCount := Length(FPadPageSaves);
-  if OldCount < Length(Saves) then
-  begin
-    SetLength(FPadPageSaves, Length(Saves));
-    for var i := OldCount to High(Saves) do
-    begin
-      var Button := TButton.Create(Self);
-      Button.Name := 'ButtonPadPageSave' + IntToStr(i);
-      Button.Parent := LayoutPadPageSaveList;
-      Button.Align := TAlignLayout.Top;
-      Button.Height := 56;
-      Button.Margins.Bottom := 8;
-      Button.StyledSettings := [];
-      Button.TextSettings.Font.Size := 13;
-      Button.TextSettings.WordWrap := True;
-      Button.OnClick := SaveClick;
-      FPadPageSaves[i] := Button;
-    end;
-  end;
-  for var i := 0 to High(FPadPageSaves) do
-  begin
-    var Button := FPadPageSaves[i];
-    Button.Visible := i < Length(Saves);
-    Button.Enabled := Button.Visible;
-    Button.Position.Y := i * 64;
-    Button.TagString := '';
-    if Button.Visible then
-    begin
-      Button.Text := SnapshotCaption(Saves[i].Name) + '  ·  ' + FormatDateTime('dd.mm.yyyy hh:nn', Saves[i].Modified);
-      Button.TagString := Saves[i].Location;
-    end;
-  end;
-  LabelPadPageSavesEmpty.Text := Translate('No save states yet.');
-  LabelPadPageSavesEmpty.Visible := Length(Saves) = 0;
-  LayoutPadPageSaveList.Height := Length(Saves) * 64;
-  MovePadPageFocus(0);
-  ResizePadGamePage;
-  for var Button in FPadPageSaves do
-    if Button.Visible then
-      Button.RecalcSize;
-end;
-
-procedure TLibraryView.ResizePadGamePage;
-begin
-  var Page := LayoutPadGamePage;
-  Page.Padding.Rect := RectF(IfThen(Width < 700, 12, 18), 12, IfThen(Width < 700, 12, 18), 12);
-  var Left := LayoutPadPageActions;
-  Left.Width := IfThen(Width < 700, 140, IfThen(Width < 1100, 200, 260));
-  Left.Margins.Right := IfThen(Width < 700, 16, 32);
-  var Image := RectanglePadPageArt;
-  Image.Visible := Left.Height >= 180;
-  Image.Height := Max(0, Min(Left.Width * 1.36, Left.Height - 112));
-  if Image.Visible and (FSelected <> nil) then
-  begin
-    var Size := PreviewSize(Left.Width, Image.Height);
-    LoadPadCover(ImagePadPageCover, FSelected, Size, Size <> FPadPageCoverSize);
-    FPadPageCoverSize := Size;
-  end;
-  LabelPadPageTitle.TextSettings.Font.Size := IfThen(Width < 700, 21, 28);
-  for var B in TArray<TButton>.Create(ButtonPadPagePlay, ButtonPadPageFavorite) do
-  begin
-    B.TextSettings.Font.Size := IfThen(Width < 700, 11.2, 13.6);
-    B.TextSettings.WordWrap := True;
-    B.TextSettings.Trimming := TTextTrimming.Character;
-  end;
-  var Scroll := VertScrollBoxPadPage;
-  var Content := LayoutPadPageContent;
-  var Description := LabelPadPageDescription;
-  Description.Width := Max(1, Scroll.Width - 8);
-  Description.AutoSize := False;
-  Description.AutoSize := True;
-  LayoutPadPageSaves.Height := ArrangeLibraryStack(LayoutPadPageSaves);
-  Content.Height := ArrangeLibraryStack(Content);
-  Scroll.RealignContent;
-  RoundPadTextSizes(LayoutPadGamePage);
-end;
-
-procedure TLibraryView.MovePadPageFocus(Delta: Integer);
-begin
-  var Controls: TArray<TButton> := [
-      ButtonPadPagePlay, ButtonPadPageFavorite];
-  Controls := Controls + Copy(FPadPageSaves, 0, FPadPageSaveCount);
-  var Achievement := PadAchievementPreviewButton;
-  if Achievement <> nil then
-    Controls := Controls + [Achievement];
-  FPadPageFocus := EnsureRange(FPadPageFocus + Delta, 0, High(Controls));
-  for var i := 0 to High(Controls) do
-  begin
-    if i = FPadPageFocus then
-    begin
-      Controls[i].StyleLookup := 'buttonstyle_accent';
-      Controls[i].TextSettings.FontColor := ThemeBackgroundColor;
-    end
-    else
-    begin
-      Controls[i].StyleLookup := 'buttonstyle_subtle';
-      Controls[i].TextSettings.FontColor := ThemeTextColor;
-    end;
-    Controls[i].ApplyStyleLookup;
-    RoundPadTextSizes(Controls[i]);
-  end;
-  if (Delta <> 0) and (FPadPageFocus >= 2) then
-  begin
-    var Scroll := VertScrollBoxPadPage;
-    var Y := Controls[FPadPageFocus].AbsoluteRect.Top - LayoutPadPageContent.AbsoluteRect.Top;
-    Scroll.ViewportPosition := PointF(0, Max(0, Y - Scroll.Height * 0.5));
-  end;
-end;
-
-procedure TLibraryView.PadPageAction(Sender: TObject);
-begin
-  if (FSelected = nil) or not FPadPageOpen then
-    Exit;
-  if TButton(Sender).Tag = 0 then
-    PlayClick(Self)
-  else
-  begin
-    // Keep the open game page stable when removing it from the Favorites tab.
-    FSelected.Favorite := not FSelected.Favorite;
-    FState.WriteBool('Favorites', FSelected.Key, FSelected.Favorite);
-    SaveState;
-    for var Slot in FPadSlots do
-      UpdatePadCardStatus(Slot);
-    UpdatePadGamePage;
-    UpdatePadHints;
-  end;
-end;
-
 procedure TLibraryView.UpdatePadHints;
-
-  procedure Hint(Button: TButton; Title, Text: TText; Circle: TCircle; Path: FMX.Objects.TPath; KeyLayout: TLayout; const Caption: string; Command: Integer);
-  begin
-    Button.Text := '';
-    if Title <> nil then
-      Title.Text := Caption;
-    var Key := FNavigation.Hint(Command);
-    Path.Width := 18;
-    Path.Height := 18;
-    Text.TextSettings.Font.Size := (IfThen(Length(Key) > 3, 9, 11)) * 0.8;
-    Text.Text := Key;
-    KeyLayout.Visible := True;
-    Text.Visible := True;
-    Path.Visible := False;
-    Circle.Visible := True;
-    Circle.Fill.Kind := TBrushKind.Solid;
-    Circle.Fill.Color := ThemeRaisedColor;
-    Circle.Stroke.Kind := TBrushKind.Solid;
-    Circle.Stroke.Color := ThemeSecondaryTextColor;
-    Text.TextSettings.FontColor := ThemeTextColor;
-    Path.Stroke.Color := ThemeTextColor;
-    if (FNavigation.Device.Kind = TInputDeviceKind.Controller) and (Command in [2, 3, 4, 5]) then
-    begin
-      Circle.Stroke.Kind := TBrushKind.None;
-      case Command of
-        2:
-          Circle.Fill.Color := $FF68A74C;
-        3:
-          Circle.Fill.Color := $FFD85C5C;
-        4:
-          Circle.Fill.Color := $FF687BE0;
-        5:
-          begin
-            Circle.Fill.Color := $FFD7BD45;
-            Text.TextSettings.FontColor := ThemeBackgroundColor;
-          end;
-      end;
-    end;
-    if Key = 'Enter' then
-      Text.Text := #$21B5;
-    if Key = 'Space' then
-      Text.Text := #$2423;
-    if Key = 'PgUp' then
-      Text.Text := 'Pg' + #$2191;
-    if Key = 'PgDn' then
-      Text.Text := 'Pg' + #$2193;
-    if Key = '' then
-      Text.Text := #$2630;
-    if Button.StyleLookup = 'buttonstyle_accent' then
-    begin
-      if Title <> nil then
-        Title.TextSettings.FontColor := ThemeBackgroundColor;
-      Circle.Fill.Color := ThemeBackgroundColor;
-      Circle.Stroke.Kind := TBrushKind.None;
-    end;
-    if Key = 'Enter' then
-    begin
-      Path.Width := 10;
-      Path.Height := 10;
-      Path.Data.Data := 'M17,2 L17,11 L3,11 M7,6 L2,11 L7,16';
-    end
-    else if Key = 'Space' then
-      Path.Data.Data := 'M3,6 L3,14 L17,14 L17,6'
-    else if Key = 'Cross' then
-      Path.Data.Data := 'M2,2 L18,18 M18,2 L2,18'
-    else if Key = 'Square' then
-      Path.Data.Data := 'M2,2 L18,2 L18,18 L2,18 Z'
-    else if Key = 'Triangle' then
-      Path.Data.Data := 'M10,1 L19,18 L1,18 Z'
-    else if Key = 'Circle' then
-      Path.Data.Data := 'M10,1 C22,1 22,19 10,19 C-2,19 -2,1 10,1 Z'
-    else if Command = 0 then
-      Path.Data.Data := 'M15,2 L5,10 L15,18'
-    else if Command = 1 then
-      Path.Data.Data := 'M5,2 L15,10 L5,18';
-    if (Key = 'Cross') or (Key = 'Circle') or (Key = 'Square') or
-      (Key = 'Triangle') or (Key = 'Enter') or (Key = 'Space') or (Command in [0, 1]) then
-    begin
-      Path.Visible := True;
-      Text.Visible := False;
-      Circle.Visible := True;
-    end;
-    if (FNavigation.Device.Kind = TInputDeviceKind.Controller) and (Command in [8, 9]) then
-    begin
-      Path.Width := 14;
-      Path.Height := 14;
-      if Command = 8 then
-        Path.Data.Data := 'M3,5 L17,5 M3,10 L17,10 M3,15 L17,15'
-      else
-        Path.Data.Data := 'M1,1 L13,1 L13,13 L1,13 Z M7,7 L19,7 L19,19 L7,19 Z';
-      Path.Visible := True;
-      Circle.Visible := True;
-      Text.Visible := False;
-    end;
-  end;
-
 begin
-  {$IFDEF ISMOBILE}
-  LayoutPadBackSection.Visible := FPadPageOpen;
-  {$ENDIF}
-  Hint(ButtonPadPreviousPlatform, nil, TextKeyButtonPadPreviousPlatform,
-    CircleKeyButtonPadPreviousPlatform, PathKeyButtonPadPreviousPlatform, LayoutKeyButtonPadPreviousPlatform, '', 6);
-  Hint(ButtonPadNextPlatform, nil, TextKeyButtonPadNextPlatform,
-    CircleKeyButtonPadNextPlatform, PathKeyButtonPadNextPlatform, LayoutKeyButtonPadNextPlatform, '', 7);
-  Hint(ButtonPadDesktop, TextCaptionButtonPadDesktop, TextKeyButtonPadDesktop,
-    CircleKeyButtonPadDesktop, PathKeyButtonPadDesktop, LayoutKeyButtonPadDesktop, Translate('Back'), 3);
-  var FavoriteCaption := Translate('Add to favorites');
-  if (FSelected <> nil) and FSelected.Favorite then
-    FavoriteCaption := Translate('Remove from favorites');
-  if not FPadPageOpen then
-    FavoriteCaption := Translate('Options');
-  Hint(ButtonPadFavorite, TextCaptionButtonPadFavorite, TextKeyButtonPadFavorite,
-    CircleKeyButtonPadFavorite, PathKeyButtonPadFavorite, LayoutKeyButtonPadFavorite, FavoriteCaption, 4);
-  ButtonPadFavorite.Enabled := FSelected <> nil;
-  ButtonPadFavorite.Hint := FavoriteCaption;
-  Hint(ButtonPadSettings, TextCaptionButtonPadSettings, TextKeyButtonPadSettings,
-    CircleKeyButtonPadSettings, PathKeyButtonPadSettings, LayoutKeyButtonPadSettings, Translate('Settings'), 9);
-  TextPadNavigationHint.Text := Translate('Selection');
-  var Filter := Translate('All');
-  if FMode = 1 then
-    Filter := Translate('Recent');
-  if FMode = 2 then
-    Filter := Translate('Favorites');
-  Hint(ButtonPadFilter, TextCaptionButtonPadFilter, TextKeyButtonPadFilter,
-    CircleKeyButtonPadFilter, PathKeyButtonPadFilter, LayoutKeyButtonPadFilter, Filter, 5);
-  if FPadPageOpen then
-    Hint(ButtonPadPlay, TextCaptionButtonPadPlay, TextKeyButtonPadPlay,
-      CircleKeyButtonPadPlay, PathKeyButtonPadPlay, LayoutKeyButtonPadPlay, Translate('Selection'), 2)
-  else
-    Hint(ButtonPadPlay, TextCaptionButtonPadPlay, TextKeyButtonPadPlay,
-      CircleKeyButtonPadPlay, PathKeyButtonPadPlay, LayoutKeyButtonPadPlay, Translate('Play'), 2);
-  ButtonPadPlay.TextSettings.FontColor := ThemeTextColor;
-  ButtonPadPlatform.TextSettings.FontColor := ThemeBackgroundColor;
-  LabelPadCaptionGenre.Text := Translate('Genre: ').Trim;
-  LabelPadCaptionPlayers.Text := Translate('Players: ').Trim;
-  TextPadClock.Text := FormatDateTime('hh:nn', Now);
+  PaintBoxPictureHints.Repaint;
+  PaintBoxPictureHeader.Repaint;
+  PaintBoxPicturePlatforms.Repaint;
 end;
 
 procedure TLibraryView.PollLibraryInput(Input: TInputManager; Active: Boolean);
 begin
   if not Active or (Input = nil) then
   begin
+    FShelfKey := 0;
     if not Active then
       CancelPadTouch;
     FNavigation.Reset;
@@ -6437,10 +5511,15 @@ begin
   if not FCheckedStartupController then
   begin
     FCheckedStartupController := True;
-    if not FPadMode then
+    if not FPadMode and (FGamepadStartup <> 'never') then
       for var Device in Input.Devices do
         if Device.Available and (Device.Kind = TInputDeviceKind.Controller) then
         begin
+          if FGamepadStartup = 'always' then
+          begin
+            SetPadMode(True, False);
+            Exit;
+          end;
           ShowRetroConfirmation(Self, Translate('Gamepad detected. Switch to gamepad mode?'),
             procedure(Confirmed: Boolean)
             begin
@@ -6450,17 +5529,21 @@ begin
           Exit;
         end;
   end;
-  var Command := FNavigation.Poll(Input.Devices, Input.Values, TThread.GetTickCount64);
+  var Tick := TThread.GetTickCount64;
+  var Shelf := ShelfActive;
+  var Command := FNavigation.Poll(Input.Devices, Input.Values, Tick, FPadMode, Shelf);
+  if (Command >= 0) or not Shelf then
+    FShelfKey := 0
+  else if (FShelfKey <> 0) and (Tick >= FShelfRepeatAt) then
+  begin
+    Command := IfThen(FShelfKey = vkLeft, 0, 1);
+    FShelfRepeatAt := Tick + TLibraryNavigation.ShelfRepeatDelay(Tick - FShelfPressedAt);
+  end;
   if FPadHintDevice <> FNavigation.Device.Id then
   begin
     FPadHintDevice := FNavigation.Device.Id;
-    if FPadPageOpen then
-    begin
-      UpdatePadHints;
-      UpdatePadGamePage;
-    end
-    else
-      UpdatePadView;
+    UpdatePadHints;
+    PaintBoxPicturePanel.Repaint;
   end;
   if Command >= 0 then
     PadCommand(Command);

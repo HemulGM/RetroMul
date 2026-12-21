@@ -117,6 +117,9 @@ type
     FullScreenBorderStyle: TFmxFormBorderStyle;
     FullScreenWindowState: TWindowState;
     FullScreenPlacement: TWindowPlacement;
+    {$ENDIF}
+    {$IFNDEF ISMOBILE}
+    PictureFullScreen, PausedGameFullScreen: Boolean;
     WindowStateRestored, WindowStateSaved: Boolean;
     WindowStateSaveAttempted: Boolean;
     {$ENDIF}

@@ -41,7 +41,7 @@ type
 implementation
 
 uses
-  Core.MediaArchive, System.IOUtils, Core.CD.Disc, Core.EmbeddedFirmware;
+  Core.MediaArchive, System.IOUtils, Core.EmbeddedFirmware;
 
 {$R 'PS1.Arcade.Firmware.res' 'PS1.Arcade.Firmware.rc'}
 
@@ -294,19 +294,20 @@ function FindBoardArchive(const Storage: IStorage; const Location, Directory, Ar
 begin
   if Directory <> '' then
   begin
-    Result := FindMediaArchive(Storage, TPath.Combine(Directory, ArchiveName));
+    Result := TStorageFolder.Open(Storage, Directory).FindArchive(ArchiveName);
     if Result <> '' then
       Exit;
   end;
   if Location.StartsWith('content://', True) then
   begin
-    for var Extension in ['.zip', '.7z', '.rar'] do
-    begin
-      Result := CDSibling(Storage, Location, ArchiveName + Extension);
-      if Result <> '' then
-        Exit;
-    end;
-    Exit('');
+    var Folder := TStorageFolder.ForMedia(Storage, Location, 'psarcade');
+    var Siblings := Folder.ContainingDocument(Location);
+    Result := Siblings.FindArchive(ArchiveName);
+    if Result = '' then
+      Result := Folder.FindArchive(ArchiveName);
+    if Result = '' then
+      Result := TStorageFolder.Open(Storage, Folder.FindFolder('firmware')).FindArchive(ArchiveName);
+    Exit;
   end;
   var GameFolder := ExtractFilePath(Location);
   Result := FindMediaArchive(Storage, TPath.Combine(GameFolder, ArchiveName));

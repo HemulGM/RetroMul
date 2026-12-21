@@ -28734,6 +28734,40 @@ object FormMain: TFormMain
             TabOrder = 1
           end
         end
+        object LayoutControlsHint: TLayout
+          Align = Contents
+          HitTest = False
+          Visible = False
+          object LayoutControlsHintBar: TLayout
+            Align = Bottom
+            HitTest = False
+            Margins.Bottom = 24.000000000000000000
+            Size.Height = 62.000000000000000000
+            Size.PlatformDefault = False
+            object RectangleControlsHint: TRectangle
+              Align = Center
+              HitTest = False
+              Fill.Color = xED161B31
+              Stroke.Color = x5094EFFF
+              XRadius = 20.000000000000000000
+              YRadius = 20.000000000000000000
+              Size.Width = 440.000000000000000000
+              Size.Height = 62.000000000000000000
+              Size.PlatformDefault = False
+              object LabelControlsHint: TLabel
+                Align = Client
+                HitTest = False
+                StyledSettings = []
+                TextSettings.Font.Family = 'Segoe UI'
+                TextSettings.Font.Size = 16.000000000000000000
+                TextSettings.FontColor = xFFF0FCFF
+                TextSettings.HorzAlign = Center
+                TextSettings.VertAlign = Center
+                TextSettings.WordWrap = True
+              end
+            end
+          end
+        end
       end
       object LayoutMobileMenuTrigger: TLayout
         Align = Contents

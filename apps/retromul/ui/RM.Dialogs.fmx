@@ -306,4 +306,15 @@ object RetroDialog: TRetroDialog
       end
     end
   end
+  object ImageDialogBackground: TImage
+    MultiResBitmap = <
+      item
+      end>
+    HitTest = False
+    Visible = False
+  end
+  object PaintBoxPictureDialog: TPaintBox
+    Align = Contents
+    Visible = False
+  end
 end

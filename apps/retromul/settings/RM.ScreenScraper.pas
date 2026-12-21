@@ -12,6 +12,7 @@ const
 type
   TScraperOptions = record
     Enabled, Anonymous: Boolean;
+    LogosOnly: Boolean; // One-shot action, never persisted as a preference.
     UserName, Password, Language: string;
     class function Read(Ini: TCustomIniFile): TScraperOptions; static;
     function SameAccount(const Other: TScraperOptions): Boolean;
@@ -20,13 +21,14 @@ type
 
   TScraperJob = record
     Key, Folder, XMLFile, SystemId, ScreenSystemId, Location, Name, RelativePath: string;
+    LogoLocation: string;
     Size: Int64;
   end;
 
   TScraperUpdate = record
     Job: TScraperJob;
-    Found: Boolean;
-    Title, Description, Developer, Genre, Players, Image, Thumbnail, Box: string;
+    Found, LogosOnly: Boolean;
+    Title, Description, Developer, Genre, Players, Image, Thumbnail, Box, Logo, ReleaseDate: string;
   end;
 
   THiddenLibraryGame = record
@@ -61,6 +63,7 @@ type
     procedure ReadQuota(const Response: TJSONObject);
     function Request(const Endpoint, Params: string): TJSONObject;
     function Lookup(const Job: TScraperJob; out Complete: Boolean): TJSONObject;
+    function DownloadArtwork(Game: TJSONValue; const Regions: string; const Types: array of string; out Extension: string): TMemoryStream;
     function Scrape(const Job: TScraperJob; out Complete, Missing: Boolean): TScraperUpdate;
     procedure ProcessJobs(const Jobs: TList<TPair<TScraperJob, string>>; const Misses: TStrings);
   protected
@@ -101,10 +104,11 @@ procedure UnhideLibraryGame(const Storage: IStorage; const Game: THiddenLibraryG
 implementation
 
 uses
-  RM.Version, System.SysUtils, System.IOUtils, System.StrUtils, System.Math, System.Hash,
-  System.Generics.Defaults, System.NetEncoding, System.Net.URLClient,
-  System.RegularExpressions, Xml.XMLIntf, Xml.XMLDoc, Xml.xmldom, Xml.OmniXMLDom,
-  Core.MediaArchive, Core.Archive.Container, Core.GameList
+  RM.Version, System.SysUtils, System.IOUtils, System.StrUtils, System.Math,
+  System.Hash, System.Generics.Defaults, System.NetEncoding,
+  System.Net.URLClient, System.RegularExpressions, Xml.XMLIntf, Xml.XMLDoc,
+  Xml.xmldom, Xml.OmniXMLDom, Core.MediaArchive, Core.Archive.Container,
+  Core.GameList
   {$IFDEF MSWINDOWS}, RA.Account{$ENDIF}
   {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
@@ -142,6 +146,7 @@ var
 
 class function TScraperOptions.Read(Ini: TCustomIniFile): TScraperOptions;
 begin
+  Result.LogosOnly := False;
   Result.Enabled := Ini.ReadBool(ScraperSection, 'Enabled', False);
   Result.Anonymous := Ini.ReadBool(ScraperSection, 'Anonymous', True);
   Result.UserName := Ini.ReadString(ScraperSection, 'UserName', '').Trim;
@@ -374,8 +379,7 @@ begin
     Exit;
   for var Priority in Priorities.Split([',']) do
     for var Entry in TJSONArray(Entries) do
-      if ((List <> 'medias') or SameText(JSONText(Entry, 'type'), 'box-2D')) and
-        ((Priority = '*') or SameText(JSONText(Entry, Key), Priority)) then
+      if (Priority = '*') or SameText(JSONText(Entry, Key), Priority) then
         Exit(Entry);
 end;
 
@@ -450,12 +454,19 @@ begin
   Result := '';
 end;
 
-function ExistingCover(const Storage: IStorage; const Folder, Relative: string): Boolean;
+function ExistingArtwork(const Storage: IStorage; const Folder, Relative: string): Boolean;
 begin
+  if Relative.Trim = '' then
+    Exit(False);
   {$IFDEF ANDROID}
   if Folder.StartsWith('content://', True) then
   begin
-    var Parts := Relative.Substring(2).Split(['/']);
+    var Path := Relative.Replace('\', '/');
+    if Path.StartsWith('./') then
+      Path := Path.Substring(2);
+    if SafeRelativePath(Path) = '' then
+      Exit(False);
+    var Parts := Path.Split(['/']);
     var Parent := Folder;
     for var I := 0 to High(Parts) - 1 do
     begin
@@ -469,7 +480,7 @@ begin
   Result := Storage.Exists(ScraperNativePath(Folder, Relative));
 end;
 
-function WriteCover(const Storage: IStorage; const Folder, Relative: string; Data: TStream): string;
+function WriteArtwork(const Storage: IStorage; const Folder, Relative: string; Data: TStream): string;
 begin
   {$IFDEF ANDROID}
   if Folder.StartsWith('content://', True) then
@@ -953,127 +964,217 @@ begin
     raise EConvertError.Create('Missing game data in ScreenScraper response');
 end;
 
+function TScreenScraperWorker.DownloadArtwork(Game: TJSONValue; const Regions: string; const Types: array of string; out Extension: string): TMemoryStream;
+begin
+  Result := nil;
+  var Entries := JSONValue(Game, 'medias');
+  if not (Entries is TJSONArray) then
+    Exit;
+  var Tried := THashSet<string>.Create;
+  try
+    // Prefer the ROM region before falling back to another region's HD logo.
+    for var Region in Regions.Split([',']) do
+      for var Kind in Types do
+        for var Media in TJSONArray(Entries) do
+        begin
+          if not SameText(JSONText(Media, 'type'), Kind) or
+            ((Region <> '*') and not SameText(JSONText(Media, 'region'), Region)) then
+            Continue;
+          var URL := JSONText(Media, 'url');
+          Extension := JSONText(Media, 'format').ToLower;
+          if not URL.StartsWith('https://', True) or not MatchText(Extension, ['png', 'jpg', 'jpeg', 'webp']) then
+            Continue;
+          var URI := TURI.Create(URL);
+          if not SameText(URI.Host, 'screenscraper.fr') and not URI.Host.EndsWith('.screenscraper.fr', True) then
+            Continue;
+          // Only send the active account to ScreenScraper hosts.
+          URL := TRegEx.Replace(URL, '([?&])(devid|devpassword|ssid|sspassword|softname)=[^&]*', '$1', [roIgnoreCase]);
+          while URL.Contains('&&') do
+            URL := URL.Replace('&&', '&');
+          URL := URL.Replace('?&', '?').TrimRight(['?', '&']);
+          if Tried.Contains(URL) then
+            Continue;
+          Tried.Add(URL);
+          if URL.Contains('?') then
+            URL := URL + FAuth
+          else
+            URL := URL + '?' + FAuth.Substring(1);
+          CheckCancelled;
+          var Data := TMemoryStream.Create;
+          try
+            var Download := FHTTP.Get(URL, Data);
+            CheckCancelled;
+            if Download.StatusCode = 404 then
+              Continue;
+            if Download.StatusCode <> 200 then
+              raise EScraperHTTP.Create(Download.StatusCode, True);
+            if (Data.Size = 0) or (Data.Size > 16 * 1024 * 1024) or
+              not Download.HeaderValue['Content-Type'].StartsWith('image/', True) then
+              raise EConvertError.Create('Invalid ScreenScraper artwork');
+            Result := Data;
+            Data := nil;
+            Exit;
+          finally
+            Data.Free;
+          end;
+        end;
+  finally
+    Tried.Free;
+  end;
+end;
+
 function TScreenScraperWorker.Scrape(const Job: TScraperJob; out Complete, Missing: Boolean): TScraperUpdate;
+
+  function HasLogo(const Node: IXMLNode): Boolean;
+  begin
+    Result := ExistingArtwork(FStorage, Job.Folder, NodeText(Node, 'logo'));
+  end;
+
+  function ArtworkPath(const Directory, Extension: string): string;
+  begin
+    var Prefix := './media/' + Directory + '/';
+    var Relative := SafeRelativePath(Job.RelativePath);
+    Result := Prefix + ChangeFileExt(Relative, '.' + Extension);
+    if ExistingArtwork(FStorage, Job.Folder, Result) then
+    begin
+      Result := Prefix + Relative + '.' + Extension;
+      var I := 1;
+      while ExistingArtwork(FStorage, Job.Folder, Result) do
+      begin
+        CheckCancelled;
+        Result := Prefix + Relative + '-' + I.ToString + '.' + Extension;
+        Inc(I);
+      end;
+    end;
+  end;
+
 begin
   Result := Default(TScraperUpdate);
   Result.Job := Job;
+  Result.LogosOnly := FOptions.LogosOnly;
   Complete := True;
   Missing := False;
   var Relative := SafeRelativePath(Job.RelativePath);
   if (Relative = '') or not FStorage.Exists(Job.Location) then
     Exit;
 
-  // The list can change between the library scan and a queued lookup.
   var XML := LoadGameList(FStorage, Job);
-  if GameListNodeHasMetadata(FindGameNode(XML.DocumentElement, Job)) then
+  var Node := FindGameNode(XML.DocumentElement, Job);
+  if not Result.LogosOnly and GameListNodeHasMetadata(Node) then
     Exit;
-  var Data: TMemoryStream := nil;
+  var NeedLogo := not HasLogo(Node);
+  if Result.LogosOnly and not NeedLogo then
+    Exit;
   var Response := Lookup(Job, Complete);
   if Response = nil then
   begin
     Missing := Complete;
     Exit;
   end;
+  var CoverData, LogoData: TMemoryStream;
+  CoverData := nil;
+  LogoData := nil;
   try
     var Game := JSONValue(Response, 'response.jeu');
     var PreferredRegion := JSONText(Game, 'rom.romregions');
     var Regions := PreferredRegion.ToLower.Replace(' ', '').Trim([',']) + ',us,wor,eu,jp,*';
     var Languages := FOptions.Language + ',en,*';
-    var Cover := '';
-    var Media := PickEntry(Game, 'medias', 'region', Regions);
-    var URL := JSONText(Media, 'url');
-    var Format := JSONText(Media, 'format').ToLower;
-    if URL.StartsWith('https://', True) and MatchText(Format, ['png', 'jpg', 'jpeg', 'webp']) then
-    begin
-      var URI := TURI.Create(URL);
-      if SameText(URI.Host, 'screenscraper.fr') or URI.Host.EndsWith('.screenscraper.fr', True) then
+    var CoverExt, LogoExt: string;
+    if not Result.LogosOnly then
+      CoverData := DownloadArtwork(Game, Regions, ['box-2D'], CoverExt);
+    if NeedLogo then
+    try
+      LogoData := DownloadArtwork(Game, Regions, ['wheel-hd', 'wheel'], LogoExt);
+    except
+      on E: EAbort do
+        raise;
+      on E: Exception do
       begin
-        XML := LoadGameList(FStorage, Job);
-        if GameListNodeHasMetadata(FindGameNode(XML.DocumentElement, Job)) then
-          Exit;
-        Data := TMemoryStream.Create;
-        // The API may embed credentials in media URLs. Replace them with the active account.
-        URL := TRegEx.Replace(URL, '([?&])(devid|devpassword|ssid|sspassword|softname)=[^&]*', '$1', [roIgnoreCase]);
-        while URL.Contains('&&') do
-          URL := URL.Replace('&&', '&');
-        URL := URL.Replace('?&', '?').TrimRight(['?', '&']);
-        if URL.Contains('?') then
-          URL := URL + FAuth
-        else
-          URL := URL + '?' + FAuth.Substring(1);
-        CheckCancelled;
-        var Download := FHTTP.Get(URL, Data);
-        CheckCancelled;
-        if Download.StatusCode = 200 then
-        begin
-          if (Data.Size = 0) or (Data.Size > 16 * 1024 * 1024) or
-            not Download.HeaderValue['Content-Type'].StartsWith('image/', True) then
-            raise EConvertError.Create('Invalid ScreenScraper cover');
-          Cover := './media/images/' + ChangeFileExt(Relative, '.' + Format);
-          if ExistingCover(FStorage, Job.Folder, Cover) then
-            Cover := './media/images/' + Relative + '.' + Format;
-        end
-        else if Download.StatusCode <> 404 then
-          raise EScraperHTTP.Create(Download.StatusCode, True);
+        if Result.LogosOnly or ((E is EScraperHTTP) and EScraperHTTP(E).StopsQueue) then
+          raise;
+        // An optional logo must not discard a successful metadata lookup.
+        FStatus.Error := 'ScreenScraper or the ROM folder is unavailable.';
       end;
     end;
+    if Result.LogosOnly and (LogoData = nil) then
+      Exit;
 
     TMonitor.Enter(CatalogWriteLock);
     try
-      // Preserve any entry added by another writer during the network requests.
       CheckCancelled;
+      Node := nil;
       XML := LoadGameList(FStorage, Job);
-      var Node := FindGameNode(XML.DocumentElement, Job);
-      if GameListNodeHasMetadata(Node) then
+      Node := FindGameNode(XML.DocumentElement, Job);
+      if not Result.LogosOnly and GameListNodeHasMetadata(Node) then
+        Exit;
+      var Logo := '';
+      if (LogoData <> nil) and not HasLogo(Node) then
+        Logo := ArtworkPath('wheels', LogoExt);
+      if Result.LogosOnly and (Logo = '') then
         Exit;
       if Node = nil then
         Node := XML.DocumentElement.AddChild('game');
       FillField(Node, 'path', './' + Relative);
-      Node.Attributes['source'] := 'ScreenScraper';
-      var ID := JSONText(Game, 'id');
-      if ID <> '' then
-        Node.Attributes['id'] := ID;
-      var Title := JSONText(PickEntry(Game, 'noms', 'region', Regions), 'text');
-      if Title = '' then
-        Title := ChangeFileExt(Job.Name, '');
-      FillField(Node, 'name', Title);
-      FillField(Node, 'desc', JSONText(PickEntry(Game, 'synopsis', 'langue', Languages), 'text'));
-      FillField(Node, 'developer', JSONText(Game, 'developpeur.text'));
-      FillField(Node, 'publisher', JSONText(Game, 'editeur.text'));
-      FillField(Node, 'players', JSONText(Game, 'joueurs.text'));
-      var Date := JSONText(PickEntry(Game, 'dates', 'region', Regions), 'text').Replace('-', '');
-      if Length(Date) = 4 then
-        Date := Date + '0101'
-      else if Length(Date) = 6 then
-        Date := Date + '01';
-      if Length(Date) = 8 then
-        FillField(Node, 'releasedate', Date + 'T000000');
-      var Score := JSONText(Game, 'note.text');
-      if Score <> '' then
-        FillField(Node, 'rating', FloatToStr(EnsureRange(StrToFloatDef(Score, 0, TFormatSettings.Invariant) / 20, 0.0, 1.0), TFormatSettings.Invariant));
-      var Genres := JSONValue(Game, 'genres');
-      if Genres is TJSONArray then
+      if Logo <> '' then
       begin
-        var Genre := '';
-        for var Entry in TJSONArray(Genres) do
-        begin
-          var Name := JSONText(PickEntry(Entry, 'noms', 'langue', Languages), 'text');
-          if Name <> '' then
-          begin
-            if Genre <> '' then
-              Genre := Genre + ', ';
-            Genre := Genre + Name;
-          end;
-        end;
-        FillField(Node, 'genre', Genre);
+        var Field := Node.ChildNodes.FindNode('logo');
+        if Field = nil then
+          Field := Node.AddChild('logo');
+        Field.Text := Logo;
       end;
-      FillField(Node, 'thumbnail', Cover);
+      var Cover := '';
+      if not Result.LogosOnly then
+      begin
+        if CoverData <> nil then
+          Cover := ArtworkPath('images', CoverExt);
+        Node.Attributes['source'] := 'ScreenScraper';
+        var ID := JSONText(Game, 'id');
+        if ID <> '' then
+          Node.Attributes['id'] := ID;
+        var Title := JSONText(PickEntry(Game, 'noms', 'region', Regions), 'text');
+        if Title = '' then
+          Title := ChangeFileExt(Job.Name, '');
+        FillField(Node, 'name', Title);
+        FillField(Node, 'desc', JSONText(PickEntry(Game, 'synopsis', 'langue', Languages), 'text'));
+        FillField(Node, 'developer', JSONText(Game, 'developpeur.text'));
+        FillField(Node, 'publisher', JSONText(Game, 'editeur.text'));
+        FillField(Node, 'players', JSONText(Game, 'joueurs.text'));
+        var Date := JSONText(PickEntry(Game, 'dates', 'region', Regions), 'text').Replace('-', '');
+        if Length(Date) = 4 then
+          Date := Date + '0101'
+        else if Length(Date) = 6 then
+          Date := Date + '01';
+        if Length(Date) = 8 then
+          FillField(Node, 'releasedate', Date + 'T000000');
+        var Score := JSONText(Game, 'note.text');
+        if Score <> '' then
+          FillField(Node, 'rating', FloatToStr(EnsureRange(StrToFloatDef(Score, 0, TFormatSettings.Invariant) / 20, 0.0, 1.0), TFormatSettings.Invariant));
+        var Genres := JSONValue(Game, 'genres');
+        if Genres is TJSONArray then
+        begin
+          var Genre := '';
+          for var Entry in TJSONArray(Genres) do
+          begin
+            var Name := JSONText(PickEntry(Entry, 'noms', 'langue', Languages), 'text');
+            if Name <> '' then
+            begin
+              if Genre <> '' then
+                Genre := Genre + ', ';
+              Genre := Genre + Name;
+            end;
+          end;
+          FillField(Node, 'genre', Genre);
+        end;
+        FillField(Node, 'thumbnail', Cover);
+      end;
       var Output := TMemoryStream.Create;
       try
         XML.SaveToStream(Output);
         CheckCancelled;
         if Cover <> '' then
-          Result.Thumbnail := WriteCover(FStorage, Job.Folder, Cover, Data);
+          Result.Thumbnail := WriteArtwork(FStorage, Job.Folder, Cover, CoverData);
+        if Logo <> '' then
+          Result.Logo := WriteArtwork(FStorage, Job.Folder, Logo, LogoData);
         try
           WriteCatalog(FStorage, Job.Folder, Job.XMLFile, Output);
         except
@@ -1087,6 +1188,7 @@ begin
       end;
       Result.Found := True;
       Result.Title := NodeText(Node, 'name');
+      Result.ReleaseDate := NodeText(Node, 'releasedate');
       Result.Description := NodeText(Node, 'desc');
       Result.Developer := NodeText(Node, 'developer');
       Result.Genre := NodeText(Node, 'genre');
@@ -1095,7 +1197,8 @@ begin
       TMonitor.Exit(CatalogWriteLock);
     end;
   finally
-    Data.Free;
+    LogoData.Free;
+    CoverData.Free;
     Response.Free;
   end;
 end;
@@ -1116,6 +1219,8 @@ begin
       begin
         if Terminated then
           Exit;
+        if FOptions.LogosOnly and (Job.LogoLocation <> '') and FStorage.Exists(Job.LogoLocation) then
+          Continue;
         var CacheKey := ScraperMissKey(FStorage, Job);
         if (Cache = nil) or (Cache.IndexOf(CacheKey) < 0) then
           Pending.Add(TPair<TScraperJob, string>.Create(Job, CacheKey));

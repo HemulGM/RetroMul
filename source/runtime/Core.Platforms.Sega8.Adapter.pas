@@ -308,19 +308,19 @@ begin
       var IPL := Config.IPLFile;
       if IPL = '' then
       begin
-        var Folders: TArray<string> := [ExtractFilePath(RomName)];
-        Folders := Folders + [FStorage.RomFolder('sf7000'), FStorage.RomFolder('sg1000')];
-        for var Folder in Folders do
+        var PlatformFolder := FStorage.RomFolder('sf7000');
+        var SharedFolder := FStorage.RomFolder('sg1000');
+        if SharedFolder = PlatformFolder then
+          SharedFolder := '';
+        for var Folder in [LocalParentFolder(RomName), PlatformFolder, SharedFolder] do
         begin
-          if not FStorage.FolderExists(Folder) then
-            Continue;
-          for var Path in FStorage.Files(Folder) do
+          var Directory := TStorageFolder.Open(FStorage, Folder);
+          for var FileInfo in Directory.Files do
           begin
-            var FileInfo := FStorage.Describe(Path);
             if (FileInfo.Size = $2000) and (SameText(FileInfo.Name, 'ipl.rom') or
               FileInfo.Name.ToLower.Contains('initial program loader') or SameText(FileInfo.Name, 'sf7000.rom')) then
             begin
-              IPL := Path;
+              IPL := FileInfo.Location;
               Break;
             end;
           end;

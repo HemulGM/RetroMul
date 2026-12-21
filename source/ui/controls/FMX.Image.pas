@@ -8,6 +8,8 @@ uses
   System.Generics.Collections, System.Net.HttpClient;
 
 type
+  TSurfaceTransform = procedure(Surface: TBitmapSurface);
+
   TCallbackObject = record
     RequestId: Int64;
     Owner: TComponent;
@@ -60,7 +62,7 @@ type
     procedure LoadFromUrlAsyncCF(AOwner: TComponent; const Url: string; Cache: Boolean = True; OnDone: TProc<Boolean> = nil); overload;
     procedure LoadFromUrlAsyncCF(AOwner: TComponent; const Url, CachedFileName: string; OnDone: TProc<Boolean> = nil); overload;
     procedure LoadFromFileAsync(AOwner: TComponent; const FileName: string; OnDone: TProc<Boolean> = nil); overload;
-    procedure LoadFromFileAsync(AOwner: TComponent; const FileName: string; const AFitWidth, AFitHeight: Single; OnDone: TProc<Boolean> = nil; const Storage: IStorage = nil); overload;
+    procedure LoadFromFileAsync(AOwner: TComponent; const FileName: string; const AFitWidth, AFitHeight: Single; OnDone: TProc<Boolean> = nil; const Storage: IStorage = nil; Transform: TSurfaceTransform = nil); overload;
     procedure LoadFromResource(ResName: string); overload;
     procedure LoadFromResource(Instanse: NativeUInt; ResName: string); overload;
     procedure SaveToStream(Stream: TStream; const Ext: string); overload;
@@ -184,7 +186,7 @@ begin
   LoadFromFileAsync(AOwner, FileName, 0, 0, OnDone);
 end;
 
-procedure TBitmapHelper.LoadFromFileAsync(AOwner: TComponent; const FileName: string; const AFitWidth, AFitHeight: Single; OnDone: TProc<Boolean>; const Storage: IStorage);
+procedure TBitmapHelper.LoadFromFileAsync(AOwner: TComponent; const FileName: string; const AFitWidth, AFitHeight: Single; OnDone: TProc<Boolean>; const Storage: IStorage; Transform: TSurfaceTransform);
 begin
   if IsShuttingDown or ((AOwner <> nil) and (csDestroying in AOwner.ComponentState)) then
     Exit;
@@ -204,6 +206,14 @@ begin
         if not IsPending(RequestId) then
           Exit;
         var Mem := GetBitmapFromFile(FileName, AFitWidth, AFitHeight, Storage);
+        try
+          // CPU-only postprocessing, before a bitmap or GPU texture is created.
+          if IsPending(RequestId) and Assigned(Transform) then
+            Transform(Mem);
+        except
+          Mem.Free;
+          raise;
+        end;
         if not IsPending(RequestId) then
         begin
           Mem.Free;

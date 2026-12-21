@@ -2057,6 +2057,24 @@
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
+        <DeployFile Include="..\..\source\gpu\shaders\GCCMPRDecode.pasm" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>GCCMPRDecode.pasm</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
+        <DeployFile Include="..\..\source\cores\ps1\PS1.Arcade.ROMData.inc" Condition="'$(Config)'=='Release'">
+            <RemoteDir>RetroMul\</RemoteDir>
+            <RemoteName>PS1.Arcade.ROMData.inc</RemoteName>
+            <DeployClass>ProjectFile</DeployClass>
+            <Operation>0</Operation>
+            <LocalCommand/>
+            <RemoteCommand/>
+            <Overwrite>True</Overwrite>
+        </DeployFile>
         <DeployFile Include="Win64\Release\RetroMul.exe" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
             <RemoteName>RetroMul.exe</RemoteName>
@@ -3330,18 +3348,18 @@
             <Overwrite>True</Overwrite>
             <Required>True</Required>
         </DeployFile>
-        <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEVert.pasm" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\gpu\shaders\GCCMPRDecode.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
-            <RemoteName>PSPGEHLEVert.pasm</RemoteName>
+            <RemoteName>GCCMPRDecode.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>
             <RemoteCommand/>
             <Overwrite>True</Overwrite>
         </DeployFile>
-        <DeployFile Include="..\..\source\gpu\shaders\GCCMPRDecode.pasm" Condition="'$(Config)'=='Release'">
+        <DeployFile Include="..\..\source\gpu\shaders\PSPGEHLEVert.pasm" Condition="'$(Config)'=='Release'">
             <RemoteDir>RetroMul\</RemoteDir>
-            <RemoteName>GCCMPRDecode.pasm</RemoteName>
+            <RemoteName>PSPGEHLEVert.pasm</RemoteName>
             <DeployClass>ProjectFile</DeployClass>
             <Operation>0</Operation>
             <LocalCommand/>

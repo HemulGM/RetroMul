@@ -1,15 +1,19 @@
 ﻿unit RM.ControlsHelp;
 
+{$I ..\RM.Mobile.inc}
+
 interface
 
 uses
-  System.Classes, RM.ControlsHelp.Content, RM.ControlsHelp.Shortcut,
-  System.Types, System.UITypes, FMX.Types, FMX.Controls, FMX.Forms, FMX.Layouts,
+  System.Classes, RM.Settings.Callouts, RM.LibraryNavigation,
+  RM.ControlsHelp.Content, RM.ControlsHelp.Shortcut, System.Types,
+  System.UITypes, FMX.Types, FMX.Controls, FMX.Forms, FMX.Layouts, FMX.Graphics,
   FMX.Objects, FMX.StdCtrls, FMXInput, Core.InputConfig, Core.Storage,
   FMX.Controls.Presentation;
 
 type
   TControlsHelpView = class(TFrame)
+    PaintBoxPictureControls: TPaintBox;
     RectangleSurface: TRectangle;
     LayoutHeader, LayoutFooter, LayoutContent, LayoutLeft, LayoutRight: TLayout;
     VertScrollBoxScroll, VertScrollBoxController, VertScrollBoxFunctions: TVertScrollBox;
@@ -27,6 +31,34 @@ type
     LayoutFunction5, LayoutFunction6, LayoutFunctionHardRestart, LayoutFunction7, LayoutFunction8, LayoutFunction9: TLayout;
   private
     FInput: TInputManager;
+    FNavigation: TLibraryNavigation;
+    FDiagram: TDeviceCallouts;
+    FStorage: IStorage;
+    FGamePath, FPlatformPath, FGameTitle, FHelpKey, FStatus: string;
+    FOnApply: TNotifyEvent;
+    FGameOnly: Boolean;
+    FChoice, FHover, FCapture, FHeldKey: Integer;
+    FBindingGesture: TPictureScroll;
+    FPictureMotion: Boolean;
+    FDeadline: UInt64;
+    FRows: TArray<TControlsHelpAssignment>;
+    FChanges: TArray<TInputBinding>;
+    FRects: TArray<TRectF>;
+    FShortcuts: TArray<TControlsHelpShortcut>;
+    procedure ReadPicturePlayer;
+    procedure FinishCapture;
+    procedure SetBinding(const Binding: TInputBinding);
+    procedure SavePictureControls;
+    procedure PictureCommand(Code: Integer);
+    procedure PicturePaint(Sender: TObject; Canvas: TCanvas);
+    procedure BindingScrollTick(Sender: TObject);
+    procedure PictureDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure PictureMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure PictureLeave(Sender: TObject);
+    procedure PictureClick(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure PictureWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+
+  private
     FContent: TPlatformControlsHelpClass;
     FInfo: TControlsHelpInfo;
     FKeyboardPeripheral, FHasCoinAcceptor: Boolean;
@@ -50,6 +82,10 @@ type
   public
     constructor CreateHelp(AOwner: TComponent; Input: TInputManager; const SystemId: string; const Ports: TCoreInputPorts; Players: Integer; KeyboardPeripheral: Boolean; const Storage: IStorage; HasCoinAcceptor: Boolean = False; const ConfigFileName: string = '');
     destructor Destroy; override;
+    procedure DetachInput;
+    procedure EnablePicture(const SystemId, Rom, Title, HelpKey: string; OnApply: TNotifyEvent; Motion: Boolean = True);
+    function PictureKey(Key: Word; Down: Boolean): Boolean;
+    function PollPicture: Boolean;
     property Player: Integer read FPlayer;
     property OnClose: TNotifyEvent read FOnClose write FOnClose;
     property OnSettings: TNotifyEvent read FOnSettings write FOnSettings;
@@ -58,9 +94,9 @@ type
 implementation
 
 uses
-  System.SysUtils, System.Math, System.Generics.Collections,
-  System.Generics.Defaults, FMX.Graphics, FMX.TextLayout, FMX.BehaviorManager,
-  RM.LibraryView, Core.Emulation, RM.Input, RM.Input.Gamepads, RM.Settings.Rendering, RM.Styles;
+  System.SysUtils, System.Math, System.IniFiles, System.Generics.Collections,
+  System.Generics.Defaults, FMX.TextLayout, FMX.BehaviorManager, RM.LibraryView,
+  Core.Emulation, RM.Input, RM.Input.Gamepads, RM.Settings.Rendering, RM.Styles;
 
 {$R *.fmx}
 
@@ -100,6 +136,7 @@ begin
   FInfo.AssignmentCaptionWidth := 40;
   inherited Create(AOwner);
   Name := 'ControlsHelp';
+  FStorage := Storage;
   FInput := Input;
   if FInput = nil then
   begin
@@ -187,6 +224,10 @@ begin
     var Row := Rows[I];
     Row.TagString := Ids[I];
     Row.Visible := (Ids[I] <> 'coin') or FHasCoinAcceptor;
+    {$IFDEF ISMOBILE}
+    if (Ids[I] = 'fullscreen') or (Ids[I] = 'exit-fullscreen') then
+      Row.Visible := False;
+    {$ENDIF}
     Row.Opacity := 1;
     if not FContent.StandardShortcutAvailable(HelpContext, Ids[I]) then
       Row.Opacity := 0.4;
@@ -209,8 +250,12 @@ begin
   LayoutFunctions.Height := Y;
 end;
 
+{$I RM.ControlsHelp.Picture.inc}
+
 destructor TControlsHelpView.Destroy;
 begin
+  DetachInput;
+  FNavigation.Free;
   RetireHelpChildren(LayoutDiagram);
   RetireHelpChildren(LayoutAssignmentColumn0);
   RetireHelpChildren(LayoutAssignmentColumn1);
@@ -257,6 +302,9 @@ begin
     Devices.Free;
   end;
   var Diagram := FContent.CreateDiagram(HelpContext, LayoutDiagram);
+  FDiagram := nil;
+  if Diagram is TDeviceCallouts then
+    FDiagram := TDeviceCallouts(Diagram);
   if Diagram = nil then
   begin
     var L := GameplayLabel(Self, LayoutDiagram, Translate('No controller is connected to this port. Choose a device in the controls settings.'), 14);

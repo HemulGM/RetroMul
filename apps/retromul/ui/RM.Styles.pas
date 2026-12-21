@@ -60,11 +60,16 @@ uses
 {$R *.fmx}
 
 function SnapshotCaption(const Name: string): string;
+var
+  Number: Integer;
 begin
   if SameText(Name, SNAPSHOT_AUTOSAVE) or SameText(Name, 'austosave') then
     Result := Translate('Autosave')
   else if SameText(Name, 'Quick') or SameText(Name, 'Quick save') then
     Result := Translate('Quick save')
+  else if Name.StartsWith('Save_') and TryStrToInt(Copy(Name, 6), Number) and
+    (Number > 0) and (Name = Format('Save_%.3d', [Number])) then
+    Result := Format(Translate('Save %d'), [Number])
   else
     Result := Name;
 end;

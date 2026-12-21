@@ -1106,21 +1106,7 @@ procedure TPS1CoreAdapter.LoadBIOS(const RomName: string);
 begin
   var Path := FConfigObject.BIOSFile;
   if Path = '' then
-    for var Name in BIOSNames do
-    begin
-      var Candidate := TPath.Combine(ExtractFilePath(RomName), Name);
-      if not RomName.StartsWith('content://', True) and FStorage.Exists(Candidate) then
-      begin
-        Path := Candidate;
-        Break;
-      end;
-      Candidate := TPath.Combine(FStorage.RomFolder(ROM_SYSTEM_PS1), Name);
-      if not Candidate.StartsWith('content://', True) and FStorage.Exists(Candidate) then
-      begin
-        Path := Candidate;
-        Break;
-      end;
-    end;
+    Path := FindRomCompanion(FStorage, RomName, FStorage.RomFolder(ROM_SYSTEM_PS1), BIOSNames);
 
   if Path = '' then
   begin

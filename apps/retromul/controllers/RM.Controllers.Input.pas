@@ -15,7 +15,9 @@ type
   TInputController = class(TMainController)
   private
     FMenuShortcut: TGamepadMenuShortcut;
+    {$IFNDEF ISMOBILE}
     F11Down: Boolean;
+    {$ENDIF}
     {$IF Defined(LINUX)}
     FShortcutHeld, FShortcutPressed: set of Byte;
     {$ENDIF}
@@ -556,11 +558,12 @@ begin
   if FMenuShortcut.Poll(FState.Input.Manager.Devices, FState.Input.Manager.Values,
     TThread.GetTickCount64, MenuActive) then
   begin
-    {$IFDEF ISMOBILE}
-    FView.OpenMobileGameMenu;
-    {$ELSE}
-    FView.LibraryBack(FView);
+    {$IFNDEF ISMOBILE}
+    if FMenuShortcut.HomeDown then
+      FView.LibraryBack(FView)
+    else
     {$ENDIF}
+      FView.OpenGameMenu;
     FState.Input.SuppressInputUntilRelease := True;
     Exit;
   end;
@@ -571,6 +574,8 @@ begin
     Exit;
   end;
 
+  if (FState.Help.View <> nil) and FState.Help.View.PollPicture then
+    Exit;
   if FState.Settings.View <> nil then
   begin
     FState.Settings.View.Poll;
@@ -621,7 +626,7 @@ begin
   try
     for var i := 1 to High(Keys) do
       // Native F11 is handled before focused controls; never replay it as game input.
-      if (i <> vkF11) and (Keys[i] <> FState.Input.KeysDown[i]) then
+      if {$IFNDEF ISMOBILE}(i <> vkF11) and {$ENDIF}(Keys[i] <> FState.Input.KeysDown[i]) then
       begin
         var Code := Word(i);
         var Ch: WideChar := #0;
@@ -699,6 +704,13 @@ begin
   end;
   {$ENDIF}
 
+  if (FState.Help.View <> nil) and FState.Help.View.PictureKey(HostKeyCode(Key, KeyChar), True) then
+  begin
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
+  {$IFNDEF ISMOBILE}
   if HostKeyCode(Key, KeyChar) = vkF11 then
   begin
     if not F11Down then
@@ -711,12 +723,16 @@ begin
     KeyChar := #0;
     Exit;
   end;
+  {$ENDIF}
   if FState.Settings.View <> nil then
     Exit;
   if FState.Browser.ViewingLibrary then
   begin
+    var LibraryCode := HostKeyCode(Key, KeyChar);
+    if (ssCtrl in Shift) and (LibraryCode = vkF) then
+      LibraryCode := vkF4;
     if (FState.Browser.View <> nil) and
-      FState.Browser.View.LibraryKey(HostKeyCode(Key, KeyChar), IsPhysicalLibraryKeyboard(Key)) then
+      FState.Browser.View.LibraryKey(LibraryCode, IsPhysicalLibraryKeyboard(Key)) then
     begin
       Key := 0;
       KeyChar := #0;
@@ -724,6 +740,20 @@ begin
     Exit;
   end;
 
+  // F1 must also work on FMX backends without a pollable host keyboard.
+  var PictureHelp := (HostKeyCode(Key, KeyChar) = vkF1) and (FState.Browser.View <> nil) and
+    FState.Browser.View.GamepadMode and (FState.Session.Emulation <> nil);
+  if PictureHelp and not FState.Input.DispatchingInput then
+  begin
+    var KeyPolicy := PlatformInputHandler(FState.Input.SystemId).KeyPolicy(RuntimeContext);
+    if not (KeyPolicy.KeyboardActive and KeyPolicy.GuestF1) or (ssCtrl in Shift) then
+    begin
+      FView.ControlsHelpClick(FView);
+      Key := 0;
+      KeyChar := #0;
+      Exit;
+    end;
+  end;
   if (FState.Input.Manager <> nil) and (FState.Session.Emulation <> nil) and not FState.Input.DispatchingInput then
   begin
     if (FState.Session.Emulation <> nil) and ((FView.Focused = nil) or not (FView.Focused.GetObject is TCustomEdit)) then
@@ -788,10 +818,19 @@ begin
       KeyChar := #0;
       Exit;
     end
-    else if (Code = vkEscape) and (FView.FullScreen or not KeyboardActive) then
+    else if (Code = vkEscape) and ({$IFNDEF ISMOBILE}FView.FullScreen or {$ENDIF}not KeyboardActive) then
     begin
-      if FView.FullScreen then
+      if not KeyboardActive and (FState.Browser.View <> nil) and FState.Browser.View.GamepadMode then
+      begin
+        FView.OpenGameMenu;
+        Key := 0;
+        KeyChar := #0;
+        Exit;
+      end
+      {$IFNDEF ISMOBILE}
+      else if FView.FullScreen then
         FView.SwitchFullScreen
+      {$ENDIF}
       else if FState.Session.Emulation <> nil then
       begin
         FView.LibraryBack(FView);
@@ -853,6 +892,14 @@ end;
 
 procedure TInputController.FormKeyUp(Sender: TObject; var Key: Word; var KeyChar: WideChar; Shift: TShiftState);
 begin
+  if FState.Browser.View <> nil then
+    FState.Browser.View.LibraryKeyUp(HostKeyCode(Key, KeyChar));
+  if (FState.Help.View <> nil) and FState.Help.View.PictureKey(HostKeyCode(Key, KeyChar), False) then
+  begin
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
   {$IF Defined(LINUX)}
   if not FState.Input.DispatchingInput and (Key <= High(Byte)) then
     Exclude(FShortcutHeld, Key);
@@ -860,6 +907,7 @@ begin
   // Do not consume system volume keys in gameplay, dialogs or capture.
   if HostKeyCode(Key, KeyChar) in [vkVolumeUp, vkVolumeDown, vkVolumeMute] then
     Exit;
+  {$IFNDEF ISMOBILE}
   if HostKeyCode(Key, KeyChar) = vkF11 then
   begin
     F11Down := False;
@@ -868,6 +916,7 @@ begin
     KeyChar := #0;
     Exit;
   end;
+  {$ENDIF}
 
   if FState.Session.Reporting then
     Exit;
@@ -931,7 +980,7 @@ begin
     begin
       Key := 0;
       KeyChar := #0;
-      FView.OpenMobileGameMenu;
+      FView.OpenGameMenu;
       Exit;
     end
     else if (FState.Browser.View <> nil) and FState.Browser.View.LibraryKey(vkEscape, False) then

@@ -121,11 +121,11 @@ constructor TCPSCartridge.Create(Stream: TStream; const Name: string; const Stor
 var
   S: IStorage;
   Parents: TList<IArchiveContainer>;
+  Siblings: TStorageFolder;
 
   procedure OpenSibling(const BaseName: string);
   begin
-    var Path := FindMediaArchive(S, IncludeTrailingPathDelimiter(ExtractFilePath(
-          StringReplace(Name, '/', PathDelim, [rfReplaceAll]))) + BaseName);
+    var Path := Siblings.FindArchive(BaseName);
     if Path = '' then
       Exit;
     var Input := S.OpenRead(Path);
@@ -152,6 +152,7 @@ begin
 
     // Resolve declared parent archives beside the selected archive. Content still
     // receives the exact same size and actual CRC validation as the child.
+    Siblings := TStorageFolder.ForMedia(S, Name, 'cps' + IntToStr(Ord(FSet.Generation)));
     var ParentName := FSet.Parent;
     if (FSet.Machine = 'punipic') and (FSet.Init <> 'init_punipic3') then
       OpenSibling('cps1pic');

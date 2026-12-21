@@ -483,14 +483,17 @@ var
       var NameColumn := Cursor.getColumnIndex(TJDocumentsContract_Document.JavaClass.COLUMN_DISPLAY_NAME);
       var MimeColumn := Cursor.getColumnIndex(TJDocumentsContract_Document.JavaClass.COLUMN_MIME_TYPE);
       var SizeColumn := Cursor.getColumnIndex(TJDocumentsContract_Document.JavaClass.COLUMN_SIZE);
+      var DirectoryMime := JStringToString(TJDocumentsContract_Document.JavaClass.MIME_TYPE_DIR);
       while Cursor.moveToNext do
       begin
+        var IsDirectory := JStringToString(Cursor.getString(MimeColumn)) = DirectoryMime;
+        if Directories and not IsDirectory then
+          Continue;
         var ChildId := Cursor.getString(IdColumn);
         var Item := Default(TStorageFile);
         Item.Name := JStringToString(Cursor.getString(NameColumn));
         Item.RelativePath := Relative + Item.Name;
-        if JStringToString(Cursor.getString(MimeColumn)) =
-          JStringToString(TJDocumentsContract_Document.JavaClass.MIME_TYPE_DIR) then
+        if IsDirectory then
         begin
           if Directories then
           begin
@@ -506,8 +509,7 @@ var
           Item.Size := -1;
           if (SizeColumn >= 0) and not Cursor.isNull(SizeColumn) then
             Item.Size := Cursor.getLong(SizeColumn);
-          if not Directories then
-            List.Add(Item);
+          List.Add(Item);
         end;
       end;
     finally

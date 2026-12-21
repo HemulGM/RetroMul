@@ -191,12 +191,12 @@ begin
   if Location.StartsWith('content://', True) then
     SourceName := Storage.Describe(Location).Name;
   SetName := ChangeFileExt(ExtractFileName(SourceName), '');
-  var SourceFolder := ExtractFilePath(Location);
-  if Location.StartsWith('content://', True) then
-    SourceFolder := Location;
-  var Folders := TArray<string>.Create(SourceFolder,
-    Storage.RomFolder(ROM_SYSTEM_NEOGEOCD),
-    TPath.Combine(Storage.Root, 'bios'), Storage.Root);
+  var platform := TStorageFolder.Open(Storage, Storage.RomFolder(ROM_SYSTEM_NEOGEOCD));
+  var local := TStorageFolder.Open(Storage, LocalParentFolder(Location));
+  if not BIOSName.Contains(':') and Location.StartsWith('content://', True) then
+    local := platform.ContainingDocument(Location);
+  var Folders: TArray<TStorageFolder> := [local, platform,
+      TStorageFolder.Open(Storage, TPath.Combine(Storage.Root, 'bios')), TStorageFolder.Open(Storage, Storage.Root)];
   var Names := TArray<string>.Create('neocd.bin', 'neocd_z.rom', 'neocd_t.bin', 'neocd_f.bin', 'top-sp1.bin', 'neocd_t.rom', 'front-sp1.bin', 'neocd_f.rom');
   if BIOSName <> '' then
     Names := TArray<string>.Create(BIOSName)
@@ -206,24 +206,19 @@ begin
     Names := TArray<string>.Create('front-sp1.bin', 'neocd_f.rom', 'neocd_f.bin')
   else if Model = 'top' then
     Names := TArray<string>.Create('top-sp1.bin', 'neocd_t.rom', 'neocd_t.bin');
-  for var Folder in Folders do
+  for var I := 0 to High(Folders) do
     for var Name in Names do
     begin
       var Path := '';
       if Name.Contains(':') then
-        Path := Name
-      else if Folder.StartsWith('content://', True) then
       begin
-        try
-          Path := CDSibling(Storage, Location, Name);
-        except
-          on E: EReadError do
-            Continue;
-        end;
+        if (I > 0) or not Storage.Exists(Name) then
+          Continue;
+        Path := Name;
       end
       else
-        Path := TPath.Combine(Folder, Name);
-      if not Storage.Exists(Path) then
+        Path := Folders[I].FindFile(Name);
+      if Path = '' then
         Continue;
 
       var Input := Storage.OpenRead(Path);
@@ -264,6 +259,8 @@ begin
 end;
 
 procedure TNeoGeoCartridge.ConfigureHardware(const Storage: IStorage; const Location, Model, Country, BIOSName: string);
+var
+  Folders: TArray<TStorageFolder>;
 
   function ReadBIOS(const Name: string): TBytes;
   begin
@@ -275,12 +272,15 @@ procedure TNeoGeoCartridge.ConfigureHardware(const Storage: IStorage; const Loca
       Result := Storage.ReadBytes(Name)
     else
     begin
-      for var Folder in TArray<string>.Create(ExtractFilePath(Location), Storage.RomFolder(ROM_SYSTEM_NEOGEO), Storage.RomFolder(ROM_SYSTEM_NEOGEOAES), Storage.RomFolder(ROM_SYSTEM_NEOGEOCD), TPath.Combine(Storage.Root, 'bios')) do
+      if Name.StartsWith('content://', True) then
+        Exit;
+      for var FolderIndex := 0 to High(Folders) do
       begin
-        if Storage.Exists(TPath.Combine(Folder, Name)) then
-          Exit(Storage.ReadBytes(TPath.Combine(Folder, Name)));
+        var Path := Folders[FolderIndex].FindFile(Name);
+        if Path <> '' then
+          Exit(Storage.ReadBytes(Path));
 
-        var ArchivePath := FindMediaArchive(Storage, TPath.Combine(Folder, 'neogeo'));
+        var ArchivePath := Folders[FolderIndex].FindArchive('neogeo');
         if ArchivePath = '' then
           Continue;
 
@@ -334,6 +334,9 @@ begin
     end;
   if Length(Names) > 0 then
   begin
+    for var Folder in [LocalParentFolder(Location), Storage.RomFolder(ROM_SYSTEM_NEOGEO), Storage.RomFolder(ROM_SYSTEM_NEOGEOAES), Storage.RomFolder(ROM_SYSTEM_NEOGEOCD), TPath.Combine(Storage.Root, 'bios')] do
+      if Folder <> '' then
+        Folders := Folders + [TStorageFolder.Open(Storage, Folder)];
     var Bytes: TBytes;
     for var Name in Names do
     begin
@@ -449,6 +452,7 @@ var
   ParentStream, FirmwareStream: TStream;
   Ancestors: TArray<IArchiveContainer>;
   AncestorStreams: TArray<TStream>;
+  Siblings: TStorageFolder;
 
   function FindFile(Container: IArchiveContainer; const Name: string): Integer;
   begin
@@ -507,11 +511,10 @@ var
 
   procedure OpenSibling(const Name: string; out Container: IArchiveContainer; out Stream: TStream);
   begin
-    if (Storage = nil) or (Location = '') or Location.StartsWith('content://') then
+    if (Storage = nil) or (Location = '') then
       Exit;
 
-    var Path := FindMediaArchive(Storage,
-      TPath.Combine(ExtractFilePath(Location.Replace('/', PathDelim)), Name));
+    var Path := Siblings.FindArchive(Name);
     if Path = '' then
       Exit;
 
@@ -584,7 +587,16 @@ begin
   ParentStream := nil;
   FirmwareStream := nil;
   try
-    SetName := ChangeFileExt(ExtractFileName(Location.Replace('/', PathDelim)), '').ToLower;
+    if (Storage <> nil) and Location.StartsWith('content://', True) then
+    begin
+      SetName := ChangeFileExt(Storage.Describe(Location).Name, '').ToLower;
+      Siblings := TStorageFolder.ForMedia(Storage, Location, ROM_SYSTEM_NEOGEO);
+    end
+    else
+    begin
+      SetName := ChangeFileExt(ExtractFileName(Location.Replace('/', PathDelim)), '').ToLower;
+      Siblings := TStorageFolder.Open(Storage, ExtractFilePath(Location.Replace('/', PathDelim)));
+    end;
     var CRCs: TArray<string>;
     SetLength(CRCs, Archive.Count);
     for var i := 0 to Archive.Count - 1 do

@@ -191,24 +191,8 @@ begin
   begin
     var BIOS := FConfigObject.BIOSFile;
     if BIOS = '' then
-    begin
-      for var N in [DefaultPCEBIOSName(FModel), 'syscard.pce'] do
-      begin
-        var Candidate := TPath.Combine(ExtractFilePath(RomName), N);
-        if not RomName.StartsWith('content://', True) and FStorage.Exists(Candidate) then
-        begin
-          BIOS := Candidate;
-          Break;
-        end;
-
-        Candidate := TPath.Combine(FStorage.RomFolder('pcecd'), N);
-        if not FStorage.RomFolder('pcecd').StartsWith('content://', True) and FStorage.Exists(Candidate) then
-        begin
-          BIOS := Candidate;
-          Break;
-        end;
-      end;
-    end;
+      BIOS := FindRomCompanion(FStorage, RomName, FStorage.RomFolder('pcecd'),
+        [DefaultPCEBIOSName(FModel), 'syscard.pce']);
     if BIOS = '' then
       BIOS := 'builtin:' + DefaultPCEBIOSName(FModel);
     if BIOS.StartsWith('builtin:', True) then

@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.Classes, System.Types, FMX.Controls, FMX.StdCtrls, FMXInput;
+  System.Classes, System.Types, FMX.Graphics, FMX.Controls, FMX.StdCtrls,
+  FMXInput;
 
 type
   TDeviceCalloutContext = record
@@ -60,6 +61,7 @@ type
     procedure Configure(Device: TControl; Input: TInputManager; const Core: string; Port: Integer; Click: TNotifyEvent);
     procedure Refresh;
     procedure ShowAnnotations(Value: Boolean);
+    function PaintDevice(Canvas: TCanvas; const Area: TRectF; Action: Integer): TRectF;
   end;
 
 procedure RegisterPlatformDeviceCallouts(const PlatformId: string; Provider: TPlatformDeviceCalloutsClass);
@@ -72,7 +74,7 @@ implementation
 
 uses
   System.SysUtils, System.Generics.Collections, System.Generics.Defaults,
-  System.Math, System.UITypes, FMX.Types, FMX.Graphics, FMX.Text, Core.Platforms,
+  System.Math, System.UITypes, FMX.Types, FMX.Text, Core.Platforms,
   Core.Emulation, RM.Gamepad, RM.Input;
 
 var
@@ -289,6 +291,30 @@ begin
   end;
   Refresh;
   FLines.Repaint;
+end;
+
+function TDeviceCallouts.PaintDevice(Canvas: TCanvas; const Area: TRectF; Action: Integer): TRectF;
+begin
+  Result := TRectF.Empty;
+  if (FDevice = nil) or (FDevice.Width <= 0) or (FDevice.Height <= 0) then
+    Exit;
+  var Target := FDevice.LocalRect.FitInto(Area);
+  var Scale := Target.Width / FDevice.Width;
+  for var I := 0 to High(FItems) do
+    if FItems[I].Definition.Action = Action then
+    begin
+      var R := ButtonBounds(I);
+      if not R.IsEmpty then
+        Result := RectF(Target.Left + R.Left * Scale, Target.Top + R.Top * Scale,
+          Target.Left + R.Right * Scale, Target.Top + R.Bottom * Scale);
+      Break;
+    end;
+  var State := Canvas.SaveState;
+  try
+    FDevice.PaintTo(Canvas, Target);
+  finally
+    Canvas.RestoreState(State);
+  end;
 end;
 
 procedure TDeviceCallouts.ShowAnnotations(Value: Boolean);

@@ -693,24 +693,18 @@ begin
   Result := OverrideLocation;
   if Result = '' then
   begin
-    var NativeName := RomName.Replace('/', PathDelim);
-    var Parent := ExtractFilePath(NativeName);
-    var Folder := TPath.Combine(Parent, ChangeFileExt(ExtractFileName(NativeName), ''));
+    var Parent := TStorageFolder.ForMedia(Storage, RomName, 'cps3');
+    var BaseName := ExtractFileName(RomName.Replace('/', PathDelim));
+    if RomName.StartsWith('content://', True) then
+      BaseName := Storage.Describe(RomName).Name;
+    var Folder := TStorageFolder.Open(Storage, Parent.FindFolder(ChangeFileExt(BaseName, '')));
     for var Extension in ['.chd', '.cue', '.iso'] do
     begin
-      var Candidate := TPath.Combine(Folder, DiscName + Extension);
-      if Storage.Exists(Candidate) then
-      begin
-        Result := Candidate;
+      Result := Folder.FindFile(DiscName + Extension);
+      if Result = '' then
+        Result := Parent.FindFile(DiscName + Extension);
+      if Result <> '' then
         Break;
-      end;
-
-      Candidate := TPath.Combine(Parent, DiscName + Extension);
-      if Storage.Exists(Candidate) then
-      begin
-        Result := Candidate;
-        Break;
-      end;
 
       // A regional clone can share its disc with the parent set.
       var SetName := RomSet.Parent;
@@ -719,12 +713,10 @@ begin
         var Ancestor: TCPSRomSet;
         if (SetName = '') or not TCPSRomSet.Find(SetName, Ancestor) then
           Break;
-        Candidate := TPath.Combine(TPath.Combine(Parent, Ancestor.Name), DiscName + Extension);
-        if Storage.Exists(Candidate) then
-        begin
-          Result := Candidate;
+        var AncestorFolder := TStorageFolder.Open(Storage, Parent.FindFolder(Ancestor.Name));
+        Result := AncestorFolder.FindFile(DiscName + Extension);
+        if Result <> '' then
           Break;
-        end;
         SetName := Ancestor.Parent;
       end;
       if Result <> '' then

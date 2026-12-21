@@ -113,6 +113,27 @@ begin
   end;
 end;
 
+function FindPocketBIOS(const Storage: IStorage; const RomName, SystemId: string; Color: Boolean): string;
+begin
+  var Names: TArray<string>;
+  if Color then
+    Names := ['ngpc_bios.bin', 'ngpcbios.bin']
+  else
+    Names := ['ngp_bios.bin', 'ngpbios.bin'];
+
+  for var Folder in [LocalParentFolder(RomName), Storage.RomFolder(SystemId), TPath.Combine(Storage.Root, 'bios')] do
+  begin
+    var Directory := TStorageFolder.Open(Storage, Folder);
+    for var Name in Names do
+    begin
+      Result := Directory.FindFile(Name);
+      if Result <> '' then
+        Exit;
+    end;
+  end;
+  Result := '';
+end;
+
 constructor TNGPCoreAdapter.Create(Stream: TStream; const Storage: IStorage; const RomName: string);
 begin
   inherited Create;
@@ -134,27 +155,7 @@ begin
   FConfig.Load;
   var BIOSPath := FConfigObject.BIOSFile;
   if BIOSPath = '' then
-  begin
-    var Names: TArray<string>;
-    if FColor then
-      Names := TArray<string>.Create('ngpc_bios.bin', 'ngpcbios.bin')
-    else
-      Names := TArray<string>.Create('ngp_bios.bin', 'ngpbios.bin');
-    for var Folder in TArray<string>.Create(ExtractFilePath(RomName), FStorage.RomFolder(FSystemId), TPath.Combine(FStorage.Root, 'bios')) do
-    begin
-      for var Name in Names do
-      begin
-        var Candidate := TPath.Combine(Folder, Name);
-        if FStorage.Exists(Candidate) then
-        begin
-          BIOSPath := Candidate;
-          Break;
-        end;
-      end;
-      if BIOSPath <> '' then
-        Break;
-    end;
-  end;
+    BIOSPath := FindPocketBIOS(FStorage, RomName, FSystemId, FColor);
   if BIOSPath = '' then
     FBIOS := LoadNGPBIOS(FColor)
   else

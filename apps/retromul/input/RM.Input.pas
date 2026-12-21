@@ -102,6 +102,8 @@ procedure SaveInputBindings(Input: TInputManager; Ini: TCustomIniFile);
 
 procedure FilterInputBindings(Input: TInputManager; Ini: TCustomIniFile; const SystemId: string = '');
 
+function InputElementCaption(Input: TInputManager; const B: TInputBinding): string;
+
 function BindingCaption(Input: TInputManager; Action: Integer; const SystemId: string = ''): string;
 
 // First available rumble controller bound to this player's pad buttons.
@@ -663,6 +665,36 @@ begin
     Definition.AfterLoadBindings(Input, Ini);
 end;
 
+function InputElementCaption(Input: TInputManager; const B: TInputBinding): string;
+begin
+  if IsStandardGamepadId(B.DeviceId) then
+  begin
+    var Port := StandardGamepadPort(B.DeviceId);
+    if Port >= 0 then
+      Exit(Format('%s %d · %s', [Translate('Gamepad'), Port + 1, StandardGamepadCaption(B)]));
+    Exit(Translate('Gamepad') + ' · ' + StandardGamepadCaption(B));
+  end;
+  if B.Kind = TInputElementKind.Key then
+    Exit(InputKeyName(B.Code));
+
+  if B.DeviceId = SystemMouseId then
+    Exit(Translate(MouseElementName(B.Kind, B.Code)));
+
+  Result := XInputBindingCaption(B);
+  if Result <> '' then
+    Exit;
+  Result := Format('%s %d', [Translate('Button'), B.Code + 1]);
+  if B.Kind = TInputElementKind.Axis then
+    Result := Format(Translate('Axis %d (%d)'), [B.Code, B.Direction]);
+  if B.Kind = TInputElementKind.Hat then
+    Result := Format('D-pad %d', [B.Direction]);
+  for var D in Input.Devices do
+    if D.Id = B.DeviceId then
+      for var E in D.Elements do
+        if (E.Kind = B.Kind) and (E.Code = B.Code) then
+          Exit(E.Name);
+end;
+
 // The element of the action's first binding.
 function PlainBindingCaption(Input: TInputManager; Action: Integer): string;
 begin
@@ -672,35 +704,7 @@ begin
 
   for var B in Input.Bindings do
     if B.Action = Action then
-    begin
-      if IsStandardGamepadId(B.DeviceId) then
-      begin
-        var Port := StandardGamepadPort(B.DeviceId);
-        if Port >= 0 then
-          Exit(Format('%s %d · %s', [Translate('Gamepad'), Port + 1, StandardGamepadCaption(B)]));
-        Exit(Translate('Gamepad') + ' · ' + StandardGamepadCaption(B));
-      end;
-      if B.Kind = TInputElementKind.Key then
-        Exit(InputKeyName(B.Code));
-
-      if B.DeviceId = SystemMouseId then
-        Exit(Translate(MouseElementName(B.Kind, B.Code)));
-
-      Result := XInputBindingCaption(B);
-      if Result <> '' then
-        Exit;
-      Result := Format('%s %d', [Translate('Button'), B.Code + 1]);
-      if B.Kind = TInputElementKind.Axis then
-        Result := Format(Translate('Axis %d (%d)'), [B.Code, B.Direction]);
-      if B.Kind = TInputElementKind.Hat then
-        Result := Format('D-pad %d', [B.Direction]);
-      for var D in Input.Devices do
-        if D.Id = B.DeviceId then
-          for var E in D.Elements do
-            if (E.Kind = B.Kind) and (E.Code = B.Code) then
-              Exit(E.Name);
-      Exit;
-    end;
+      Exit(InputElementCaption(Input, B));
 end;
 
 function BindingCaption(Input: TInputManager; Action: Integer; const SystemId: string): string;

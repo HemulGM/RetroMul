@@ -26,21 +26,24 @@ uses
 function LoadSpeechRecordings(const Storage: IStorage; const RomName, Pack: string; TrackCount: Integer; var Recordings: TNesSpeechRecordings): Boolean;
 begin
   Result := False;
-  var RomFolder := ExtractFilePath(RomName.Replace('/', PathDelim));
+  var RomFolder := LocalParentFolder(RomName);
+  if RomName.StartsWith('content://', True) then
+    RomFolder := Storage.RomFolder('nes');
   var BiosFolder := TPath.Combine(Storage.Root, 'bios');
   for var Folder in TArray<string>.Create(RomFolder, BiosFolder) do
   begin
     if Folder = '' then
       Continue;
-    var SamplesFolder := TPath.Combine(Folder, Pack);
-    if not Storage.FolderExists(SamplesFolder) then
+    var SamplesFolder := TStorageFolder.Open(Storage, Folder).FindFolder(Pack);
+    if SamplesFolder = '' then
       Continue;
+    var Samples := TStorageFolder.Open(Storage, SamplesFolder);
     for var Track := 0 to TrackCount - 1 do
     begin
       if Length(Recordings[Track].Samples) <> 0 then
         Continue;
-      var Path := TPath.Combine(SamplesFolder, Format('%.2d.wav', [Track]));
-      if not Storage.Exists(Path) then
+      var Path := Samples.FindFile(Format('%.2d.wav', [Track]));
+      if Path = '' then
         Continue;
       try
         var Input := Storage.OpenRead(Path);

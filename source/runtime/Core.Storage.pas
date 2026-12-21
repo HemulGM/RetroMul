@@ -26,6 +26,33 @@ type
 
   IStorage = Core.Storage.Types.IStorage;
 
+  // Short-lived view for probing several optional files in one directory.
+  TStorageFolder = record
+  private
+    FStorage: IStorage;
+    FLocation: string;
+    FItems, FFolders: TArray<TStorageFile>;
+    FListed, FFoldersListed: Boolean;
+    function ListEntries(Directories: Boolean; Recursive: Boolean = False): TArray<TStorageFile>;
+  public
+    class function Open(const Storage: IStorage; const Location: string): TStorageFolder; static;
+    class function ForMedia(const Storage: IStorage; const RomName, SystemId: string): TStorageFolder; static;
+    function ContainingDocument(const Document: string): TStorageFolder;
+    function Files: TArray<TStorageFile>;
+    function FindFile(const Name: string): string;
+    function FindArchive(const BaseName: string): string;
+    function FindFolder(const Name: string): string;
+  end;
+
+  // Keep the display name and opaque location together for the entire scan.
+  TRomFolderIndex = record
+  private
+    FItems: TArray<TStorageFile>;
+  public
+    class function Read(const Storage: IStorage; const Location: string): TRomFolderIndex; static;
+    function Find(const SystemId: string): string;
+  end;
+
   TStorage = class(TInterfacedObject, IStorage)
   private
     FRoot: string;
@@ -94,6 +121,12 @@ function GameConfigFile(const Storage: IStorage; const SystemId, RomName: string
 
 function NativeStoragePath(const Location: string): string;
 
+function SameStorageDocument(const Left, Right: string): Boolean;
+
+function LocalParentFolder(const Location: string): string;
+
+function FindRomCompanion(const Storage: IStorage; const RomName, PlatformFolder: string; const Names: array of string): string;
+
 implementation
 
 uses
@@ -101,7 +134,7 @@ uses
   System.Generics.Collections, Core.Platforms, Core.CD.Disc, Core.CD.Physical,
   Core.MediaArchive,
   {$IFDEF ANDROID}
-  Core.Storage.Android, {$ENDIF}
+  Core.Storage.Android, Androidapi.JNIBridge, {$ENDIF}
   {$IFDEF IOS} Macapi.Helpers, {$ENDIF}
   {$IFDEF MSWINDOWS} Winapi.Windows, {$ELSE} Posix.Stdio, Posix.Unistd, {$ENDIF}
   System.Types, System.Hash;
@@ -492,9 +525,10 @@ begin
     var LegacyRoot := Ini.ReadString('General', 'Path', '');
     if LegacyRoot <> '' then
     begin
+      var Index := TRomFolderIndex.Read(Self, LegacyRoot);
       for var platform in TPlatformRegistry.All do
         if not Ini.ValueExists('RomFolders', platform.Id) then
-          Ini.WriteString('RomFolders', platform.Id, DetectRomFolder(LegacyRoot, platform.Id));
+          Ini.WriteString('RomFolders', platform.Id, Index.Find(platform.Id));
       Ini.DeleteKey('General', 'Path');
       WriteConfig(Ini);
     end;
@@ -537,25 +571,211 @@ begin
   end;
 end;
 
-function TStorage.DetectRomFolder(const Location, SystemId: string): string;
+function SameStorageDocument(const Left, Right: string): Boolean;
 begin
-  Result := '';
-  var platform := TPlatformRegistry.Require(SystemId);
-  // Alias order is significant: prefer a platform's own folder.
-  var Children := Folders(Location);
-  for var Alias in platform.DetectableFolderNames do
+  {$IFDEF ANDROID}
+  if Left.StartsWith('content://', True) then
+    Exit(TAndroidStorage.SameDocument(Left, Right));
+  {$ENDIF}
+  Result := Left = Right;
+end;
+
+function LocalParentFolder(const Location: string): string;
+begin
+  // A document ID is opaque. It cannot grant access to a parent directory.
+  if Location.StartsWith('content://', True) then
+    Exit('');
+  Result := ExtractFilePath(Location);
+end;
+
+class function TStorageFolder.Open(const Storage: IStorage; const Location: string): TStorageFolder;
+begin
+  Result := Default(TStorageFolder);
+  Result.FStorage := Storage;
+  Result.FLocation := Location;
+end;
+
+class function TStorageFolder.ForMedia(const Storage: IStorage; const RomName, SystemId: string): TStorageFolder;
+begin
+  if RomName.StartsWith('content://', True) then
+    Result := Open(Storage, Storage.RomFolder(SystemId))
+  else
+    Result := Open(Storage, ExtractFilePath(RomName.Replace('/', PathDelim)));
+end;
+
+function TStorageFolder.ListEntries(Directories, Recursive: Boolean): TArray<TStorageFile>;
+begin
+  if FLocation = '' then
+    Exit(nil);
+  {$IFDEF ANDROID}
+  if (FStorage is TStorage) and FLocation.StartsWith('content://', True) then
   begin
-    for var Child in Children do
-    begin
-      var Name := ExtractFileName(ExcludeTrailingPathDelimiter(Child));
-      {$IFDEF ANDROID}
-      if Child.StartsWith('content://', True) then
-        Name := TAndroidStorage.Describe(Child).Name;
-      {$ENDIF}
-      if SameText(Name, Alias) then
-        Exit(Child);
+    // Keep display names and URIs from one cursor. A stale folder grant must
+    // not prevent using embedded firmware or opening an unrelated document.
+    try
+      Exit(TAndroidStorage.Enumerate(FLocation, Recursive, Directories));
+    except
+      on E: EJNI do
+        if E.Message.Contains('SecurityException') or E.Message.Contains('FileNotFoundException') then
+          Exit(nil)
+        else
+          raise;
     end;
   end;
+  {$ENDIF}
+  var Paths: TArray<string>;
+  if Directories then
+    Paths := FStorage.Folders(FLocation)
+  else
+    Paths := FStorage.Files(FLocation, Recursive);
+  SetLength(Result, Length(Paths));
+  for var I := 0 to High(Paths) do
+    Result[I] := FStorage.Describe(Paths[I]);
+end;
+
+function TStorageFolder.ContainingDocument(const Document: string): TStorageFolder;
+begin
+  // Only the platform tree is relevant. Never guess a parent URI or search
+  // every other platform when a nested game has no adjacent firmware.
+  if not Document.StartsWith('content://', True) or not FLocation.StartsWith('content://', True) then
+    Exit(Self);
+  for var Item in Files do
+    if SameStorageDocument(Item.Location, Document) then
+      Exit(Self);
+  Result := Default(TStorageFolder);
+  var All := ListEntries(False, True);
+  for var Source in All do
+    if SameStorageDocument(Source.Location, Document) then
+    begin
+      var Prefix := Source.RelativePath.Substring(0, Length(Source.RelativePath) - Length(Source.Name));
+      Result := Self;
+      var Count := 0;
+      for var I := 0 to High(All) do
+        if All[I].RelativePath = Prefix + All[I].Name then
+        begin
+          All[Count] := All[I];
+          Inc(Count);
+        end;
+      SetLength(All, Count);
+      Result.FItems := All;
+      Exit;
+    end;
+end;
+
+function TStorageFolder.Files: TArray<TStorageFile>;
+begin
+  if not FListed then
+  begin
+    FItems := ListEntries(False);
+    FListed := True;
+  end;
+  Result := FItems;
+end;
+
+function TStorageFolder.FindFile(const Name: string): string;
+begin
+  Result := '';
+  if (FLocation = '') or (Name = '') then
+    Exit;
+  if FLocation.StartsWith('content://', True) then
+  begin
+    for var Item in Files do
+      if Item.Name = Name then
+        Exit(Item.Location)
+      else if (Result = '') and SameText(Item.Name, Name) then
+        Result := Item.Location;
+    Exit;
+  end;
+  var Path := TPath.Combine(FLocation, Name);
+  if FStorage.Exists(Path) then
+    Result := Path;
+end;
+
+function TStorageFolder.FindFolder(const Name: string): string;
+begin
+  Result := '';
+  if (FLocation = '') or (Name = '') then
+    Exit;
+  if FLocation.StartsWith('content://', True) then
+  begin
+    if not FFoldersListed then
+    begin
+      FFolders := ListEntries(True);
+      FFoldersListed := True;
+    end;
+    for var Item in FFolders do
+      if SameText(Item.Name, Name) then
+        Exit(Item.Location);
+  end
+  else
+  begin
+    var Path := TPath.Combine(FLocation, Name);
+    if FStorage.FolderExists(Path) then
+      Result := Path;
+  end;
+end;
+
+function TStorageFolder.FindArchive(const BaseName: string): string;
+begin
+  for var Extension in MediaArchiveExtensions do
+  begin
+    Result := FindFile(BaseName + Extension);
+    if Result <> '' then
+      Exit;
+  end;
+  Result := '';
+end;
+
+function FindRomCompanion(const Storage: IStorage; const RomName, PlatformFolder: string; const Names: array of string): string;
+begin
+  var local := TStorageFolder.Open(Storage, LocalParentFolder(RomName));
+  var platform := TStorageFolder.Open(Storage, PlatformFolder);
+  // Filename priority precedes directory priority for disc BIOS aliases.
+  for var Name in Names do
+  begin
+    Result := local.FindFile(Name);
+    if Result = '' then
+      Result := platform.FindFile(Name);
+    if Result <> '' then
+      Exit;
+  end;
+  Result := '';
+end;
+
+class function TRomFolderIndex.Read(const Storage: IStorage; const Location: string): TRomFolderIndex;
+begin
+  {$IFDEF ANDROID}
+  if Location.StartsWith('content://', True) then
+  begin
+    // The child cursor already includes DISPLAY_NAME. Describing each URI
+    // separately would require a provider round trip for every comparison.
+    Result.FItems := TAndroidStorage.Enumerate(Location, False, True);
+    Exit;
+  end;
+  {$ENDIF}
+  var Children := Storage.Folders(Location);
+  SetLength(Result.FItems, Length(Children));
+  for var I := 0 to High(Children) do
+  begin
+    Result.FItems[I].Location := Children[I];
+    Result.FItems[I].Name := ExtractFileName(ExcludeTrailingPathDelimiter(Children[I]));
+  end;
+end;
+
+function TRomFolderIndex.Find(const SystemId: string): string;
+begin
+  // Alias order is significant: prefer a platform's own folder.
+  var platform := TPlatformRegistry.Require(SystemId);
+  for var Alias in platform.DetectableFolderNames do
+    for var Child in FItems do
+      if SameText(Child.Name, Alias) then
+        Exit(Child.Location);
+  Result := '';
+end;
+
+function TStorage.DetectRomFolder(const Location, SystemId: string): string;
+begin
+  Result := TRomFolderIndex.Read(Self, Location).Find(SystemId);
 end;
 
 function TStorage.GetCheckRomFileSize: Boolean;

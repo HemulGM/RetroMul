@@ -12,6 +12,7 @@ type
   // through names, parents, component tags or child positions.
   TSettingsRowView = class
   public
+    Id: string;
     Template: TFrame;
     Panel: TPanel;
     Text, Editors: TLayout;

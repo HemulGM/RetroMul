@@ -12,12 +12,7 @@ type
   private
     FApplyingSystemUI: Boolean;
     {$IFDEF ISMOBILE}
-    FImmersiveUIActive: Boolean;
-    FPreviousFullscreen: Boolean;
     FSafeAreaInsets: TRectF;
-    {$IFDEF ANDROID}
-    FPreviousStatusVisible: Boolean;
-    {$ENDIF}
     function UsesFullDisplay: Boolean;
     procedure ApplySafeAreaInsets;
     {$ENDIF}
@@ -27,14 +22,12 @@ type
     procedure SyncLibrarySystemUI;
     procedure ApplyControlInset;
     procedure FormSafeAreaChanged(Sender: TObject; const AInsets: TRectF);
-    {$IFDEF MSWINDOWS}
+    {$IFNDEF ISMOBILE}
     procedure RestoreWindowState;
-    {$ENDIF}
-    {$IFDEF MSWINDOWS}
     procedure SaveWindowState;
-    {$ENDIF}
     procedure FullscreenClick(Sender: TObject);
     procedure SwitchFullScreen;
+    {$ENDIF}
   end;
 
 implementation
@@ -45,9 +38,9 @@ implementation
 {$ENDIF}
 
 uses
-  System.SysUtils, System.Classes, System.Math, System.UITypes, FMX.Types,
-  FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar, RM.Styles,
-  RM.Input.Runtime
+  System.SysUtils, System.Classes, System.IniFiles, System.Math, System.UITypes,
+  FMX.Types, FMX.Objects, FMX.StdCtrls, FMX.Layouts, FMX.Platform, RM.Toolbar,
+  RM.Styles, RM.Input.Runtime
   {$IFDEF IOS}
     , FMX.Helpers.iOS, iOSapi.UIKit
   {$ENDIF}
@@ -178,44 +171,17 @@ begin
       {$ENDIF}
     if not FView.Visible or not FView.IsHandleAllocated then
       Exit;
-    var GamepadLibraryActive := FState.Browser.ViewingLibrary and (FState.Browser.View <> nil) and
-      FState.Browser.View.GamepadMode and (FState.Settings.View = nil) and
-      (FState.Help.View = nil) and not FView.HelpPageActive and not FState.Session.Reporting;
-    var Wanted := SettingsActive or GamepadLibraryActive;
-    var Restoring := FImmersiveUIActive and not Wanted;
-    if Wanted and not FImmersiveUIActive then
-    begin
-      FPreviousFullscreen := FView.FullScreen;
-      {$IFDEF ANDROID}
-      FPreviousStatusVisible := TJFMXNativeActivity.Wrap(TAndroidHelper.Activity).getFullScreenManager.getStatusBarVisibility;
-      {$ENDIF}
-      FImmersiveUIActive := True;
-    end;
-    // FullScreen updates the native system UI without recreating the form.
-    if Wanted then
-      FView.FullScreen := True
-    else if Restoring then
-    begin
-      FImmersiveUIActive := False;
-      FView.FullScreen := FPreviousFullscreen;
-    end;
+    // Mobile screens share a single fullscreen form across tab changes.
+    FView.FullScreen := True;
     {$IFDEF ANDROID}
     var Manager := TJFMXNativeActivity.Wrap(TAndroidHelper.Activity).getFullScreenManager;
-    if Wanted then
-    begin
-      if Manager.getStatusBarVisibility then
-        Manager.setStatusBarVisibility(False);
-    end
-    else if Restoring then
-      Manager.setStatusBarVisibility(FPreviousStatusVisible and not FView.FullScreen);
+    if Manager.getStatusBarVisibility then
+      Manager.setStatusBarVisibility(False);
     ApplyAndroidDisplayCutout(UsesFullDisplay);
     {$ENDIF}
-    if Wanted or Restoring then
-    begin
-      var SafeArea: IFMXWindowSafeAreaService;
-      if TPlatformServices.Current.SupportsPlatformService(IFMXWindowSafeAreaService, SafeArea) then
-        FSafeAreaInsets := SafeArea.GetSafeAreaInsets(FView);
-    end;
+    var SafeArea: IFMXWindowSafeAreaService;
+    if TPlatformServices.Current.SupportsPlatformService(IFMXWindowSafeAreaService, SafeArea) then
+      FSafeAreaInsets := SafeArea.GetSafeAreaInsets(FView);
     ApplySafeAreaInsets;
   finally
     FApplyingSystemUI := False;
@@ -376,11 +342,12 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFNDEF ISMOBILE}
 procedure TWindowController.RestoreWindowState;
-begin
-  var Ini := FState.Session.Storage.ReadConfig(FState.Session.Storage.ConfigFile('config'));
-  try
+  {$IFDEF MSWINDOWS}
+
+  procedure RestorePlacement(Ini: TMemIniFile; Maximized: Boolean);
+  begin
     if not (Ini.ValueExists('Window', 'Left') and Ini.ValueExists('Window', 'Top') and
       Ini.ValueExists('Window', 'Width') and Ini.ValueExists('Window', 'Height')) then
       Exit;
@@ -415,55 +382,99 @@ begin
     var Placement := Default(TWindowPlacement);
     Placement.length := SizeOf(Placement);
     Placement.rcNormalPosition := Bounds;
-    if Ini.ReadBool('Window', 'Maximized', False) then
+    if Maximized then
       Placement.showCmd := SW_SHOWMAXIMIZED
     else
       Placement.showCmd := SW_SHOWNORMAL;
     FView.Position := TFormPosition.Designed;
     SetWindowPlacement(Wnd, @Placement);
+  end;
+  {$ENDIF}
+
+begin
+  var Ini := FState.Session.Storage.ReadConfig(FState.Session.Storage.ConfigFile('config'));
+  try
+    var Picture := FState.Browser.ViewingLibrary and (FState.Browser.View <> nil) and
+      FState.Browser.View.GamepadMode;
+    FState.Window.PictureFullScreen := Ini.ReadBool('Window', 'BigPictureFullScreen',
+      Picture and Ini.ReadBool('Window', 'FullScreen', False));
+    var FullScreen := Picture and FState.Window.PictureFullScreen;
+    {$IFDEF MSWINDOWS}
+    // Maximizing during the initial Show would keep fullscreen inside
+    // the work area. Restore that state only when leaving fullscreen.
+    var Maximized := Ini.ReadBool('Window', 'Maximized', False);
+    RestorePlacement(Ini, Maximized and not FullScreen);
+    {$ENDIF}
+    if FullScreen and not FView.FullScreen then
+    begin
+      FView.SwitchFullScreen;
+      {$IFDEF MSWINDOWS}
+      if FView.FullScreen and Maximized then
+      begin
+        FState.Window.FullScreenWindowState := TWindowState.wsMaximized;
+        FState.Window.FullScreenPlacement.showCmd := SW_SHOWMAXIMIZED;
+      end;
+      {$ENDIF}
+    end;
   finally
     Ini.Free;
   end;
 end;
 
 procedure TWindowController.SaveWindowState;
-begin
-  if not FState.Window.WindowStateRestored or (FState.Session.Storage = nil) then
-    Exit;
+  {$IFDEF MSWINDOWS}
 
-  var Placement := Default(TWindowPlacement);
-  Placement.length := SizeOf(Placement);
-  // Fullscreen is temporary gameplay UI: preserve its original window placement.
-  if FView.FullScreen and (FState.Window.FullScreenPlacement.length <> 0) then
-    Placement := FState.Window.FullScreenPlacement
-  else if not GetWindowPlacement(WindowHandleToPlatform(FView.Handle).Wnd, @Placement) then
-    Exit;
+  procedure SavePlacement(Ini: TMemIniFile);
+  begin
+    var Placement := Default(TWindowPlacement);
+    Placement.length := SizeOf(Placement);
+    // Keep the normal restore rectangle independent of the fullscreen flag.
+    if FView.FullScreen then
+    begin
+      Placement := FState.Window.FullScreenPlacement;
+      if Placement.length = 0 then
+        Exit;
+    end
+    else if not GetWindowPlacement(WindowHandleToPlatform(FView.Handle).Wnd, @Placement) then
+      Exit;
 
-  var Bounds := Placement.rcNormalPosition;
-  if (Bounds.Width <= 0) or (Bounds.Height <= 0) then
-    Exit;
+    var Bounds := Placement.rcNormalPosition;
+    if (Bounds.Width <= 0) or (Bounds.Height <= 0) then
+      Exit;
 
-  var Monitor := Default(TMonitorInfo);
-  Monitor.cbSize := SizeOf(Monitor);
-  if GetMonitorInfo(MonitorFromRect(@Bounds, MONITOR_DEFAULTTONEAREST), @Monitor) then
-    OffsetRect(Bounds, Monitor.rcWork.Left - Monitor.rcMonitor.Left,
-      Monitor.rcWork.Top - Monitor.rcMonitor.Top);
-  var Maximized := (Placement.showCmd = SW_SHOWMAXIMIZED) or
-    ((Placement.showCmd = SW_SHOWMINIMIZED) and ((Placement.flags and WPF_RESTORETOMAXIMIZED) <> 0));
-  var Ini := FState.Session.Storage.ReadConfig(FState.Session.Storage.ConfigFile('config'));
-  try
+    var Monitor := Default(TMonitorInfo);
+    Monitor.cbSize := SizeOf(Monitor);
+    if GetMonitorInfo(MonitorFromRect(@Bounds, MONITOR_DEFAULTTONEAREST), @Monitor) then
+      OffsetRect(Bounds, Monitor.rcWork.Left - Monitor.rcMonitor.Left,
+        Monitor.rcWork.Top - Monitor.rcMonitor.Top);
+    var Maximized := (Placement.showCmd = SW_SHOWMAXIMIZED) or
+      ((Placement.showCmd = SW_SHOWMINIMIZED) and ((Placement.flags and WPF_RESTORETOMAXIMIZED) <> 0));
     Ini.WriteInteger('Window', 'Left', Bounds.Left);
     Ini.WriteInteger('Window', 'Top', Bounds.Top);
     Ini.WriteInteger('Window', 'Width', Bounds.Width);
     Ini.WriteInteger('Window', 'Height', Bounds.Height);
     Ini.WriteBool('Window', 'Maximized', Maximized);
+  end;
+  {$ENDIF}
+
+begin
+  if not FState.Window.WindowStateRestored or (FState.Session.Storage = nil) then
+    Exit;
+
+  var Ini := FState.Session.Storage.ReadConfig(FState.Session.Storage.ConfigFile('config'));
+  try
+    {$IFDEF MSWINDOWS}
+    SavePlacement(Ini);
+    {$ENDIF}
+    Ini.DeleteKey('Window', 'FullScreen');
+    if FState.Window.PictureFullScreen or Ini.ValueExists('Window', 'BigPictureFullScreen') then
+      Ini.WriteBool('Window', 'BigPictureFullScreen', FState.Window.PictureFullScreen);
     FState.Session.Storage.WriteConfig(Ini);
     FState.Window.WindowStateSaved := True;
   finally
     Ini.Free;
   end;
 end;
-{$ENDIF}
 
 procedure TWindowController.FullscreenClick(Sender: TObject);
 begin
@@ -475,10 +486,13 @@ begin
   if (not FState.Browser.ViewingLibrary and (FState.Session.Emulation = nil)) or
     (FState.Settings.View <> nil) or (FState.Help.View <> nil) then
     Exit;
-  {$IFNDEF ISMOBILE}
+  var Picture := FState.Browser.ViewingLibrary and (FState.Browser.View <> nil) and
+    FState.Browser.View.GamepadMode;
+  // The standard library may leave fullscreen when returning from a game.
+  if FState.Browser.ViewingLibrary and not Picture and not FView.FullScreen then
+    Exit;
   if not FView.FullScreen then
     FState.Browser.FullScreenPadding := FView.Padding.Rect;
-  {$ENDIF}
 
   {$IFDEF MSWINDOWS}
   if not FView.FullScreen then
@@ -509,17 +523,12 @@ begin
   end;
   {$ENDIF}
 
-  {$IFNDEF ISMOBILE}
+  if Picture then
+    FState.Window.PictureFullScreen := FView.FullScreen;
   if FView.FullScreen then
     FView.Padding.Rect := TRectF.Empty
   else
     FView.Padding.Rect := FState.Browser.FullScreenPadding;
-  {$ENDIF}
-
-  {$IFDEF ISMOBILE}
-  // The game tab owns its toolbar as well as the canvas.
-  FView.LayoutClient.Visible := True;
-  {$ENDIF}
 
   if FView.FullScreen and not FState.Browser.ViewingLibrary then
   begin
@@ -530,8 +539,8 @@ begin
     FView.LayoutClient.Cursor := crDefault;
   FView.SyncActivity;
   FState.Input.SuppressInputUntilRelease := True;
-  FState.Input.KeysDown[vkF11] := True;
 end;
+{$ENDIF}
 
 end.
 

@@ -55,6 +55,7 @@ type
     FHash: string;
     FMD5: string;
     FImage: string;
+    FLogo: string;
     FBox: string;
     FThumbnail: string;
     FVideo: string;
@@ -94,6 +95,7 @@ type
     property Players: string read FPlayers write FPlayers;
     property Hash: string read FHash write FHash;
     property MD5: string read FMD5 write FMD5;
+    property Logo: string read FLogo write FLogo;
     property Image: string read FImage write FImage;
     property Box: string read FBox write FBox;
     property Thumbnail: string read FThumbnail write FThumbnail;
@@ -147,7 +149,9 @@ begin
   for var I := 0 to Node.ChildNodes.Count - 1 do
   begin
     var Field := Node.ChildNodes[I];
-    if (Field.NodeType = ntElement) and (Field.NodeName <> 'path') and (Field.NodeName <> 'hidden') then
+    // A logo-only refresh must not exclude this game from a later metadata scan.
+    if (Field.NodeType = ntElement) and (Field.NodeName <> 'path') and
+      (Field.NodeName <> 'hidden') and (Field.NodeName <> 'logo') then
       Exit(True);
   end;
   Result := False;
@@ -314,6 +318,7 @@ begin
   FHash := '';
   FMD5 := '';
   FImage := '';
+  FLogo := '';
   FBox := '';
   FThumbnail := '';
   FVideo := '';
@@ -352,6 +357,7 @@ begin
   FHash := XMLReadString(ANode, 'hash');
   FMD5 := XMLReadString(ANode, 'md5');
   FImage := XMLReadString(ANode, 'image');
+  FLogo := XMLReadString(ANode, 'logo');
   FBox := XMLReadString(ANode, 'box');
   FThumbnail := XMLReadString(ANode, 'thumbnail');
   FVideo := XMLReadString(ANode, 'video');
@@ -436,6 +442,8 @@ begin
   if FMD5 <> '' then
     XMLAddElement(Result, 'md5', FMD5);
 
+  if FLogo <> '' then
+    XMLAddElement(Result, 'logo', FLogo);
   if FImage <> '' then
     XMLAddElement(Result, 'image', FImage);
 

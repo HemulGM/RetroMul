@@ -3,9 +3,39 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, FMXInput;
+  System.SysUtils, System.Types, System.Classes, FMX.Types,
+  System.Generics.Collections, FMXInput;
 
 type
+  // The text and the action list can overflow independently in one dialog.
+  TPictureScroll = record
+  private
+    FRows, FText: TRectF;
+    FStart: TPointF;
+    FLineHeight, FRowHeight: Single;
+    FCount, FShown, FFirst, FCenter, FMaxText: Integer;
+    FTimer: TTimer;
+    FStamp: UInt64;
+    FLastY, FFraction: Single;
+    FOrigin, FPosition, FVelocity, FTarget: Double;
+    FSnapping, FInterrupted: Boolean;
+    FActive, FDragged, FDragText, FDragRows, FOverText: Boolean;
+    function Metrics(out Pitch, Maximum: Double): Boolean;
+    procedure Apply(var Choice, TextOffset: Integer);
+  public
+    procedure Init(Owner: TComponent; OnTick: TNotifyEvent);
+    procedure Stop;
+    procedure Layout(const Rows, Text: TRectF; RowHeight, LineHeight: Single; Count, Shown, First, Center, MaxText: Integer);
+    procedure Press(X, Y: Single; TextOffset: Integer = 0);
+    function Move(X, Y: Single; var Choice, TextOffset: Integer): Boolean;
+    function Release(Motion: Boolean): Boolean;
+    procedure Tick(var Choice, TextOffset: Integer);
+    function RowFraction: Single;
+    function TextFraction: Single;
+    function WheelText: Boolean;
+    property Active: Boolean read FActive;
+  end;
+
   // UI actions are deliberately independent of emulated controller bindings.
   TGamepadMenuShortcut = record
   private
@@ -15,6 +45,7 @@ type
   public
     function Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; Active: Boolean): Boolean;
     procedure Reset;
+    property HomeDown: Boolean read FHomeDown;
   end;
 
   TLibraryNavigation = class
@@ -24,7 +55,7 @@ type
     FDevice: TInputDevice;
     FReady: Boolean;
     FHeld: Cardinal;
-    FRepeatAt: UInt64;
+    FRepeatAt, FRepeatSince: UInt64;
     FGamepadHintsByDefault: Boolean;
   public
     constructor Create(GamepadHintsByDefault: Boolean = False);
@@ -32,16 +63,239 @@ type
     procedure Reset;
     procedure KeyboardUsed;
     procedure PointerUsed;
-    function Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64): Integer;
+    function Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; PictureTriggers: Boolean = False; AccelerateShelf: Boolean = False): Integer;
+    class function ShelfRepeatDelay(HeldMS: UInt64): Cardinal; static;
     function Hint(Command: Integer): string;
-    class function Decode(const Device: TInputDevice; const Value: TInputValue): Integer; static;
+    class function Decode(const Device: TInputDevice; const Value: TInputValue; PictureTriggers: Boolean = False): Integer; static;
     property Device: TInputDevice read FDevice;
   end;
+
+function AdvanceLibraryScroll(var Position, Velocity, Target: Double; var Snapping: Boolean; DT, Pitch, Maximum: Double): Boolean;
+
+procedure TrackScrollVelocity(Y: Single; var LastY: Single; var LastTick: UInt64; var Speed: Double);
 
 implementation
 
 uses
-  RM.Input.Gamepads;
+  System.Math, RM.Input.Gamepads;
+
+function AdvanceLibraryScroll(var Position, Velocity, Target: Double; var Snapping: Boolean; DT, Pitch, Maximum: Double): Boolean;
+begin
+  Result := False;
+  if not Snapping then
+  begin
+    var Decay := Exp(-8.5 * DT);
+    var Next := Position + Velocity * (1 - Decay) / (8.5 * Pitch);
+    Velocity := Velocity * Decay;
+    if (Next < 0) or (Next > Maximum) then
+      Velocity := 0;
+    Position := EnsureRange(Next, 0, Maximum);
+    if Abs(Velocity) < 70 then
+    begin
+      Snapping := True;
+      Target := EnsureRange(Double(Round(Position)), 0, Maximum);
+    end;
+  end
+  else
+  begin
+    var Distance := Position - Target;
+    var V := Velocity / Pitch;
+    var C := V + 28 * Distance;
+    var Decay := Exp(-28 * DT);
+    Velocity := (V - 28 * C * DT) * Decay * Pitch;
+    Position := EnsureRange(Target + (Distance + C * DT) * Decay, 0, Maximum);
+    Result := (Abs(Position - Target) * Pitch < 0.12) and (Abs(Velocity) < 4);
+    if Result then
+    begin
+      Position := Target;
+      Velocity := 0;
+    end;
+  end;
+end;
+
+procedure TrackScrollVelocity(Y: Single; var LastY: Single; var LastTick: UInt64; var Speed: Double);
+begin
+  var Stamp := TThread.GetTickCount64;
+  var DT := (Stamp - LastTick) / 1000.0;
+  if (DT <= 0) or (Y = LastY) then
+    Exit;
+  var Sample := EnsureRange((LastY - Y) / DT, -2600.0, 2600.0);
+  if (DT > 0.1) or (Speed * Sample < 0) then
+    Speed := Sample
+  else
+    Speed := Speed + (Sample - Speed) * (1 - Exp(-DT / 0.04));
+  LastY := Y;
+  LastTick := Stamp;
+end;
+
+procedure TPictureScroll.Init(Owner: TComponent; OnTick: TNotifyEvent);
+begin
+  FTimer := TTimer.Create(Owner);
+  FTimer.Enabled := False;
+  FTimer.Name := 'TimerPictureScroll';
+  FTimer.Interval := 8;
+  FTimer.OnTimer := OnTick;
+end;
+
+procedure TPictureScroll.Stop;
+begin
+  if FTimer <> nil then
+    FTimer.Enabled := False;
+  FActive := False;
+  FFraction := 0;
+  FVelocity := 0;
+end;
+
+function TPictureScroll.Metrics(out Pitch, Maximum: Double): Boolean;
+begin
+  if FDragText then
+  begin
+    Pitch := FLineHeight;
+    Maximum := FMaxText;
+  end
+  else
+  begin
+    Pitch := FRowHeight;
+    Maximum := FCount - FShown;
+  end;
+  Result := (FDragText or FDragRows) and (Maximum > 0) and (Pitch > 0);
+end;
+
+function TPictureScroll.RowFraction: Single;
+begin
+  if FDragRows then
+    Result := FFraction
+  else
+    Result := 0;
+end;
+
+function TPictureScroll.TextFraction: Single;
+begin
+  if FDragText then
+    Result := FFraction
+  else
+    Result := 0;
+end;
+
+procedure TPictureScroll.Layout(const Rows, Text: TRectF; RowHeight, LineHeight: Single; Count, Shown, First, Center, MaxText: Integer);
+begin
+  FRows := Rows;
+  FText := Text;
+  FRowHeight := RowHeight;
+  FLineHeight := LineHeight;
+  FCount := Count;
+  FShown := Shown;
+  FFirst := First;
+  FCenter := Center;
+  FMaxText := MaxText;
+end;
+
+procedure TPictureScroll.Press(X, Y: Single; TextOffset: Integer);
+begin
+  FInterrupted := FTimer.Enabled;
+  var WasText := FDragText;
+  var Fraction := FFraction;
+  Stop;
+  FStart := PointF(X, Y);
+  FActive := True;
+  FDragged := False;
+  FDragText := (FMaxText > 0) and FText.Contains(FStart);
+  FDragRows := not FDragText and (FCount > FShown) and FRows.Contains(FStart);
+  if FDragText then
+    FOrigin := TextOffset
+  else
+    FOrigin := FFirst;
+  // A second swipe can take over a moving list without jumping to a whole row.
+  if FInterrupted and (WasText = FDragText) and (FDragText or FDragRows) then
+  begin
+    FFraction := Fraction;
+    FOrigin := FOrigin + Fraction;
+  end;
+  FPosition := FOrigin;
+  FLastY := Y;
+  FStamp := TThread.GetTickCount64;
+end;
+
+procedure TPictureScroll.Apply(var Choice, TextOffset: Integer);
+begin
+  var First := Round(FPosition);
+  FFraction := FPosition - First;
+  if FDragText then
+    TextOffset := First
+  else if First <> FFirst then
+  begin
+    if First = 0 then
+      Choice := 0
+    else if First = FCount - FShown then
+      Choice := FCount - 1
+    else
+      Choice := First + FCenter;
+    FFirst := First;
+  end;
+end;
+
+function TPictureScroll.Move(X, Y: Single; var Choice, TextOffset: Integer): Boolean;
+begin
+  Result := False;
+  FOverText := FText.Contains(PointF(X, Y));
+  if not FActive then
+    Exit;
+  var DY := FStart.Y - Y;
+  if not FDragged and (Max(Abs(DY), Abs(FStart.X - X)) < 7) then
+    Exit;
+  FDragged := True;
+  var Pitch, Maximum: Double;
+  if not Metrics(Pitch, Maximum) then
+    Exit;
+  TrackScrollVelocity(Y, FLastY, FStamp, FVelocity);
+  var Next := EnsureRange(FOrigin + DY / Pitch, 0, Maximum);
+  if (Next = 0) or (Next = Maximum) then
+    FVelocity := 0;
+  Result := Next <> FPosition;
+  FPosition := Next;
+  Apply(Choice, TextOffset);
+end;
+
+function TPictureScroll.Release(Motion: Boolean): Boolean;
+begin
+  Result := FActive and (FDragged or FInterrupted);
+  FActive := False;
+  var Pitch, Maximum: Double;
+  if Result and FDragged and Motion and Metrics(Pitch, Maximum) then
+  begin
+    var Stamp := TThread.GetTickCount64;
+    if Stamp - FStamp > 100 then
+      FVelocity := 0;
+    FStamp := Stamp;
+    FSnapping := Abs(FVelocity) < 70;
+    FTarget := Round(FPosition);
+    FTimer.Enabled := (FVelocity <> 0) or (FFraction <> 0);
+  end
+  else
+    Stop;
+end;
+
+procedure TPictureScroll.Tick(var Choice, TextOffset: Integer);
+begin
+  var Pitch, Maximum: Double;
+  if FTimer.Enabled and Metrics(Pitch, Maximum) then
+  begin
+    var Stamp := TThread.GetTickCount64;
+    var DT := Min(0.05, (Stamp - FStamp) / 1000.0);
+    FStamp := Stamp;
+    FTarget := EnsureRange(FTarget, 0, Maximum);
+    var Done := AdvanceLibraryScroll(FPosition, FVelocity, FTarget, FSnapping, DT, Pitch, Maximum);
+    Apply(Choice, TextOffset);
+    if not Done then
+      Exit;
+  end;
+  Stop;
+end;
+
+function TPictureScroll.WheelText: Boolean;
+begin
+  Result := (FMaxText > 0) and (FOverText or (FCount <= FShown));
+end;
 
 procedure TGamepadMenuShortcut.Reset;
 begin
@@ -140,7 +394,7 @@ begin
   end;
 end;
 
-class function TLibraryNavigation.Decode(const Device: TInputDevice; const Value: TInputValue): Integer;
+class function TLibraryNavigation.Decode(const Device: TInputDevice; const Value: TInputValue; PictureTriggers: Boolean): Integer;
 begin
   Result := -1;
   if (Device.Kind <> TInputDeviceKind.Controller) or not Device.Available or
@@ -149,6 +403,13 @@ begin
   var N: TInputValue;
   if NormalizeGamepadValue(Device, Value, N) then
   begin
+    // L2 and R2 advance the platform only in Big Picture.
+    if PictureTriggers and (N.Value > 0.55) and
+      (((N.Kind = TInputElementKind.Axis) and
+      (N.Code in [Ord(TGamepadAxis.LeftTrigger), Ord(TGamepadAxis.RightTrigger)])) or
+      ((N.Kind = TInputElementKind.Button) and
+      (N.Code in [Ord(TGamepadButton.LeftTrigger), Ord(TGamepadButton.RightTrigger)]))) then
+      Exit(7);
     if N.Kind = TInputElementKind.Hat then
     begin
       if N.Value >= 0 then
@@ -389,7 +650,17 @@ begin
   end;
 end;
 
-function TLibraryNavigation.Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64): Integer;
+class function TLibraryNavigation.ShelfRepeatDelay(HeldMS: UInt64): Cardinal;
+begin
+  // Preserve single steps, then ramp up to about 30 covers/s.
+  if HeldMS <= 400 then
+    Exit(130);
+  if HeldMS >= 2200 then
+    Exit(32);
+  Result := 130 - (HeldMS - 400) * 98 div 1800;
+end;
+
+function TLibraryNavigation.Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; PictureTriggers, AccelerateShelf: Boolean): Integer;
 begin
   Result := -1;
   var ActiveMask: Cardinal := 0;
@@ -410,7 +681,7 @@ begin
             Continue;
           if (V.Kind = TInputElementKind.Axis) and (V.Code = 4) then
             LT := V.Value;
-          var Action := Decode(D, V);
+          var Action := Decode(D, V, PictureTriggers);
           if Action >= 0 then
             Mask := Mask or (Cardinal(1) shl Action);
         end;
@@ -466,10 +737,16 @@ begin
     if (ActiveMask and $C03 <> 0) and (ActiveMask = FHeld) and (Tick >= FRepeatAt) then
     begin
       Pressed := ActiveMask and $C03;
-      FRepeatAt := Tick + 130;
+      if AccelerateShelf and ((ActiveMask = 1) or (ActiveMask = 2)) then
+        FRepeatAt := Tick + ShelfRepeatDelay(Tick - FRepeatSince)
+      else
+        FRepeatAt := Tick + 130;
     end
     else if ActiveMask <> FHeld then
+    begin
+      FRepeatSince := Tick;
       FRepeatAt := Tick + 400;
+    end;
     FHeld := ActiveMask;
     for var I := 0 to 11 do
       if Pressed and (Cardinal(1) shl I) <> 0 then

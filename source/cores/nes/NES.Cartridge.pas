@@ -1480,15 +1480,20 @@ begin
     Result := TMapperFds(FMapper);
 end;
 
+function NESMediaFolder(const Storage: IStorage; const RomName: string): string;
+begin
+  if RomName.StartsWith('content://', True) then
+    Exit(Storage.RomFolder('nes'));
+  Result := ExtractFilePath(RomName.Replace('/', PathDelim));
+end;
+
 function TCartridge.LoadTurboGameDoctorBios(const RomName: string): TByteArray;
 begin
   Result := nil;
-  for var Folder in TArray<string>.Create(ExtractFilePath(RomName), TPath.Combine(FStorage.Root, 'bios')) do
+  for var Folder in [NESMediaFolder(FStorage, RomName), TPath.Combine(FStorage.Root, 'bios')] do
   begin
-    if Folder = '' then
-      Continue;
-    var Path := TPath.Combine(Folder, TURBO_GAME_DOCTOR_BIOS_FILE);
-    if not FStorage.Exists(Path) then
+    var Path := TStorageFolder.Open(FStorage, Folder).FindFile(TURBO_GAME_DOCTOR_BIOS_FILE);
+    if Path = '' then
       Continue;
     var Input := FStorage.OpenRead(Path);
     try
@@ -1524,12 +1529,17 @@ begin
     end;
   end;
   if Path = '' then
-    for var Candidate in TArray<string>.Create(TPath.Combine(ExtractFilePath(RomName), 'disksys.rom'), TPath.Combine(FStorage.RomFolder('nes'), 'disksys.rom'), TPath.Combine(ExtractFilePath(ConfigPath), 'disksys.rom')) do
-      if FStorage.Exists(Candidate) then
-      begin
-        Path := Candidate;
+  begin
+    var Folder := LocalParentFolder(RomName);
+    if RomName.StartsWith('content://', True) then
+      Folder := FStorage.RomFolder('fds');
+    for var Directory in [Folder, FStorage.RomFolder('nes'), ExtractFilePath(ConfigPath)] do
+    begin
+      Path := TStorageFolder.Open(FStorage, Directory).FindFile('disksys.rom');
+      if Path <> '' then
         Break;
-      end;
+    end;
+  end;
   if Path = '' then
     Exit(LoadBuiltinFdsBIOS);
   if not FStorage.Exists(Path) then
@@ -1559,16 +1569,10 @@ function TCartridge.LoadStudyBoxBios(const RomName: string): TByteArray;
 const
   BiosSHA1 = '3a5683e8c417a07c3252e1db4a054effdf75cb6e';
 begin
-  var FileName := RomName;
-  {$IFDEF MSWINDOWS}
-  FileName := FileName.Replace('/', PathDelim);
-  {$ENDIF}
-  for var Folder in TArray<string>.Create(ExtractFilePath(FileName), TPath.Combine(FStorage.Root, 'bios')) do
+  for var Folder in [NESMediaFolder(FStorage, RomName), TPath.Combine(FStorage.Root, 'bios')] do
   begin
-    if Folder = '' then
-      Continue;
-    var Path := TPath.Combine(Folder, STUDY_BOX_BIOS_FILE);
-    if not FStorage.Exists(Path) then
+    var Path := TStorageFolder.Open(FStorage, Folder).FindFile(STUDY_BOX_BIOS_FILE);
+    if Path = '' then
       Continue;
     var Input := FStorage.OpenRead(Path);
     try
@@ -1641,22 +1645,15 @@ end;
 
 function TCartridge.LoadFcnsFirmware(const RomName: string; const Names: array of string; Size: Integer; Kanji: Boolean): TBytes;
 begin
-  var FileName := RomName;
-  {$IFDEF MSWINDOWS}
-  FileName := FileName.Replace('/', PathDelim);
-  {$ENDIF}
-  var CardFolder := ExtractFilePath(FileName);
-  var FirmwareFolder := '';
-  if CardFolder <> '' then
-    FirmwareFolder := TPath.Combine(CardFolder, 'Firmware');
-  for var Folder in TArray<string>.Create(CardFolder, FirmwareFolder, TPath.Combine(FStorage.Root, 'bios')) do
+  var CardFolder := NESMediaFolder(FStorage, RomName);
+  var FirmwareFolder := TStorageFolder.Open(FStorage, CardFolder).FindFolder('Firmware');
+  for var Folder in [CardFolder, FirmwareFolder, TPath.Combine(FStorage.Root, 'bios')] do
   begin
-    if Folder = '' then
-      Continue;
+    var Directory := TStorageFolder.Open(FStorage, Folder);
     for var Name in Names do
     begin
-      var Path := TPath.Combine(Folder, Name);
-      if not FStorage.Exists(Path) then
+      var Path := Directory.FindFile(Name);
+      if Path = '' then
         Continue;
       var Input := FStorage.OpenRead(Path);
       try

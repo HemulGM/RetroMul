@@ -1322,4 +1322,11 @@ object ControlsHelpView: TControlsHelpView
       end
     end
   end
+  object PaintBoxPictureControls: TPaintBox
+    Align = Contents
+    Size.Width = 1154.000000000000000000
+    Size.Height = 790.000000000000000000
+    Size.PlatformDefault = False
+    Visible = False
+  end
 end

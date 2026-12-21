@@ -5,8 +5,8 @@
 interface
 
 uses
-  System.Classes, System.SysUtils, System.UITypes, FMX.Menus,
-  RM.Controllers.Base
+  System.Classes, System.SysUtils, System.UITypes, FMX.Menus, FMX.Graphics,
+  Core.Storage.Types, RM.Controllers.Base
   {$IFDEF ISMOBILE}
     , FMX.StdCtrls, RM.LibraryNavigation
   {$ENDIF};
@@ -29,6 +29,7 @@ type
     {$ENDIF}
     function VirtualDeviceState(out Exclusive, Shown: Boolean): Boolean;
     procedure ToggleVirtualDevice(Sender: TObject);
+    procedure LibraryPresentationChanged(Sender: TObject);
     procedure CoreGameActionClick(Sender: TObject);
     procedure DiscMenuClick(Sender: TObject);
     procedure OpenDiscClick(Sender: TObject);
@@ -45,9 +46,13 @@ type
     procedure MobileMenuClick(Sender: TObject);
     procedure MobileMenuTabClick(Sender: TObject);
     procedure CloseMobileMenu(Sender: TObject);
-    procedure ResumeMobileGame(Sender: TObject);
-    procedure HardResetMobileGame(Sender: TObject);
     {$ENDIF}
+    procedure ResumeGame(Sender: TObject);
+    procedure HardResetGame(Sender: TObject);
+    function CurrentGameFrame: TBitmap;
+    function StoreCurrentSnapshot(const Snapshot: TStorageSnapshot; Execute: Boolean): Boolean;
+    procedure ExpandSnapshot(Sender: TObject);
+    procedure BuildGameActions(Picture: Boolean);
   public
     destructor Destroy; override;
     {$IFDEF ISMOBILE}
@@ -65,6 +70,8 @@ type
     procedure InitializeDesktopViews;
     {$ENDIF}
     procedure LibraryPlay(Sender: TObject);
+    procedure ResumeLibraryGame(Sender: TObject);
+    procedure CloseLibraryGame(Sender: TObject);
     procedure LibraryBack(Sender: TObject);
     procedure UpdateGameChrome;
     procedure SetStatus(const Text: string);
@@ -75,13 +82,14 @@ type
 implementation
 
 uses
-  RM.Input.Runtime, System.Types, System.Math, FMX.Types, FMX.Controls,
+  RM.Input.Runtime, System.Types, System.Math, System.StrUtils, FMX.Types,
+  FMX.Controls,
   {$IFNDEF ISMOBILE}
   FMX.StdCtrls,
   {$ENDIF}
-  FMX.Objects, FMX.Graphics, FMX.Layouts, RM.Main, RM.Toolbar, RM.LibraryView,
-  RM.Dialogs, RM.Styles, RM.Icons, RM.Main.State, RM.Session.Runtime,
-  Core.Emulation, Core.Storage;
+  FMX.Objects, FMX.Layouts, RM.Main, RM.Toolbar, RM.LibraryView, RM.Dialogs,
+  RM.Styles, RM.Icons, RM.Main.State, RM.Session.Runtime, Core.Emulation,
+  Core.Storage, Core.SavePaths;
 
 procedure TBrowserController.InitializeScreenshotTool;
 begin
@@ -128,14 +136,34 @@ begin
 end;
 {$ENDIF}
 
+function TBrowserController.CurrentGameFrame: TBitmap;
+begin
+  Result := nil;
+  if FState.Session.HasPresentedFrame then
+  try
+    Result := FView.ImageCanvas.FrameBitmap;
+  except
+    // Session actions must remain accessible if the video surface was lost.
+    on E: Exception do
+      Result := nil;
+  end;
+end;
+
 procedure TBrowserController.ShowGameActionsMenu(Sender: TObject);
 begin
-  {$IFDEF ISMOBILE}
   if FView.LayoutMobileMenuOverlay.Visible or FState.Browser.ViewingLibrary or
     (FView.ScreenTabs.ActiveTab <> FView.GameScreen) or (FState.Session.Emulation = nil) or
     FState.Session.OpeningRom or FState.Session.SnapshotBusy or FState.Session.Reporting or
-    FState.Help.Closing or (FState.Help.View <> nil) or RetroDialogVisible(FView) then
+    FState.Help.Closing or (FState.Help.View <> nil) or (FState.Settings.View <> nil) or RetroDialogVisible(FView) then
     Exit;
+  if (FState.Browser.View <> nil) and ((Sender = FView) or FState.Browser.View.GamepadMode)
+    {$IFDEF ISMOBILE} and (FView.Width >= FView.Height){$ENDIF} then
+  begin
+    BuildGameActions(True);
+    ShowRetroGameMenu(FView, FView.GameActionsMenu, CurrentGameFrame, FState.Session.RomDisplayName);
+    Exit;
+  end;
+  {$IFDEF ISMOBILE}
   FMenuNavigation.PointerUsed;
   FMenuTab := 0;
   FMenuPortrait := FView.LayoutClient.Height >= FView.LayoutClient.Width;
@@ -388,17 +416,20 @@ begin
   FView.SyncActivity;
 end;
 
-procedure TBrowserController.ResumeMobileGame(Sender: TObject);
+{$ENDIF}
+
+procedure TBrowserController.ResumeGame(Sender: TObject);
 begin
   if FState.Session.UserPaused or FState.Session.AutoPaused then
     FView.SwitchPause;
 end;
 
-procedure TBrowserController.HardResetMobileGame(Sender: TObject);
+procedure TBrowserController.HardResetGame(Sender: TObject);
 begin
   FView.ResetConsole(True);
 end;
 
+{$IFDEF ISMOBILE}
 procedure TBrowserController.MobileMenuClick(Sender: TObject);
 begin
   if FMenuDragged or FState.Session.SnapshotBusy or not FView.LayoutMobileMenuOverlay.Visible then
@@ -515,6 +546,56 @@ end;
 {$ENDIF}
 
 procedure TBrowserController.PrepareGameActionsMenu(Sender: TObject);
+begin
+  BuildGameActions(False);
+end;
+
+function AddSnapshotCommand(Parent: TMenuItem; const Snapshot: TStorageSnapshot; Command: TSnapshotCommand; const Caption: string; Click: TNotifyEvent): TSnapshotMenuItem;
+begin
+  Result := TSnapshotMenuItem.Create(Parent.Owner);
+  Result.Command := Command;
+  Result.Snapshot := Snapshot;
+  Result.Text := Translate(Caption);
+  Result.TagString := Snapshot.Location;
+  Result.OnClick := Click;
+  Parent.AddObject(Result);
+end;
+
+procedure AddSnapshotConfirmation(Parent: TMenuItem; const Snapshot: TStorageSnapshot; Command: TSnapshotCommand; Click: TNotifyEvent);
+begin
+  AddSnapshotCommand(Parent, Snapshot, TSnapshotCommand.Cancel, 'Cancel', nil);
+  if Command = TSnapshotCommand.ConfirmDelete then
+    AddSnapshotCommand(Parent, Snapshot, Command, 'Delete', Click)
+  else
+    AddSnapshotCommand(Parent, Snapshot, Command, 'Overwrite', Click);
+end;
+
+function TBrowserController.StoreCurrentSnapshot(const Snapshot: TStorageSnapshot; Execute: Boolean): Boolean;
+begin
+  var Game := FState.Browser.View.Selected;
+  var Core := FState.Session.Emulation;
+  Result := FState.Browser.ViewingLibrary and (Game <> nil) and (Core <> nil) and
+    not FState.Session.SnapshotBusy and not FState.Session.OpeningRom and not FState.Session.EmulationFaulted and
+    SameFileName(Game.FileInfo.Location, FState.Session.RomLocation) and Core.SupportsSnapshots and Core.IsPaused and
+    SnapshotUnchanged(FState.Session.Storage, FView.GameSnapshotDirectory, Snapshot);
+  if Result and Execute then
+    FView.SaveSnapshot(Snapshot.Location);
+end;
+
+procedure TBrowserController.ExpandSnapshot(Sender: TObject);
+begin
+  // Build actions only for slots actually opened during this pause.
+  var Entry := TSnapshotMenuItem(Sender);
+  var Snapshot := Entry.Snapshot;
+  AddSnapshotCommand(Entry, Snapshot, TSnapshotCommand.Load, 'Load', FView.RecentSnapshotClick);
+  var Overwrite := AddSnapshotCommand(Entry, Snapshot, TSnapshotCommand.Overwrite, 'Overwrite', nil);
+  AddSnapshotConfirmation(Overwrite, Snapshot, TSnapshotCommand.ConfirmOverwrite, FView.ChangeSnapshotClick);
+  AddSnapshotCommand(Entry, Snapshot, TSnapshotCommand.Rename, 'Rename', nil);
+  var Remove := AddSnapshotCommand(Entry, Snapshot, TSnapshotCommand.Delete, 'Delete', nil);
+  AddSnapshotConfirmation(Remove, Snapshot, TSnapshotCommand.ConfirmDelete, FView.ChangeSnapshotClick);
+end;
+
+procedure TBrowserController.BuildGameActions(Picture: Boolean);
 
   function Add(Parent: TFmxObject; const Caption: string; Click: TNotifyEvent; Enabled: Boolean = True): TMenuItem;
   begin
@@ -582,14 +663,64 @@ begin
   var Ready := not FState.Session.SnapshotBusy and (FState.Session.Emulation <> nil) and not FState.Session.OpeningRom
     and not FState.Session.EmulationFaulted;
   var Snapshots := Ready and FState.Session.Emulation.SupportsSnapshots;
+  if Picture then
+  begin
+    Add(Menu, 'Resume', ResumeGame, Ready).Name := 'MenuItemResume';
+    var States := Add(Menu, 'Save states', nil, Snapshots);
+    States.Name := 'MenuItemStates';
+    Add(Menu, 'Controls', FView.ControlsHelpClick, Ready and not FState.Help.Closing).Name := 'MenuItemControls';
+    if Snapshots then
+    begin
+      Add(States, 'New save', FView.NewSaveClick).Name := 'MenuItemNewSave';
+      {$IFDEF ISMOBILE}
+      var QuickSave := Add(States, 'Save state', FView.SaveStateClick);
+      Add(States, 'Load state', FView.LoadStateClick).Name := 'MenuItemQuickLoad';
+      {$ELSE}
+      var QuickSave := Add(States, 'Quick save · F5', FView.SaveStateClick);
+      Add(States, 'Quick load · F6', FView.LoadStateClick).Name := 'MenuItemQuickLoad';
+      Add(States, 'Save as...', FView.SaveSnapshotAsClick).Name := 'MenuItemSaveAs';
+      {$ENDIF}
+      QuickSave.Name := 'MenuItemQuickSave';
+      var LoadOptions := Add(States, 'Load or manage saves', nil);
+      LoadOptions.Name := 'MenuItemLoadFrom';
+      try
+        var Directory := FView.GameSnapshotDirectory;
+        var QuickPath := ResolveSnapshotPath(Directory, 'Quick');
+        for var Snapshot in FState.Browser.View.SnapshotFiles(Directory) do
+        begin
+          var Entry := TSnapshotMenuItem.Create(Menu);
+          Entry.Command := TSnapshotCommand.Slot;
+          Entry.Snapshot := Snapshot;
+          Entry.Text := SnapshotCaption(Snapshot.Name);
+          Entry.OnExpand := ExpandSnapshot;
+          LoadOptions.AddObject(Entry);
+          if SameFileName(Snapshot.Location, QuickPath) then
+            AddSnapshotConfirmation(QuickSave, Snapshot, TSnapshotCommand.ConfirmOverwrite, FView.ChangeSnapshotClick);
+        end;
+      except
+        on E: Exception do
+        begin
+          QuickSave.Enabled := False;
+          ShowRetroMessage(FView, TranslateCoreMessage(E.Message));
+        end;
+      end;
+      {$IFNDEF ISMOBILE}
+      Add(LoadOptions, 'Open snapshot...', FView.OpenSnapshotClick).Name := 'MenuItemOpenSnapshot';
+      {$ENDIF}
+      LoadOptions.Enabled := LoadOptions.ItemsCount > 0;
+    end;
+  end;
   {$IFDEF ISMOBILE}
-  Add(Menu, 'Resume', ResumeMobileGame, Ready);
-  if not (FState.Session.UserPaused or FState.Session.AutoPaused) then
-    Add(Menu, 'Pause', FView.PauseClick, Ready);
-  var Reset := Add(Menu, 'Reset', nil, Ready);
-  Add(Reset, 'Cancel', MobileMenuBack);
-  Add(Reset, 'Reset', FView.ResetClick);
-  Add(Reset, 'Hard reset', HardResetMobileGame);
+  if not Picture then
+  begin
+    Add(Menu, 'Resume', ResumeGame, Ready);
+    if not (FState.Session.UserPaused or FState.Session.AutoPaused) then
+      Add(Menu, 'Pause', FView.PauseClick, Ready);
+    var Reset := Add(Menu, 'Reset', nil, Ready);
+    Add(Reset, 'Cancel', MobileMenuBack);
+    Add(Reset, 'Reset', FView.ResetClick);
+    Add(Reset, 'Hard reset', HardResetGame);
+  end;
   {$ENDIF}
   var Actions: IEmulationGameActions;
   var Commands: TArray<TEmulationGameAction>;
@@ -598,7 +729,7 @@ begin
   {$IFDEF ISMOBILE}
   var Game := Add(Menu, 'More actions', nil, Ready);
   {$ELSE}
-  var Game := Add(Menu, 'Game', nil, Ready);
+  var Game := Add(Menu, IfThen(Picture, 'More actions', 'Game'), nil, Ready);
   {$ENDIF}
   Game.Name := 'MenuItemGame';
   if Ready then
@@ -649,6 +780,34 @@ begin
     Eject.Name := 'MenuItemEjectDisc';
     Eject.Tag := -1;
   end;
+  if Picture then
+  begin
+    if not (FState.Session.UserPaused or FState.Session.AutoPaused) then
+      Add(Game, 'Pause', FView.PauseClick, Ready);
+    var Restart := Add(Game, 'Reset', nil, Ready);
+    Restart.Name := 'MenuItemRestart';
+    Add(Restart, 'Cancel', nil);
+    Add(Restart, 'Reset', FView.ResetClick);
+    Add(Restart, 'Hard reset', HardResetGame);
+    var Capture := Add(Game, 'Screenshot', nil, Ready);
+    Capture.Name := 'MenuItemCapture';
+    Add(Capture, 'Take screenshot', FView.ScreenshotClick);
+    {$IFNDEF ISMOBILE}
+    AddOptions(Capture, FState.Browser.ScreenshotMenu);
+    {$ENDIF}
+    Add(Game, 'Help', FView.OpenHelpClick).Name := 'MenuItemHelp';
+    Add(Game, 'Report a bug', FView.ReportBugClick).Name := 'MenuItemReportBug';
+    Add(Menu, 'Settings', FView.SettingsClick).Name := 'MenuItemSettings';
+    {$IFNDEF ISMOBILE}
+    Add(Menu, 'Full screen', FView.FullscreenClick, Ready).Name := 'MenuItemFullScreen';
+    {$ENDIF}
+    Add(Menu, 'Library', FView.LibraryBack).Name := 'MenuItemLibrary';
+    var StopGame := Add(Menu, 'Close game', nil);
+    StopGame.Name := 'MenuItemCloseGame';
+    Add(StopGame, 'Cancel', nil);
+    Add(StopGame, 'Close game', FView.ButtonCloseRomClick).Name := 'MenuItemConfirmClose';
+    Exit;
+  end;
   Game.Enabled := Ready and (Game.ItemsCount > 0);
   {$IFDEF ISMOBILE}
   Add(Menu, 'Save state', FView.SaveStateClick, Snapshots).Tag := 1;
@@ -671,7 +830,6 @@ begin
   AddOptions(Screenshot, FState.Browser.ScreenshotMenu);
   {$ENDIF}
   {$IFDEF ISMOBILE}
-  Add(Menu, 'Full screen', FView.FullscreenClick, Ready);
   AddConfirmation('Close game', 'Close game', FView.ButtonCloseRomClick, not FState.Session.OpeningRom);
   var FirstOption := Menu.ItemsCount;
   {$ENDIF}
@@ -857,13 +1015,27 @@ begin
   end;
 end;
 
+procedure TBrowserController.LibraryPresentationChanged(Sender: TObject);
+begin
+  {$IFNDEF ISMOBILE}
+  if FState.Browser.ViewingLibrary and
+    (FView.FullScreen <> (FState.Browser.View.GamepadMode and FState.Window.PictureFullScreen)) then
+    FView.SwitchFullScreen;
+  {$ENDIF}
+  FView.FormResize(Sender);
+end;
+
 procedure TBrowserController.InitializeLibrary;
 begin
   FState.Browser.View := TLibraryView.CreateLibrary(FView, FState.Session.Storage, FState.AchievementAccount);
   FState.Browser.View.Parent := FView.LibraryScreen;
   FState.Browser.View.Align := TAlignLayout.Client;
-  FState.Browser.View.OnPresentationChanged := FView.FormResize;
+  FState.Browser.View.OnPresentationChanged := LibraryPresentationChanged;
   FState.Browser.View.OnPlay := FView.LibraryPlay;
+  FState.Browser.View.OnStoreCurrentSnapshot := StoreCurrentSnapshot;
+  {$IFNDEF ISMOBILE}
+  FState.Browser.View.OnFullscreen := FView.FullscreenClick;
+  {$ENDIF}
   FState.Browser.View.OnSettings := FView.SettingsClick;
   FState.Browser.View.OnOpen := FView.ButtonOpenClick;
   FState.Browser.View.OnOpenOpticalDisc := FView.ButtonOpenOpticalDiscClick;
@@ -936,6 +1108,46 @@ begin
   end;
 end;
 
+procedure TBrowserController.ResumeLibraryGame(Sender: TObject);
+begin
+  if not FState.Browser.ViewingLibrary or (FState.Session.Emulation = nil) or
+    FState.Session.OpeningRom or FState.Session.SnapshotBusy or FState.Session.EmulationFaulted or
+    (FState.Settings.View <> nil) or RetroDialogVisible(FView) then
+    Exit;
+
+  // Return to the paused core, even if a different library card is selected.
+  FState.Input.SuppressInputUntilRelease := True;
+  FState.Browser.View.Visible := False;
+  FState.Browser.ViewingLibrary := False;
+  FView.ScreenTabs.ActiveTab := FView.GameScreen;
+  FView.LayoutClient.Visible := True;
+  FView.LayoutClient.SetFocus;
+  FState.Session.UserPaused := False;
+  FState.Session.AutoPaused := False;
+  {$IFNDEF ISMOBILE}
+  if FView.FullScreen <> FState.Window.PausedGameFullScreen then
+    FView.SwitchFullScreen;
+  try
+    FState.Session.Emulation.Resume;
+  except
+    on E: Exception do
+    begin
+      FView.StopOnError;
+      ShowRetroMessage(FView, TranslateCoreMessage(E.Message));
+      Exit;
+    end;
+  end;
+  {$ENDIF}
+  FView.SyncActivity;
+end;
+
+procedure TBrowserController.CloseLibraryGame(Sender: TObject);
+begin
+  if FState.Browser.ViewingLibrary and (FState.Session.Emulation <> nil) and
+    not FState.Session.OpeningRom and not FState.Session.SnapshotBusy then
+    FView.ButtonCloseRomClick(FView);
+end;
+
 procedure TBrowserController.LibraryBack(Sender: TObject);
 var
   PauseError: string;
@@ -944,6 +1156,10 @@ begin
     Exit;
 
   var LeavingGame := not FState.Browser.ViewingLibrary;
+  {$IFNDEF ISMOBILE}
+  if LeavingGame then
+    FState.Window.PausedGameFullScreen := FView.FullScreen;
+  {$ENDIF}
   FView.FormDeactivate(FView);
   if FState.Session.Emulation <> nil then
   begin
@@ -962,7 +1178,20 @@ begin
   FView.LayoutClient.Visible := False;
   FView.ScreenTabs.ActiveTab := FView.LibraryScreen;
   FState.Browser.View.Visible := True;
+  if FState.Session.Emulation <> nil then
+  begin
+    var ResumeAction: TNotifyEvent := nil;
+    var Completion: IEmulationCompletion;
+    if not FState.Session.EmulationFaulted and
+      not (Supports(FState.Session.Emulation, IEmulationCompletion, Completion) and Completion.IsFinished) then
+      ResumeAction := ResumeLibraryGame;
+    FState.Browser.View.SetRunningGame(FState.Session.RomDisplayName, CurrentGameFrame, ResumeAction, CloseLibraryGame);
+  end
+  else
+    FState.Browser.View.SetRunningGame('', nil, nil, nil);
   FState.Browser.View.CloseDetails;
+  if LeavingGame then
+    FState.Browser.View.PictureReturned;
   var LanguageRefreshed := FState.Browser.PendingLanguage <> '';
   if LanguageRefreshed then
   begin
@@ -979,6 +1208,8 @@ begin
     FState.Browser.View.RefreshSnapshots;
   FState.Browser.View.BringToFront;
   FState.Browser.ViewingLibrary := True;
+  if LeavingGame then
+    LibraryPresentationChanged(FState.Browser.View);
   FView.SyncActivity;
   if PauseError <> '' then
     ShowRetroMessage(FView, TranslateCoreMessage(PauseError));
@@ -1127,10 +1358,9 @@ begin
   var Touch: IEmulationTouchInput;
   if Supports(FState.Session.Emulation, IEmulationTouchInput, Touch) and Touch.UsesTouch then
     Exit;
-  {$IFDEF ISMOBILE}
-  Exit;
-  {$ENDIF}
+  {$IFNDEF ISMOBILE}
   FView.SwitchFullScreen;
+  {$ENDIF}
 end;
 
 end.

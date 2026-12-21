@@ -281,7 +281,7 @@ type
 implementation
 
 uses
-  {$IFDEF VULKAN_PRESENT}        RM.Vulkan.Scanout, DC.PVR.Scanout, {$ENDIF}
+  {$IFDEF VULKAN_PRESENT}          RM.Vulkan.Scanout, DC.PVR.Scanout, {$ENDIF}
   RM.Platforms.DC, Core.Platforms.DC.Keyboard, System.Math, System.Diagnostics,
   System.UITypes, System.IOUtils, System.DateUtils, Core.SavePaths,
   Core.PerformanceHints, DC.Disc, DC.ELF;
@@ -1388,22 +1388,15 @@ begin
   var Path := FConfigObject.BIOSFile;
   var FlashPath := FConfigObject.FlashFile;
   if Path = '' then
-    for var Folder in [ExtractFilePath(RomName), FStorage.RomFolder(ROM_SYSTEM_DC)] do
+    for var Folder in [LocalParentFolder(RomName), FStorage.RomFolder(ROM_SYSTEM_DC)] do
     begin
-      if (Folder = '') or Folder.StartsWith('content://', True) then
+      var Directory := TStorageFolder.Open(FStorage, Folder);
+      Path := Directory.FindFile('dc_boot.bin');
+      if Path = '' then
         Continue;
-      var Candidate := TPath.Combine(Folder, 'dc_boot.bin');
-      if FStorage.Exists(Candidate) then
-      begin
-        Path := Candidate;
-        if FlashPath = '' then
-        begin
-          var Flash := TPath.Combine(Folder, 'dc_flash.bin');
-          if FStorage.Exists(Flash) then
-            FlashPath := Flash;
-        end;
-        Break;
-      end;
+      if FlashPath = '' then
+        FlashPath := Directory.FindFile('dc_flash.bin');
+      Break;
     end;
   if Path = '' then
   begin

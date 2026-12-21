@@ -15,7 +15,7 @@ uses
   RM.Settings.Builder, RM.Settings.Binding, RM.Settings.Session,
   RM.Settings.Rendering, RM.Settings.Template.Device, RM.Settings.Callouts,
   RM.Settings.Devices, RM.Settings.PalettePreview, RA.Account, RA.Protocol,
-  RM.ScreenScraper, RM.LibraryNavigation;
+  RM.ScreenScraper, RM.LibraryNavigation, RM.LibraryView, RM.Dialogs;
 
 const
   SETTINGS_CATEGORY_GENERAL = RM.Settings.platform.SETTINGS_CATEGORY_GENERAL;
@@ -71,7 +71,144 @@ type
     Device: string;
   end;
 
+  TSettingsView = class;
+
+  TPictureOption = record
+    Id, Title, Detail: string;
+    Editor: TControl;
+    Binding: TSettingsField;
+    Row: TSettingsRowView;
+    Destination: Integer;
+  end;
+
+  TSettingsPopup = (None, Choice, Platforms, ScrapePlatforms, Range, Text, Path, Quit, Reset, Help, MessageInfo);
+
+  {$SCOPEDENUMS ON}
+  TSettingsScroll = (None, Rows, Choices, Detail);
+  {$SCOPEDENUMS OFF}
+
+  TPictureSettings = class
+  private
+    V: TSettingsView;
+    L: TLibraryView;
+    Surface: TPaintBox;
+    Page, Line, Top, Zone, Selection, Hover, VisibleRows: Integer;
+    RowArea, ChoiceArea, DetailArea: TRectF;
+    RowPitch, ChoicePitch, DetailPitch, DragFraction: Single;
+    RowCount, ChoiceCount, DragLine, PressedCode: Integer;
+    ScrollPart: TSettingsScroll;
+    DragOrigin, ScrollPosition, ScrollSpeed, ScrollTarget: Double;
+    LastDragY: Single;
+    ScrollTick: UInt64;
+    Gliding, Snapping, Interrupted: Boolean;
+    PressPoint: TPointF;
+    Pressed, Dragged: Boolean;
+    Popup: TSettingsPopup;
+    PopupTitle, PopupDetail, Notice, LastStatus: string;
+    Keyboard: TPictureKeyboard;
+    Choices, ScrapeIDs: TArray<string>;
+    DetailOffset, DetailMax: Integer;
+    PadUsed, IgnorePad: Boolean;
+    SkyIndex, PreviousSky: Integer;
+    FadeStarted: UInt64;
+    Motion, Remember, RangeMarked: Boolean;
+    OriginalValue: Single;
+    NoticeUntil: UInt64;
+    Clock: string;
+    Changes: TDictionary<string, Integer>;
+    Initial: TDictionary<string, string>;
+    Backdrop: TBitmap;
+    Hits: TArray<TRectF>;
+    Commands: TArray<Integer>;
+    procedure RememberField(Field: TSettingsField);
+    procedure TrackField(Field: TSettingsField);
+    procedure ChangeSky(Index: Integer);
+    function Items: TArray<TPictureOption>;
+    function PageTitle(Index: Integer): string;
+    function CoreName: string;
+    function Value(const Item: TPictureOption): string;
+    function CanEdit(const Item: TPictureOption): Boolean;
+    function FieldKey(const Item: TPictureOption): string;
+    procedure Mark(const Id: string);
+    procedure ShowPage(Index: Integer);
+    procedure ChangePlatform(Index: Integer);
+    procedure ShowMenu(Kind: TSettingsPopup; const Title, Detail: string; const Entries: TArray<string>; Index: Integer = 0);
+    procedure MenuCommand(Code: Integer; const Item: TPictureOption);
+    procedure Adjust(const Item: TPictureOption; Delta: Integer);
+    procedure Activate(const Item: TPictureOption);
+    procedure ResetItem(const Item: TPictureOption);
+    procedure Notify(const S: string);
+    procedure Paint(Sender: TObject; Canvas: TCanvas);
+    function Hit(X, Y: Single): Integer;
+    function ScrollMetrics(out Pitch, Maximum: Double): Boolean;
+    procedure ApplyScroll;
+    procedure StopScroll;
+    procedure Press(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure Move(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure Leave(Sender: TObject);
+    procedure Click(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure Wheel(Sender: TObject; Shift: TShiftState; Delta: Integer; var Handled: Boolean);
+    procedure Tick(Sender: TObject);
+    procedure ToggleEditor;
+    function Key(KeyCode: Word; KeyChar: WideChar; Shift: TShiftState): Boolean;
+    procedure Command(Code: Integer);
+  public
+    constructor Create(View: TSettingsView; LibraryView: TLibraryView);
+    destructor Destroy; override;
+  end;
+
   TSettingsView = class(TFrame)
+    LayoutPictureSettings, LayoutSettingsAssets: TLayout;
+    PaintBoxSettings: TPaintBox;
+    TimerSettingsPicture: TTimer;
+    PathSettingsOptions: TPath;
+    PathSettingsLibrary: TPath;
+    PathSettingsSpeaker2: TPath;
+    PathSettingsPlugConnected: TPath;
+    PathSettingsCloudArrowDown: TPath;
+    PathSettingsGlobe: TPath;
+    PathSettingsDesktop: TPath;
+    PathSettingsPauseCircle: TPath;
+    PathSettingsPlayCircle: TPath;
+    PathSettingsSave: TPath;
+    PathSettingsTimer: TPath;
+    PathSettingsGames: TPath;
+    PathSettingsArrowLeft: TPath;
+    PathSettingsCheckmark: TPath;
+    PathSettingsChevronRight: TPath;
+    PathSettingsChevronLeft: TPath;
+    PathSettingsChevronDown: TPath;
+    PathSettingsCheckmarkCircle: TPath;
+    PathSettingsArrowReset: TPath;
+    PathSettingsKeyboard: TPath;
+    PathSettingsQuestionCircle: TPath;
+    PathSettingsImage: TPath;
+    PathSettingsVideo: TPath;
+    PathSettingsPerson: TPath;
+    PathSettingsFolder: TPath;
+    PathSettingsSoundSource: TPath;
+    PathSettingsBluetooth: TPath;
+    PathSettingsPaintBrush: TPath;
+    PathSettingsTrophy: TPath;
+    PathSettingsArrowSync: TPath;
+    PathSettingsSlideSettings: TPath;
+    PathSettingsSettings: TPath;
+    PathSettingsDismiss: TPath;
+    PathSettingsEye: TPath;
+    PathSettingsSearch: TPath;
+    PathSettingsStar: TPath;
+    PathSettingsArrowUp: TPath;
+    PathSettingsArrowDown: TPath;
+    PathSettingsAdd: TPath;
+    PathSettingsSubtract: TPath;
+    PathSettingsTextCaseTitle: TPath;
+    PathSettingsBackspace: TPath;
+    PathSettingsWarning: TPath;
+    PathSettingsArrowClockwise: TPath;
+    PathSettingsFullScreenMaximize: TPath;
+    PathSettingsHistory: TPath;
+    PathSettingsClock: TPath;
+    PathSettingsInfo: TPath;
     ScaledLayoutSettings: TScaledLayout;
     PanelSidebar: TPanel;
     PanelPlatforms: TPanel;
@@ -111,24 +248,26 @@ type
     {$IFDEF ISMOBILE}
     FSidebarInset: Single;
     {$ENDIF}
+    FPicture: TPictureSettings;
     FStorage: IStorage;
     FOnLibraryCatalogChanged: TNotifyEvent;
     FOnLaunchHiddenGame: TSettingsHiddenGameLaunch;
     FAchievementAccount: IRAAccount;
-    FSigningIn: Boolean;
+    FSigningIn, FDetectingFolders: Boolean;
+    FFolderRequest: Integer;
     FAchievementStatus: string;
     FCheckBoxScraperAnonymous: TCheckBox;
     FEditScraperUserName, FEditScraperPassword: TEdit;
     FLabelScraperQuota, FLabelScraperFailedQuota: TLabel;
     FScraperStatusRow: TSettingsRowView;
-    FButtonScraperQuota, FButtonScraperToggle, FButtonScraperPlatform: TButton;
+    FButtonScraperQuota, FButtonScraperToggle, FButtonScraperPlatform, FButtonScraperLogos: TButton;
     FEditAchievementUserName, FEditAchievementPassword: TEdit;
     FCheckBoxRememberAchievementPassword: TCheckBox;
     FButtonAchievementSignIn, FButtonAchievementSignOut: TButton;
     FLabelAchievementAccountStatus: TLabel;
     FOnAchievementAccountChanged: TNotifyEvent;
     FGameName: string;
-    FGameFramePage: string;
+    FGameFramePage, FGameFrameName: string;
     FGameFrame: TBitmap;
     FGameFrameRegions: TArray<TRect>;
     FGamePaletteIndex: Integer;
@@ -198,7 +337,8 @@ type
     procedure LaunchHiddenGame(Game: THiddenLibraryGame);
     procedure BuildScrapingSettings;
     function CurrentScraperOptions: TScraperOptions;
-    procedure RunScraping(const SystemId: string);
+    procedure RunScraping(const SystemId: string; LogosOnly: Boolean = False);
+    procedure UpdateLogosClick(Sender: TObject);
     procedure ToggleScrapingClick(Sender: TObject);
     procedure ChooseScrapingPlatformClick(Sender: TObject);
     procedure RefreshScrapingQuotaClick(Sender: TObject);
@@ -293,6 +433,8 @@ type
     procedure ResetClick(Sender: TObject);
     procedure PathClick(Sender: TObject);
     procedure DetectRomFoldersClick(Sender: TObject);
+    procedure StartFolderDetection(const Location: string);
+    procedure SetDetectingFolders(Value: Boolean);
     procedure ApplyClick(Sender: TObject);
     procedure Navigate(Command: Integer);
     procedure BackClick(Sender: TObject);
@@ -307,7 +449,7 @@ type
     {$IFDEF ISMOBILE}
     procedure SetSidebarInset(Value: Single);
     {$ENDIF}
-    procedure SetGamePreview(const PageId: string; Source: TShaderBitmap);
+    procedure SetGamePreview(const PageId, GameTitle: string; Source: TShaderBitmap);
     procedure SelectCategory(Index: Integer);
     procedure SelectCore(const PageId: string; PreserveCategory: Boolean = False);
     function ControlFor(Block: TSettingsBlockDefinition): TControl;
@@ -321,8 +463,9 @@ type
     procedure Poll;
     procedure CancelCapture;
     property InputManager: TInputManager read FInput;
+    procedure EnablePicture(LibraryView: TLibraryView);
     procedure FocusFirstSetting;
-    function HandleNavigationKey(Key: Word; Shift: TShiftState): Boolean;
+    function HandleNavigationKey(Key: Word; Shift: TShiftState; KeyChar: WideChar = #0): Boolean;
     function HandleCaptureKeyDown(var Key: Word; var KeyChar: WideChar): Boolean;
     procedure ApplyLanguage(const PreviousLanguage: string);
     property OnAchievementAccountChanged: TNotifyEvent read FOnAchievementAccountChanged write FOnAchievementAccountChanged;
@@ -337,14 +480,14 @@ type
 implementation
 
 uses
-  WinUI3.Form, RM.Version, RM.Settings.Template.Group, RM.Settings.Template.Row,
-  RM.Settings.Template.Path, RM.Settings.Template.Interval,
-  RM.Settings.Template.Volume, RM.Settings.Template.Track,
-  RM.Settings.Template.Preview, RM.Settings.Template.Binding, System.Math,
-  System.StrUtils, RM.Input, FMX.OpenDialog, FMX.BehaviorManager,
-  FMX.SpinBox.Style, FMX.Presentation.Style, FMX.Presentation.Factory, RM.Icons,
-  RM.SearchEdit, RM.Styles, RM.Dialogs, FMX.TextLayout, PCM.Audio.Backend,
-  PCM.Audio.Factory, Core.Audio.Output, RA.Http, RA.Session
+  WinUI3.Form, FMX.Platform, RM.Version, RM.Settings.Template.Group,
+  RM.Settings.Template.Row, RM.Settings.Template.Path,
+  RM.Settings.Template.Interval, RM.Settings.Template.Volume,
+  RM.Settings.Template.Track, RM.Settings.Template.Preview,
+  RM.Settings.Template.Binding, System.Math, System.StrUtils, RM.Input,
+  FMX.OpenDialog, FMX.BehaviorManager, FMX.SpinBox.Style, FMX.Presentation.Style,
+  FMX.Presentation.Factory, RM.Icons, RM.SearchEdit, RM.Styles, FMX.TextLayout,
+  PCM.Audio.Backend, PCM.Audio.Factory, Core.Audio.Output, RA.Http, RA.Session
   {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
 {$R *.fmx}
@@ -686,22 +829,29 @@ begin
   ButtonRefresh.OnClick := RefreshDevicesClick;
   ButtonRefresh.Enabled := FInput <> nil;
   ButtonCancelCapture.OnClick := CancelCaptureClick;
+  {$IFDEF ISMOBILE}
+  VertScrollBoxScroll.TouchTracking := TBehaviorBoolean.True;
+  VertScrollBoxConfigurationNotice.TouchTracking := TBehaviorBoolean.True;
+  {$ENDIF}
   VertScrollBoxScroll.OnResize := ContentResize;
   VertScrollBoxScroll.OnViewportPositionChange := ScrollViewportChanged;
   BuildPage;
 end;
 
-procedure TSettingsView.SetGamePreview(const PageId: string; Source: TShaderBitmap);
+procedure TSettingsView.SetGamePreview(const PageId, GameTitle: string; Source: TShaderBitmap);
 begin
-  if (PageId = '') or (Source = nil) or Source.Bitmap.IsEmpty then
+  if (PageId = '') or (Source = nil) then
     Exit;
   // The game is paused. Capture the original pixels once, before any effects.
   // Assign alone could share a texture written in place by the Vulkan bridge.
   var Frame := TBitmap.Create;
   try
     try
-      Frame.SetSize(Source.Bitmap.Width, Source.Bitmap.Height);
-      Frame.CopyFromBitmap(Source.Bitmap);
+      var Pixels := Source.FrameBitmap;
+      if Pixels.IsEmpty then
+        Exit;
+      Frame.SetSize(Pixels.Width, Pixels.Height);
+      Frame.CopyFromBitmap(Pixels);
       FGameFrameRegions := Copy(Source.ScreenRegions);
     except
       // An unavailable GPU surface must not prevent opening settings.
@@ -712,6 +862,7 @@ begin
     FGameFrame := Frame;
     Frame := nil;
     FGameFramePage := PageId;
+    FGameFrameName := GameTitle;
     FGamePaletteIndex := -1;
   finally
     Frame.Free;
@@ -859,7 +1010,11 @@ begin
     for var Field in FShaderParameterFields do
     begin
       // An absent override also follows a changed default in a newer shader.
+      if FPicture <> nil then
+        FPicture.RememberField(Field);
       Field.Definition.Draft.DeleteKey(Field.Section, Field.Key);
+      if FPicture <> nil then
+        FPicture.TrackField(Field);
       Field.Load;
     end;
   finally
@@ -1098,6 +1253,7 @@ end;
 destructor TSettingsView.Destroy;
 begin
   FBuilding := True;
+  FreeAndNil(FPicture);
   if Assigned(FInvalidate) then
     FInvalidate();
   // FMX may reject a second named frame during inherited Create, before
@@ -1132,7 +1288,7 @@ begin
       Draft := FSession.Drafts[FPage];
       Draft.GetStrings(Before);
       BuildPageContent(PreserveScroll);
-      ButtonApply.Enabled := True;
+      ButtonApply.Enabled := not (FDetectingFolders or FSigningIn);
       ButtonReset.Enabled := True;
       ButtonRefresh.Enabled := FInput <> nil;
     except
@@ -1169,6 +1325,8 @@ begin
   finally
     Before.Free;
   end;
+  if FPicture <> nil then
+    PaintBoxSettings.Repaint;
 end;
 
 function AudioDeviceChoices(Kind: TAudioDeviceKind; const Selected: string): TArray<TSettingsChoiceItem>;
@@ -1229,10 +1387,11 @@ begin
 
       Heading('GroupDuringgameplay', 'During gameplay');
       Check('RowPausewhenfocusislost', 'Pause when focus is lost', 'When switching to another application.', 'General', 'PauseOnFocusLoss', True);
-      Check('RowStartinfullscreen', 'Start in full screen', 'Open games in full screen.', 'General', 'StartFullscreen', False);
       {$IFDEF ISMOBILE}
       Check('RowPauseOnStartup', 'Pause on startup', PauseOnStartupDescription,
         'General', 'StartPaused', False);
+      {$ELSE}
+      Check('RowStartinfullscreen', 'Start in full screen', 'Open games in full screen.', 'General', 'StartFullscreen', False);
       {$ENDIF}
       Heading('GroupAutosave', 'Autosave');
       Check('RowAutosaveonexit', 'Autosave on exit', 'Save when closing a game or the application.', 'General', 'AutosaveOnExit', True);
@@ -1270,6 +1429,10 @@ begin
         'Library', LibraryPlatformGroupingKey, ['By manufacturer', 'By type'],
         [LibraryPlatformGroupingManufacturer, LibraryPlatformGroupingType], LibraryPlatformGroupingManufacturer);
       Combo('RowCardsize', 'Card size', 'The number of covers per row adapts to the window.', 'Library', 'CardWidth', ['Compact', 'Normal', 'Large'], ['140', '170', '220'], '170');
+      {$IFNDEF ISMOBILE}
+      Combo('RowGamepadStartup', 'Big Picture at startup', 'When a gamepad is detected.', 'Library', 'GamepadStartup',
+        ['Remember last mode', 'Ask', 'Always', 'Never'], ['remember', 'ask', 'always', 'never'], 'remember');
+      {$ENDIF}
       Check('RowShowplatformoncards', 'Show platform on cards', 'Console name below each game cover.', 'Library', 'ShowPlatform', True);
       Check('RowLetternavigation', 'Letter navigation', 'Filter ROMs by their first letter using the column on the left.', 'Library', 'ShowLetters', False);
       Check('RowShowHiddenGames', 'Show hidden games', 'Include games marked as hidden in gamelist.xml.',
@@ -1565,8 +1728,12 @@ begin
   for var F in FFields do
     if F.Control = Sender then
     begin
+      if FPicture <> nil then
+        FPicture.RememberField(F);
       if not F.Pull then
         Exit;
+      if FPicture <> nil then
+        FPicture.TrackField(F);
       // Multiple panels can edit a shared setting (for example a keyboard
       // connected through different ports). Keep their editors in agreement.
       FBuilding := True;
@@ -1738,6 +1905,7 @@ begin
   FButtonScraperQuota := nil;
   FButtonScraperToggle := nil;
   FButtonScraperPlatform := nil;
+  FButtonScraperLogos := nil;
   FEditAchievementUserName := nil;
   if FEditAchievementPassword <> nil then
     FEditAchievementPassword.Text := '';
@@ -2527,7 +2695,7 @@ procedure TSettingsView.BuildScrapingSettings;
 begin
   Heading('GroupScreenScraper', 'ScreenScraper');
   Check('RowBackgroundScraping', 'Background scraping',
-    'Add information and front covers for games without a gamelist.xml entry.',
+    'Add information, front covers and logos for games without metadata.',
     ScraperSection, 'Enabled', False);
   FContext.AddAction('RowScraperToggle', 'Scan library now',
     'Look up missing game information once, even when automatic scraping is off.',
@@ -2539,6 +2707,11 @@ begin
     'Choose platform', ChooseScrapingPlatformClick);
   FButtonScraperPlatform := TButton(FLastRow.Editor);
   FButtonScraperPlatform.Name := 'ButtonScraperPlatform';
+  FContext.AddAction('RowScraperLogos', 'Update logos',
+    'Download missing logos for all platforms. Skip ignored games.',
+    'Start scan', UpdateLogosClick);
+  FButtonScraperLogos := TButton(FLastRow.Editor);
+  FButtonScraperLogos.Name := 'ButtonScraperLogos';
   FCheckBoxScraperAnonymous := Check('RowScraperAnonymous', 'Use ScreenScraper anonymously',
     'Use the service without a personal account. Turn this off to use your ScreenScraper username and password.',
     ScraperSection, 'Anonymous', True);
@@ -2583,7 +2756,12 @@ begin
   Result.Language := FSession.Drafts['main'].ReadString('General', 'Language', 'en');
 end;
 
-procedure TSettingsView.RunScraping(const SystemId: string);
+procedure TSettingsView.UpdateLogosClick(Sender: TObject);
+begin
+  RunScraping('', True);
+end;
+
+procedure TSettingsView.RunScraping(const SystemId: string; LogosOnly: Boolean);
 begin
   if (FButtonScraperToggle = nil) or not Assigned(Scraping.Run) then
     Exit;
@@ -2593,6 +2771,7 @@ begin
     LabelStatus.Text := Translate('Enter your ScreenScraper username and password.');
     Exit;
   end;
+  Options.LogosOnly := LogosOnly;
   if Scraping.Run(Options, SystemId) then
     LabelStatus.Text := ''
   else
@@ -2628,8 +2807,14 @@ begin
   SetLength(Names, Length(IDs));
   for var I := 0 to High(IDs) do
     Names[I] := Translate(TPlatformRegistry.Require(IDs[I]).Name);
-  ShowRetroPlatformChoice(Self,
-    Translate('Choose a platform with missing game information. This replaces the current scan.'), Names,
+  var Detail := Translate('Choose a platform with missing game information. This replaces the current scan.');
+  if (FPicture <> nil) and LayoutPictureSettings.Visible then
+  begin
+    FPicture.ScrapeIDs := IDs;
+    FPicture.ShowMenu(TSettingsPopup.ScrapePlatforms, 'ScreenScraper', Detail, Names);
+    Exit;
+  end;
+  ShowRetroPlatformChoice(Self, Detail, Names,
     procedure(Index: Integer)
     begin
       if (Index >= 0) and (Index < Length(IDs)) then
@@ -2693,6 +2878,7 @@ begin
   var Status := ScreenScraperStatus(Options);
   FButtonScraperToggle.Enabled := Assigned(Scraping.Run) and Assigned(Scraping.Stop);
   FButtonScraperPlatform.Enabled := Assigned(Scraping.Platforms) and Assigned(Scraping.Run);
+  FButtonScraperLogos.Enabled := Assigned(Scraping.Run);
   if Assigned(Scraping.Active) and Scraping.Active() then
     FButtonScraperToggle.Text := Translate('Stop scan')
   else
@@ -2784,7 +2970,7 @@ end;
 
 procedure TSettingsView.UpdateAchievementControls;
 begin
-  ButtonApply.Enabled := not FSigningIn;
+  ButtonApply.Enabled := not (FDetectingFolders or FSigningIn) and (FPageBuildError = '');
   if (FAchievementAccount = nil) or (FEditAchievementUserName = nil) then
     Exit;
   FEditAchievementUserName.Enabled := not FSigningIn;
@@ -3475,6 +3661,8 @@ procedure TSettingsView.ClearBindingClick(Sender: TObject);
 begin
   CancelCapture;
   FInput.RemoveBindings(TButton(Sender).Tag);
+  if FPicture <> nil then
+    FPicture.Mark(FPage + ':binding:' + IntToStr(TButton(Sender).Tag));
   StorePage;
   RefreshBindings;
   LabelStatus.Text := Translate('Binding removed. Click Apply.');
@@ -3515,18 +3703,27 @@ begin
   KeyChar := #0;
 end;
 
+{$I RM.Settings.Picture.inc}
+
 procedure TSettingsView.FocusFirstSetting;
 begin
-  Navigate(11);
+  if FPicture = nil then
+    Navigate(11);
 end;
 
-function TSettingsView.HandleNavigationKey(Key: Word; Shift: TShiftState): Boolean;
+function TSettingsView.HandleNavigationKey(Key: Word; Shift: TShiftState; KeyChar: WideChar): Boolean;
 begin
+  if (FPicture <> nil) and (LayoutPictureSettings.Visible or (Key = vkF2)) then
+    Exit(FPicture.Key(Key, KeyChar, Shift));
   case Key of
-    vkEscape: Navigate(3);
-    vkPrior: Navigate(6);
-    vkNext: Navigate(7);
-    vkTab: Navigate(IfThen(ssShift in Shift, 10, 11));
+    vkEscape:
+      Navigate(3);
+    vkPrior:
+      Navigate(6);
+    vkNext:
+      Navigate(7);
+    vkTab:
+      Navigate(IfThen(ssShift in Shift, 10, 11));
     vkReturn:
       if ssCtrl in Shift then
         Navigate(8)
@@ -3641,7 +3838,19 @@ begin
   FInput.Poll;
   if FCaptureButton = nil then
   begin
-    var Command := FNavigation.Poll(FHostInput.Devices, FHostInput.Values, TThread.GetTickCount64);
+    var PictureActive := (FPicture <> nil) and LayoutPictureSettings.Visible;
+    var Command := FNavigation.Poll(FHostInput.Devices, FHostInput.Values, TThread.GetTickCount64, PictureActive);
+    if PictureActive then
+    begin
+      if FPicture.IgnorePad then
+        FPicture.IgnorePad := False
+      else if Command >= 0 then
+      begin
+        FPicture.PadUsed := True;
+        FPicture.Command(Command);
+      end;
+      Exit;
+    end;
     if Command in [0, 1, 2, 3, 6, 7, 8, 10, 11] then
       Navigate(Command);
     Exit;
@@ -3690,6 +3899,11 @@ procedure TSettingsView.StoreCapturedBinding(const Binding: TInputBinding);
 begin
   FInput.RemoveBindings(FCaptureAction);
   FInput.AddBinding(Binding);
+  if FPicture <> nil then
+  begin
+    FPicture.IgnorePad := True;
+    FPicture.Mark(FPage + ':binding:' + IntToStr(FCaptureAction));
+  end;
   CancelCapture;
   RefreshBindings;
   LabelStatus.Text := Translate('Binding saved in the draft. Click Apply.');
@@ -3716,9 +3930,17 @@ procedure TSettingsView.ResetClick(Sender: TObject);
 begin
   if FPageBuildError <> '' then
     Exit;
+  if FDetectingFolders and (FCategory = SETTINGS_CATEGORY_LIBRARY) then
+    SetDetectingFolders(False);
   CancelCapture;
   for var Field in FFields do
+  begin
+    if FPicture <> nil then
+      FPicture.RememberField(Field);
     Field.Definition.Reset;
+    if FPicture <> nil then
+      FPicture.TrackField(Field);
+  end;
   if (FCategory = SETTINGS_CATEGORY_CONTROLS) and (FInput <> nil) then
   begin
     FSession.Drafts[FPage].DeleteKey('FMXInput', 'Bindings');
@@ -3780,7 +4002,11 @@ begin
               Break;
             end;
         if ActiveField = nil then
-          FSession.Drafts[Page].WriteString(Section, Key, Selection.Location)
+        begin
+          FSession.Drafts[Page].WriteString(Section, Key, Selection.Location);
+          if FPicture <> nil then
+            FPicture.Mark(Page + ':' + Section + ':' + Key);
+        end
         else if (ActiveField = FShaderFileField) and (TEdit(ActiveField.Control).Text = Selection.Location) then
           UpdateShaderPreview(True)
         else
@@ -3792,6 +4018,8 @@ end;
 
 procedure TSettingsView.DetectRomFoldersClick(Sender: TObject);
 begin
+  if FDetectingFolders then
+    Exit;
   CancelCapture;
   StorePage;
   var Alive: TFunc<Boolean> := FAlive;
@@ -3803,24 +4031,100 @@ begin
       if Selection.Error <> '' then
         LabelStatus.Text := Selection.Error
       else if not Selection.Cancelled then
+        StartFolderDetection(Selection.Location);
+    end);
+end;
+
+procedure TSettingsView.SetDetectingFolders(Value: Boolean);
+begin
+  Inc(FFolderRequest);
+  FDetectingFolders := Value;
+  ButtonApply.Enabled := not (FDetectingFolders or FSigningIn) and (FPageBuildError = '');
+end;
+
+procedure TSettingsView.StartFolderDetection(const Location: string);
+begin
+  var RootFolder := Location;
+  var Storage := FStorage;
+  var Alive: TFunc<Boolean> := FAlive;
+  var Platforms := TPlatformRegistry.All;
+  var Previous: TArray<string>;
+  SetLength(Previous, Length(Platforms));
+  for var I := 0 to High(Platforms) do
+    Previous[I] := FSession.Drafts['main'].ReadString('RomFolders', Platforms[I].Id, '');
+
+  SetDetectingFolders(True);
+  var Request := FFolderRequest;
+  LabelStatus.Text := Translate('Loading...');
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Paths: TArray<string>;
+      Error: string;
+    begin
       try
-        var Count := 0;
-        for var platform in TPlatformRegistry.All do
-        begin
-          var Folder := FStorage.DetectRomFolder(Selection.Location, platform.Id);
-          if Folder = '' then
-            Continue;
-          FSession.Drafts['main'].WriteString('RomFolders', platform.Id, Folder);
-          Inc(Count);
-        end;
-        if (FPage = 'main') and (FCategory = SETTINGS_CATEGORY_LIBRARY) then
-          BuildPage(True);
-        LabelStatus.Text := Format(Translate('Platform folders found: %d. Click Apply to save changes.'), [Count]);
+        var Index := TRomFolderIndex.Read(Storage, RootFolder);
+        SetLength(Paths, Length(Platforms));
+        for var I := 0 to High(Platforms) do
+          Paths[I] := Index.Find(Platforms[I].Id);
       except
         on E: Exception do
-          LabelStatus.Text := E.Message;
+          Error := E.Message;
       end;
-    end);
+      TThread.ForceQueue(nil,
+        procedure
+        begin
+          if not Alive() then
+            Exit;
+          if Request <> FFolderRequest then
+            Exit;
+          SetDetectingFolders(False);
+          if Error <> '' then
+          begin
+            LabelStatus.Text := Error;
+            Exit;
+          end;
+
+          // The user may have switched pages or edited a path during the scan.
+          var Draft := FSession.Drafts['main'];
+          var Count := 0;
+          for var I := 0 to High(Paths) do
+          begin
+            var Id := Platforms[I].Id;
+            if (Paths[I] = '') or (Draft.ReadString('RomFolders', Id, '') <> Previous[I]) then
+              Continue;
+            Inc(Count);
+            if Paths[I] = Previous[I] then
+              Continue;
+            Draft.WriteString('RomFolders', Id, Paths[I]);
+            if FPicture <> nil then
+            begin
+              var Key := 'main:RomFolders:' + Id;
+              if not FPicture.Initial.ContainsKey(Key) then
+                FPicture.Initial.Add(Key, Previous[I]);
+              if FPicture.Initial[Key] = Paths[I] then
+                FPicture.Changes.Remove(Key)
+              else
+                FPicture.Changes.AddOrSetValue(Key, PicturePages[SETTINGS_CATEGORY_LIBRARY]);
+            end;
+          end;
+          if (FPage = 'main') and (FCategory = SETTINGS_CATEGORY_LIBRARY) then
+          begin
+            var WasBuilding := FBuilding;
+            FBuilding := True;
+            try
+              for var Field in FFields do
+                if Field.Section = 'RomFolders' then
+                  Field.Load;
+            finally
+              FBuilding := WasBuilding;
+            end;
+          end;
+          if FPicture <> nil then
+            FPicture.Surface.Repaint;
+          LabelStatus.Text := Format(Translate('Platform folders found: %d. Click Apply to save changes.'), [Count]);
+        end);
+    end).Start;
 end;
 
 procedure TSettingsView.PickLocation(Folder: Boolean; const Current: string; const Callback: TStorageSelectionCallback);
@@ -3926,6 +4230,11 @@ end;
 
 procedure TSettingsView.ApplyClick(Sender: TObject);
 begin
+  if FDetectingFolders then
+  begin
+    LabelStatus.Text := Translate('Loading...');
+    Exit;
+  end;
   if FPageBuildError <> '' then
     Exit;
   try
@@ -3965,6 +4274,12 @@ begin
       WriteRAStoredCredentials(Ini, TRAAccountSettings.Read(Ini), FAchievementAccount.Credentials);
     end;
     FSession.Save(CheckBoxSaveForGame.IsChecked);
+    if FPicture <> nil then
+    begin
+      FPicture.L.SavePictureOptions(FPicture.SkyIndex, FPicture.Motion, FPicture.Remember);
+      FPicture.Changes.Clear;
+      FPicture.Initial.Clear;
+    end;
     UpdateGameSettingsPanel;
     if Assigned(FOnApply) then
       FOnApply(Self);

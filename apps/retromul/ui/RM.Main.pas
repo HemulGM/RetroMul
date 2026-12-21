@@ -90,6 +90,8 @@ type
     ImageLogo: TImage;
     RectangleBG: TRectangle;
     LayoutClient: TLayout;
+    LayoutControlsHint: TLayout;
+    LabelControlsHint: TLabel;
     LabelPaused: TLabel;
     LayoutAchievementOverlay: TLayout;
     LayoutAchievementViewport: TLayout;
@@ -193,7 +195,7 @@ type
     procedure InitializeLibrary; virtual;
     procedure Load; virtual;
     procedure Save; virtual;
-    {$IFDEF MSWINDOWS}
+    {$IFNDEF ISMOBILE}
     procedure RestoreWindowState; virtual;
     procedure SaveWindowState; virtual;
     {$ENDIF}
@@ -216,11 +218,13 @@ type
     procedure PauseClick(Sender: TObject); virtual;
     procedure SwitchPause; virtual;
     procedure UpdatePauseOverlay; virtual;
+    {$IFNDEF ISMOBILE}
     procedure FullscreenClick(Sender: TObject); virtual;
     procedure SwitchFullScreen; virtual;
+    {$ENDIF}
     procedure UpdateGameChrome; virtual;
+    procedure OpenGameMenu;
     {$IFDEF ISMOBILE}
-    procedure OpenMobileGameMenu;
     procedure BackMobileGameMenu;
     procedure PollMobileGameMenu;
     procedure MobileGameMenuKey(Key: Word);
@@ -236,10 +240,12 @@ type
     function GameSnapshotDirectory: string; virtual;
     procedure LoadSnapshotPreview(const Name: string); virtual;
     procedure SaveStateClick(Sender: TObject); virtual;
+    procedure NewSaveClick(Sender: TObject); virtual;
     procedure LoadStateClick(Sender: TObject); virtual;
     procedure PrepareGameplayMenu(Sender: TObject); virtual;
     procedure SaveSnapshotAsClick(Sender: TObject); virtual;
     procedure OpenSnapshotClick(Sender: TObject); virtual;
+    procedure ChangeSnapshotClick(Sender: TObject); virtual;
     procedure RecentSnapshotClick(Sender: TObject); virtual;
     procedure ScreenshotClick(Sender: TObject); virtual;
     procedure OpenScreenshotFolderClick(Sender: TObject); virtual;
@@ -264,6 +270,9 @@ type
     function CreateCore(const FileName: string): IEmulationCore; virtual;
     procedure DoOnSettingChange; override;
     procedure DoShow; override;
+    {$IFNDEF ISMOBILE}
+    procedure DoClose(var CloseAction: TCloseAction); override;
+    {$ENDIF}
     {$IF Defined(LINUX)}
     procedure CreateHandle; override;
     procedure DestroyHandle; override;
@@ -881,7 +890,7 @@ begin
   {$ENDIF}
   if TMethod(Application.OnException).Data = Self then
     Application.OnException := State.Session.PreviousExceptionHandler;
-  {$IFDEF MSWINDOWS}
+  {$IFNDEF ISMOBILE}
   if not State.Session.SnapshotBusy and State.Window.WindowStateRestored and not State.Window.WindowStateSaved and
     not State.Window.WindowStateSaveAttempted then
   try
@@ -1264,7 +1273,7 @@ end;
 
 procedure TFormMain.DoShow;
 begin
-  {$IFDEF MSWINDOWS}
+  {$IFNDEF ISMOBILE}
   // Apply once, after FMX has positioned and created the native window.
   if not State.Window.WindowStateRestored then
   begin
@@ -1280,14 +1289,24 @@ begin
     TMainControllers(FControllers).Window.SyncLibrarySystemUI;
 end;
 
-{$IFDEF MSWINDOWS}
+{$IFNDEF ISMOBILE}
+procedure TFormMain.DoClose(var CloseAction: TCloseAction);
+var
+  WindowService: IFMXWindowService;
+begin
+  inherited;
+  // FMX terminates the main form without hiding it. Hide the native window
+  // before graphics teardown, without Hide's fullscreen transition.
+  if (CloseAction <> TCloseAction.caNone) and (Application.MainForm = Self) and
+    TPlatformServices.Current.SupportsPlatformService(IFMXWindowService, WindowService) then
+    WindowService.HideWindow(Self);
+end;
+
 procedure TFormMain.RestoreWindowState;
 begin
   TMainControllers(FControllers).Window.RestoreWindowState;
 end;
 
-{$ENDIF}
-{$IFDEF MSWINDOWS}
 procedure TFormMain.SaveWindowState;
 begin
   TMainControllers(FControllers).Window.SaveWindowState;
@@ -1553,6 +1572,7 @@ begin
   TMainControllers(FControllers).Session.UpdatePauseOverlay;
 end;
 
+{$IFNDEF ISMOBILE}
 procedure TFormMain.FullscreenClick(Sender: TObject);
 begin
   TMainControllers(FControllers).Window.FullscreenClick(Sender);
@@ -1562,13 +1582,14 @@ procedure TFormMain.SwitchFullScreen;
 begin
   TMainControllers(FControllers).Window.SwitchFullScreen;
 end;
+{$ENDIF}
 
-{$IFDEF ISMOBILE}
-procedure TFormMain.OpenMobileGameMenu;
+procedure TFormMain.OpenGameMenu;
 begin
   TMainControllers(FControllers).Browser.ShowGameActionsMenu(Self);
 end;
 
+{$IFDEF ISMOBILE}
 procedure TFormMain.BackMobileGameMenu;
 begin
   TMainControllers(FControllers).Browser.MobileMenuBack(Self);
@@ -1665,6 +1686,11 @@ begin
   TMainControllers(FControllers).Snapshots.SaveStateClick(Sender);
 end;
 
+procedure TFormMain.NewSaveClick(Sender: TObject);
+begin
+  TMainControllers(FControllers).Snapshots.NewSaveClick(Sender);
+end;
+
 procedure TFormMain.LoadStateClick(Sender: TObject);
 begin
   TMainControllers(FControllers).Snapshots.LoadStateClick(Sender);
@@ -1688,6 +1714,11 @@ end;
 procedure TFormMain.OpenSnapshotClick(Sender: TObject);
 begin
   TMainControllers(FControllers).Snapshots.OpenSnapshotClick(Sender);
+end;
+
+procedure TFormMain.ChangeSnapshotClick(Sender: TObject);
+begin
+  TMainControllers(FControllers).Snapshots.ChangeSnapshotClick(Sender);
 end;
 
 procedure TFormMain.RecentSnapshotClick(Sender: TObject);
@@ -1779,13 +1810,15 @@ begin
   // Intercept before FMX dispatches to focused controls and handles Tab.
   if (State.Settings.View <> nil) and State.Settings.View.HandleCaptureKeyDown(Key, KeyChar) then
     Exit;
-  if (State.Settings.View <> nil) and State.Settings.View.HandleNavigationKey(Key, Shift) then
+  if (State.Settings.View <> nil) and State.Settings.View.HandleNavigationKey(Key, Shift, KeyChar) then
   begin
     Key := 0;
     KeyChar := #0;
     Exit;
   end;
-  if Key = vkF11 then
+  if {$IFNDEF ISMOBILE}(Key = vkF11) or {$ENDIF}((State.Help.View <> nil) and State.Help.View.PaintBoxPictureControls.Visible) or
+    ((Key = vkF1) and (State.Browser.View <> nil) and State.Browser.View.GamepadMode and
+    not State.Browser.ViewingLibrary and (State.Settings.View = nil)) then
   begin
     TMainControllers(FControllers).Input.FormKeyDown(Self, Key, KeyChar, Shift);
     if (Key = 0) and (KeyChar = #0) then

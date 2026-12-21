@@ -67,6 +67,7 @@ end;
 function CreateSettingsRow(Owner: TComponent; Kind: TSettingsRowKind; const Id, Caption, Description: string): TSettingsRowView;
 begin
   Result := TSettingsRowView.Create;
+  Result.Id := Id;
   try
     case Kind of
       TSettingsRowKind.Standard:

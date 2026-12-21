@@ -176,22 +176,8 @@ begin
   begin
     var BIOSPath := FConfigObject.BIOSFile;
     if BIOSPath = '' then
-      for var Name in ['saturn_bios.bin', 'bios.bin', 'sega_101.bin', 'mpr-17933.bin'] do
-      begin
-        var Candidate := TPath.Combine(ExtractFilePath(RomName), Name);
-        if not RomName.StartsWith('content://', True) and FStorage.Exists(Candidate) then
-        begin
-          BIOSPath := Candidate;
-          Break;
-        end;
-
-        Candidate := TPath.Combine(FStorage.RomFolder('saturn'), Name);
-        if not Candidate.StartsWith('content://', True) and FStorage.Exists(Candidate) then
-        begin
-          BIOSPath := Candidate;
-          Break;
-        end;
-      end;
+      BIOSPath := FindRomCompanion(FStorage, RomName, FStorage.RomFolder('saturn'),
+        ['saturn_bios.bin', 'bios.bin', 'sega_101.bin', 'mpr-17933.bin']);
 
     if BIOSPath = '' then
       FBIOS := LoadBuiltinSaturnBIOS(DefaultSaturnBIOSName(FConfigObject.Region))

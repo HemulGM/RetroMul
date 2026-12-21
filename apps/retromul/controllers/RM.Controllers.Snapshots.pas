@@ -31,10 +31,12 @@ type
     function BeginAttachmentSnapshot(const Name: string): IEmulationSnapshotOperation;
     procedure LoadSnapshotPreview(const Name: string);
     procedure SaveStateClick(Sender: TObject);
+    procedure NewSaveClick(Sender: TObject);
     procedure LoadStateClick(Sender: TObject);
     procedure PrepareGameplayMenu(Sender: TObject);
     procedure SaveSnapshotAsClick(Sender: TObject);
     procedure OpenSnapshotClick(Sender: TObject);
+    procedure ChangeSnapshotClick(Sender: TObject);
     procedure RecentSnapshotClick(Sender: TObject);
     procedure ScreenshotClick(Sender: TObject);
     function SaveScreenshot: string;
@@ -266,6 +268,11 @@ begin
       FView.SetStatus(FState.Session.PlatformTitle)
     else
     begin
+      // The launch dialog can close while the snapshot worker owns the
+      // core. Finish its deferred pause handling only after the join.
+      if FSnapshotLoading and (FState.Session.DialogCore = FState.Session.Emulation) and
+        not RetroDialogVisible(FView) then
+        FView.DialogActivityChanged(FView);
       FView.FormDeactivate(FView);
       FView.FormActivate(FView);
       FView.SetStatus(FState.Session.PlatformTitle);
@@ -380,7 +387,32 @@ begin
     Exit;
 
   try
+    // Existing quick saves go through ChangeSnapshotClick. A new file may
+    // have appeared since the gamepad menu was opened.
+    if (Sender is TMenuItem) and (TMenuItem(Sender).Name = 'MenuItemQuickSave') then
+    begin
+      var Directory := GameSnapshotDirectory;
+      if (Directory <> '') and FState.Session.Storage.Exists(ResolveSnapshotPath(Directory, 'Quick')) then
+        raise Exception.Create(Translate('This save has changed or is no longer available.'));
+    end;
     FView.SaveSnapshot('Quick');
+  except
+    on E: Exception do
+      ShowRetroMessage(FView, TranslateCoreMessage(E.Message));
+  end;
+end;
+
+procedure TSnapshotsController.NewSaveClick(Sender: TObject);
+begin
+  if FState.Session.SnapshotBusy or (FState.Session.Emulation = nil) or
+    not FState.Session.Emulation.SupportsSnapshots then
+    Exit;
+  try
+    var Directory := GameSnapshotDirectory;
+    var Name := FormatDateTime('yyyy-mm-dd_hh-nn-ss-zzz', Now);
+    if Directory <> '' then
+      Name := NextSnapshotName(FState.Session.Storage, Directory);
+    FView.SaveSnapshot(Name);
   except
     on E: Exception do
       ShowRetroMessage(FView, TranslateCoreMessage(E.Message));
@@ -530,6 +562,37 @@ begin
     FState.Session.OpeningRom := False;
     FView.FormActivate(FView);
     FView.SyncActivity;
+  end;
+end;
+
+procedure TSnapshotsController.ChangeSnapshotClick(Sender: TObject);
+begin
+  if FState.Session.SnapshotBusy or FState.Session.OpeningRom or FState.Session.EmulationFaulted or
+    (FState.Session.Emulation = nil) or not FState.Session.Emulation.SupportsSnapshots then
+    Exit;
+  var Item := Sender as TSnapshotMenuItem;
+  if not (Item.Command in [TSnapshotCommand.ConfirmOverwrite, TSnapshotCommand.ConfirmDelete]) then
+    Exit;
+  try
+    // Recheck the exact slot shown in the confirmation, even if the list has changed.
+    var Snapshot := Item.Snapshot;
+    var Directory := GameSnapshotDirectory;
+    var Storage := FState.Session.Storage;
+    if not SnapshotUnchanged(Storage, Directory, Snapshot) then
+      raise Exception.Create(Translate('This save has changed or is no longer available.'));
+    if Item.Command = TSnapshotCommand.ConfirmOverwrite then
+      FView.SaveSnapshot(Snapshot.Location)
+    else
+    begin
+      try
+        DeleteSnapshotFiles(Storage, Snapshot.Location);
+      finally
+        RecordCompletedSnapshot;
+      end;
+    end;
+  except
+    on E: Exception do
+      ShowRetroMessage(FView, TranslateCoreMessage(E.Message));
   end;
 end;
 

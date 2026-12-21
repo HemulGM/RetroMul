@@ -1521,6 +1521,11 @@ end;
 
 procedure TPS2Console.ServeAhead(UpTo: Int64);
 begin
+  // Capture in reverse service order. A publication during CheckReads
+  // must not expose later work before its own reads have been checked.
+  var Answer := FAheadThread.RequestTime <= UpTo;
+  var Work := GIF.PostedWork;
+  var Outputs := FAheadThread.PostedOutputs;
   // What the domain read up to UpTo, against memory as the EE has it there
   // (nothing is taken from a read whose copy differs on: it goes back).
   FAheadThread.CheckReads(UpTo);
@@ -1528,9 +1533,10 @@ begin
     UpTo := FAheadThread.ConflictAt - 1;
   if UpTo > FAheadThread.TakenUpTo then
     FAheadThread.TakenUpTo := UpTo;
-  FAheadThread.TakeOutputs(UpTo, ApplyOutput);
-  GIF.CommitTo(UpTo);
-  FAheadThread.ServeRequest(UpTo, AnswerAhead);
+  FAheadThread.TakeOutputs(UpTo, Outputs, ApplyOutput);
+  GIF.CommitPrefix(UpTo, Work);
+  if Answer then
+    FAheadThread.ServeRequest(UpTo, AnswerAhead);
   if DMAC.PortEnd <= UpTo then
     DMAC.EndPorts(UpTo);
   RetireViews(UpTo, FastViewRetire);

@@ -177,7 +177,8 @@ type
     // EE thread: the oldest output's time (High(Int64): none); outputs up
     // to UpTo; the pending request if due by UpTo.
     function OutputHead: Int64;
-    procedure TakeOutputs(UpTo: Int64; Apply: TPS2DomainApply);
+    function PostedOutputs: Int64; inline;
+    procedure TakeOutputs(UpTo, Posted: Int64; Apply: TPS2DomainApply);
     function ServeRequest(UpTo: Int64; Serve: TPS2DomainServe): Boolean;
     // Domain thread (or a replay): a copy of Size bytes of memory at Source
     // for a device to read (Key: which; it goes on in its last copy where it
@@ -445,9 +446,13 @@ begin
     Result := FOut[FOutDone and (OutSize - 1)].Time;
 end;
 
-procedure TPS2VU1Thread.TakeOutputs(UpTo: Int64; Apply: TPS2DomainApply);
+function TPS2VU1Thread.PostedOutputs: Int64;
 begin
-  var Posted := LoadShared(FOutPosted);
+  Result := LoadShared(FOutPosted);
+end;
+
+procedure TPS2VU1Thread.TakeOutputs(UpTo, Posted: Int64; Apply: TPS2DomainApply);
+begin
   while FOutDone < Posted do
   begin
     var O := FOut[FOutDone and (OutSize - 1)];

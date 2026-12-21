@@ -246,6 +246,8 @@ type
     // side does it), instead of being done at once.
     property DeferWork: Boolean read FDeferWork write SetDeferWork;
     procedure CommitTo(UpTo: Int64);
+    function PostedWork: Int64; inline;
+    procedure CommitPrefix(UpTo, Posted: Int64);
     // The oldest work not done (High(Int64): none).
     function WorkHead: Int64;
     // EE side: what the domain posts from now on is dropped, or no longer;
@@ -966,13 +968,22 @@ begin
   CommitTo(High(Int64));
 end;
 
+function TPS2GIF.PostedWork: Int64;
+begin
+  Result := LoadShared(FWorkPosted);
+end;
+
 procedure TPS2GIF.CommitTo(UpTo: Int64);
+begin
+  CommitPrefix(UpTo, PostedWork);
+end;
+
+procedure TPS2GIF.CommitPrefix(UpTo, Posted: Int64);
 begin
   if FCommitting then
     Exit;
   FCommitting := True;
   try
-    var Posted := LoadShared(FWorkPosted);
     while FWorkDone < Posted do
     begin
       // (Move: see TPS2GSRaster.Draw.)

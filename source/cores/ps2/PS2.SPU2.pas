@@ -79,6 +79,10 @@ type
     FIRQInfo: Word;
     FOut: TArray<SmallInt>;
     FOutCount: Integer;
+    FTickWorker: TThread;
+    FTickThreadFailed: Boolean;
+    function CanStartTick(Samples: Integer): Boolean;
+    procedure TickHere(Samples: Integer);
     function R(Core: Integer; Offset: Cardinal): Word; inline;
     function R32(Core: Integer; Offset: Cardinal): Cardinal; inline;
     procedure SetR32(Core: Integer; Offset, Value: Cardinal);
@@ -115,6 +119,7 @@ type
     // addresses, ENDX and STATX, and voice ends.
     Log: TStrings;
     constructor Create(Scheduler: TPS2Scheduler);
+    destructor Destroy; override;
     procedure Reset;
     function Read(Offset: Cardinal): Word;
     procedure Write(Offset: Cardinal; Value: Word);
@@ -129,6 +134,10 @@ type
     procedure DMADone(Core: Integer);
     // Runs Samples output samples (48 kHz).
     procedure Tick(Samples: Integer);
+    // The console may start a callback-free batch asynchronously. Complete
+    // it before any direct inspection of Regs/RAM or the end of a field.
+    procedure StartTick(Samples: Integer);
+    procedure JoinTick;
     // Stereo samples produced since the last call (interleaved left, right).
     function TakeSamples: TArray<SmallInt>;
     procedure SerializeState(State: TStateArchive);
@@ -137,6 +146,9 @@ type
   end;
 
 implementation
+
+uses
+  System.SyncObjs;
 
 const
   // Core registers (byte offsets from the core base, core 1 at +400h).
@@ -407,6 +419,81 @@ end;
 
 { TPS2SPU2 }
 
+type
+  TPS2SPU2TickWorker = class(TThread)
+  private
+    FSPU: TPS2SPU2;
+    FWake, FDone: TEvent;
+    FPending: Boolean;
+    FSamples: Integer;
+    FFailure: string;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(SPU: TPS2SPU2);
+    destructor Destroy; override;
+    procedure Submit(Samples: Integer);
+    procedure Join;
+  end;
+
+constructor TPS2SPU2TickWorker.Create(SPU: TPS2SPU2);
+begin
+  FSPU := SPU;
+  FWake := TEvent.Create(nil, False, False, '');
+  FDone := TEvent.Create(nil, False, False, '');
+  inherited Create(False);
+end;
+
+destructor TPS2SPU2TickWorker.Destroy;
+begin
+  Terminate;
+  if FWake <> nil then
+    FWake.SetEvent;
+  inherited;
+  FWake.Free;
+  FDone.Free;
+end;
+
+procedure TPS2SPU2TickWorker.Execute;
+begin
+  NameThreadForDebugging('PS2 SPU2');
+  while not Terminated do
+  begin
+    FWake.WaitFor(INFINITE);
+    if Terminated then
+      Break;
+    try
+      FSPU.TickHere(FSamples);
+    except
+      on E: Exception do
+        FFailure := E.ClassName + ': ' + E.Message;
+    end;
+    FDone.SetEvent;
+  end;
+end;
+
+procedure TPS2SPU2TickWorker.Submit(Samples: Integer);
+begin
+  FSamples := Samples;
+  FPending := True;
+  FWake.SetEvent;
+end;
+
+procedure TPS2SPU2TickWorker.Join;
+begin
+  if not FPending then
+    Exit;
+  if FDone.WaitFor(INFINITE) <> wrSignaled then
+    raise Exception.Create('SPU2 worker did not complete');
+  FPending := False;
+  if FFailure <> '' then
+  begin
+    var Failure := FFailure;
+    FFailure := '';
+    raise Exception.Create('SPU2 worker: ' + Failure);
+  end;
+end;
+
 constructor TPS2SPU2.Create(Scheduler: TPS2Scheduler);
 begin
   inherited Create;
@@ -416,8 +503,15 @@ begin
   Reset;
 end;
 
+destructor TPS2SPU2.Destroy;
+begin
+  FTickWorker.Free;
+  inherited;
+end;
+
 procedure TPS2SPU2.Reset;
 begin
+  JoinTick;
   FillChar(Regs, SizeOf(Regs), 0);
   FillChar(RAM[0], Length(RAM), 0);
   FillChar(FCores, SizeOf(FCores), 0);
@@ -450,6 +544,7 @@ end;
 
 function TPS2SPU2.AutoDMA(Core: Integer): Boolean;
 begin
+  JoinTick;
   Result := (R(Core, RegADMA) and (1 shl Core)) <> 0;
 end;
 
@@ -947,7 +1042,60 @@ begin
   Inc(FOutCount, 2);
 end;
 
+procedure TPS2SPU2.JoinTick;
+begin
+  if FTickWorker <> nil then
+    TPS2SPU2TickWorker(FTickWorker).Join;
+end;
+
+// Both cores share sound RAM and IRQ addresses. A batch can leave the EE
+// thread only when none of its accesses can invoke an external callback.
+function TPS2SPU2.CanStartTick(Samples: Integer): Boolean;
+begin
+  Result := False;
+  if (Log <> nil) or (Samples <= 0) then
+    Exit;
+  for var Core := 0 to 1 do
+  begin
+    if not FCores[Core].IRQFired and ((R(Core, RegATTR) and AttrIRQ) <> 0) then
+      Exit;
+    // MEMIN consumes one sample per tick. On a half boundary an AutoDMA
+    // transfer may read IOP RAM and schedule an interrupt or another DMA.
+    if (FCores[Core].PlayPos < 0) or (FCores[Core].PlayPos >= $100) then
+      Exit;
+    if (FCores[Core].AdmaLeft > 0) and (Samples >= $100 - FCores[Core].PlayPos) then
+      Exit;
+  end;
+  Result := True;
+end;
+
+procedure TPS2SPU2.StartTick(Samples: Integer);
+begin
+  JoinTick;
+  if not FTickThreadFailed and CanStartTick(Samples) then
+  begin
+    if FTickWorker = nil then
+      try
+        FTickWorker := TPS2SPU2TickWorker.Create(Self);
+      except
+        FTickThreadFailed := True;
+      end;
+    if FTickWorker <> nil then
+    begin
+      TPS2SPU2TickWorker(FTickWorker).Submit(Samples);
+      Exit;
+    end;
+  end;
+  TickHere(Samples);
+end;
+
 procedure TPS2SPU2.Tick(Samples: Integer);
+begin
+  JoinTick;
+  TickHere(Samples);
+end;
+
+procedure TPS2SPU2.TickHere(Samples: Integer);
 begin
   for var N := 1 to Samples do
   begin
@@ -959,12 +1107,14 @@ end;
 
 function TPS2SPU2.TakeSamples: TArray<SmallInt>;
 begin
+  JoinTick;
   Result := Copy(FOut, 0, FOutCount);
   FOutCount := 0;
 end;
 
 function TPS2SPU2.Read(Offset: Cardinal): Word;
 begin
+  JoinTick;
   Offset := Offset and $7FE;
   Result := ReadRegister(Offset);
   if (Log <> nil) and (Log.Count < 100000) and ((Offset and $3FF) >= RegAddresses) and ((Offset and $3FF) <= RegSTATX) then
@@ -1032,6 +1182,7 @@ end;
 
 procedure TPS2SPU2.Write(Offset: Cardinal; Value: Word);
 begin
+  JoinTick;
   Offset := Offset and $7FE;
   if (Log <> nil) and (Log.Count < 100000) and ((Offset and $3FF) <> RegData) and
     (((Offset and $3FF) >= RegPMON) or (Offset >= RegVolumes)) then
@@ -1074,6 +1225,7 @@ end;
 
 procedure TPS2SPU2.DMA(Core: Integer; Data: PByte; Bytes: Integer; ToSPU: Boolean);
 begin
+  JoinTick;
   FCores[Core].StatX := FCores[Core].StatX and not $80;
   if Bytes <= 0 then
     Exit;
@@ -1092,6 +1244,7 @@ end;
 
 procedure TPS2SPU2.StartAutoDMA(Core: Integer; Address: Cardinal; Bytes: Integer);
 begin
+  JoinTick;
   var C: ^TPS2SPU2Core := @FCores[Core];
   C.StatX := C.StatX and not $80;
   C.AdmaAddr := Address;
@@ -1134,11 +1287,13 @@ end;
 
 procedure TPS2SPU2.DMADone(Core: Integer);
 begin
+  JoinTick;
   FCores[Core].StatX := FCores[Core].StatX or $80;
 end;
 
 function TPS2SPU2.Describe: string;
 begin
+  JoinTick;
   Result := '';
   for var Core := 0 to 1 do
   begin
@@ -1165,6 +1320,7 @@ end;
 
 procedure TPS2SPU2.SerializeState(State: TStateArchive);
 begin
+  JoinTick;
   State.Field(Regs, SizeOf(Regs));
   State.Field(FCores, SizeOf(FCores));
   State.Field(FIRQInfo, SizeOf(FIRQInfo));

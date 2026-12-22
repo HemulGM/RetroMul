@@ -185,6 +185,8 @@ stdcall
     // The image's texels per the console's along a side: 1, or the texture
     // scaling option's (ScaleTexture).
     Scale: Integer;
+    // A lower bound across all decoded levels, zero if unknown.
+    MinAlpha: Cardinal;
     // The bytes it was decoded from (KeepSource). Without them all in host
     // memory it cannot be compared and is decoded again in every run.
     Source: TBytes;
@@ -220,6 +222,7 @@ stdcall
     Cmd: TVulkanCommands;
     Vertices: TVulkanBuffer;
     VertexCount: Integer;
+    ResolveBytes: UInt64;
     RecordingNumber: Int64;
     // Evicted textures referenced by this recording or an earlier one.
     Evicted: TVulkanHLETexture;
@@ -529,6 +532,9 @@ stdcall
 
 // CompareMem's result, with AVX2 for large ranges where the host has it.
 function VulkanHLEEqualBytes(P1, P2: Pointer; Size: NativeInt): Boolean;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+function VulkanHLEHasAVX2: Boolean;
+{$ENDIF}
 
 implementation
 
@@ -643,6 +649,13 @@ asm
 end;
 {$ENDIF}
 
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+function VulkanHLEHasAVX2: Boolean;
+begin
+  Result := CompareAVX2;
+end;
+{$ENDIF}
+
 function VulkanHLEEqualBytes(P1, P2: Pointer; Size: NativeInt): Boolean;
 begin
   {$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
@@ -653,8 +666,9 @@ begin
 end;
 
 const
-  // Release submits no fewer vertices.
+  // Enough work to release a recording without waiting for the GPU.
   ReleaseVertices = 6144;
+  ReleaseResolveBytes = 12 * 1024 * 1024;
   MaxTextures = 1024;
   MaxSets = 8192;
 
@@ -1075,7 +1089,7 @@ var
   Attachments: array[0..1] of VkAttachmentDescription;
   ColorRef, DepthRef: VkAttachmentReference;
   Subpass: VkSubpassDescription;
-  Deps: array[0..1] of VkSubpassDependency;
+  Deps: array[0..2] of VkSubpassDependency;
   Info: VkRenderPassCreateInfo;
 begin
   Attachments[0] := Default(VkAttachmentDescription);
@@ -1119,7 +1133,14 @@ begin
   Info.pAttachments := @Attachments[0];
   Info.subpassCount := 1;
   Info.pSubpasses := @Subpass;
-  Info.dependencyCount := 2;
+  // Allow a local depth dependency between the GS alpha-test passes.
+  Deps[2] := Default(VkSubpassDependency);
+  Deps[2].srcStageMask := VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  Deps[2].dstStageMask := VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT or VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  Deps[2].srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  Deps[2].dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT or VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  Deps[2].dependencyFlags := VK_DEPENDENCY_BY_REGION_BIT;
+  Info.dependencyCount := 3;
   Info.pDependencies := @Deps[0];
   CheckVulkan(FAPI.vkCreateRenderPass(FDevice, @Info, nil, @FRenderPass), 'vkCreateRenderPass');
 end;
@@ -1308,6 +1329,7 @@ begin
     ReclaimTextures(S);
   Inc(S.RecordingNumber);
   S.VertexCount := 0;
+  S.ResolveBytes := 0;
   S.UploadUsed := 0;
   FPass := nil;
   FDrawCount := 0;
@@ -2484,7 +2506,9 @@ begin
   var Threshold := ReleaseVertices;
   if FDeviceResolve then
     Threshold := 2 * ReleaseVertices;
-  if Slot.VertexCount < Threshold then
+  // A few screen-sized resolves can fill a recording with transfer and
+  // compute work even when its vertex count is small.
+  if (Slot.VertexCount < Threshold) and (Slot.ResolveBytes < ReleaseResolveBytes) then
     Exit;
   if FSlots[(FSlot + 1) mod Length(FSlots)].Cmd.Done then
     Submit;

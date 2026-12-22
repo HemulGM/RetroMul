@@ -57,6 +57,14 @@ procedure StoreShared(var Target: Integer; Value: Integer); overload;
 // Whether Size bytes (a multiple of 16) at A and B are the same.
 
 function SameQuads(A, B: Pointer; Size: NativeInt): Boolean;
+
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+// For callers with AVX2 enabled. Compare a positive multiple of 128 bytes;
+// copy disjoint ranges in multiples of 16 bytes, without tail padding.
+function SameBlocksAVX2(P1, P2: Pointer; Size: NativeInt): Boolean;
+procedure CopyQuadsAVX2(Source, Target: PByte; Bytes: Integer);
+{$ENDIF}
+
 // One more round of a wait for the other thread (Rounds: those so far): it
 // spins, then gives up its time slice, then sleeps (a thread whose ring
 // stays full while the emulator is paused does not keep a core).
@@ -183,6 +191,81 @@ end;
 {$ENDIF}
 
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+
+function SameBlocksAVX2(P1, P2: Pointer; Size: NativeInt): Boolean;
+asm
+        .       NOFRAME
+
+@@Loop:
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + 32]
+        vmovdqu ymm2, [rcx + 64]
+        vmovdqu ymm3, [rcx + 96]
+        vpxor   ymm0, ymm0, [rdx]
+        vpxor   ymm1, ymm1, [rdx + 32]
+        vpxor   ymm2, ymm2, [rdx + 64]
+        vpxor   ymm3, ymm3, [rdx + 96]
+        vpor    ymm0, ymm0, ymm1
+        vpor    ymm2, ymm2, ymm3
+        vpor    ymm0, ymm0, ymm2
+        vptest  ymm0, ymm0
+        jnz     @@No
+        add     rcx, 128
+        add     rdx, 128
+        sub     r8, 128
+        jnz     @@Loop
+        mov     eax, 1
+        vzeroupper
+        ret
+
+@@No:
+        XOR     eax, eax
+        vzeroupper
+end;
+
+procedure CopyQuadsAVX2(Source, Target: PByte; Bytes: Integer);
+asm
+        .       NOFRAME
+        cmp     r8d, 128
+        jb      @@Tail
+@@Loop:
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + 32]
+        vmovdqu ymm2, [rcx + 64]
+        vmovdqu ymm3, [rcx + 96]
+        vmovdqu [rdx], ymm0
+        vmovdqu [rdx + 32], ymm1
+        vmovdqu [rdx + 64], ymm2
+        vmovdqu [rdx + 96], ymm3
+        add     rcx, 128
+        add     rdx, 128
+        sub     r8d, 128
+        cmp     r8d, 128
+        jae     @@Loop
+@@Tail:
+        test    r8d, 64
+        jz      @@Pair
+        vmovdqu ymm0, [rcx]
+        vmovdqu ymm1, [rcx + 32]
+        vmovdqu [rdx], ymm0
+        vmovdqu [rdx + 32], ymm1
+        add     rcx, 64
+        add     rdx, 64
+@@Pair:
+        test    r8d, 32
+        jz      @@Single
+        vmovdqu ymm0, [rcx]
+        vmovdqu [rdx], ymm0
+        add     rcx, 32
+        add     rdx, 32
+@@Single:
+        test    r8d, 16
+        jz      @@Done
+        vmovdqu xmm0, [rcx]
+        vmovdqu [rdx], xmm0
+@@Done:
+        vzeroupper
+end;
 
 function SameQuads(A, B: Pointer; Size: NativeInt): Boolean;
 asm

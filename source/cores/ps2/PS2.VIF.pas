@@ -22,10 +22,12 @@
 interface
 
 uses
-  System.SysUtils, System.Math, Core.Snapshots, PS2.Types, PS2.Scheduler,
+  System.SysUtils, System.Math, System.Classes, System.SyncObjs, Core.Snapshots, PS2.Types, PS2.Scheduler,
   PS2.EE.Bus, PS2.DMAC, PS2.VU, PS2.GIF, PS2.VU1Domain;
 
 type
+  TPS2VIFHeldWords = array[0..79] of Cardinal;
+
   TPS2VIFState = record
     STAT, ERR, MARK, CYCLE, MODE, NUM, MASK, CODE, ITOPS, BASE, OFST, TOPS, ITOP, TOP: Cardinal;
     Row, Col: array[0..3] of Cardinal;
@@ -48,9 +50,11 @@ type
     Path3Masked: Boolean;
     // Words the stalled VIF holds (its FIFO and the rest of the current
     // quadword), oldest first.
-    Held: array[0..79] of Cardinal;
+    Held: TPS2VIFHeldWords;
     HeldCount: Integer;
   end;
+
+  PPS2VIFState = ^TPS2VIFState;
 
   // What the VIF registers read from (a copy answers reads later).
   TPS2VIFRegisters = record
@@ -70,6 +74,32 @@ type
     Words, Starts, Unfinished: Int64;
   end;
 
+  // Host-only handoff between the VU1 domain and the EE while it waits.
+  TPS2VIFPreparedSpan = record
+    Offset: Cardinal;
+    First, Count: Integer;
+  end;
+
+  TPS2VIFPreparedCheckpoint = record
+    Count, SpanCount: Integer;
+    // The unchanged FIFO and its count need no per-command copy.
+    After: array[0..SizeOf(TPS2VIFState) - SizeOf(TPS2VIFHeldWords) - SizeOf(Integer) - 1] of Byte;
+  end;
+  PPS2VIFPreparedCheckpoint = ^TPS2VIFPreparedCheckpoint;
+
+  TPS2VIFPreparedPrefix = record
+    Status, Published: Integer;
+    StartWord, Count, VectorCount, SpanCount: Integer;
+    ResumeCount: Integer;
+    Before: TPS2VIFState;
+    Checkpoints: array[0..79] of TPS2VIFPreparedCheckpoint;
+    Spans: array[0..159] of TPS2VIFPreparedSpan;
+    Values: array[0..319] of TPS2Reg128;
+    // One immutable owner checkpoint, claimed independently by the worker.
+    OwnerStatus, OwnerCount: Integer;
+    OwnerAfter: array[0..SizeOf(TPS2VIFState) - SizeOf(TPS2VIFHeldWords) - SizeOf(Integer) - 1] of Byte;
+  end;
+
   TPS2VIF = class(TPS2Device)
   private
     FIndex: Integer;
@@ -85,6 +115,32 @@ type
     // DIRECT data went to the GIF (not yet taken).
     FDirectSent: Boolean;
     FDomain: TPS2VU1Domain;
+  const
+    PrepIdle = 0;
+    PrepReady = 1;
+    PrepWorking = 2;
+    PrepDone = 3;
+    PrepCancelled = 4;
+  private type
+    TPS2VIFInput = (viDirect, viHeld, viHeldRun);
+  private
+    FPrepared: TPS2VIFPreparedPrefix;
+    FPreparedHeldAt: Integer;
+    FPreparedParser: TPS2VIF;
+    FPreparedWorker: TThread;
+    FPreparedWake: TEvent;
+    FPreparedSleeping: Integer;
+    FPreparedWorkerFailed: Boolean;
+    function EnsurePreparedWorker: Boolean;
+    procedure CancelPreparedPrefix;
+    function PreparedPrefixLength(StartWord: Integer): Integer;
+    function PreparedFIFOContains(const Current: TPS2VIFState): Boolean;
+    function PreparedMatches(StartWord: Integer; const Before: TPS2VIFState): Boolean;
+    procedure ExtendPreparedPrefix(StartWord: Integer; const Before: TPS2VIFState);
+    procedure OfferPreparedPrefix(StartWord: Integer; Waiting: Boolean = False);
+    procedure OfferWaitingPrefix;
+    function ApplyPreparedPrefix(var Taken: Integer): Boolean;
+    procedure OfferOwnerCheckpoint(Taken: Integer);
     procedure StartCommand(W: Cardinal);
     // Diagnostics lines, apart: no string temporaries in the hot routines.
     procedure LogStartVU(Address: Cardinal);
@@ -94,8 +150,11 @@ type
     procedure LogUnpack(Cmd: Cardinal; Num, Addr: Integer; Imm: Cardinal);
     function UploadMicroQuads(Data: PCardinal; Available: Integer): Integer;
     procedure UnpackWord(W: Cardinal);
+    function UnpackRawWords(Data: PCardinal; Count: Integer): Integer;
     function UnpackRun(Data: PCardinal; Count: Integer): Integer;
+    procedure WriteContiguous(Data: PCardinal; Target: PPS2Reg128; Kind, Mask: Cardinal; N, WordsPerVector: Integer);
     function UnpackContiguous(Data: PCardinal; Count, WordsPerVector: Integer): Integer;
+    function CompleteUnpackCommand(Data: PCardinal; Count: Integer; Source: TPS2VIFInput = viDirect): Integer;
     function UnpackGroups(Data: PCardinal; Count: Integer): Integer;
     function UnpackPlain(Data: PCardinal; Count, VN, VL, PerVector: Integer; Unsigned: Boolean; CL, WL: Integer): Integer;
     procedure WriteVector(const V: TPS2Reg128);
@@ -103,11 +162,13 @@ type
     procedure FinishCommand;
     procedure StartVU(Address: Cardinal);
     procedure ProcessWord(W: Cardinal);
+    function ConsumePadding(Data: PCardinal; At, Limit: Integer; W: Cardinal): Integer; inline;
     function Stalled: Boolean; inline;
     function Blocked: Boolean;
     function Waits(W: Cardinal): Boolean;
     function Now: Int64; inline;
     function Hold(W: Cardinal): Boolean;
+    function FeedWords(Data: PCardinal; Count, Available: Integer): Integer;
     procedure Release;
   public
     S: TPS2VIFState;
@@ -130,6 +191,9 @@ type
     CommandRingPos: Integer;
     UnfinishedCommands: TArray<Cardinal>;
     constructor Create(Index: Integer; VU: TPS2VUCore; GIF: TPS2GIF; Code, Data: PByte; CodeSize, DataSize: Cardinal);
+    destructor Destroy; override;
+    function PreparedPrefixPending: Boolean; inline;
+    procedure PrepareHeldPrefix;
     procedure Reset;
     // Feeds 32-bit words; a stalled VIF holds them while it has room.
     // Returns how many were taken.
@@ -342,6 +406,38 @@ asm
         jnz     @@Loop
 end;
 
+const
+  TripleMask: array[Boolean, 0..3] of Cardinal = (
+    ($FFFFFFFF, $FFFFFFFF, $FFFFFFFF, 0),
+    ($FFFF, $FFFF, $FFFF, 0)
+  );
+
+// V3-16 packs two vectors into three words. Overlap the two loads
+// inside those twelve bytes, then clear W before adding the row.
+procedure ExpandTriple16(Source: PCardinal; Target: PByte; Row, Mask: PCardinal; Pairs, Stride: Integer);
+asm
+        .       NOFRAME
+        vmovdqu xmm4, [r8]
+        vmovdqu xmm3, [r9]
+        mov     r10d, [rsp + 40]
+        mov     r11d, [rsp + 48]
+@@Loop:
+        vpmovsxwd xmm0, qword ptr[rcx]
+        vmovq   xmm1, qword ptr[rcx + 4]
+        vpsrldq xmm1, xmm1, 2
+        vpmovsxwd xmm1, xmm1
+        vpand   xmm0, xmm0, xmm3
+        vpand   xmm1, xmm1, xmm3
+        vpaddd  xmm0, xmm0, xmm4
+        vpaddd  xmm1, xmm1, xmm4
+        vmovdqu [rdx], xmm0
+        vmovdqu [rdx + r11], xmm1
+        lea     rdx, [rdx + r11 * 2]
+        add     rcx, 12
+        dec     r10d
+        jnz     @@Loop
+end;
+
 procedure ExpandTripleStride(Source: PCardinal; Target: PByte; Row: PCardinal; Count, StrideBytes: Integer);
 asm
         .       NOFRAME
@@ -362,6 +458,77 @@ end;
 
 { TPS2VIF }
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+type
+  TPS2VIFPreparedWorker = class(TThread)
+  private
+    FOwner: TPS2VIF;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(Owner: TPS2VIF);
+  end;
+
+constructor TPS2VIFPreparedWorker.Create(Owner: TPS2VIF);
+begin
+  inherited Create(True);
+  FOwner := Owner;
+  FreeOnTerminate := False;
+end;
+
+procedure TPS2VIFPreparedWorker.Execute;
+begin
+  var Spins := 0;
+  while not Terminated do
+  begin
+    if FOwner.PreparedPrefixPending then
+    begin
+      FOwner.PrepareHeldPrefix;
+      Spins := 0;
+      Continue;
+    end;
+    // A short active burst avoids waking the OS for every launch. Quiescent
+    // periods park. Publish the sleeping flag before the last ready check,
+    // so a submit concurrent with parking cannot lose the wake.
+    if Spins < 512 then
+    begin
+      Inc(Spins);
+      YieldProcessor;
+      Continue;
+    end;
+    StoreShared(FOwner.FPreparedSleeping, 1);
+    if not Terminated and not FOwner.PreparedPrefixPending then
+      FOwner.FPreparedWake.WaitFor(INFINITE);
+    StoreShared(FOwner.FPreparedSleeping, 0);
+    Spins := 0;
+  end;
+end;
+{$ENDIF}
+
+function TPS2VIF.EnsurePreparedWorker: Boolean;
+begin
+  Result := FPreparedWorker <> nil;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if Result or FPreparedWorkerFailed then
+    Exit;
+  try
+    FPreparedWake := TEvent.Create(nil, False, False, '');
+    FPreparedWorker := TPS2VIFPreparedWorker.Create(Self);
+    FPreparedWorker.Start;
+    Result := True;
+  except
+    FPreparedWorkerFailed := True;
+    if FPreparedWorker <> nil then
+    begin
+      FPreparedWorker.Terminate;
+      FPreparedWake.SetEvent;
+      FreeAndNil(FPreparedWorker);
+    end;
+    FreeAndNil(FPreparedWake);
+  end;
+{$ENDIF}
+end;
+
 constructor TPS2VIF.Create(Index: Integer; VU: TPS2VUCore; GIF: TPS2GIF; Code, Data: PByte; CodeSize, DataSize: Cardinal);
 begin
   inherited Create;
@@ -375,8 +542,25 @@ begin
   Reset;
 end;
 
+destructor TPS2VIF.Destroy;
+begin
+  CancelPreparedPrefix;
+  if FPreparedWorker <> nil then
+  begin
+    FPreparedWorker.Terminate;
+    FPreparedWake.SetEvent;
+    FPreparedWorker.WaitFor;
+    FPreparedWorker.Free;
+  end;
+  FPreparedWake.Free;
+  FPreparedParser.Free;
+  inherited;
+end;
+
 procedure TPS2VIF.Reset;
 begin
+  CancelPreparedPrefix;
+  FPreparedHeldAt := -1;
   S := Default(TPS2VIFState);
   FDirectWords := 0;
 end;
@@ -426,6 +610,10 @@ begin
     RunCapturing(Address);
     Exit;
   end;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if (FIndex = 1) and PS2VIFRuns and (FPreparedHeldAt >= 0) and (FDomain <> nil) and FDomain.Ahead then
+    OfferPreparedPrefix(FPreparedHeldAt);
+{$ENDIF}
   if (FIndex = 1) and (FGIF <> nil) and FGIF.Threaded and FGIF.DeferWork
     and (FGIF.TagLog = nil) then
     FVU.RunVIFProgram(Now)
@@ -533,11 +721,13 @@ begin
   if Blocked then
     Exit(True);
   Result := False;
-  if (S.Remaining <> 0) or (FScheduler = nil) or (Now >= FVU.S.BusyUntil) then
+  if (S.Remaining <> 0) or (FScheduler = nil) then
     Exit;
   case (W shr 24) and $7F of
     $10, $11, $13, $14, $15, $17, $4A:
       begin
+        if Now >= FVU.S.BusyUntil then
+          Exit;
         S.WaitVU := True;
         var Event := TPS2Event.VIF0;
         if FIndex = 1 then
@@ -572,13 +762,47 @@ begin
   end;
 end;
 
+// Waits has passed. A plain NOP cannot start a stall or call out.
+// Read each next word after the preceding writes even for aliased input.
+function TPS2VIF.ConsumePadding(Data: PCardinal; At, Limit: Integer; W: Cardinal): Integer;
+begin
+  Result := At;
+  repeat
+    Inc(Words);
+    S.CODE := W;
+    S.Command := 0;
+    Inc(Result);
+    if Result = Limit then
+      Break;
+    W := Data[Result];
+  until W shr 24 <> 0;
+end;
+
 // After a stall cancel: the held words run until the VIF stalls again, then
 // a channel waiting for room goes on.
 procedure TPS2VIF.Release;
 begin
   var Taken := 0;
+  var RetryPrepared := False;
+  var Observed := 0;
   while (Taken < S.HeldCount) and not Waits(S.Held[Taken]) do
   begin
+    // Only revisit an immutable job at a complete command boundary, and
+    // only after the worker has published further progress. Never wait.
+    if RetryPrepared and (S.Remaining = 0) then
+    begin
+      var Published := LoadShared(FPrepared.Published);
+      if Published <> Observed then
+      begin
+        Observed := Published;
+        if ApplyPreparedPrefix(Taken) then
+          Continue;
+      end;
+      RetryPrepared := (LoadShared(FPrepared.Status) in [PrepReady, PrepWorking, PrepDone])
+        and (Taken < FPrepared.StartWord + FPrepared.Count);
+      if RetryPrepared then
+        OfferOwnerCheckpoint(Taken);
+    end;
     // Inside an UNPACK nothing stalls before its last word: whole vectors of
     // the held words at once (as Feed takes them).
     if (S.Remaining > 1) and (S.Command >= $60) and not CaptureUnfinished and not Stalled and not S.WaitVU then
@@ -592,9 +816,44 @@ begin
       end;
     end;
     var W := S.Held[Taken];
+    // Keep every checkpoint opportunity while a preparation is live.
+    if (W shr 24 = 0) and (S.Remaining = 0) and (FIndex = 1) and PS2VIFRuns and not RetryPrepared and not CaptureUnfinished then
+    begin
+      Taken := ConsumePadding(@S.Held[0], Taken, S.HeldCount, W);
+      Continue;
+    end;
+    if (S.Remaining = 0) and ((W shr 24) and $70 = $60) then
+    begin
+      var Source := viHeldRun;
+      if RetryPrepared then
+        Source := viHeld;
+      var Run := CompleteUnpackCommand(@S.Held[Taken], S.HeldCount - Taken, Source);
+      if Run > 0 then
+      begin
+        Inc(Taken, Run);
+        Continue;
+      end;
+    end;
     Inc(Taken);
-    ProcessWord(W);
+    if (FIndex = 1) and (S.Remaining = 0) and (((W shr 24) and $7F) in [$14, $15, $17]) then
+    begin
+      var Previous := FPreparedHeldAt;
+      FPreparedHeldAt := Taken;
+      try
+        ProcessWord(W);
+      finally
+        FPreparedHeldAt := Previous;
+      end;
+      Observed := LoadShared(FPrepared.Published);
+      ApplyPreparedPrefix(Taken);
+      RetryPrepared := (LoadShared(FPrepared.Status) in [PrepReady, PrepWorking, PrepDone])
+        and (Taken < FPrepared.StartWord + FPrepared.Count);
+    end
+    else
+      ProcessWord(W);
   end;
+  if FIndex = 1 then
+    CancelPreparedPrefix;
   if Taken > 0 then
   begin
     Dec(S.HeldCount, Taken);
@@ -603,6 +862,7 @@ begin
   end;
   if Assigned(FOnResume) then
     FOnResume();
+  OfferWaitingPrefix;
 end;
 
 // STCYCL write length; 0 stands for 256.
@@ -631,6 +891,541 @@ begin
   end;
   Result := (Vectors * Bits + 31) div 32;
 end;
+
+// Only the domain publishes/cancels/consumes; the preparation worker claims. A
+// cancelled working slot cannot be reused until the EE has left it.
+procedure TPS2VIF.CancelPreparedPrefix;
+begin
+  while True do
+  begin
+    var Status := LoadShared(FPrepared.Status);
+    case Status of
+      PrepIdle, PrepCancelled:
+        Exit;
+      PrepReady, PrepDone:
+        if TInterlocked.CompareExchange(FPrepared.Status, PrepIdle, Status) = Status then
+          Exit;
+      PrepWorking:
+        if TInterlocked.CompareExchange(FPrepared.Status, PrepCancelled, PrepWorking) = PrepWorking then
+          Exit;
+    end;
+  end;
+end;
+
+// The actual held words after MSCAL; only complete commands without an IRQ,
+// VU/GIF dependency or a read of old VU RAM can be prepared out of order.
+function TPS2VIF.PreparedPrefixLength(StartWord: Integer): Integer;
+begin
+  Result := 0;
+  if (StartWord < 0) or (S.HeldCount - StartWord < 32) then
+    Exit;
+  // A local UNPACK either stops the scan (mode, cycle or short input)
+  // or skips a fixed number of words per vector. Neither can start a
+  // worker job. Only decode setup and count vectors if another format
+  // could actually use the worker.
+  var At := StartWord;
+  while At < S.HeldCount do
+  begin
+    var W := S.Held[At];
+    var Cmd := W shr 24;
+    Inc(At);
+    case Cmd of
+      $00..$05, $07:
+        Continue;
+      $60:
+        begin
+          if ((W shr 16) and $FF) <> 1 then
+            Break;
+          Inc(At);
+        end;
+      $68, $6C, $6E:
+        begin
+          var Num := Integer((W shr 16) and $FF);
+          if Num = 0 then
+            Exit; // 256 vectors cannot fit in the held FIFO.
+          if Cmd = $6C then
+            Inc(At, Num * 4)
+          else if Cmd = $68 then
+            Inc(At, Num * 3)
+          else
+            Inc(At, Num);
+        end;
+      $20, $30, $31, $61..$67, $69..$6B, $6D, $6F:
+        Break;
+    else
+      Exit;
+    end;
+  end;
+  if At >= S.HeldCount then
+    Exit;
+  At := StartWord;
+  var Cycle := S.CYCLE;
+  var Mode := S.MODE;
+  var Vectors := 0;
+  var NeedsWorker := False;
+  while At < S.HeldCount do
+  begin
+    var W := S.Held[At];
+    if (W and $80000000) <> 0 then
+      Break;
+    var Cmd := (W shr 24) and $7F;
+    var Imm := W and $FFFF;
+    var Need := 0;
+    var Num := 0;
+    case Cmd of
+      $00, $02, $03, $04, $07: ;
+      $01: Cycle := Imm;
+      $05: Mode := Imm and 3;
+      $20: Need := 1;
+      $30, $31: Need := 4;
+      $60..$6F:
+        begin
+          var CL := Integer(Cycle and $FF);
+          var WL := CycleWL(Cycle);
+          if (Mode <> 0) or (CL = 0) or (CL <> WL) or (((Cmd and 3) = 3) and ((Cmd and $F) <> $F)) then
+            Break;
+          Num := Integer((W shr 16) and $FF);
+          if Num = 0 then
+            Num := 256;
+          Need := UnpackWordsFor(Cmd, Num, CL, WL);
+        end;
+    else
+      Break;
+    end;
+    if Need > S.HeldCount - At - 1 then
+      Break;
+    // Release can write these formats straight from the held words.
+    // Avoid copying the FIFO and waking a worker just to copy them back.
+    if (Num > 0) and not (Cmd in [$68, $6C, $6E]) and not ((Cmd = $60) and (Num = 1)) then
+      NeedsWorker := True;
+    Inc(At, Need + 1);
+    Inc(Vectors, Num);
+  end;
+  if NeedsWorker and (At - StartWord >= 32) and (Vectors >= 8) then
+    Result := At - StartWord;
+end;
+
+// DMA may have appended further held words while the preparation worker
+// was decoding its immutable input. Every previously held word must still
+// match; the new suffix remains owned by Release and is not prepared here.
+function TPS2VIF.PreparedFIFOContains(const Current: TPS2VIFState): Boolean;
+begin
+  var OldCount := FPrepared.Before.HeldCount;
+  Result := False;
+  if (OldCount < 0) or (Current.HeldCount < OldCount) or (Current.HeldCount > Length(Current.Held)) then
+    Exit;
+  var Bytes: NativeUInt := NativeUInt(OldCount) * SizeOf(Cardinal);
+  if OldCount = Current.HeldCount then
+    Bytes := SizeOf(Current) - (NativeUInt(@Current.Held) - NativeUInt(@Current));
+  Result := CompareMem(@FPrepared.Before.Held[0], @Current.Held[0], Bytes);
+end;
+
+function TPS2VIF.PreparedMatches(StartWord: Integer; const Before: TPS2VIFState): Boolean;
+begin
+  var StateBytes := NativeUInt(@Before.Held) - NativeUInt(@Before);
+  Result := (LoadShared(FPrepared.Status) in [PrepReady, PrepWorking, PrepDone])
+    and (StartWord = FPrepared.StartWord) and (StartWord >= 0)
+    and (FPrepared.Count <= S.HeldCount - StartWord)
+    and CompareMem(@Before, @FPrepared.Before, StateBytes) and PreparedFIFOContains(Before);
+end;
+
+// Only an unclaimed or completed job can grow its immutable snapshot.
+// A completed prefix keeps all of its ordered writes and checkpoints;
+// the next claim starts exactly at its last decoder boundary.
+procedure TPS2VIF.ExtendPreparedPrefix(StartWord: Integer; const Before: TPS2VIFState);
+begin
+  if Before.HeldCount <= FPrepared.Before.HeldCount then
+    Exit;
+  if CaptureUnfinished or ((FGIF <> nil) and (FGIF.TagLog <> nil)) then
+    Exit;
+  var Status := LoadShared(FPrepared.Status);
+  if not (Status in [PrepReady, PrepDone]) then
+    Exit;
+  var Count := PreparedPrefixLength(StartWord);
+  if Count <= FPrepared.Count then
+    Exit;
+  if TInterlocked.CompareExchange(FPrepared.Status, PrepIdle, Status) <> Status then
+    Exit; // The worker claimed the earlier ready prefix.
+  if Status = PrepDone then
+    FPrepared.ResumeCount := FPrepared.Count;
+  Move(Before, FPrepared.Before, SizeOf(Before));
+  FPrepared.Count := Count;
+  StoreShared(FPrepared.OwnerStatus, PrepIdle);
+  StoreShared(FPrepared.Status, PrepReady);
+  if (FPreparedWake <> nil) and (LoadShared(FPreparedSleeping) <> 0) then
+    FPreparedWake.SetEvent;
+end;
+
+procedure TPS2VIF.OfferPreparedPrefix(StartWord: Integer; Waiting: Boolean);
+begin
+  // Only the domain can publish a job. An idle slot needs no match or
+  // cancellation, so reject short or bulk-only input before copying it.
+  var Count := -1;
+  if LoadShared(FPrepared.Status) = PrepIdle then
+  begin
+    Count := PreparedPrefixLength(StartWord);
+    if Count = 0 then
+      Exit;
+  end;
+  var Before: TPS2VIFState;
+  Move(S, Before, SizeOf(Before));
+  if Waiting then
+  begin
+    // Predict the launch's double-buffer switch for this snapshot only.
+    Before.WaitVU := False;
+    Before.CODE := Before.Held[0];
+    Before.TOP := Before.TOPS;
+    Before.ITOP := Before.ITOPS;
+    Before.DBF := not Before.DBF;
+    if Before.DBF then
+      Before.TOPS := (Before.BASE + Before.OFST) and $3FF
+    else
+      Before.TOPS := Before.BASE and $3FF;
+  end;
+  // The no-IRQ launch's FinishCommand (after RunProgram) clears these.
+  Before.Command := 0;
+  Before.Remaining := 0;
+  // The domain never waits for a previously claimed job; keep a matching
+  // earlier preparation alive through the actual launch instead.
+  if PreparedMatches(StartWord, Before) then
+  begin
+    ExtendPreparedPrefix(StartWord, Before);
+    Exit;
+  end;
+  CancelPreparedPrefix;
+  if (LoadShared(FPrepared.Status) <> PrepIdle) or (FIndex <> 1) or (FDataMask <> $3FFF)
+    or (FCodeMask <> $3FFF) or (FData = nil) or CaptureUnfinished or Stalled
+    or Before.StallNext or Before.StopNext or Before.WaitVU or ((Before.CODE and $80000000) <> 0) then
+    Exit;
+  if (NativeUInt(FData) < NativeUInt(Self) + NativeUInt(InstanceSize))
+    and (NativeUInt(Self) < NativeUInt(FData) + FDataMask + 1) then
+    Exit;
+  if (FGIF <> nil) and (FGIF.TagLog <> nil) then
+    Exit;
+  if Count < 0 then
+  begin
+    Count := PreparedPrefixLength(StartWord);
+    if Count = 0 then
+      Exit;
+  end;
+  if (FDomain <> nil) and not EnsurePreparedWorker then
+    Exit;
+  FPrepared.StartWord := StartWord;
+  FPrepared.ResumeCount := 0;
+  StoreShared(FPrepared.Published, 0);
+  FPrepared.Count := Count;
+  // Both offers copy the live held FIFO before changing decoder fields.
+  // Its immutable snapshot is also the worker's exact input.
+  Assert((Before.HeldCount = S.HeldCount) and CompareMem(@Before.Held[0], @S.Held[0], SizeOf(S.Held)));
+  Move(Before, FPrepared.Before, SizeOf(Before));
+  StoreShared(FPrepared.OwnerStatus, PrepIdle);
+  StoreShared(FPrepared.Status, PrepReady);
+  if (FPreparedWake <> nil) and (LoadShared(FPreparedSleeping) <> 0) then
+    FPreparedWake.SetEvent;
+end;
+
+// As soon as a waiting MSCAL has enough complete independent commands
+// behind it, start preparing that immutable prefix. More held words may
+// arrive before the actual launch; neither the worker's input nor the
+// later verification of the original decoder state changes.
+procedure TPS2VIF.OfferWaitingPrefix;
+begin
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if (FIndex <> 1) or not PS2VIFRuns or (FDomain = nil) or not FDomain.Ahead
+    or not S.WaitVU or (S.Remaining <> 0) or (S.HeldCount < 33)
+    or Stalled or S.StallNext or S.StopNext or CaptureUnfinished then
+    Exit;
+  var W := S.Held[0];
+  if ((W and $80000000) <> 0) or not (((W shr 24) and $7F) in [$14, $15, $17]) then
+    Exit;
+  OfferPreparedPrefix(1, True);
+{$ENDIF}
+end;
+
+// The owner already retired these complete commands in order. Publish
+// its exact decoder state once, without waiting for a previous checkpoint.
+procedure TPS2VIF.OfferOwnerCheckpoint(Taken: Integer);
+begin
+  if (LoadShared(FPrepared.OwnerStatus) <> PrepIdle) or
+    not (LoadShared(FPrepared.Status) in [PrepReady, PrepWorking]) then
+    Exit;
+  var Consumed := Taken - FPrepared.StartWord;
+  if (Consumed <= 0) or (Consumed >= FPrepared.Count) or (S.Remaining <> 0) or
+    CaptureUnfinished or Stalled or S.WaitVU or S.StallNext or S.StopNext then
+    Exit;
+  var Published := LoadShared(FPrepared.Published);
+  if (Published > 0) and (FPrepared.Checkpoints[Published - 1].Count >= Consumed) then
+    Exit;
+  var StateBytes := NativeUInt(@S.Held) - NativeUInt(@S);
+  if (FPrepared.Count > S.HeldCount - FPrepared.StartWord) or
+    not PreparedFIFOContains(S) then
+    Exit;
+  FPrepared.OwnerCount := Consumed;
+  Move(S, FPrepared.OwnerAfter[0], StateBytes);
+  StoreShared(FPrepared.OwnerStatus, PrepReady);
+end;
+
+function TPS2VIF.PreparedPrefixPending: Boolean;
+begin
+  Result := LoadShared(FPrepared.Status) = PrepReady;
+end;
+
+// Runs on the preparation worker. Use the original VIF decoder
+// against private RAM, retaining the vector writes in command order (even
+// if two commands write the same vector). This parser has no VU or GIF.
+procedure TPS2VIF.PrepareHeldPrefix;
+
+  // The private decoder writes directly into the unpublished suffix of
+  // Values. Record the real guest addresses and split only at RAM wrap.
+  function AppendVectors(Addr, Num: Integer): Boolean;
+  begin
+    Result := False;
+    if (Num < 0) or (FPrepared.VectorCount + Num > Length(FPrepared.Values)) then
+      Exit;
+    while Num > 0 do
+    begin
+      if FPrepared.SpanCount >= Length(FPrepared.Spans) then
+        Exit;
+      var Offset := (Cardinal(Addr) * 16) and FDataMask;
+      var Count := Min(Num, Integer((FDataMask + 1 - Offset) div 16));
+      var Index := FPrepared.VectorCount;
+      var Span := FPrepared.SpanCount;
+      FPrepared.Spans[Span].Offset := Offset;
+      FPrepared.Spans[Span].First := Index;
+      FPrepared.Spans[Span].Count := Count;
+      Inc(FPrepared.SpanCount);
+      Inc(FPrepared.VectorCount, Count);
+      Inc(Addr, Count);
+      Dec(Num, Count);
+    end;
+    Result := True;
+  end;
+
+begin
+  if TInterlocked.CompareExchange(FPrepared.Status, PrepWorking, PrepReady) <> PrepReady then
+    Exit;
+  var Success := False;
+  try
+    if FPreparedParser = nil then
+      FPreparedParser := TPS2VIF.Create(1, nil, nil, nil, @FPrepared.Values[0], FCodeMask + 1, FDataMask + 1);
+    var Parser := FPreparedParser;
+    var StateBytes := NativeUInt(@Parser.S.Held) - NativeUInt(@Parser.S);
+    // Prepared commands use ProcessWord, never the private parser's FIFO.
+    var Input: PCardinal := @FPrepared.Before.Held[FPrepared.StartWord];
+    var At := FPrepared.ResumeCount;
+    var Published := 0;
+    if At = 0 then
+    begin
+      Move(FPrepared.Before, Parser.S, StateBytes);
+      FPrepared.VectorCount := 0;
+      FPrepared.SpanCount := 0;
+    end
+    else
+    begin
+      Published := LoadShared(FPrepared.Published);
+      if (Published <= 0) or (Published > Length(FPrepared.Checkpoints)) or
+        (FPrepared.Checkpoints[Published - 1].Count <> At) or (At >= FPrepared.Count) then
+        raise EInvalidOpException.Create('Invalid VIF prepared continuation');
+      Move(FPrepared.Checkpoints[Published - 1].After[0], Parser.S, StateBytes);
+    end;
+    Parser.Words := At;
+    // Independent commands do not change the held FIFO. Checkpoints need
+    // only the decoder state preceding that unchanged portion of S.
+    Assert(StateBytes <= SizeOf(FPrepared.Checkpoints[0].After));
+    var Valid := True;
+    while At < FPrepared.Count do
+    begin
+      // A cancelled job owns its slot until it leaves. No remaining
+      // private command can be consumed by the domain after cancellation.
+      if LoadShared(FPrepared.Status) = PrepCancelled then
+        Break;
+      if (LoadShared(FPrepared.OwnerStatus) = PrepReady) and
+        (TInterlocked.CompareExchange(FPrepared.OwnerStatus, PrepWorking, PrepReady) = PrepReady) then
+      begin
+        var OwnerCount := FPrepared.OwnerCount;
+        if (OwnerCount > At) and (OwnerCount < FPrepared.Count) then
+        begin
+          // The owner already made these RAM writes. Skip their private
+          // decode and publish the exact boundary without adding spans.
+          Move(FPrepared.OwnerAfter[0], Parser.S, StateBytes);
+          Assert(Parser.S.Remaining = 0);
+          At := OwnerCount;
+          Parser.Words := At;
+          var Checkpoint: PPS2VIFPreparedCheckpoint := @FPrepared.Checkpoints[Published];
+          Checkpoint.Count := At;
+          Checkpoint.SpanCount := FPrepared.SpanCount;
+          Move(Parser.S, Checkpoint.After, StateBytes);
+          Inc(Published);
+          StoreShared(FPrepared.Published, Published);
+        end;
+        StoreShared(FPrepared.OwnerStatus, PrepIdle);
+      end;
+      var W := Input[At];
+      Inc(At);
+      Parser.ProcessWord(W);
+      var Cmd := (W shr 24) and $7F;
+      var Addr := Parser.S.UnpackAddr;
+      if Cmd >= $60 then
+      begin
+        var CL := Integer(Parser.S.CYCLE and $FF);
+        var Num := Integer(Parser.S.NUM);
+        // No destination is read and every vector increments the address
+        // by one. Recheck the entire bounded destination before decoding.
+        if ((Cmd and $10) <> 0) or (Parser.S.MODE <> 0) or (CL = 0) or (CL <> CycleWL(Parser.S.CYCLE))
+          or (Num <= 0) or (Num > Length(FPrepared.Values) - FPrepared.VectorCount) then
+        begin
+          Valid := False;
+          Break;
+        end;
+        Parser.S.UnpackAddr := FPrepared.VectorCount;
+      end;
+      var Need := Parser.S.Remaining;
+      if (Need < 0) or (Need > FPrepared.Count - At) then
+      begin
+        Valid := False;
+        Break;
+      end;
+      var Past := At + Need;
+      // The private job already proved independent unmasked equal-cycle
+      // commands. Whole-word vectors can include the original final word.
+      if (Cmd in [$60, $64, $65, $68, $6C, $6D, $6E]) and (Need > 0) then
+      begin
+        var Run := Parser.UnpackRun(@Input[At], Need);
+        if Run > 0 then
+        begin
+          Inc(At, Run);
+          Dec(Parser.S.Remaining, Run);
+          if Parser.S.Remaining = 0 then
+            Parser.FinishCommand;
+        end;
+      end;
+      while At < Past do
+      begin
+        // As Release: use the existing complete-vector unpacker, leaving
+        // the command's final data word to the original ProcessWord.
+        if (Cmd >= $60) and (Parser.S.Remaining > 1) then
+        begin
+          var Run := Parser.UnpackRun(@Input[At], Min(Past - At, Parser.S.Remaining - 1));
+          if Run > 0 then
+          begin
+            Inc(At, Run);
+            Dec(Parser.S.Remaining, Run);
+            Continue;
+          end;
+        end;
+        Parser.ProcessWord(Input[At]);
+        Inc(At);
+      end;
+      if Cmd >= $60 then
+      begin
+        var Num := Parser.S.UnpackCount;
+        if (Num <> Integer(Parser.S.NUM)) or (Parser.S.UnpackAddr <> FPrepared.VectorCount + Num) then
+        begin
+          Valid := False;
+          Break;
+        end;
+        // Restore the exact original guest decoder address before publishing.
+        Parser.S.UnpackAddr := Addr + Num;
+        if not AppendVectors(Addr, Num) then
+        begin
+          Valid := False;
+          Break;
+        end;
+      end;
+      if (FPrepared.VectorCount > 0) and (Parser.S.Remaining = 0) and (Parser.Words = At) then
+      begin
+        var Checkpoint: PPS2VIFPreparedCheckpoint := @FPrepared.Checkpoints[Published];
+        Checkpoint.Count := At;
+        Checkpoint.SpanCount := FPrepared.SpanCount;
+        Move(Parser.S, Checkpoint.After, StateBytes);
+        Inc(Published);
+        StoreShared(FPrepared.Published, Published);
+      end;
+    end;
+    Success := Valid and (At = FPrepared.Count) and (Parser.S.Remaining = 0) and (Parser.Words = FPrepared.Count)
+      and (FPrepared.VectorCount > 0) and (Published > 0) and (FPrepared.Checkpoints[Published - 1].Count = FPrepared.Count);
+  except
+    // A private preparation is optional: the original parser still runs.
+    Success := False;
+  end;
+  if Success and (TInterlocked.CompareExchange(FPrepared.Status, PrepDone, PrepWorking) = PrepWorking) then
+    Exit;
+  StoreShared(FPrepared.Status, PrepIdle);
+end;
+
+// Back on the domain, after MSCAL has actually finished. Only consume a
+// completed job at its exact FIFO position and with the live state/bytes it
+// used. Otherwise let Release take the ordinary path without waiting.
+function TPS2VIF.ApplyPreparedPrefix(var Taken: Integer): Boolean;
+begin
+  Result := False;
+  var Status := LoadShared(FPrepared.Status);
+  if not (Status in [PrepReady, PrepWorking, PrepDone]) or (Taken < FPrepared.StartWord) then
+    Exit;
+  var Consumed := Taken - FPrepared.StartWord;
+  if Consumed >= FPrepared.Count then
+  begin
+    CancelPreparedPrefix;
+    Exit;
+  end;
+  var StateBytes := NativeUInt(@S.Held) - NativeUInt(@S);
+  // The held FIFO is not compacted until Release leaves. The original
+  // offer and every later checkpoint must still refer to the old prefix;
+  // later appended words will be processed by the original decoder.
+  if (FPrepared.Count > S.HeldCount - FPrepared.StartWord) or
+    not PreparedFIFOContains(S) or
+    ((Consumed = 0) and not CompareMem(@FPrepared.Before, @S, StateBytes)) then
+  begin
+    CancelPreparedPrefix;
+    Exit;
+  end;
+  Status := LoadShared(FPrepared.Status);
+  if (Status = PrepReady) and (FPrepared.ResumeCount = 0) then
+    Exit;
+  var Published := LoadShared(FPrepared.Published);
+  if not (Status in [PrepReady, PrepWorking, PrepDone]) or (Published > Length(FPrepared.Checkpoints)) then
+  begin
+    CancelPreparedPrefix;
+    Exit;
+  end;
+  if Published <= 0 then
+    Exit;
+  var Checkpoint: PPS2VIFPreparedCheckpoint := @FPrepared.Checkpoints[Published - 1];
+  var Count := Checkpoint.Count;
+  var SpanCount := Checkpoint.SpanCount;
+  if Count <= Consumed then
+    Exit; // The worker has not yet reached a later command.
+  // A published checkpoint and all preceding spans are immutable. If the
+  // owner ran some original commands itself, require their exact terminal
+  // local state before using only the subsequent predicted writes.
+  var FirstSpan := 0;
+  if Consumed <> 0 then
+  begin
+    var K := 0;
+    while FPrepared.Checkpoints[K].Count < Consumed do
+      Inc(K);
+    var Before: PPS2VIFPreparedCheckpoint := @FPrepared.Checkpoints[K];
+    if (Before.Count <> Consumed) or not CompareMem(@Before.After[0], @S, StateBytes) then
+    begin
+      CancelPreparedPrefix;
+      Exit;
+    end;
+    FirstSpan := Before.SpanCount;
+  end;
+  Assert((Status <> PrepDone) or (Count = FPrepared.Count));
+  for var K := FirstSpan to SpanCount - 1 do
+  begin
+    var Span := FPrepared.Spans[K];
+    Move(FPrepared.Values[Span.First], (FData + Span.Offset)^, Span.Count * SizeOf(TPS2Reg128));
+  end;
+  Move(Checkpoint.After[0], S, StateBytes);
+  Inc(Taken, Count - Consumed);
+  Inc(Words, Count - Consumed);
+  Result := True;
+  if Count = FPrepared.Count then
+    CancelPreparedPrefix;
+end;
+
 
 procedure TPS2VIF.StartCommand(W: Cardinal);
 begin
@@ -801,6 +1596,112 @@ begin
   end;
 end;
 
+// Both callers validate the full input, mask and non-wrapping destination.
+procedure TPS2VIF.WriteContiguous(Data: PCardinal; Target: PPS2Reg128; Kind, Mask: Cardinal; N, WordsPerVector: Integer);
+begin
+  var Unsigned := (S.CODE and $4000) <> 0;
+  case Kind of
+    $0:
+      begin
+        // A single S-32 vector repeats its word in all four lanes.
+        var Pair := UInt64(Data^) or (UInt64(Data^) shl 32);
+        Target.Lo := Pair;
+        Target.Hi := Pair;
+        Inc(Data);
+      end;
+    $C:
+      Move(Data^, Target^, N * 16);
+    $8:
+      begin
+        var W: Cardinal := 0;
+        if Mask <> 0 then
+          W := S.Row[3];
+        for var I := 0 to N - 1 do
+        begin
+          Target.UW[0] := Data[0];
+          Target.UW[1] := Data[1];
+          Target.UW[2] := Data[2];
+          Target.UW[3] := W;
+          Inc(Data, 3);
+          Inc(Target);
+        end;
+      end;
+    $5:
+      begin
+        var R2 := S.Row[2];
+        var R3 := S.Row[3];
+        if Mask and $30 = $20 then
+          R2 := S.Col[0];
+        if Mask and $C0 = $80 then
+          R3 := S.Col[0];
+        for var I := 0 to N - 1 do
+        begin
+          if Unsigned then
+          begin
+            Target.UW[0] := PWord(Data)[0];
+            Target.UW[1] := PWord(Data)[1];
+          end
+          else
+          begin
+            Target.SW[0] := PSmallInt(Data)[0];
+            Target.SW[1] := PSmallInt(Data)[1];
+          end;
+          // V2 repeats X and Y wherever the mask selects input data.
+          if Mask and $30 = 0 then
+            R2 := Target.UW[0];
+          if Mask and $C0 = 0 then
+            R3 := Target.UW[1];
+          Target.UW[2] := R2;
+          Target.UW[3] := R3;
+          Inc(Data);
+          Inc(Target);
+        end;
+      end;
+    $E:
+      begin
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+        // The entire source and destination ranges are disjoint here.
+        if (FIndex = 1) and (N >= 8) and PS2VectorAVX2 then
+        begin
+          if Unsigned then
+            ExpandBytesRow(Data, PByte(Target), @ZeroRow[0], N)
+          else
+            ExpandByteSStride(Data, PByte(Target), @ZeroRow[0], N, 16);
+          Exit;
+        end;
+{$ENDIF}
+        for var I := 0 to N - 1 do
+        begin
+          if Unsigned then
+          begin
+            Target.UW[0] := PByte(Data)[0];
+            Target.UW[1] := PByte(Data)[1];
+            Target.UW[2] := PByte(Data)[2];
+            Target.UW[3] := PByte(Data)[3];
+          end
+          else
+          begin
+            Target.SW[0] := PShortInt(Data)[0];
+            Target.SW[1] := PShortInt(Data)[1];
+            Target.SW[2] := PShortInt(Data)[2];
+            Target.SW[3] := PShortInt(Data)[3];
+          end;
+          Inc(Data);
+          Inc(Target);
+        end;
+      end;
+  end;
+  // For 32-bit elements the last vector remains in UnpackWords as usual.
+  if (Kind and 3) = 0 then
+  begin
+    if Kind = $C then
+      Inc(Data, N * WordsPerVector);
+    Dec(Data, WordsPerVector);
+    for var K := 0 to WordsPerVector - 1 do
+      S.UnpackWords[K] := Data[K];
+  end;
+end;
+
 // Whole vectors in a contiguous part of VU memory, with no row arithmetic
 // and either no mask or a fixed row in z/w. No callback observes progress
 // within the run: update the write-cycle counters once for all its vectors.
@@ -824,7 +1725,17 @@ begin
         Exit;
     $5:
       if Mask <> $50 then
-        Exit;
+      begin
+        // X and Y take the data. A protected field or a changing column
+        // needs the ordinary per-vector mask lookup.
+        if (FIndex <> 1) or (S.Command <> $75) or (FDataMask <> $3FFF) or ((Mask and $F) <> 0)
+          or ((Mask and $30) = $30) or ((Mask and $C0) = $C0) then
+          Exit;
+        if ((Mask and $30) = $20) or ((Mask and $C0) = $80) then
+          for var I := 1 to Min(WL - 1, 3) do
+            if S.Col[I] <> S.Col[0] then
+              Exit;
+      end;
     $8:
       if (Mask <> 0) and (Mask <> $40) then
         Exit;
@@ -845,82 +1756,84 @@ begin
   var TargetEnd := NativeUInt(Target) + NativeUInt(N * 16);
   if (NativeUInt(Data) < TargetEnd) and (NativeUInt(Target) < SourceEnd) then
     Exit;
-  var Unsigned := (S.CODE and $4000) <> 0;
-  case Kind of
-    $C:
-      Move(Data^, Target^, N * 16);
-    $8:
-      begin
-        var W: Cardinal := 0;
-        if Mask <> 0 then
-          W := S.Row[3];
-        for var I := 0 to N - 1 do
-        begin
-          Target.UW[0] := Data[0];
-          Target.UW[1] := Data[1];
-          Target.UW[2] := Data[2];
-          Target.UW[3] := W;
-          Inc(Data, 3);
-          Inc(Target);
-        end;
-      end;
-    $5:
-      begin
-        var R2 := S.Row[2];
-        var R3 := S.Row[3];
-        for var I := 0 to N - 1 do
-        begin
-          if Unsigned then
-          begin
-            Target.UW[0] := PWord(Data)[0];
-            Target.UW[1] := PWord(Data)[1];
-          end
-          else
-          begin
-            Target.SW[0] := PSmallInt(Data)[0];
-            Target.SW[1] := PSmallInt(Data)[1];
-          end;
-          Target.UW[2] := R2;
-          Target.UW[3] := R3;
-          Inc(Data);
-          Inc(Target);
-        end;
-      end;
-    $E:
-      for var I := 0 to N - 1 do
-      begin
-        if Unsigned then
-        begin
-          Target.UW[0] := PByte(Data)[0];
-          Target.UW[1] := PByte(Data)[1];
-          Target.UW[2] := PByte(Data)[2];
-          Target.UW[3] := PByte(Data)[3];
-        end
-        else
-        begin
-          Target.SW[0] := PShortInt(Data)[0];
-          Target.SW[1] := PShortInt(Data)[1];
-          Target.SW[2] := PShortInt(Data)[2];
-          Target.SW[3] := PShortInt(Data)[3];
-        end;
-        Inc(Data);
-        Inc(Target);
-      end;
-  end;
-  // For 32-bit elements the last vector remains in UnpackWords as usual.
-  if (Kind and 3) = 0 then
+  if (Kind = $5) and (Mask <> $50) then
   begin
-    if Kind = $C then
-      Inc(Data, N * WordsPerVector);
-    Dec(Data, WordsPerVector);
-    for var K := 0 to WordsPerVector - 1 do
-      S.UnpackWords[K] := Data[K];
+    var Owner := NativeUInt(Self);
+    var Past := Owner + NativeUInt(InstanceSize);
+    if ((NativeUInt(Target) < Past) and (Owner < TargetEnd)) or
+      ((NativeUInt(Data) < Past) and (Owner < SourceEnd) and
+      ((NativeUInt(Data) < NativeUInt(@S.Held[0])) or (SourceEnd > NativeUInt(@S.Held[0]) + SizeOf(S.Held)))) then
+      Exit;
   end;
+  WriteContiguous(Data, Target, Kind, Mask, N, WordsPerVector);
   Inc(S.UnpackAddr, N);
   Inc(S.UnpackCount, N);
   S.CycleWritten := (S.CycleWritten + N) mod WL;
   Result := N * WordsPerVector;
   Inc(Self.Words, Result);
+end;
+
+// A DMA cut can split an unmasked V4-32 vector at any word. Commit
+// only complete vectors and retain the exact last four decoder words.
+function TPS2VIF.UnpackRawWords(Data: PCardinal; Count: Integer): Integer;
+begin
+  Result := 0;
+  if (FIndex <> 1) or (S.MODE <> 0) or (FDataMask <> $3FFF) or (FData = nil) or
+    (Count < 2) or (Count > 1024) or (S.NUM > 256) or (S.UnpackCount < 0) or (S.UnpackCount > 256) or
+    (S.UnpackBits <> 0) or not (S.UnpackBitCount in [0, 32, 64, 96]) or (Words > High(Int64) - Count) then
+    Exit;
+  var CL := Integer(S.CYCLE and $FF);
+  if (CL = 0) or (CL <> CycleWL(S.CYCLE)) or (S.CycleWritten < 0) or (S.CycleWritten >= CL) then
+    Exit;
+  var Pending := S.UnpackBitCount shr 5;
+  var Total := Pending + Count;
+  var Vectors := Total div 4;
+  if (Total > (Integer(S.NUM) - S.UnpackCount) * 4) or (S.UnpackAddr < 0) or (S.UnpackAddr > $7FF) then
+    Exit;
+  var Offset := S.UnpackAddr and $3FF;
+  if Offset + Vectors > $400 then
+    Exit;
+  var Src := NativeUInt(Data);
+  var Dst := NativeUInt(FData);
+  var Bytes := NativeUInt(Count * 4);
+  if (Src > High(NativeUInt) - Bytes) or (Dst > High(NativeUInt) - $4000) then
+    Exit;
+  var OwnerEnd := NativeUInt(Self) + NativeUInt(InstanceSize);
+  if ((Dst < OwnerEnd) and (NativeUInt(Self) < Dst + $4000)) or
+    ((Src < Dst + $4000) and (Dst < Src + Bytes)) then
+    Exit;
+  // The held suffix is immutable until Release compacts it. Other
+  // aliases of the decoder can see intermediate counter writes.
+  if (Src < OwnerEnd) and (NativeUInt(Self) < Src + Bytes) then
+    if (Src < NativeUInt(@S.Held[0])) or (Src + Bytes > NativeUInt(@S.Held[0]) + SizeOf(S.Held)) then
+      Exit;
+  var Target := PPS2Reg128(FData + Offset * 16);
+  var At := 0;
+  if Pending <> 0 then
+  begin
+    At := Min(4 - Pending, Count);
+    Move(Data^, S.UnpackWords[Pending], At * 4);
+    if Vectors > 0 then
+    begin
+      Move(S.UnpackWords[0], Target^, 16);
+      Inc(Target);
+    end;
+  end;
+  var Whole := (Count - At) div 4;
+  if Whole > 0 then
+  begin
+    Move(Data[At], Target^, Whole * 16);
+    Inc(At, Whole * 4);
+    Move(Data[At - 4], S.UnpackWords[0], 16);
+  end;
+  if At < Count then
+    Move(Data[At], S.UnpackWords[0], (Count - At) * 4);
+  S.UnpackBitCount := (Total and 3) * 32;
+  Inc(S.UnpackAddr, Vectors);
+  Inc(S.UnpackCount, Vectors);
+  S.CycleWritten := (S.CycleWritten + Vectors) mod CL;
+  Inc(Words, Count);
+  Result := Count;
 end;
 
 // UnpackWord for many words at once where each vector takes whole words
@@ -932,6 +1845,12 @@ function TPS2VIF.UnpackRun(Data: PCardinal; Count: Integer): Integer;
 begin
   Result := 0;
   var Cmd := S.Command;
+  if (Cmd = $6C) and ((S.UnpackBitCount <> 0) or (Count and 3 <> 0)) and PS2VIFRuns then
+  begin
+    Result := UnpackRawWords(Data, Count);
+    if Result > 0 then
+      Exit;
+  end;
   if (S.UnpackBitCount <> 0) or (S.UnpackBits <> 0) or not PS2VIFRuns then
     Exit;
   var VN := Integer((Cmd shr 2) and 3);
@@ -1300,6 +2219,45 @@ begin
   if (WL > CL) and (CL > 0) then
     Exit;
   var Unsigned := (S.CODE and $4000) <> 0;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+  if (Cmd = $69) and (FIndex = 1) and (FDataMask = $3FFF) and (S.MODE <= 1)
+    and ((CL = WL) or ((WL = 1) and (CL > 1))) and (S.CycleWritten >= 0) and (S.CycleWritten < WL)
+    and (S.UnpackAddr >= 0) and (S.UnpackAddr < $100000) and (S.UnpackCount >= 0)
+    and (S.NUM <= 256) and (Count >= 6) and PS2VectorAVX2 then
+  begin
+    var Pairs := Min(Count div 3, (Integer(S.NUM) - S.UnpackCount) div 2);
+    var Stride := 1;
+    if CL <> WL then
+      Stride := CL;
+    var Offset := S.UnpackAddr and $3FF;
+    if (Pairs >= 2) and (Offset + (2 * Pairs - 1) * Stride < $400) then
+    begin
+      var Input := NativeUInt(Data);
+      var Target := NativeUInt(FData);
+      var Owner := NativeUInt(Self);
+      var Bytes := NativeUInt(Pairs * 12);
+      // Held words are immutable here. Aliased input still needs to
+      // observe the preceding vector store and decoder state changes.
+      if (Input <= High(NativeUInt) - Bytes) and (Target <= High(NativeUInt) - $4000)
+        and ((Input + Bytes <= Target) or (Input >= Target + $4000))
+        and ((Target + $4000 <= Owner) or (Target >= Owner + NativeUInt(InstanceSize)))
+        and ((Input + Bytes <= Owner) or (Input >= Owner + NativeUInt(InstanceSize))
+          or ((Input >= NativeUInt(@S.Held[0])) and (Input + Bytes <= NativeUInt(@S.Held[0]) + SizeOf(S.Held)))) then
+      begin
+        var Row: PCardinal := @ZeroRow[0];
+        if S.MODE = 1 then
+          Row := @S.Row[0];
+        ExpandTriple16(Data, FData + Offset * 16, Row, @TripleMask[Unsigned, 0], Pairs, Stride * 16);
+        Inc(S.UnpackAddr, 2 * Pairs * Stride);
+        Inc(S.UnpackCount, 2 * Pairs);
+        S.CycleWritten := (S.CycleWritten + 2 * Pairs) mod WL;
+        Result := 3 * Pairs;
+        Inc(Self.Words, Result);
+        Exit;
+      end;
+    end;
+  end;
+{$ENDIF}
   var ElemBits := 32 shr VL;
   var Mask := (Cardinal(1) shl ElemBits) - 1;
   var Sign := Cardinal(1) shl (ElemBits - 1);
@@ -1461,7 +2419,143 @@ begin
   FDirectSent := False;
 end;
 
+// The current boundary has already passed Waits. Independent complete
+// unmasked commands can finish in one run, including their original IRQ.
+function TPS2VIF.CompleteUnpackCommand(Data: PCardinal; Count: Integer; Source: TPS2VIFInput): Integer;
+begin
+  Result := 0;
+  if not PS2VIFRuns or (FIndex <> 1) or (FData = nil) or (FDataMask <> $3FFF) or
+    (Count < 2) or (S.Remaining <> 0) or ((S.HeldCount <> 0) and (Source = viDirect)) or CaptureUnfinished or (S.MODE <> 0) then
+    Exit;
+  var W := Data^;
+  var Cmd := (W shr 24) and $7F;
+  var PerVector: Integer;
+  case Cmd of
+    $60, $65, $6E:
+      PerVector := 1;
+    $64, $6D:
+      PerVector := 2;
+    $68:
+      PerVector := 3;
+    $6C:
+      PerVector := 4;
+  else
+    Exit;
+  end;
+  var CL := Integer(S.CYCLE and $FF);
+  if (CL = 0) or (CL <> CycleWL(S.CYCLE)) or ((FGIF <> nil) and (FGIF.TagLog <> nil)) then
+    Exit;
+  var Num := Integer((W shr 16) and $FF);
+  if Num = 0 then
+    Num := 256;
+  var Need := Num * PerVector;
+  if (Need >= Count) or (Words > High(Int64) - Need - 1) or
+    ((W and $8000 <> 0) and (S.TOPS > $3FF)) then
+    Exit;
+  var Input := NativeUInt(Data);
+  var Target := NativeUInt(FData);
+  var Owner := NativeUInt(Self);
+  var OwnerEnd := Owner + NativeUInt(InstanceSize);
+  if (NativeUInt(Count) > High(NativeUInt) div 4) or (Target > High(NativeUInt) - $4000) then
+    Exit;
+  var Bytes := NativeUInt(Count) * 4;
+  if Input > High(NativeUInt) - Bytes then
+    Exit;
+  var InputEnd := Input + Bytes;
+  if ((Input < Target + $4000) and (Target < InputEnd)) or
+    ((Target < OwnerEnd) and (Owner < Target + $4000)) then
+    Exit;
+  if Source <> viDirect then
+  begin
+    // Release owns this immutable FIFO suffix until the original compaction.
+    if (S.HeldCount > Length(S.Held)) or (Input < NativeUInt(@S.Held[0])) or
+      (InputEnd > NativeUInt(@S.Held[0]) + NativeUInt(S.HeldCount) * 4) then
+      Exit;
+  end
+  else if (Input < OwnerEnd) and (Owner < InputEnd) then
+    Exit;
+  // The header already supplies the exact count and format. No fill,
+  // skip or interrupt can occur before the entire payload is written.
+  if (Cmd in [$68, $6C, $6E]) or ((Cmd = $60) and (Num = 1)) then
+  begin
+    var Addr := Integer(W and $3FF);
+    if (W and $8000) <> 0 then
+      Inc(Addr, Integer(S.TOPS));
+    var Offset := Addr and $3FF;
+    if Offset + Num <= $400 then
+    begin
+      // Release owns the entire checked suffix. Continue only across
+      // local boundaries without IRQ, checkpoint, stall or cycle change.
+      while True do
+      begin
+        S.CODE := W;
+        WriteContiguous(Data + Result + 1, PPS2Reg128(FData + Offset * 16), Cmd and $F, 0, Num, PerVector);
+        S.NUM := Cardinal(Num);
+        S.UnpackAddr := Addr + Num;
+        S.UnpackCount := Num;
+        S.CycleIndex := 0;
+        S.CycleWritten := Num mod CL;
+        S.UnpackBits := 0;
+        S.UnpackBitCount := 0;
+        Inc(Result, Need + 1);
+        Inc(Words, Need + 1);
+        FinishCommand;
+        if (Source <> viHeldRun) or ((W and $80000000) <> 0) or (Result >= Count) then
+          Exit;
+        if (S.TOPS > $3FF) or (Words > High(Int64) - (Count - Result)) or ((FGIF <> nil) and (FGIF.TagLog <> nil)) then
+          Exit;
+        while (Result < Count) and (Data[Result] shr 24 = 0) do
+        begin
+          S.CODE := Data[Result];
+          Inc(Result);
+          Inc(Words);
+        end;
+        if Result >= Count then
+          Exit;
+        W := Data[Result];
+        Cmd := W shr 24;
+        case Cmd of
+          $68:
+            PerVector := 3;
+          $6C:
+            PerVector := 4;
+          $60, $6E:
+            PerVector := 1;
+        else
+          Exit;
+        end;
+        Num := Integer((W shr 16) and $FF);
+        Need := Num * PerVector;
+        if (Num = 0) or ((Cmd = $60) and (Num <> 1)) or (Need >= Count - Result) then
+          Exit;
+        Addr := Integer(W and $3FF);
+        if (W and $8000) <> 0 then
+          Inc(Addr, Integer(S.TOPS));
+        Offset := Addr and $3FF;
+        if Offset + Num > $400 then
+          Exit;
+      end;
+    end;
+  end;
+  // The existing complete-vector decoder can consume the final whole
+  // vector too: no fill rows, partial words or observable intermediate state.
+  Inc(Words);
+  StartCommand(W);
+  var Taken := UnpackRun(Data + 1, Need);
+  Dec(S.Remaining, Taken);
+  if S.Remaining = 0 then
+    FinishCommand;
+  Result := Taken + 1;
+end;
+
 function TPS2VIF.Feed(Data: PCardinal; Count: Integer): Integer;
+begin
+  Result := FeedWords(Data, Count, Count);
+end;
+
+// Count ends at the current quad. DMA may supply further complete quads
+// for a whole independent UNPACK or for the FIFO once a wait starts.
+function TPS2VIF.FeedWords(Data: PCardinal; Count, Available: Integer): Integer;
 begin
   FDomain.Check;
   Result := 0;
@@ -1560,11 +2654,67 @@ begin
     var W := Data[Result];
     if (S.HeldCount > 0) or Waits(W) then
     begin
+      // From this word on there can be no command boundary until Release.
+      // Check the logical limit before each additional quad, not each word.
+      var Held := S.HeldCount;
+      if (FIndex = 1) and PS2VIFRuns and (Held >= 0) and (Held < Length(S.Held)) then
+      begin
+        var Take := Min(Count - Result, Length(S.Held) - Held);
+        if (Available > Count) and (Held + Take < 64) and ((FDomain = nil) or (FDomain.Depth > 0)) then
+          Inc(Take, Min(Available - Count, ((64 - Held - Take + 3) div 4) * 4));
+        var Source := Data + Result;
+        var First := NativeUInt(Source);
+        var Bytes := NativeUInt(Take * SizeOf(Cardinal));
+        // Aliased input may see earlier FIFO writes or the wait itself.
+        if (First <= High(NativeUInt) - Bytes) and ((First + Bytes <= NativeUInt(Self))
+          or (First >= NativeUInt(Self) + NativeUInt(InstanceSize))) then
+        begin
+          if Held = 0 then
+          begin
+            // Waits may have scheduled an event after reading this word.
+            S.Held[0] := W;
+            if Take > 1 then
+              Move(Source[1], S.Held[1], Bytes - SizeOf(Cardinal));
+          end
+          else
+            Move(Source^, S.Held[Held], Bytes);
+          Inc(S.HeldCount, Take);
+          Inc(Result, Take);
+          Exit;
+        end;
+      end;
       if not Hold(W) then
         Exit;
     end
     else
+    begin
+      if (W shr 24 = 0) and (S.Remaining = 0) and (FIndex = 1) and PS2VIFRuns and not CaptureUnfinished then
+      begin
+        Result := ConsumePadding(Data, Result, Count, W);
+        Continue;
+      end;
+      if (S.Remaining = 0) and ((W shr 24) and $70 = $60) then
+      begin
+        // An UNPACK can start partway through a DMA quad. The same
+        // ownership and alias checks as FeedQuads apply after callbacks.
+        var Limit := Count;
+        if (Available > Count) and ((W and $F0000000) = $60000000) and
+          ((FDomain = nil) or ((FDomain.Depth > 0) and ((NativeUInt(FData) + $4000 <= NativeUInt(FDomain))
+          or (NativeUInt(FDomain) + NativeUInt(FDomain.InstanceSize) <= NativeUInt(FData))))) then
+          Limit := Available;
+        var Taken := CompleteUnpackCommand(Data + Result, Limit - Result);
+        if Taken > 0 then
+        begin
+          Inc(Result, Taken);
+          // Decode the rest of the last accepted quad at its normal
+          // command boundaries, including any interrupt or stall.
+          if Result > Count then
+            Count := (Result + 3) and not 3;
+          Continue;
+        end;
+      end;
       ProcessWord(W);
+    end;
     Inc(Result);
   end;
 end;
@@ -1625,11 +2775,18 @@ begin
   var FIFOWords := 32;
   if FIndex = 1 then
     FIFOWords := 64;
+  // DMA owns this input until FeedQuads returns.
+  var CompleteInput := (FIndex = 1) and PS2VIFRuns and (FDataMask = $3FFF)
+    and (FData <> nil) and (Count <= MaxInt div 4)
+    and (NativeUInt(FData) <= High(NativeUInt) - $4000);
   Result := 0;
   while Result < Count do
   begin
     if S.HeldCount >= FIFOWords then
+    begin
+      OfferWaitingPrefix;
       Exit;
+    end;
     if (S.Command = $4A) and (Count - Result >= 2) and (Result <= MaxInt div 4 - 128) then
     begin
       var Taken := UploadMicroQuads(Data + Result * 4, Count - Result);
@@ -1637,6 +2794,37 @@ begin
       begin
         Inc(Result, Taken);
         Continue;
+      end;
+    end;
+    if CompleteInput and (Count - Result >= 2) and (S.HeldCount = 0) and (S.Remaining = 0)
+      and not S.StallNext and not S.StopNext and not S.WaitVU and not Stalled then
+    begin
+      var W := Data[Result * 4];
+      var Cmd := (W shr 24) and $7F;
+      var Num := (W shr 16) and $FF;
+      // No IRQ or VU wait can occur inside this independent command.
+      // Only try commands that cannot complete in the original one quad.
+      // CompleteUnpackCommand checks format, mode, actual bytes and aliases.
+      if ((W and $F0000000) = $60000000) and ((Num = 0) or (Num >= 4)
+        or ((Num >= 2) and (Cmd in [$64, $68, $6D])) or (Cmd = $6C)) then
+      begin
+        FDomain.Check;
+        var Run := 0;
+        // A preceding callback may have attached a different domain.
+        // Stores must not affect the skipped interior ownership checks.
+        if (FDomain = nil) or (NativeUInt(FData) + $4000 <= NativeUInt(FDomain))
+          or (NativeUInt(FDomain) + NativeUInt(FDomain.InstanceSize) <= NativeUInt(FData)) then
+          Run := CompleteUnpackCommand(Data + Result * 4, (Count - Result) * 4);
+        if Run > 0 then
+        begin
+          var Quads := (Run + 3) div 4;
+          // Process the remainder of this last quad normally, including a
+          // following wait or interrupt. Never consume an extra quad there.
+          if Run < Quads * 4 then
+            Feed(Data + Result * 4 + Run, Quads * 4 - Run);
+          Inc(Result, Quads);
+          Continue;
+        end;
       end;
     end;
     // Feed can finish an UNPACK in bulk. Keep DIRECT's last word
@@ -1653,9 +2841,20 @@ begin
       Inc(Result, N);
       Continue;
     end;
-    Feed(Data + Result * 4, 4);
-    Inc(Result);
+    if CompleteInput then
+    begin
+      var Accepted := FeedWords(Data + Result * 4, 4, (Count - Result) * 4);
+      // Even if a callback filled the FIFO, the port has accepted the
+      // quad it was decoding (and always at least the first one).
+      Inc(Result, Max(1, (Accepted + 3) div 4));
+    end
+    else
+    begin
+      Feed(Data + Result * 4, 4);
+      Inc(Result);
+    end;
   end;
+  OfferWaitingPrefix;
 end;
 
 procedure TPS2VIF.ProcessWord(W: Cardinal);
@@ -1663,6 +2862,13 @@ begin
   Inc(Words);
   if S.Remaining = 0 then
   begin
+    // A non-interrupting NOP still replaces CODE after the boundary wait.
+    if (W shr 24 = 0) and not CaptureUnfinished then
+    begin
+      S.CODE := W;
+      S.Command := 0;
+      Exit;
+    end;
     StartCommand(W);
     Exit;
   end;
@@ -1729,6 +2935,8 @@ end;
 
 procedure TPS2VIF.RestoreDomain(const C: TPS2VIFSaved);
 begin
+  CancelPreparedPrefix;
+  FPreparedHeldAt := -1;
   S := C.S;
   FDirectBuf := C.DirectBuf;
   FDirectWords := C.DirectWords;

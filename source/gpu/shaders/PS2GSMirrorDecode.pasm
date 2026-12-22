@@ -18,6 +18,33 @@ var
 procedure Main;
 begin
   var Q := GlobalInvocationID.XY;
+  // A full PSMT8 chain shares one palette. Rows are stacked for dispatch,
+  // but each level is tightly packed in the transfer buffer.
+  var Levels := PC.Format shr 8;
+  if Levels > 1 then
+  begin
+    var Y := Q.Y;
+    var W := PC.W;
+    var H := PC.H;
+    var Level := Cardinal(0);
+    var Base := Cardinal(0);
+    while Y >= H do
+    begin
+      Y := Y - H;
+      Base := Base + W * H;
+      W := W shr 1;
+      H := H shr 1;
+      Level := Level + 1;
+      if Level >= Levels then
+        Exit;
+    end;
+    if Q.X >= W then
+      Exit;
+    var Source := Colors[PC.PaletteAt + 256 + Level];
+    var Index := RawTexel(Source and $3FFF, Source shr 16, Q.X, Y, $13);
+    Pixels[Base + Y * W + Q.X] := Colors[PC.PaletteAt + Index];
+    Exit;
+  end;
   if (Q.X >= PC.W) or (Q.Y >= PC.H) then
     Exit;
   var V := RawTexel(PC.BP, PC.BW, Q.X + PC.X0, Q.Y + PC.Y0, PC.Format);

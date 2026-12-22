@@ -77,8 +77,9 @@ type
   end;
 
   TJitVectorAlu = (jvaAnd, jvaOr, jvaXor);
-
-  TJitVectorMask = (jvmSign, jvmZero);
+  // SignZero is the two four-lane masks packed as Sign shl 4 or Zero.
+  // The native form requires AVX-512F/DQ/VL and OS mask-register support.
+  TJitVectorMask = (jvmSign, jvmZero, jvmSignZero);
 
   TJitLabel = Integer;
 
@@ -160,8 +161,21 @@ type
 
     // Dst := Src.
     procedure Move(W: TJitWidth; const Dst, Src: TJitOp); virtual; abstract;
+    // A 64-bit pointer table: Dst := [Base + Index * 8]. Base and Index
+    // are read before Dst changes, including when they share a register.
+    procedure LoadIndexedPointer(Dst, Base, Index: TJitReg); virtual; abstract;
+    // Load from Base + Index (byte offset) and extend to 64 bits. Dst
+    // may alias either address operand.
+    procedure LoadIndexed(W: TJitWidth; Dst, Base, Index: TJitReg; Sign: Boolean); virtual;
+    // Store Src's low word at Base + Index * 4 + Disp; all roles unchanged.
+    procedure StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer); virtual; abstract;
+    // Store one constant byte at Base + Index + Disp without changing either register.
+    procedure StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte); virtual;
     // Dst := Dst op Src.
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); virtual; abstract;
+    // Signed 32-bit add/subtract into T0. Branch before committing an
+    // overflow, otherwise sign-extend the result. T1 is scratch.
+    procedure CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel); virtual;
     // Dst := Dst op Src for two memory operands containing IEEE doubles.
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); virtual;
     // Normal single add/sub/mul/div. T0,T1 are the input bits. Returns
@@ -187,6 +201,8 @@ type
     procedure WidenSingleToDouble(const Value: TJitOp); virtual;
     procedure Signed32ToDouble(const Dest: TJitOp; Src: TJitReg); virtual;
     procedure DoubleToInt32(Dest: TJitReg; const Src: TJitOp; Nearest: Boolean = False); virtual;
+    // Zero-extend the low half of a readable 32-bit memory operand.
+    procedure LoadLow16(Dst: TJitReg; const Src: TJitOp); virtual;
     procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); virtual;
     procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); virtual;
     procedure ByteSwap32(Reg: TJitReg); virtual;
@@ -204,6 +220,8 @@ type
     // Store Src / 2^Fraction as a single. Src is scratch and cannot address Dst.
     procedure StoreFixed32(const Dst: TJitOp; Src: TJitReg; Fraction: Integer); virtual;
     procedure Shift(Op: TJitShift; W: TJitWidth; Dst: TJitReg; Count: Integer); virtual; abstract;
+    // Shift by the low five (32-bit) or six (64-bit) bits of T1.
+    procedure ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg); virtual; abstract;
     // Dst := its low W bits sign-extended to 64.
     procedure SignExtend(W: TJitWidth; Dst: TJitReg); virtual; abstract;
     // A routine with up to four arguments (pointer-sized; memory ones read as
@@ -212,14 +230,27 @@ type
     // As Call, the routine's address read from memory operand Routine (its
     // register not one the arguments change).
     procedure CallAt(const Routine: TJitOp; const Args: array of TJitOp); virtual; abstract;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    // Architecture-specific native leaf instructions and their own flags.
+    // They use the same arena, labels, unwind frame and publication as
+    // the ordinary backend, and are unavailable on the portable model.
+    procedure EmitX64Bytes(const Bytes: array of Byte);
+    procedure EmitX64DWord(Value: Cardinal);
+    procedure BranchOnFlags(Cond: TJitCond; L: TJitLabel);
+{$ENDIF}
     // Optional vector operations; test HasVectors before emitting them.
     // Memory operands cover 16 bytes, unaligned accesses are allowed. A
     // store's mask uses bit K for lane K, with zero meaning no memory access.
     function HasVectors: Boolean; virtual;
     procedure VectorLoad(Dst: TJitVector; const Src: TJitOp); virtual;
     procedure VectorStore(const Dst: TJitOp; Src: TJitVector; Mask: Byte = 15); virtual;
+    // Unaligned full vectors at Base + Index * 8. All integer roles stay.
+    procedure VectorLoadIndexed(Dst: TJitVector; Base, Index: TJitReg); virtual;
+    procedure VectorStoreIndexed(Base, Index: TJitReg; Src: TJitVector); virtual;
     procedure VectorBroadcast(Dst: TJitVector; const Src: TJitOp); virtual;
     procedure VectorShuffle(Dst, Src: TJitVector; Pattern: Byte); virtual;
+    // Low two lanes from Dst, high two from Src, selected by Pattern.
+    procedure VectorShufflePair(Dst, Src: TJitVector; Pattern: Byte); virtual;
     procedure VectorAlu(Op: TJitVectorAlu; Dst, Src: TJitVector); virtual;
     procedure VectorMask(Op: TJitVectorMask; Dst: TJitReg; Src: TJitVector); virtual;
     // NativeRoutine's backend-specific ABI receives v0/v1 plus Context in
@@ -230,12 +261,15 @@ type
     // As VectorCall, the native routine's address read from memory operand
     // NativeRoutine (its register not the argument's).
     procedure VectorCallAt(const NativeRoutine: TJitOp; ModelRoutine: Pointer; const Context: TJitOp); virtual;
-    // Optional kept vector registers (slots 0..VectorKeepCount - 1): calls
-    // and vector routines leave them, only code run by InvokeKeeping may use
-    // them. VectorBlend: Dst's lanes in Mask (bit K lane K) from Src.
+    // Optional kept vector registers. The stable prefix survives ABI calls;
+    // callers requesting volatile slots must manage their helper clobbers.
+    // Only code run by InvokeKeeping may use them.
     function VectorKeepCount: Integer; virtual;
+    function VectorStableKeepCount: Integer; virtual;
     procedure VectorKeep(Slot: Integer; Src: TJitVector); virtual;
     procedure VectorTake(Dst: TJitVector; Slot: Integer); virtual;
+    procedure VectorStoreKept(const Dst: TJitOp; Slot: Integer); virtual;
+    // VectorBlend: Dst's lanes in Mask (bit K lane K) from Src.
     procedure VectorBlend(Dst, Src: TJitVector; Mask: Byte); virtual;
     // A function's start: the fixed registers saved, Self and Ctx from its
     // two arguments. Its end: Value as its result, the fixed registers as
@@ -257,6 +291,8 @@ type
     // Labels within the function being written; ForgetLabels before the next
     // (all of them bound by then).
     function NewLabel: TJitLabel;
+    // Whether emitted code is still waiting for this label to be bound.
+    function LabelPending(L: TJitLabel): Boolean;
     procedure Bind(L: TJitLabel);
     procedure ForgetLabels;
     procedure Branch(Cond: TJitCond; W: TJitWidth; const A, B: TJitOp; L: TJitLabel);
@@ -311,7 +347,7 @@ const
   JT6: TJitOp = (Kind: okReg; Reg: jrT6);
 
 // This target's code generator with Size bytes of code (nil: none here).
-function CreateJitAsm(Size: NativeInt): TJitAsm;
+function CreateJitAsm(Size: NativeInt; ExtraSaved: Boolean = False; MixedKeep: Boolean = False): TJitAsm;
 
 // Win64 buffer with separate write and execute phases. Nil where unavailable.
 function CreateJitSealableAsm(Size: NativeInt): TJitAsm;
@@ -417,6 +453,37 @@ begin
   Result := (R <> jrS4) or HasS4;
 end;
 
+procedure TJitAsm.LoadIndexed(W: TJitWidth; Dst, Base, Index: TJitReg; Sign: Boolean);
+begin
+  if Dst = Index then
+    Alu(jaAdd, jw64, JReg(Dst), JReg(Base))
+  else
+  begin
+    Move(jw64, JReg(Dst), JReg(Base));
+    Alu(jaAdd, jw64, JReg(Dst), JReg(Index));
+  end;
+  Move(W, JReg(Dst), JMem(Dst, 0));
+  if Sign and (W <> jw64) then
+    SignExtend(W, Dst);
+end;
+
+procedure TJitAsm.StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte);
+begin
+  raise EInvalidOpException.Create('JIT: indexed byte store unavailable');
+end;
+
+procedure TJitAsm.CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel);
+begin
+  Assert(Op in [jaAdd, jaSub]);
+  Move(jw32, JT1, Src);
+  SignExtend(jw32, jrT0);
+  SignExtend(jw32, jrT1);
+  Alu(Op, jw64, JT0, JT1);
+  Move(jw64, JT1, JT0);
+  SignExtend(jw32, jrT1);
+  Branch(jcNe, jw64, JT0, JT1, Overflow);
+end;
+
 procedure TJitAsm.AddWindow(Disp: Integer);
 begin
 end;
@@ -441,12 +508,27 @@ begin
   VectorUnsupported;
 end;
 
+procedure TJitAsm.VectorLoadIndexed(Dst: TJitVector; Base, Index: TJitReg);
+begin
+  VectorUnsupported;
+end;
+
+procedure TJitAsm.VectorStoreIndexed(Base, Index: TJitReg; Src: TJitVector);
+begin
+  VectorUnsupported;
+end;
+
 procedure TJitAsm.VectorBroadcast(Dst: TJitVector; const Src: TJitOp);
 begin
   VectorUnsupported;
 end;
 
 procedure TJitAsm.VectorShuffle(Dst, Src: TJitVector; Pattern: Byte);
+begin
+  VectorUnsupported;
+end;
+
+procedure TJitAsm.VectorShufflePair(Dst, Src: TJitVector; Pattern: Byte);
 begin
   VectorUnsupported;
 end;
@@ -476,12 +558,22 @@ begin
   Result := 0;
 end;
 
+function TJitAsm.VectorStableKeepCount: Integer;
+begin
+  Result := VectorKeepCount;
+end;
+
 procedure TJitAsm.VectorKeep(Slot: Integer; Src: TJitVector);
 begin
   VectorUnsupported;
 end;
 
 procedure TJitAsm.VectorTake(Dst: TJitVector; Slot: Integer);
+begin
+  VectorUnsupported;
+end;
+
+procedure TJitAsm.VectorStoreKept(const Dst: TJitOp; Slot: Integer);
 begin
   VectorUnsupported;
 end;
@@ -639,6 +731,11 @@ begin
   FLabels[FLabelCount].FirstFix := -1;
   Result := FLabelCount;
   Inc(FLabelCount);
+end;
+
+function TJitAsm.LabelPending(L: TJitLabel): Boolean;
+begin
+  Result := (L >= 0) and (L < FLabelCount) and (FLabels[L].FirstFix >= 0);
 end;
 
 procedure TJitAsm.Fix(Field: NativeInt; L: TJitLabel);
@@ -827,6 +924,12 @@ begin
   raise EInvalidOpException.Create('JIT: double-to-integer conversion is unavailable on this backend');
 end;
 
+procedure TJitAsm.LoadLow16(Dst: TJitReg; const Src: TJitOp);
+begin
+  Move(jw32, JReg(Dst), Src);
+  Alu(jaAnd, jw32, JReg(Dst), JImm($FFFF));
+end;
+
 procedure TJitAsm.LoadSigned16(Dst: TJitReg; const Src: TJitOp);
 begin
   raise EInvalidOpException.Create('JIT: signed native word load is unavailable on this backend');
@@ -971,6 +1074,7 @@ type
     procedure LoadImm(W: TJitWidth; Reg: Integer; Value: Int64);
     procedure AluImmediate(W: TJitWidth; const Dst: TX64Op; Extension: Integer; Value: Int64);
     procedure MoveX(W: TJitWidth; const Dst, Src: TX64Op);
+    procedure LoadSIB(W: TJitWidth; Dst, Base, Index: TJitReg; Sign: Boolean; Scale: Byte);
     procedure MoveArgs(const Args: array of TJitOp);
     procedure EmitCompare(W: TJitWidth; const A, B: TJitOp); override;
     procedure EmitTest(W: TJitWidth; const A, B: TJitOp); override;
@@ -980,7 +1084,12 @@ type
     function JumpTargetOf(Field: NativeInt): NativeInt; override;
   public
     procedure Move(W: TJitWidth; const Dst, Src: TJitOp); override;
+    procedure LoadIndexed(W: TJitWidth; Dst, Base, Index: TJitReg; Sign: Boolean); override;
+    procedure LoadIndexedPointer(Dst, Base, Index: TJitReg); override;
+    procedure StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer); override;
+    procedure StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte); override;
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); override;
+    procedure CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel); override;
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); override;
     function HasFusedDouble: Boolean; override;
     procedure FusedDouble(const Dst, A, B, C: TJitOp); override;
@@ -992,6 +1101,7 @@ type
     procedure WidenSingleToDouble(const Value: TJitOp); override;
     procedure Signed32ToDouble(const Dest: TJitOp; Src: TJitReg); override;
     procedure DoubleToInt32(Dest: TJitReg; const Src: TJitOp; Nearest: Boolean = False); override;
+    procedure LoadLow16(Dst: TJitReg; const Src: TJitOp); override;
     procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); override;
     procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); override;
     procedure ByteSwap32(Reg: TJitReg); override;
@@ -1005,6 +1115,7 @@ type
     procedure Shift32ByT1(Op: TJitShift; Dst: TJitReg); override;
     procedure StoreFixed32(const Dst: TJitOp; Src: TJitReg; Fraction: Integer); override;
     procedure Shift(Op: TJitShift; W: TJitWidth; Dst: TJitReg; Count: Integer); override;
+    procedure ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg); override;
     procedure SignExtend(W: TJitWidth; Dst: TJitReg); override;
     procedure Call(Routine: Pointer; const Args: array of TJitOp); override;
     procedure CallAt(const Routine: TJitOp; const Args: array of TJitOp); override;
@@ -1039,7 +1150,7 @@ end;
 
 function TJitAsmX64.X(const Op: TJitOp): TX64Op;
 begin
-  if (Op.Kind <> okImm) and (Op.Reg = jrS4) then
+  if (Op.Kind <> okImm) and (Op.Reg = jrS4) and not HasS4 then
     raise EInvalidOpException.Create('JIT: no S4 here');
   Result.Kind := Op.Kind;
   Result.Reg := FPhys[Op.Reg];
@@ -1189,6 +1300,96 @@ begin
   MoveX(W, X(Dst), X(Src));
 end;
 
+procedure TJitAsmX64.LoadIndexedPointer(Dst, Base, Index: TJitReg);
+begin
+  LoadSIB(jw64, Dst, Base, Index, False, 3);
+end;
+
+procedure TJitAsmX64.LoadIndexed(W: TJitWidth; Dst, Base, Index: TJitReg; Sign: Boolean);
+begin
+  LoadSIB(W, Dst, Base, Index, Sign, 0);
+end;
+
+procedure TJitAsmX64.LoadSIB(W: TJitWidth; Dst, Base, Index: TJitReg; Sign: Boolean; Scale: Byte);
+begin
+  var DstReg := X(JReg(Dst)).Reg;
+  var BaseReg := X(JReg(Base)).Reg;
+  var IndexReg := X(JReg(Index)).Reg;
+  if IndexReg = rSP then
+    raise EInvalidOpException.Create('JIT: no such index register');
+  var Rex: Byte := $40;
+  if Sign or (W = jw64) then
+    Rex := Rex or 8;
+  if DstReg >= 8 then
+    Rex := Rex or 4;
+  if IndexReg >= 8 then
+    Rex := Rex or 2;
+  if BaseReg >= 8 then
+    Rex := Rex or 1;
+  // mod=00 with base RBP/R13 would mean no base. Use disp8=0 there.
+  var Mode: Byte := 0;
+  if (BaseReg and 7) = rBP then
+    Mode := $40;
+  if Rex <> $40 then
+    Emit([Rex]);
+  if W = jw8 then
+  begin
+    if Sign then
+      Emit([$0F, $BE]) // movsx
+    else
+      Emit([$0F, $B6]); // movzx
+  end
+  else if (W = jw32) and Sign then
+    Emit([$63]) // movsxd
+  else
+    Emit([$8B]);
+  Emit([Mode or ((DstReg and 7) shl 3) or 4,
+    (Scale shl 6) or ((IndexReg and 7) shl 3) or (BaseReg and 7)]);
+  if Mode <> 0 then
+    Emit([0]);
+end;
+
+procedure TJitAsmX64.StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer);
+begin
+  var BaseReg := X(JReg(Base)).Reg;
+  var IndexReg := X(JReg(Index)).Reg;
+  var SrcReg := X(JReg(Src)).Reg;
+  if IndexReg = rSP then
+    raise EInvalidOpException.Create('JIT: no such index register');
+  var Rex: Byte := $40;
+  if SrcReg >= 8 then
+    Rex := Rex or 4;
+  if IndexReg >= 8 then
+    Rex := Rex or 2;
+  if BaseReg >= 8 then
+    Rex := Rex or 1;
+  if Rex <> $40 then
+    Emit([Rex]);
+  // mov [base + index * 4 + disp32], src32.
+  Emit([$89, $80 or ((SrcReg and 7) shl 3) or 4,
+    $80 or ((IndexReg and 7) shl 3) or (BaseReg and 7)]);
+  D(Cardinal(Disp));
+end;
+
+procedure TJitAsmX64.StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte);
+begin
+  var BaseReg := X(JReg(Base)).Reg;
+  var IndexReg := X(JReg(Index)).Reg;
+  if IndexReg = rSP then
+    raise EInvalidOpException.Create('JIT: no such index register');
+  var Rex: Byte := $40;
+  if IndexReg >= 8 then
+    Rex := Rex or 2;
+  if BaseReg >= 8 then
+    Rex := Rex or 1;
+  if Rex <> $40 then
+    Emit([Rex]);
+  // mov byte ptr [base + index + disp32], imm8
+  Emit([$C6, $84, ((IndexReg and 7) shl 3) or (BaseReg and 7)]);
+  D(Cardinal(Disp));
+  Emit([Value]);
+end;
+
 procedure TJitAsmX64.AluImmediate(W: TJitWidth; const Dst: TX64Op; Extension: Integer; Value: Int64);
 begin
   if W = jw8 then
@@ -1223,6 +1424,18 @@ begin
     ModRM(W = jw64, [AluToRM[Op] + 2 - Ord(W = jw8)], A.Reg, W = jw8, B, False)
   else
     raise EInvalidOpException.Create('JIT: no such operation');
+end;
+
+procedure TJitAsmX64.CheckedAddSub32(Op: TJitAlu; const Src: TJitOp; Overflow: TJitLabel);
+begin
+  Assert(Op in [jaAdd, jaSub]);
+  // Both the register and immediate forms set OF for the guest width.
+  Alu(Op, jw32, JT0, Src);
+  Emit([$0F, $80]); // jo rel32
+  var Field := Offset;
+  D(0);
+  Fix(Field, Overflow);
+  SignExtend(jw32, jrT0);
 end;
 
 procedure TJitAsmX64.AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp);
@@ -1508,6 +1721,14 @@ begin
   ModRM(False, [$0F, Byte($2C + Ord(Nearest))], FPhys[Dest], False, X(Src), False);
 end;
 
+procedure TJitAsmX64.LoadLow16(Dst: TJitReg; const Src: TJitOp);
+begin
+  if Src.Kind <> okMem then
+    raise EInvalidOpException.Create('JIT: low word load requires a memory operand');
+  var R := X(JReg(Dst));
+  ModRM(False, [$0F, $B7], R.Reg, False, X(Src), False); // movzx r32, m16
+end;
+
 procedure TJitAsmX64.LoadSigned16(Dst: TJitReg; const Src: TJitOp);
 begin
   ModRM(False, [$0F, $BF], FPhys[Dst], False, X(Src), False); // movsx r32, m16
@@ -1605,6 +1826,14 @@ begin
   // shl/shr/sar r, imm8 (C1 /4, /5, /7)
   ModRM(W = jw64, [$C1], Ext[Op], False, X(JReg(Dst)), False);
   Emit([Byte(Count)]);
+end;
+
+procedure TJitAsmX64.ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg);
+const
+  Ext: array[TJitShift] of Integer = (4, 5, 7);
+begin
+  // Both x64 conventions place T1 in RCX.
+  ModRM(W = jw64, [$D3], Ext[Op], False, X(JReg(Dst)), False);
 end;
 
 procedure TJitAsmX64.SignExtend(W: TJitWidth; Dst: TJitReg);
@@ -1812,6 +2041,8 @@ type
   public
     constructor Create(Size: NativeInt; Leaf: Boolean = False);
     procedure Move(W: TJitWidth; const Dst, Src: TJitOp); override;
+    procedure LoadIndexedPointer(Dst, Base, Index: TJitReg); override;
+    procedure StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer); override;
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); override;
     procedure AluDouble(Op: TJitDoubleAlu; const Dst, Src: TJitOp); override;
     function HasNormalSingle: Boolean; override;
@@ -1839,6 +2070,7 @@ type
     procedure Shift32ByT1(Op: TJitShift; Dst: TJitReg); override;
     procedure StoreFixed32(const Dst: TJitOp; Src: TJitReg; Fraction: Integer); override;
     procedure Shift(Op: TJitShift; W: TJitWidth; Dst: TJitReg; Count: Integer); override;
+    procedure ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg); override;
     procedure SignExtend(W: TJitWidth; Dst: TJitReg); override;
     procedure Call(Routine: Pointer; const Args: array of TJitOp); override;
     procedure CallAt(const Routine: TJitOp; const Args: array of TJitOp); override;
@@ -2174,6 +2406,19 @@ begin
   end;
   var S := Fetch(W, Src, aTmp);
   I(Sf or A64AluReg[Op] or (Cardinal(S) shl 16) or (Cardinal(Rd) shl 5) or Cardinal(Rd));
+end;
+
+procedure TJitAsmA64.LoadIndexedPointer(Dst, Base, Index: TJitReg);
+begin
+  // LDR Xt, [Xn, Xm, LSL #3].
+  I($F8607800 or (Cardinal(FPhys[Index]) shl 16) or (Cardinal(FPhys[Base]) shl 5) or FPhys[Dst]);
+end;
+
+procedure TJitAsmA64.StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer);
+begin
+  // ADD X17, Xn, Xm, LSL #2. LoadStore may use X16 for a large offset.
+  I($8B000800 or (Cardinal(FPhys[Index]) shl 16) or (Cardinal(FPhys[Base]) shl 5) or aIP1);
+  LoadStore(True, 4, FPhys[Src], aIP1, Disp);
 end;
 
 procedure TJitAsmA64.Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp);
@@ -2547,6 +2792,15 @@ begin
     end;
 end;
 
+procedure TJitAsmA64.ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg);
+const
+  Opcode: array[TJitShift] of Cardinal = ($1AC02000, $1AC02400, $1AC02800);
+begin
+  var R := Cardinal(FPhys[Dst]);
+  var Sf := Cardinal(Ord(W = jw64)) shl 31;
+  I(Sf or Opcode[Op] or (Cardinal(FPhys[jrT1]) shl 16) or (R shl 5) or R);
+end;
+
 procedure TJitAsmA64.SignExtend(W: TJitWidth; Dst: TJitReg);
 begin
   // sxtb, sxtw (sbfm Xd, Xn, #0, #7 or #31)
@@ -2876,32 +3130,41 @@ type
     FTable: array[0..0] of record
       BeginAddress, EndAddress, UnwindData: Cardinal;
     end;
-    FRegistered: Boolean;
+    FRegistered, FExtraSaved: Boolean;
     // The host has SSE4.1 (BLENDPS for masked stores).
-    FBlend: Boolean;
+    FBlend, FMixedKeep: Boolean;
     FVectorMaskAt: array[0..15] of NativeInt;
     procedure VectorRIP(const Opcode: array of Byte; Reg: Integer; At: NativeInt);
+    procedure VectorIndexed(Opcode: Byte; V: TJitVector; Base, Index: TJitReg);
+    procedure VectorHighMove(Dst, Src: Integer);
+    procedure VectorHighStore(const Dst: TJitOp; Src: Integer);
   protected
     function Allocate(Size: NativeInt; out CodeStart: NativeInt): PByte; override;
     procedure Release(Base: PByte); override;
     procedure FlushCode(P: PByte; Len: NativeInt); override;
     procedure MakeExecutable; override;
   public
-    constructor Create(Size: NativeInt; Sealable: Boolean = False);
+    constructor Create(Size: NativeInt; Sealable: Boolean = False; ExtraSaved: Boolean = False; MixedKeep: Boolean = False);
+    function HasS4: Boolean; override;
     procedure Enter; override;
     procedure Leave(const Value: TJitOp); override;
     function HasVectors: Boolean; override;
     procedure VectorLoad(Dst: TJitVector; const Src: TJitOp); override;
     procedure VectorStore(const Dst: TJitOp; Src: TJitVector; Mask: Byte = 15); override;
+    procedure VectorLoadIndexed(Dst: TJitVector; Base, Index: TJitReg); override;
+    procedure VectorStoreIndexed(Base, Index: TJitReg; Src: TJitVector); override;
     procedure VectorBroadcast(Dst: TJitVector; const Src: TJitOp); override;
     procedure VectorShuffle(Dst, Src: TJitVector; Pattern: Byte); override;
+    procedure VectorShufflePair(Dst, Src: TJitVector; Pattern: Byte); override;
     procedure VectorAlu(Op: TJitVectorAlu; Dst, Src: TJitVector); override;
     procedure VectorMask(Op: TJitVectorMask; Dst: TJitReg; Src: TJitVector); override;
     procedure VectorCall(NativeRoutine, ModelRoutine: Pointer; const Context: TJitOp); override;
     procedure VectorCallAt(const NativeRoutine: TJitOp; ModelRoutine: Pointer; const Context: TJitOp); override;
     function VectorKeepCount: Integer; override;
+    function VectorStableKeepCount: Integer; override;
     procedure VectorKeep(Slot: Integer; Src: TJitVector); override;
     procedure VectorTake(Dst: TJitVector; Slot: Integer); override;
+    procedure VectorStoreKept(const Dst: TJitOp; Slot: Integer); override;
     procedure VectorBlend(Dst, Src: TJitVector; Mask: Byte); override;
     function InvokeKeeping(Code: Pointer; A0, A1: NativeUInt): NativeInt; override;
   end;
@@ -2921,6 +3184,18 @@ const
     2, $60,           // PUSH_NONVOL RSI
     1, $30,           // PUSH_NONVOL RBX
     0, 0);
+  // The optional R15 save replaces eight bytes of stack allocation.
+  ExtraUnwindInfo: array[0..19] of Byte = (
+    $01, 15, 8, 0,
+    15, $32,          // ALLOC_SMALL (32 - 8) / 8 = 3
+    11, $F0,          // PUSH_NONVOL R15
+    9, $70,
+    8, $E0,
+    6, $D0,
+    4, $C0,
+    2, $60,
+    1, $30);
+  Win64MagnitudeAt = SizeOf(UnwindInfo);
   Win64CodeStart = 64;
 
 // CPUID leaf 1: ECX bit 19.
@@ -2936,11 +3211,13 @@ asm
         mov     rbx, r10
 end;
 
-constructor TJitAsmWin64.Create(Size: NativeInt; Sealable: Boolean);
+constructor TJitAsmWin64.Create(Size: NativeInt; Sealable, ExtraSaved, MixedKeep: Boolean);
 const
-  Phys: array[TJitReg] of Byte = (rBX, rSI, rDI, r12, r13, r14, rAX, rCX, rDX, r8, r9, r10, r11, rAX);
+  Phys: array[TJitReg] of Byte = (rBX, rSI, rDI, r12, r13, r14, rAX, rCX, rDX, r8, r9, r10, r11, r15);
 begin
   FBlend := HostSSE41;
+  FExtraSaved := ExtraSaved;
+  FMixedKeep := MixedKeep and FBlend;
   for var R := Low(TJitReg) to High(TJitReg) do
     FPhys[R] := Phys[R];
   FArgs[0] := rCX;
@@ -2948,6 +3225,11 @@ begin
   FArgs[2] := r8;
   FArgs[3] := r9;
   inherited Create(Size, Sealable);
+end;
+
+function TJitAsmWin64.HasS4: Boolean;
+begin
+  Result := FExtraSaved;
 end;
 
 function TJitAsmWin64.Allocate(Size: NativeInt; out CodeStart: NativeInt): PByte;
@@ -2962,7 +3244,11 @@ begin
   Result := VirtualAlloc(nil, Size, MEM_COMMIT or MEM_RESERVE, Protection);
   if Result = nil then
     RaiseLastOSError;
-  System.Move(UnwindInfo, Result^, SizeOf(UnwindInfo));
+  if FExtraSaved then
+    System.Move(ExtraUnwindInfo, Result^, SizeOf(ExtraUnwindInfo))
+  else
+    System.Move(UnwindInfo, Result^, SizeOf(UnwindInfo));
+  PCardinal(Result + Win64MagnitudeAt)^ := $7FFFFFFF;
   FTable[0].BeginAddress := Win64CodeStart;
   FTable[0].EndAddress := Cardinal(Size);
   FTable[0].UnwindData := 0;
@@ -3004,7 +3290,13 @@ begin
   Emit([$41, $55]);           // push r13
   Emit([$41, $56]);           // push r14
   Emit([$57]);                // push rdi
-  Emit([$48, $83, $EC, 40]);  // sub rsp, 40
+  if FExtraSaved then
+  begin
+    Emit([$41, $57]);          // push r15
+    Emit([$48, $83, $EC, 32]); // sub rsp, 32
+  end
+  else
+    Emit([$48, $83, $EC, 40]); // sub rsp, 40
   MoveX(jw64, X64Reg(FPhys[jrSelf]), X64Reg(FArgs[0]));
   MoveX(jw64, X64Reg(FPhys[jrCtx]), X64Reg(FArgs[1]));
 end;
@@ -3012,8 +3304,12 @@ end;
 procedure TJitAsmWin64.Leave(const Value: TJitOp);
 begin
   MoveX(jw64, X64Reg(rAX), X(Value));
-  // add rsp, 40; pop rdi, r14, r13, r12, rsi, rbx; ret
-  Emit([$48, $83, $C4, 40, $5F, $41, $5E, $41, $5D, $41, $5C, $5E, $5B, $C3]);
+  if FExtraSaved then
+    // add rsp, 32; pop r15, rdi, r14, r13, r12, rsi, rbx; ret
+    Emit([$48, $83, $C4, 32, $41, $5F, $5F, $41, $5E, $41, $5D, $41, $5C, $5E, $5B, $C3])
+  else
+    // add rsp, 40; pop rdi, r14, r13, r12, rsi, rbx; ret
+    Emit([$48, $83, $C4, 40, $5F, $41, $5E, $41, $5D, $41, $5C, $5E, $5B, $C3]);
 end;
 
 function TJitAsmWin64.HasVectors: Boolean;
@@ -3044,7 +3340,37 @@ begin
   if Mask = 0 then
     Exit;
   var Reg := Ord(Src);
-  if (Mask <> 15) and FBlend then
+  // Contiguous low fields need no read of the previous vector.
+  if Mask = 1 then
+  begin
+    Emit([$66]);
+    ModRM(False, [$0F, $7E], Reg, False, X(Dst), False); // movd m32, src
+    Exit;
+  end;
+  if Mask = 3 then
+  begin
+    Emit([$66]);
+    ModRM(False, [$0F, $D6], Reg, False, X(Dst), False); // movq m64, src
+    Exit;
+  end;
+  if (Mask = 7) and FMixedKeep and (Dst.Disp <= High(Integer) - 12) then
+  begin
+    // A lower instruction may just have written W. Read only that word
+    // so the load can forward from the store without waiting for XYZ.
+    var Last := X(Dst);
+    Inc(Last.Disp, 12);
+    var Map: Byte := $E3;
+    if Last.Reg >= 8 then
+    begin
+      Map := $C3;
+      Last.Reg := Last.Reg and 7;
+    end;
+    Emit([$C4, Map, Byte($79 xor (Reg shl 3))]);
+    ModRM(False, [$22], 4, False, Last, False); // vpinsrd xmm4, src, m32, 3
+    Emit([3]);
+    Reg := 4;
+  end
+  else if (Mask <> 15) and FBlend then
   begin
     Emit([$F3]);
     ModRM(False, [$0F, $6F], 4, False, X(Dst), False);    // movdqu xmm4, old destination
@@ -3083,6 +3409,40 @@ begin
   ModRM(False, [$0F, $7F], Reg, False, X(Dst), False);
 end;
 
+procedure TJitAsmWin64.VectorIndexed(Opcode: Byte; V: TJitVector; Base, Index: TJitReg);
+begin
+  var BaseReg := X(JReg(Base)).Reg;
+  var IndexReg := X(JReg(Index)).Reg;
+  if IndexReg = rSP then
+    raise EInvalidOpException.Create('JIT: no such index register');
+  var Rex: Byte := $40;
+  if IndexReg >= 8 then
+    Rex := Rex or 2;
+  if BaseReg >= 8 then
+    Rex := Rex or 1;
+  Emit([$F3]);
+  if Rex <> $40 then
+    Emit([Rex]);
+  var Mode: Byte := 0;
+  if (BaseReg and 7) = rBP then
+    Mode := $40;
+  // movdqu with a SIB address; no base RBP/R13 without displacement.
+  Emit([$0F, Opcode, Mode or (Ord(V) shl 3) or 4,
+    $C0 or ((IndexReg and 7) shl 3) or (BaseReg and 7)]);
+  if Mode <> 0 then
+    Emit([0]);
+end;
+
+procedure TJitAsmWin64.VectorLoadIndexed(Dst: TJitVector; Base, Index: TJitReg);
+begin
+  VectorIndexed($6F, Dst, Base, Index);
+end;
+
+procedure TJitAsmWin64.VectorStoreIndexed(Base, Index: TJitReg; Src: TJitVector);
+begin
+  VectorIndexed($7F, Src, Base, Index);
+end;
+
 procedure TJitAsmWin64.VectorBroadcast(Dst: TJitVector; const Src: TJitOp);
 begin
   if not (Src.Kind in [okReg, okMem]) then
@@ -3099,6 +3459,12 @@ begin
   Emit([Pattern]);
 end;
 
+procedure TJitAsmWin64.VectorShufflePair(Dst, Src: TJitVector; Pattern: Byte);
+begin
+  ModRM(False, [$0F, $C6], Ord(Dst), False, X64Reg(Ord(Src)), False);
+  Emit([Pattern]);
+end;
+
 procedure TJitAsmWin64.VectorAlu(Op: TJitVectorAlu; Dst, Src: TJitVector);
 const
   Codes: array[TJitVectorAlu] of Byte = ($DB, $EB, $EF);
@@ -3110,6 +3476,18 @@ end;
 procedure TJitAsmWin64.VectorMask(Op: TJitVectorMask; Dst: TJitReg; Src: TJitVector);
 begin
   var Reg := Ord(Src);
+  if Op = jvmSignZero then
+  begin
+    // Integer tests preserve the raw sign and distinguish subnormals from
+    // signed zero, independently of DAZ, FTZ and exception controls.
+    VectorRIP([$62, $F2, $7E xor (Reg shl 3), $18, $27], 1, Win64MagnitudeAt); // vptestnmd k1,src,[rip]{1to4}
+    Emit([$62, $F2, $7E, $08, $39, $D0 or Byte(Reg)]); // vpmovd2m k2,src
+    Emit([$C4, $E3, $F9, $32, $D2, $04]);       // kshiftlw k2,k2,4
+    Emit([$C5, $F4, $45, $CA]);                 // korw k1,k1,k2
+    var Scalar := FPhys[Dst];
+    Emit([$C5, $F8 xor ((Scalar and 8) shl 4), $93, $C1 or ((Scalar and 7) shl 3)]); // kmovw dst,k1
+    Exit;
+  end;
   if Op = jvmZero then
   begin
     Emit([$66, $0F, $EF, $E4]);                      // pxor xmm4,xmm4
@@ -3134,24 +3512,73 @@ begin
   CallAt(NativeRoutine, [Context]);
 end;
 
-// The kept vector registers are XMM6..XMM15, which the convention has a
-// callee keep (InvokeKeeping keeps them for its caller).
+// The regular ABI keeps XMM6..15. The AVX-512 caller's optional
+// mixed cache uses XMM6..9 and XMM20..31, with explicit volatile clobbers.
 function TJitAsmWin64.VectorKeepCount: Integer;
 begin
-  if FBlend then
+  if FMixedKeep then
+    Result := 16
+  else if FBlend then
     Result := 10
   else
     Result := 0;
 end;
 
+function TJitAsmWin64.VectorStableKeepCount: Integer;
+begin
+  if FMixedKeep then
+    Result := 4
+  else
+    Result := VectorKeepCount;
+end;
+
+procedure TJitAsmWin64.VectorHighMove(Dst, Src: Integer);
+begin
+  // EVEX.128.66.0F.W0 VMOVDQA32, register extensions inverted.
+  var P0 := Byte(((not Dst and 8) shl 4) or ((not Src and 16) shl 2) or
+    ((not Src and 8) shl 2) or (not Dst and 16) or 1);
+  Emit([$62, P0, $7D, $08, $6F, Byte($C0 or ((Dst and 7) shl 3) or (Src and 7))]);
+end;
+
+procedure TJitAsmWin64.VectorHighStore(const Dst: TJitOp; Src: Integer);
+begin
+  // VMOVDQU32 with an ordinary full disp32 (not EVEX's scaled disp8).
+  var M := X(Dst);
+  var P0 := Byte(((not Src and 8) shl 4) or $40 or ((not M.Reg and 8) shl 2) or
+    (not Src and 16) or 1);
+  Emit([$62, P0, $7E, $08, $7F, Byte($80 or ((Src and 7) shl 3) or (M.Reg and 7))]);
+  if (M.Reg and 7) = 4 then
+    Emit([$24]); // no index, base RSP/R12
+  D(Cardinal(M.Disp));
+end;
+
 procedure TJitAsmWin64.VectorKeep(Slot: Integer; Src: TJitVector);
 begin
-  ModRM(False, [$0F, $28], 6 + Slot, False, X64Reg(Ord(Src)), False); // movaps xmm(6 + slot), src
+  if FMixedKeep and (Slot >= 4) then
+    VectorHighMove(16 + Slot, Ord(Src))
+  else
+    ModRM(False, [$0F, $28], 6 + Slot, False, X64Reg(Ord(Src)), False); // movaps xmm(6 + slot), src
 end;
 
 procedure TJitAsmWin64.VectorTake(Dst: TJitVector; Slot: Integer);
 begin
-  ModRM(False, [$0F, $28], Ord(Dst), False, X64Reg(6 + Slot), False); // movaps dst, xmm(6 + slot)
+  if FMixedKeep and (Slot >= 4) then
+    VectorHighMove(Ord(Dst), 16 + Slot)
+  else
+    ModRM(False, [$0F, $28], Ord(Dst), False, X64Reg(6 + Slot), False); // movaps dst, xmm(6 + slot)
+end;
+
+procedure TJitAsmWin64.VectorStoreKept(const Dst: TJitOp; Slot: Integer);
+begin
+  if (Dst.Kind <> okMem) or (Slot < 0) or (Slot >= VectorKeepCount) then
+    raise EInvalidOpException.Create('JIT: invalid kept vector store');
+  if FMixedKeep and (Slot >= 4) then
+    VectorHighStore(Dst, 16 + Slot)
+  else
+  begin
+    Emit([$F3]);
+    ModRM(False, [$0F, $7F], 6 + Slot, False, X(Dst), False);
+  end;
 end;
 
 procedure TJitAsmWin64.VectorBlend(Dst, Src: TJitVector; Mask: Byte);
@@ -3180,10 +3607,26 @@ asm
         call    rax
 end;
 
+function Win64InvokeKeeping4(Code: Pointer; A0, A1: NativeUInt): NativeInt;
+asm
+  .PARAMS 4
+  .SAVENV XMM6
+  .SAVENV XMM7
+  .SAVENV XMM8
+  .SAVENV XMM9
+  mov rax, rcx
+  mov rcx, rdx
+  mov rdx, r8
+  call rax
+end;
+
 function TJitAsmWin64.InvokeKeeping(Code: Pointer; A0, A1: NativeUInt): NativeInt;
 begin
   RequirePublishedEntry(Code);
-  Result := Win64InvokeKeeping(Code, A0, A1);
+  if FMixedKeep then
+    Result := Win64InvokeKeeping4(Code, A0, A1)
+  else
+    Result := Win64InvokeKeeping(Code, A0, A1);
 end;
 
 {$ENDIF}
@@ -3388,8 +3831,8 @@ type
   // The operations (never $CC, Align's filler: the model skips those bytes).
   TModelCode = (mcMove = 1, mcAlu, mcShift, mcSignExtend, mcCompare, mcTest, mcJumpIf, mcJump, mcCall, mcCallAt,
     mcEnter, mcLeave, mcEnterJump, mcJumpIndirect, mcVectorLoad, mcVectorStore,
-    mcVectorBroadcast, mcVectorShuffle, mcVectorAlu, mcVectorMask, mcVectorCall,
-    mcByteSwap32, mcLoadBE16, mcLoadSigned16, mcStoreNative16, mcMultiply32, mcStoreFixed32);
+    mcVectorBroadcast, mcVectorShuffle, mcVectorAlu, mcVectorMask, mcVectorCall, mcShiftVariable, mcLoadIndexedPointer, mcStoreIndexedWord, mcVectorLoadIndexed, mcVectorStoreIndexed, mcVectorShufflePair,
+    mcByteSwap32, mcLoadBE16, mcLoadSigned16, mcStoreNative16, mcMultiply32, mcStoreFixed32, mcStoreIndexedByte);
 
   // One operation: its width, its TJitAlu, TJitShift or TJitCond (Sub), a
   // shift's count or a call's arguments (Count), a jump's target (Target,
@@ -3431,13 +3874,19 @@ type
     function HasVectors: Boolean; override;
     procedure VectorLoad(Dst: TJitVector; const Src: TJitOp); override;
     procedure VectorStore(const Dst: TJitOp; Src: TJitVector; Mask: Byte = 15); override;
+    procedure VectorLoadIndexed(Dst: TJitVector; Base, Index: TJitReg); override;
+    procedure VectorStoreIndexed(Base, Index: TJitReg; Src: TJitVector); override;
     procedure VectorBroadcast(Dst: TJitVector; const Src: TJitOp); override;
     procedure VectorShuffle(Dst, Src: TJitVector; Pattern: Byte); override;
+    procedure VectorShufflePair(Dst, Src: TJitVector; Pattern: Byte); override;
     procedure VectorAlu(Op: TJitVectorAlu; Dst, Src: TJitVector); override;
     procedure VectorMask(Op: TJitVectorMask; Dst: TJitReg; Src: TJitVector); override;
     procedure VectorCall(NativeRoutine, ModelRoutine: Pointer; const Context: TJitOp); override;
     procedure VectorCallAt(const NativeRoutine: TJitOp; ModelRoutine: Pointer; const Context: TJitOp); override;
     procedure Move(W: TJitWidth; const Dst, Src: TJitOp); override;
+    procedure LoadIndexedPointer(Dst, Base, Index: TJitReg); override;
+    procedure StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer); override;
+    procedure StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte); override;
     procedure Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp); override;
     procedure LoadSigned16(Dst: TJitReg; const Src: TJitOp); override;
     procedure StoreNative16(const Dest: TJitOp; Src: TJitReg); override;
@@ -3446,6 +3895,7 @@ type
     procedure Multiply32(Dst, Src: TJitReg); override;
     procedure StoreFixed32(const Dst: TJitOp; Src: TJitReg; Fraction: Integer); override;
     procedure Shift(Op: TJitShift; W: TJitWidth; Dst: TJitReg; Count: Integer); override;
+    procedure ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg); override;
     procedure SignExtend(W: TJitWidth; Dst: TJitReg); override;
     procedure Call(Routine: Pointer; const Args: array of TJitOp); override;
     procedure CallAt(const Routine: TJitOp; const Args: array of TJitOp); override;
@@ -3540,6 +3990,22 @@ begin
   P.A := ModelOperand(Dst);
 end;
 
+procedure TJitAsmModel.VectorLoadIndexed(Dst: TJitVector; Base, Index: TJitReg);
+begin
+  var P := Put(mcVectorLoadIndexed, jw64);
+  P.Sub := Ord(Dst);
+  P.Count := Ord(Index);
+  P.A := ModelOperand(JReg(Base));
+end;
+
+procedure TJitAsmModel.VectorStoreIndexed(Base, Index: TJitReg; Src: TJitVector);
+begin
+  var P := Put(mcVectorStoreIndexed, jw64);
+  P.Sub := Ord(Src);
+  P.Count := Ord(Index);
+  P.A := ModelOperand(JReg(Base));
+end;
+
 procedure TJitAsmModel.VectorBroadcast(Dst: TJitVector; const Src: TJitOp);
 begin
   if not (Src.Kind in [okReg, okMem]) then
@@ -3552,6 +4018,14 @@ end;
 procedure TJitAsmModel.VectorShuffle(Dst, Src: TJitVector; Pattern: Byte);
 begin
   var P := Put(mcVectorShuffle, jw64);
+  P.Sub := Ord(Dst);
+  P.Count := Pattern;
+  P.A := ModelOperand(JImm(Ord(Src)));
+end;
+
+procedure TJitAsmModel.VectorShufflePair(Dst, Src: TJitVector; Pattern: Byte);
+begin
+  var P := Put(mcVectorShufflePair, jw64);
   P.Sub := Ord(Dst);
   P.Count := Pattern;
   P.A := ModelOperand(JImm(Ord(Src)));
@@ -3615,6 +4089,30 @@ begin
   var P := Put(mcMove, W);
   P.A := ModelOperand(Dst);
   P.B := ModelOperand(Src);
+end;
+
+procedure TJitAsmModel.LoadIndexedPointer(Dst, Base, Index: TJitReg);
+begin
+  var P := Put(mcLoadIndexedPointer, jw64);
+  P.A := ModelOperand(JReg(Dst));
+  P.B := ModelOperand(JReg(Base));
+  P.Sub := Ord(Index);
+end;
+
+procedure TJitAsmModel.StoreIndexedWord(Base, Index, Src: TJitReg; Disp: Integer);
+begin
+  var P := Put(mcStoreIndexedWord, jw32);
+  P.A := ModelOperand(JMem(Base, Disp));
+  P.B := ModelOperand(JReg(Src));
+  P.Sub := Ord(Index);
+end;
+
+procedure TJitAsmModel.StoreIndexedByte(Base, Index: TJitReg; Disp: Integer; Value: Byte);
+begin
+  var P := Put(mcStoreIndexedByte, jw8);
+  P.A := ModelOperand(JMem(Base, Disp));
+  P.Sub := Ord(Index);
+  P.Count := Value;
 end;
 
 procedure TJitAsmModel.Alu(Op: TJitAlu; W: TJitWidth; const Dst, Src: TJitOp);
@@ -3693,6 +4191,13 @@ begin
   var P := Put(mcShift, W);
   P.Sub := Ord(Op);
   P.Count := Count;
+  P.A := ModelOperand(JReg(Dst));
+end;
+
+procedure TJitAsmModel.ShiftVariable(Op: TJitShift; W: TJitWidth; Dst: TJitReg);
+begin
+  var P := Put(mcShiftVariable, W);
+  P.Sub := Ord(Op);
   P.A := ModelOperand(JReg(Dst));
 end;
 
@@ -3922,6 +4427,12 @@ begin
         end
         else
           Store(Address(P.A), W, Value(P.B, W));
+      mcLoadIndexedPointer:
+        R[TJitReg(P.A.Reg)] := Load(NativeUInt(R[TJitReg(P.B.Reg)] + (R[TJitReg(P.Sub)] shl 3)), jw64);
+      mcStoreIndexedByte:
+        Store(NativeUInt(UInt64(Address(P.A)) + R[TJitReg(P.Sub)]), jw8, P.Count);
+      mcStoreIndexedWord:
+        Store(NativeUInt(UInt64(Address(P.A)) + (R[TJitReg(P.Sub)] shl 2)), jw32, Value(P.B, jw32));
       mcAlu:
         begin
           var Dst := Value(P.A, W) and Masks[W];
@@ -3973,10 +4484,12 @@ begin
           PSingle(Address(P.A))^ := Integer(Cardinal(Value(P.B, jw32))) / (Cardinal(1) shl P.Count);
           R[TJitReg(P.B.Reg)] := ModelPoison;
         end;
-      mcShift:
+      mcShift, mcShiftVariable:
         begin
           var X := TJitReg(P.A.Reg);
           var C := P.Count;
+          if TModelCode(P.Code) = mcShiftVariable then
+            C := Byte(R[jrT1] and (31 + 32 * Ord(W = jw64)));
           if W = jw64 then
             case TJitShift(P.Sub) of
               jsShl:
@@ -4104,6 +4617,18 @@ begin
               PCardinal(Address(P.A) + NativeUInt(K * 4))^ := Vectors[TJitVector(P.Sub)].Lane[K];
           FlagKind := 0;
         end;
+      mcVectorLoadIndexed:
+        begin
+          var Addr := NativeUInt(R[TJitReg(P.A.Reg)] + (R[TJitReg(P.Count)] shl 3));
+          System.Move(Pointer(Addr)^, Vectors[TJitVector(P.Sub)], SizeOf(TJitVectorValue));
+          FlagKind := 0;
+        end;
+      mcVectorStoreIndexed:
+        begin
+          var Addr := NativeUInt(R[TJitReg(P.A.Reg)] + (R[TJitReg(P.Count)] shl 3));
+          System.Move(Vectors[TJitVector(P.Sub)], Pointer(Addr)^, SizeOf(TJitVectorValue));
+          FlagKind := 0;
+        end;
       mcVectorBroadcast:
         begin
           var Scalar := Cardinal(Value(P.A, jw32));
@@ -4116,6 +4641,17 @@ begin
           var Old := Vectors[TJitVector(P.A.Imm)];
           for var K := 0 to 3 do
             Vectors[TJitVector(P.Sub)].Lane[K] := Old.Lane[(P.Count shr (K * 2)) and 3];
+          FlagKind := 0;
+        end;
+      mcVectorShufflePair:
+        begin
+          var Left := Vectors[TJitVector(P.Sub)];
+          var Right := Vectors[TJitVector(P.A.Imm)];
+          for var K := 0 to 1 do
+          begin
+            Vectors[TJitVector(P.Sub)].Lane[K] := Left.Lane[(P.Count shr (K * 2)) and 3];
+            Vectors[TJitVector(P.Sub)].Lane[K + 2] := Right.Lane[(P.Count shr ((K + 2) * 2)) and 3];
+          end;
           FlagKind := 0;
         end;
       mcVectorAlu:
@@ -4140,8 +4676,10 @@ begin
           for var K := 0 to 3 do
           begin
             var Lane := Vectors[TJitVector(P.Count)].Lane[K];
+            if (TJitVectorMask(P.Sub) = jvmSignZero) and (Lane shr 31 <> 0) then
+              Mask := Mask or (Cardinal(1) shl (K + 4));
             if ((TJitVectorMask(P.Sub) = jvmSign) and (Lane shr 31 <> 0))
-              or ((TJitVectorMask(P.Sub) = jvmZero) and (Lane and $7FFFFFFF = 0)) then
+              or ((TJitVectorMask(P.Sub) in [jvmZero, jvmSignZero]) and (Lane and $7FFFFFFF = 0)) then
               Mask := Mask or (Cardinal(1) shl K);
           end;
           R[TJitReg(P.A.Reg)] := Mask;
@@ -4189,12 +4727,35 @@ begin
   Result := TJitAsmModel.Create(Size);
 end;
 
-function CreateJitAsm(Size: NativeInt): TJitAsm;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+procedure TJitAsm.EmitX64Bytes(const Bytes: array of Byte);
+begin
+  if not (Self is TJitAsmWin64) then
+    raise EInvalidOpException.Create('JIT: native x64 instructions require the x64 backend');
+  Emit(Bytes);
+end;
+
+procedure TJitAsm.EmitX64DWord(Value: Cardinal);
+begin
+  if not (Self is TJitAsmWin64) then
+    raise EInvalidOpException.Create('JIT: native x64 data requires the x64 backend');
+  D(Value);
+end;
+
+procedure TJitAsm.BranchOnFlags(Cond: TJitCond; L: TJitLabel);
+begin
+  if not (Self is TJitAsmWin64) then
+    raise EInvalidOpException.Create('JIT: native x64 flags require the x64 backend');
+  Fix(EmitJumpIf(Cond), L);
+end;
+{$ENDIF}
+
+function CreateJitAsm(Size: NativeInt; ExtraSaved, MixedKeep: Boolean): TJitAsm;
 begin
   {$IF JitSupported}
   try
     {$IF Defined(MSWINDOWS)}
-    Result := TJitAsmWin64.Create(Size);
+    Result := TJitAsmWin64.Create(Size, False, ExtraSaved, MixedKeep);
     {$ELSEIF Defined(ANDROID)}
     Result := TJitAsmAndroid64.Create(Size);
     {$ELSE}
@@ -4242,4 +4803,3 @@ begin
 end;
 
 end.
-

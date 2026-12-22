@@ -120,6 +120,12 @@ type
 
   PPS2HLEVertex = ^TPS2HLEVertex;
 
+  TPS2HLEPaletteKey = record
+    Seed, Key: UInt64;
+    Count: Integer;
+    Colors: TPS2GSClut;
+  end;
+
   TPS2HLEPoint = record
     X, Y: Integer;
   end;
@@ -233,6 +239,12 @@ type
     // A held image supersedes device VRAM. A device-owned page supersedes
     // CPU memory until an actual host access or an explicit full sync.
     FDevicePages: TPS2GSPages;
+    FDeviceVersion: array[0..511] of Int64;
+    FSourceRanges: array[0..63] of record
+      Offset, Size: Cardinal;
+      Version: Int64;
+    end;
+    FSourceBytes: array[0..65] of TVulkanHLEBytes;
     // Completed mirror copies, still device-owned until a host access.
     FDownloaded: TPS2GSPages;
     FScanRead, FContinuousResolves: Boolean;
@@ -439,6 +451,7 @@ type
     FTexGathered: Boolean;
     FClutCopy: array[0..511] of Word;
     FClutCount: Integer;
+    FPaletteKeys: TArray<TPS2HLEPaletteKey>;
     FFlushes: array[TPS2HLEFlush] of Int64;
     // The primitive the state is set up for (its texels may be all a texture
     // decodes), and the part decoded of the state's texture (FPartW 0: all).
@@ -470,7 +483,9 @@ type
     function HeldFor(TPSM: Cardinal): TPS2GSPages;
     function CompactTextureHeight(const D: TPS2GSDraw; Width, Height, Levels: Integer): Integer;
     procedure CopyClut(const D: TPS2GSDraw);
+    function PaletteKey(Seed: UInt64): UInt64;
     procedure GatherTexture(Request: Pointer);
+    function MixedSource: Integer;
     procedure Flush(Reason: TPS2HLEFlush);
     function EnsureTexture(const D: TPS2GSDraw; V: PPS2HLEVertex; Count: Integer): TVulkanHLETexture;
     function TexelBox(const D: TPS2GSDraw; V: PPS2HLEVertex; Count: Integer; out U0, V0, U1, V1: Integer): Boolean;
@@ -2737,6 +2752,7 @@ begin
   while NextPageRun(Pages, Next, Base, Bytes) do
     for var J := Integer(Base shr 12) to Integer((Base + Bytes) shr 12) - 1 do
     begin
+      FDeviceVersion[J shr 1] := FRevision + 1;
       // The extra byte marks a version without host bytes. Its identity
       // alone is sufficient for target reuse until a CPU reader arrives.
       if (Length(FGPUPins[J]) <> DevicePinSize) or (EmulationBufferReferences(Pointer(FGPUPins[J])) <> 1) then
@@ -5472,6 +5488,24 @@ begin
   FClutCount := N;
 end;
 
+// Only called with at least one transition in the word.
+function FirstBlockChange(Bits: UInt64): Integer;
+{$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
+asm
+        .       NOFRAME
+        bsf     rax, rcx
+end;
+{$ELSE}
+begin
+  Result := 0;
+  while (Bits and 1) = 0 do
+  begin
+    Bits := Bits shr 1;
+    Inc(Result);
+  end;
+end;
+{$ENDIF}
+
 // The GS blocks (256 bytes) of the texture being looked up (its levels
 // 0..Levels - 1), as runs of bytes in FTexBytes with the CLUT entries it
 // takes (FClutCopy) last: once a look-up, when it is compared or decoded.
@@ -5569,13 +5603,15 @@ begin
       Bits := FBlockBits[I];
     if ((Bits = 0) and (Run < 0)) or ((Bits = High(UInt64)) and (Run >= 0)) then
       Continue;
-    for var K := 0 to 63 do
+    // A bit differs from its predecessor at each start and end. The
+    // previous word ended in a set bit exactly when a run is open.
+    var Changes := Bits xor ((Bits shl 1) or UInt64(Ord(Run >= 0)));
+    while Changes <> 0 do
     begin
-      var B := I * 64 + K;
-      var Present := ((Bits shr K) and 1) <> 0;
-      if Present and (Run < 0) then
+      var B := I * 64 + FirstBlockChange(Changes);
+      if Run < 0 then
         Run := B
-      else if not Present and (Run >= 0) then
+      else
       begin
         if FTexByteCount >= Length(FTexBytes) then
           SetLength(FTexBytes, FTexByteCount * 2 + 16);
@@ -5584,8 +5620,7 @@ begin
         Inc(FTexByteCount);
         Run := -1;
       end;
-      if (Run < 0) and ((Bits shr K) = 0) then
-        Break;
+      Changes := Changes and (Changes - 1);
     end;
   end;
   if IsPalettized(D.TPSM) then
@@ -5703,6 +5738,36 @@ begin
   Result := (U0 <= U1) and (V0 <= V1);
 end;
 
+// Only reuse the hash calculation. Texture residency, ownership and
+// page checks still run for every request, including a palette hit.
+function TPS2GSVulkanHLE.PaletteKey(Seed: UInt64): UInt64;
+var
+  Entry: ^TPS2HLEPaletteKey;
+begin
+  Entry := nil;
+  if FClutCount >= 256 then
+  begin
+    if FPaletteKeys = nil then
+      SetLength(FPaletteKeys, 256);
+    var H := Seed xor (Seed shr 32);
+    Entry := @FPaletteKeys[(H xor (H shr 16)) and UInt64(High(FPaletteKeys))];
+    if (Entry.Count = FClutCount) and (Entry.Seed = Seed)
+      and VulkanHLEEqualBytes(@Entry.Colors[0], @FClutCopy[0], FClutCount * SizeOf(Word)) then
+      Exit(Entry.Key);
+  end;
+  Result := Seed;
+  var P := PUInt64(@FClutCopy[0]);
+  for var I := 0 to FClutCount div 4 - 1 do
+    Result := FNV(Result, P[I]);
+  if Entry <> nil then
+  begin
+    Entry.Seed := Seed;
+    Entry.Count := FClutCount;
+    Entry.Key := Result;
+    Move(FClutCopy[0], Entry.Colors[0], FClutCount * SizeOf(Word));
+  end;
+end;
+
 // D's texture (its levels when the LOD picks them), decoded, compared with
 // its bytes, uploaded. A large texture of one level that the primitive
 // (Count vertices at V) reads a small part of is decoded in that part alone
@@ -5726,9 +5791,7 @@ begin
   if IsPalettized(D.TPSM) then
   begin
     Key := FNV(Key, UInt64(Ord(D.Clut32)) or (UInt64(FClutCount) shl 8));
-    var P := PUInt64(@FClutCopy[0]);
-    for var I := 0 to FClutCount div 4 - 1 do
-      Key := FNV(Key, P[I]);
+    Key := PaletteKey(Key);
   end;
   Request.U0 := 0;
   Request.V0 := 0;
@@ -5884,9 +5947,69 @@ begin
   Result := True;
 end;
 
+// Compare the layout before the bytes. A device page stays immutable
+// until MarkDevice replaces its version or RequireHost returns it to
+// the CPU. Host fragments and the selected CLUT still compare in full.
+function TPS2GSVulkanHLE.MixedSource: Integer;
+begin
+  var Count := 0;
+  var HostBytes := 0;
+  Result := 1;
+  for var I := 0 to FTexByteCount - 1 do
+  begin
+    var P := PByte(FTexBytes[I].Data);
+    if P = @FClutCopy[0] then
+    begin
+      FSourceBytes[Result] := FTexBytes[I];
+      Inc(Result);
+      Continue;
+    end;
+    var Left := FTexBytes[I].Size;
+    var Addr := Cardinal(P - FMemory.Data);
+    while Left > 0 do
+    begin
+      if Count = Length(FSourceRanges) then
+        Exit(0);
+      var Page := Addr shr PageShift;
+      var Bytes := Min(Left, (1 shl PageShift) - Integer(Addr and ((1 shl PageShift) - 1)));
+      FSourceRanges[Count].Offset := Addr;
+      FSourceRanges[Count].Size := Bytes;
+      if (FDevicePages[Page shr 5] and (Cardinal(1) shl (Page and 31))) <> 0 then
+      begin
+        if FDeviceVersion[Page] = 0 then
+          Exit(0);
+        FSourceRanges[Count].Version := FDeviceVersion[Page];
+      end
+      else
+      begin
+        // Bound extra host storage for mixed images. Larger footprints
+        // keep the normal page watches and decode again on a miss.
+        Inc(HostBytes, Bytes);
+        if HostBytes > 64 * 1024 then
+          Exit(0);
+        FSourceRanges[Count].Version := 0;
+        FSourceBytes[Result].Data := FMemory.Data + Addr;
+        FSourceBytes[Result].Size := Bytes;
+        Inc(Result);
+      end;
+      Inc(Count);
+      Inc(Addr, Bytes);
+      Dec(Left, Bytes);
+    end;
+  end;
+  FSourceBytes[0].Data := @FSourceRanges[0];
+  FSourceBytes[0].Size := Count * SizeOf(FSourceRanges[0]);
+end;
+
 function TPS2GSVulkanHLE.TextureMatches(T: TVulkanHLETexture; Request: Pointer): Boolean;
 begin
   GatherTexture(PPS2HLETexRequest(Request));
+  var Mixed := (Length(T.SourceData) > 0) and (T.SourceData[0] = @FSourceRanges[0]);
+  if Mixed then
+  begin
+    var Count := MixedSource;
+    Exit((Count > 0) and (T.SourceSizes[0] = FSourceBytes[0].Size) and SameSource(T, Slice(FSourceBytes, Count)));
+  end;
   Result := not Meets(FTexPages, FDevicePages) and SameSource(T, FTexBytes);
 end;
 
@@ -5900,9 +6023,18 @@ begin
   GatherTexture(R);
   if Meets(FTexPages, FDevicePages) then
   begin
-    // A version watched by pages is reusable, stale host bytes are not.
-    T.Source := nil;
-    T.Checkable := True;
+    var Count := 0;
+    if T.Scale = 1 then
+      Count := MixedSource;
+    if Count > 0 then
+      KeepSource(T, Slice(FSourceBytes, Count))
+    else
+    begin
+      T.Source := nil;
+      T.SourceData := nil;
+      T.SourceSizes := nil;
+      T.Checkable := True;
+    end;
   end
   else
     KeepSource(T, FTexBytes);

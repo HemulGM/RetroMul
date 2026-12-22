@@ -1828,38 +1828,52 @@ end;
 procedure AddPages(var Pages: TPS2GSPages; First, Last: Integer);
 begin
   if Last - First >= 511 then
-    Last := First + 511;
-  for var P := First to Last do
-    Pages[(P and 511) shr 5] := Pages[(P and 511) shr 5] or (Cardinal(1) shl (P and 31));
+  begin
+    FillChar(Pages, SizeOf(Pages), $FF);
+    Exit;
+  end;
+  while First <= Last do
+  begin
+    var I := (First and 511) shr 5;
+    var Stop := Min(First or 31, Last);
+    var Mask := (High(Cardinal) shl (First and 31)) and (High(Cardinal) shr (31 - (Stop and 31)));
+    Pages[I] := Pages[I] or Mask;
+    First := Stop + 1;
+  end;
 end;
 
 // The pages holding pixels X0..X1, Y0..Y1 (not negative) of buffer BP
 // (blocks), BW (64 pixels) in format PSM, as TPS2GSAddressing places them.
 procedure AddRectPages(var Pages: TPS2GSPages; BP, BW, PSM: Cardinal; X0, Y0, X1, Y1: Integer);
 begin
-  var PW := 64;
-  var PH := 32;
+  var PX0, PX1, PY0, PY1: Integer;
   var Cols := Integer(BW);
+  if PSM in [PSMT8, PSMT4] then
+  begin
+    PX0 := X0 div 128;
+    PX1 := X1 div 128;
+    Cols := (Cols + 1) shr 1;
+  end
+  else
+  begin
+    PX0 := X0 div 64;
+    PX1 := X1 div 64;
+  end;
   case PSM of
-    PSMCT16, PSMCT16S, PSMZ16, PSMZ16S:
-      PH := 64;
-    PSMT8:
+    PSMCT16, PSMCT16S, PSMZ16, PSMZ16S, PSMT8:
       begin
-        PW := 128;
-        PH := 64;
-        Cols := (Cols + 1) shr 1;
+        PY0 := Y0 div 64;
+        PY1 := Y1 div 64;
       end;
     PSMT4:
       begin
-        PW := 128;
-        PH := 128;
-        Cols := (Cols + 1) shr 1;
+        PY0 := Y0 div 128;
+        PY1 := Y1 div 128;
       end;
+  else
+    PY0 := Y0 div 32;
+    PY1 := Y1 div 32;
   end;
-  var PX0 := X0 div PW;
-  var PX1 := X1 div PW;
-  var PY0 := Y0 div PH;
-  var PY1 := Y1 div PH;
   if (PX1 - PX0 + 1) * (PY1 - PY0 + 1) >= 512 then
   begin
     FillChar(Pages, SizeOf(Pages), $FF);
@@ -1868,6 +1882,12 @@ begin
   // A base inside a page puts each page of the buffer across two.
   var Base := Integer(BP shr 5);
   var Extra := Ord((BP and 31) <> 0);
+  // Adjacent or overlapping page rows form one inclusive range.
+  if (PY0 <= PY1) and (Cols >= 0) and (PX1 + Extra - PX0 + 1 >= Cols) then
+  begin
+    AddPages(Pages, Base + PY0 * Cols + PX0, Base + PY1 * Cols + PX1 + Extra);
+    Exit;
+  end;
   for var PY := PY0 to PY1 do
     AddPages(Pages, Base + PY * Cols + PX0, Base + PY * Cols + PX1 + Extra);
 end;

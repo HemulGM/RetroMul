@@ -3481,7 +3481,7 @@ begin
     // Integer tests preserve the raw sign and distinguish subnormals from
     // signed zero, independently of DAZ, FTZ and exception controls.
     VectorRIP([$62, $F2, $7E xor (Reg shl 3), $18, $27], 1, Win64MagnitudeAt); // vptestnmd k1,src,[rip]{1to4}
-    Emit([$62, $F2, $7E, $08, $39, $D0 or Reg]); // vpmovd2m k2,src
+    Emit([$62, $F2, $7E, $08, $39, $D0 or Byte(Reg)]); // vpmovd2m k2,src
     Emit([$C4, $E3, $F9, $32, $D2, $04]);       // kshiftlw k2,k2,4
     Emit([$C5, $F4, $45, $CA]);                 // korw k1,k1,k2
     var Scalar := FPhys[Dst];

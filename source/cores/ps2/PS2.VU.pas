@@ -3463,7 +3463,7 @@ begin
 {$IF DEFINED(CPUX64) AND DEFINED(MSWINDOWS)}
   // The original register path can raise precision even when all guest
   // fields are in range. The packed products use embedded rounding.
-  if Plan.Matrix.VectorPair and ((GetMXCSR and $7FA0) <> $1FA0) then
+  if Plan.Matrix.VectorPair and ((ReadHostMXCSR and $7FA0) <> $1FA0) then
     Exit;
 {$ENDIF}
   if PS2MaddParallelStageRun(@FVF[0], Plan.Matrix, FBlockMap.StagedMadd, Plan.Inputs, FAccMath[False]) = $FFFFFFFF then
@@ -4998,7 +4998,7 @@ var
       or (S.QDelay <> 0) or (S.PDelay <> 0) or (FPairs[Loop.HeadPC shr 3].Native = nil)
       or (FPairs[Loop.TailPC shr 3].Native = nil) then
       Exit;
-    CSR := GetMXCSR;
+    CSR := ReadHostMXCSR;
     if (CSR and $7F80) <> $1F80 then
       Exit;
     if not LoopRegistersReady(@FReadyAny[0], S.Cycles) then
@@ -5209,7 +5209,7 @@ var
     begin
       // The preceding group's original tail has already retired. Drop
       // its cold whole-cache payload and require fresh middle reuse.
-      var SavedCSR := GetMXCSR;
+      var SavedCSR := ReadHostMXCSR;
       SetLength(Memo.WholeEntries, 0);
       SetLength(Memo.WholePayload, 0);
       Memo.WholeSuspendRequested := False;
@@ -5462,14 +5462,14 @@ var
       begin
         // A middle miss reuses a spare lane. A whole numerical replay
         // includes its final turn in the ordinary one or two vector groups.
-        var BeforeCSR := GetMXCSR;
+        var BeforeCSR := ReadHostMXCSR;
         var GroupCount := Count + Ord(not Whole);
         Gather(First, GroupCount);
         if NativePrefix then
           Capture.Words := @FinalWords[0].Current
         else
           Capture.Words := @Words[0];
-        Fused := RunWide(True) and (GetMXCSR = BeforeCSR);
+        Fused := RunWide(True) and (ReadHostMXCSR = BeforeCSR);
         if Fused then
         begin
           Flags := Capture.Flags;
@@ -5498,7 +5498,7 @@ var
       end;
       // Neither a whole computation nor a middle-cache payload may
       // observe sticky host exceptions introduced by an extra turn.
-      if Whole and (GetMXCSR <> CSR) then
+      if Whole and (ReadHostMXCSR <> CSR) then
       begin
         LoopMemoCSR(CSR);
         Fused := False;
@@ -5520,7 +5520,7 @@ var
     State.Status := (S.Status and $FF0) or (Sticky shl 6) or MACGroups[State.MAC];
     State.StatusBase := State.Status;
     State.MACBase := State.MAC;
-    State.CSR := GetMXCSR;
+    State.CSR := ReadHostMXCSR;
     if Fused then
       FinishFinal(FinalGroup);
     Result := True;
@@ -5803,7 +5803,7 @@ begin
     Entry.StatusBase := S.StatusBase;
     Entry.MAC := S.MAC;
     Entry.MACBase := S.MACBase;
-    Entry.CSR := GetMXCSR;
+    Entry.CSR := ReadHostMXCSR;
     Entry.Valid := True;
   end;
   Memo.Observe(Hit);
@@ -5880,7 +5880,7 @@ begin
   Final.LoadOffset := Word(Integer(FLoadOld) - Integer(FVI[Loop.FinalLoadSource]));
   Final.BranchOffset := Word(Integer(FBranchOld) - Integer(FVI[Loop.FinalBranchSource]));
   CaptureLoopStores(Loop, FData, Values, Run.FinalWriteFirst, Trips);
-  Final.CSR := GetMXCSR;
+  Final.CSR := ReadHostMXCSR;
   Final.Valid := True;
 end;
 
@@ -6034,7 +6034,7 @@ procedure TPS2VUCore.PrepareVertexStage(Run: PPS2VURun; Plan: PPS2VUVertexStage)
 
 begin
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
-  var CSR := GetMXCSR;
+  var CSR := ReadHostMXCSR;
   // Original partial arithmetic may already have raised host precision on
   // an inactive field. The wave may omit it only when the bit is sticky.
   if (CSR and $7FA0) <> $1FA0 then
@@ -6108,7 +6108,7 @@ begin
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   if FKickPending or (FMath[vrmMul] <> PS2RegisterMathNativeFor(vrmMul, rmNearest)) then
     Exit;
-  var CSR := GetMXCSR;
+  var CSR := ReadHostMXCSR;
   if ((CSR and $7F80) <> $1F80) or (Plan.NeedsPrecision and ((CSR and $20) = 0)) then
     Exit;
   var Scratch: TPS2VUNumericalScratch;
@@ -9659,7 +9659,8 @@ begin
     and FlagSeen.Valid
     and ClipSeen.Valid
     and not (SameQueue(FlagHint, FlagSeen) and SameQueue(ClipHint, ClipSeen));
-  var Other, FlagBody: TJitLabel;
+  var Other: TJitLabel := -1;
+  var FlagBody: TJitLabel := -1;
   if HasFlagReads then
   begin
     if not (FlagSeen.Valid and ClipSeen.Valid) then

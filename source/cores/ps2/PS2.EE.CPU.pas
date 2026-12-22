@@ -753,7 +753,7 @@ implementation
 
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 uses
-  PS2.VU.Float;
+  HW.HostFPU, PS2.VU.Float;
 {$ENDIF}
 
 // PS2 floats have no infinity or NaN: exponent 255 is an ordinary binade
@@ -5196,11 +5196,12 @@ end;
 procedure TEECPU.Run;
 begin
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
-  // The Win64 RTL stores both settings in MXCSR. Change them together,
-  // clearing the status flags just as its individual setters do.
-  const ModeMask = $7F80;
-  var Saved := GetMXCSR;
-  SetMXCSR(Saved or ModeMask);
+  // Keep the EE rounding mode local to this thread. The RTL setter
+  // also updates DefaultMXCSR, which other workers may inherit.
+  const ModeMask: Cardinal = $7F80;
+  const ControlMask: Cardinal = $FFC0;
+  var Saved := ReadHostMXCSR;
+  WriteHostMXCSR((Saved or ModeMask) and ControlMask);
 {$ELSE}
   var SavedMask: TArithmeticExceptionMask := GetExceptionMask;
   var SavedRound: TRoundingMode := GetRoundMode;
@@ -5213,7 +5214,7 @@ begin
   finally
     FCop2.RunEnds;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
-    SetMXCSR((GetMXCSR and not Cardinal(ModeMask)) or (Saved and ModeMask));
+    WriteHostMXCSR((ReadHostMXCSR and (ControlMask and not ModeMask)) or (Saved and ModeMask));
 {$ELSE}
     ClearExceptions(False);
     SetExceptionMask(SavedMask);

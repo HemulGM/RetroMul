@@ -6787,7 +6787,7 @@ begin
         begin
           W.Common := W.Common or 8;
           for var F := 0 to 3 do
-            W.Shuffle[Group * 4 + F] := Group * 4 + T.Broadcast;
+            W.Shuffle[Group * 4 + F] := Cardinal(Group * 4) + T.Broadcast;
         end;
         if I = LastMath then
           W.LastShift := Group * 4;

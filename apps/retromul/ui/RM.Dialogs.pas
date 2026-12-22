@@ -28,7 +28,7 @@ type
     const
       NameLimit = 40;
   private
-    Alternate, Portuguese, Upper, Selected, Typing: Boolean;
+    Alternate, Portuguese, Upper, Typing: Boolean;
     Layer: Integer;
     Aim: Single;
     function Columns: Integer;
@@ -41,13 +41,13 @@ type
     Source: TStorageSnapshot;
     Text, Error, Hint: string;
     Cursor, Focus: Integer;
-    Password: Boolean;
+    Password, Selected: Boolean;
     procedure Init(const Value: string; Masked: Boolean = False);
     procedure PointAt(Index: Integer);
     procedure Edit(const Value: string);
     function Command(Code: Integer): Integer;
     function KeyCode(Key: Word; KeyChar: WideChar): Integer;
-    procedure Paint(Canvas: TCanvas; W, H: Single; const Title: string; Hover: Integer; out Rects: TArray<TRectF>);
+    procedure Paint(Control: TControl; Canvas: TCanvas; W, H: Single; const Title: string; Hover: Integer; out Rects: TArray<TRectF>);
   end;
 
   TRetroDialog = class(TFrame)
@@ -59,6 +59,7 @@ type
     CircleBadge: TCircle;
     LabelBadge, LabelTitle, LabelMessage: TLabel;
     VertScrollBoxMessage: TVertScrollBox;
+    CheckBoxDoNotShowAgain: TCheckBox;
     LayoutPlatform: TLayout;
     LayoutHiddenGames, LayoutHiddenGameResults: TLayout;
     EditHiddenGameSearch: TEdit;
@@ -146,6 +147,8 @@ function TranslateCoreMessage(const Text: string): string;
 
 procedure ShowRetroConfirmation(Owner: TComponent; const Text: string; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; HighPriority: Boolean = False);
 
+procedure ShowRetroRememberableConfirmation(Owner: TComponent; const Text: string; const OnChoice: TProc<Boolean, Boolean>);
+
 procedure CloseRetroConfirmation(Owner: TComponent);
 
 procedure ShowRetroChoice(Owner: TComponent; const Text: string; const OnResult: TProc<TRetroDialogChoice>; const AcceptText, AlternativeText, CancelText: string);
@@ -171,10 +174,10 @@ function PollRetroDialogInput(Owner: TCustomForm; Input: TInputManager; Active: 
 implementation
 
 uses
-  System.Math, System.StrUtils, System.Generics.Collections,
-  System.Generics.Defaults, FMX.TextLayout, RM.LibraryView, FMX.Platform,
-  RM.Icons, WinUI3.Form, RM.Styles, System.RegularExpressions,
-  RM.Controls.Lifetime, Core.SavePaths;
+  RM.PictureAudio, RM.PictureMotion, System.Math, System.StrUtils,
+  System.Generics.Collections, System.Generics.Defaults, FMX.TextLayout,
+  RM.LibraryView, FMX.Platform, RM.Icons, WinUI3.Form, RM.Styles,
+  System.RegularExpressions, RM.Controls.Lifetime, Core.SavePaths;
 
 {$R *.fmx}
 
@@ -197,6 +200,7 @@ type
     OnPlatform: TProc<Integer>;
     Kind: TRetroDialogKind;
     OnResult: TProc<Boolean>;
+    OnChoice: TProc<Boolean, Boolean>;
   end;
 
   TRetroDialogHost = class(TComponent)
@@ -221,7 +225,7 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
-    procedure Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; const AlternativeText: string = ''; const OnAlternative: TProc = nil; const Platforms: TArray<string> = nil; const OnPlatform: TProc<Integer> = nil; HighPriority: Boolean = False);
+    procedure Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText: string = ''; const CancelText: string = ''; const AlternativeText: string = ''; const OnAlternative: TProc = nil; const Platforms: TArray<string> = nil; const OnPlatform: TProc<Integer> = nil; HighPriority: Boolean = False; const OnChoice: TProc<Boolean, Boolean> = nil);
   end;
 
 function FindHost(Form: TCustomForm; CreateIfMissing: Boolean): TRetroDialogHost;
@@ -445,6 +449,13 @@ begin
   if Host <> nil then
     Host.Enqueue(Owner, Text, TRetroDialogKind.Confirmation, OnResult, AcceptText, CancelText,
       '', nil, nil, nil, HighPriority);
+end;
+
+procedure ShowRetroRememberableConfirmation(Owner: TComponent; const Text: string; const OnChoice: TProc<Boolean, Boolean>);
+begin
+  var Host := FindHost(OwnerForm(Owner), True);
+  if Host <> nil then
+    Host.Enqueue(Owner, Text, TRetroDialogKind.Confirmation, nil, '', '', '', nil, nil, nil, False, OnChoice);
 end;
 
 procedure CloseRetroConfirmation(Owner: TComponent);
@@ -843,6 +854,8 @@ end;
 
 procedure TRetroDialog.SelectGameMenu(ParentItem, Previous: TMenuItem);
 begin
+  if (ParentItem <> nil) or (Previous <> nil) then
+    PictureTransition(PaintBoxPictureDialog, ptMenu, IfThen(Previous = nil, 1, -1));
   if (ParentItem <> nil) and (Previous = nil) then
     FGamePath := FGamePath + [ParentItem];
   PictureGesture.Stop;
@@ -922,6 +935,8 @@ end;
 
 procedure TRetroDialog.BeginRename(const Snapshot: TStorageSnapshot);
 begin
+  if FGameMenu <> nil then
+    PictureTransition(PaintBoxPictureDialog, ptMenu);
   Keyboard.Init(SnapshotCaption(Snapshot.Name));
   Keyboard.Source := Snapshot;
   Keyboard.Selected := True;
@@ -984,6 +999,8 @@ begin
       Exit;
     end;
   end;
+  if (FGameMenu <> nil) and not Changed then
+    PictureTransition(PaintBoxPictureDialog, ptMenu, -1);
   Keyboard := Default(TPictureKeyboard);
   PictureRects := nil;
   PictureHover := -1;
@@ -1077,6 +1094,7 @@ begin
   PictureChoice := 0;
   if FGameMenu <> nil then
   begin
+    PlayPictureSound(TPictureSound.Menu);
     FGamePreview := '';
     SelectGameMenu(nil);
   end
@@ -1347,6 +1365,8 @@ begin
         ComboBoxPlatform.ItemIndex := ComboBoxPlatform.Count - 1;
     end;
   end
+  else if CheckBoxDoNotShowAgain.IsFocused and (Key in [vkReturn, vkSpace]) then
+    CheckBoxDoNotShowAgain.IsChecked := not CheckBoxDoNotShowAgain.IsChecked
   else if (Key = vkReturn) and LayoutPlatform.Visible then
   begin
     if ButtonCancel.IsFocused or ButtonClose.IsFocused then
@@ -1391,6 +1411,8 @@ begin
   end;
   if Command = 3 then
   begin
+    if PaintBoxPictureDialog.Visible then
+      PlayPictureSound(TPictureSound.Back);
     if FGameMenu <> nil then
       GameMenuBack
     else
@@ -1407,6 +1429,10 @@ begin
       if FGameMenu <> nil then
       begin
         var Item := PictureItems[PictureChoice];
+        if (Item.ItemsCount = 0) and not Assigned(Item.OnClick) and not (Item is TSnapshotMenuItem) then
+          PlayPictureSound(TPictureSound.Back)
+        else
+          PlayPictureSound(TPictureSound.Confirm);
         if (Item is TSnapshotMenuItem) and (TSnapshotMenuItem(Item).Command = TSnapshotCommand.Rename) then
         begin
           BeginRename(TSnapshotMenuItem(Item).Snapshot);
@@ -1430,9 +1456,17 @@ begin
         PlatformChanged(ComboBoxPlatform);
       end;
       if Button.Enabled and Assigned(Button.OnClick) then
+      begin
+        if Button = ButtonCancel then
+          PlayPictureSound(TPictureSound.Back)
+        else
+          PlayPictureSound(TPictureSound.Confirm);
         Button.OnClick(Button);
+      end;
       Exit;
     end;
+    var OldChoice := PictureChoice;
+    var OldScroll := PictureScroll;
     var Delta := IfThen(Command in [0, 6, 10], -1, 1);
     if (Command in [6, 7]) or ((Count = 1) and (Command in [10, 11])) then
       PictureScroll := EnsureRange(PictureScroll + 3 * Delta, 0, PictureScrollMax)
@@ -1442,6 +1476,8 @@ begin
       PictureHover := -1;
       UpdateGamePreview;
     end;
+    if (OldChoice <> PictureChoice) or (OldScroll <> PictureScroll) then
+      PlayPictureSound(TPictureSound.Move);
     PaintBoxPictureDialog.Repaint;
     Exit;
   end;
@@ -1476,6 +1512,8 @@ begin
     Exit;
   end;
   var Controls: TArray<TControl> := nil;
+  if CheckBoxDoNotShowAgain.Visible then
+    Controls := [CheckBoxDoNotShowAgain];
   if LayoutHiddenGames.Visible and (ListBoxHiddenGames.Count > 0) then
   begin
     if ListBoxHiddenGames.IsFocused and (Command in [10, 11]) then
@@ -1563,6 +1601,8 @@ begin
       ContentHeight := 360
     else if LayoutPlatform.Visible then
       ContentHeight := ContentHeight + LayoutPlatform.Height;
+    if CheckBoxDoNotShowAgain.Visible then
+      ContentHeight := ContentHeight + CheckBoxDoNotShowAgain.Margins.Top + CheckBoxDoNotShowAgain.Height;
     var BodyHeight := Min(ContentHeight, Max(0, Height - 32 - FixedHeight));
     var H := FixedHeight + BodyHeight;
     // Center alignment places the card; its rows own all child geometry.
@@ -1715,7 +1755,8 @@ begin
 
   // Disable only controls that were enabled, preserving their original state.
   for var i := 0 to FForm.ChildrenCount - 1 do
-    if (FForm.Children[i] is TControl) and (FForm.Children[i] <> FDialog) then
+    if (FForm.Children[i] is TControl) and (FForm.Children[i] <> FDialog) and
+      (FForm.Children[i].Name <> 'PaintBoxPictureTransition') then
     begin
       var Control := TControl(FForm.Children[i]);
       if Control.Enabled then
@@ -1768,6 +1809,10 @@ begin
   FActive := FQueue.Extract(FQueue[0]);
   FNavigation.Reset;
   BeginModal;
+  FDialog.CheckBoxDoNotShowAgain.IsChecked := False;
+  FDialog.CheckBoxDoNotShowAgain.Visible := Assigned(FActive.OnChoice);
+  if Assigned(FActive.OnChoice) then
+    FDialog.CheckBoxDoNotShowAgain.Text := Translate('Do not show again');
   FDialog.Configure(FActive.Text, FActive.Kind,
     procedure(Confirmed: Boolean)
     begin
@@ -1796,6 +1841,8 @@ begin
   FDialog.Visible := True;
   FDialog.BringToFront;
   FDialog.FocusDefault;
+  if FDialog.PaintBoxPictureDialog.Visible then
+    PictureTransition(FForm.FindComponent('ScreenTabs') as TControl, ptOpen);
   UpdateFocusMode;
 end;
 
@@ -1804,6 +1851,8 @@ begin
   if (FActive = nil) or FCompleting then
     Exit;
 
+  if FDialog.PaintBoxPictureDialog.Visible then
+    PictureTransition(FDialog.PaintBoxPictureDialog, ptClose);
   var Action: TMenuItem := nil;
   if FActive.GameMenu <> nil then
   begin
@@ -1814,6 +1863,7 @@ begin
     FDialog.FGamePath := nil;
   end;
   var Callback := FActive.OnResult;
+  var ChoiceCallback := FActive.OnChoice;
   var AlternativeCallback := FActive.OnAlternative;
   var PlatformCallback := FActive.OnPlatform;
   var PlatformIndex := -1;
@@ -1834,6 +1884,8 @@ begin
         if Assigned(AlternativeCallback) then
           AlternativeCallback();
       end
+      else if Assigned(ChoiceCallback) then
+        ChoiceCallback(Confirmed, FDialog.CheckBoxDoNotShowAgain.IsChecked)
       else if Assigned(Callback) then
         Callback(Confirmed);
   finally
@@ -1855,9 +1907,9 @@ begin
     Complete(False, False);
 end;
 
-procedure TRetroDialogHost.Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText, CancelText, AlternativeText: string; const OnAlternative: TProc; const Platforms: TArray<string>; const OnPlatform: TProc<Integer>; HighPriority: Boolean);
+procedure TRetroDialogHost.Enqueue(Requester: TComponent; const Text: string; Kind: TRetroDialogKind; const OnResult: TProc<Boolean>; const AcceptText, CancelText, AlternativeText: string; const OnAlternative: TProc; const Platforms: TArray<string>; const OnPlatform: TProc<Integer>; HighPriority: Boolean; const OnChoice: TProc<Boolean, Boolean>);
 begin
-  if not Assigned(OnResult) and not Assigned(OnPlatform) then
+  if not Assigned(OnResult) and not Assigned(OnPlatform) and not Assigned(OnChoice) then
   begin
     if (FActive <> nil) and (FActive.Text = Text) and (FActive.Kind = Kind) and
       (FActive.AlternativeText = AlternativeText) then
@@ -1874,6 +1926,7 @@ begin
   Request.Text := Text;
   Request.Kind := Kind;
   Request.OnResult := OnResult;
+  Request.OnChoice := OnChoice;
   Request.AcceptText := AcceptText;
   Request.CancelText := CancelText;
   Request.AlternativeText := AlternativeText;

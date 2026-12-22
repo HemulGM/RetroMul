@@ -24,8 +24,12 @@ type
     FRaw: array[0..MaxDriveTracks - 1] of TBytes;
     FBits: array[0..MaxDriveTracks - 1] of Integer;
     FOrigin: Integer;
+    // HLE logical reads only. Raw preserved tracks are immutable.
+    FSectors: array[0..159] of TBytes;
+    FSectorMask: array[0..159] of Word;
     FTrack: Integer;
     FWords: array[0..TrackWords - 1] of Word;
+    procedure DecodeSectors(Track: Integer);
     procedure LoadExtended(const Data: TBytes);
     procedure Encode(Track: Integer);
   public
@@ -39,6 +43,7 @@ type
     function ReadBits(Track, Position: Integer): Word;
     procedure WriteWord(Track, Position: Integer; Value: Word);
     procedure TransferTrack(const Field: TAmigaField; Loading: Boolean);
+    function ReadSector(Number: Cardinal; var Buffer): Boolean;
     function BootVirusName: string;
     function SavedImage: TBytes;
     procedure LoadSavedImage(const Raw: TBytes; Modified: Boolean = False);
@@ -289,6 +294,85 @@ begin
   var Shift := Position and 15;
   if Shift <> 0 then
     Result := (Result shl Shift) or (FWords[(Index + 1) mod TrackWords] shr (16 - Shift));
+end;
+
+// Read a logical DD sector without changing the angular position of DF0.
+// IPF and raw ADF tracks may wrap anywhere, including inside the sync pair.
+procedure TAmigaDisk.DecodeSectors(Track: Integer);
+var
+  Origin, Count: Integer;
+
+  function Cell(Index: Integer): Cardinal;
+  begin
+    var Pos := (Origin + 32 * Index) mod Count;
+    Result := ((Cardinal(ReadBits(Track, Pos)) shl 16) or
+      ReadBits(Track, (Pos + 16) mod Count)) and DataMask;
+  end;
+
+begin
+  SetLength(FSectors[Track], 11 * 512);
+  Count := TrackBits(Track);
+  if Count < 544 * 16 then
+    Exit;
+  var Window := Cardinal(0);
+  for var I := 0 to (Count + 30) div 16 do
+  begin
+    var Bits := ReadBits(Track, I * 16 mod Count);
+    for var Bit := 15 downto 0 do
+    begin
+      Window := (Window shl 1) or ((Bits shr Bit) and 1);
+      if Window <> $44894489 then
+        Continue;
+      Origin := I * 16 + 16 - Bit;
+      var Header := (Cell(0) shl 1) or Cell(1);
+      var Sector := Byte(Header shr 8);
+      if (Header shr 16 <> Cardinal($FF00 + Track)) or (Sector > 10) or
+        (FSectorMask[Track] and (1 shl Sector) <> 0) then
+        Continue;
+      var Check := (Cell(10) shl 1) or Cell(11);
+      for var J := 0 to 9 do
+        Check := Check xor Cell(J);
+      if Check <> 0 then
+        Continue;
+      Check := (Cell(12) shl 1) or Cell(13);
+      var Data: array[0..511] of Byte;
+      for var J := 0 to 127 do
+      begin
+        var Hi := Cell(14 + J);
+        var Lo := Cell(142 + J);
+        Check := Check xor Hi xor Lo;
+        var Value := (Hi shl 1) or Lo;
+        for var K := 0 to 3 do
+          Data[J * 4 + K] := Byte(Value shr (24 - K * 8));
+      end;
+      if Check = 0 then
+      begin
+        Move(Data, FSectors[Track][Sector * 512], SizeOf(Data));
+        FSectorMask[Track] := FSectorMask[Track] or (1 shl Sector);
+        if FSectorMask[Track] = $7FF then
+          Exit;
+      end;
+    end;
+  end;
+end;
+
+function TAmigaDisk.ReadSector(Number: Cardinal; var Buffer): Boolean;
+begin
+  Result := False;
+  if Number >= ADFSize div 512 then
+    Exit;
+  var Track := Number div 11;
+  if not FPreserved or (FExtended and (FBits[Track] = 0)) then
+  begin
+    Move(FImage[Number * 512], Buffer, 512);
+    Exit(True);
+  end;
+  if FSectors[Track] = nil then
+    DecodeSectors(Track);
+  var Sector := Number mod 11;
+  Result := FSectorMask[Track] and (1 shl Sector) <> 0;
+  if Result then
+    Move(FSectors[Track][Sector * 512], Buffer, 512);
 end;
 
 function TAmigaDisk.BootVirusName: string;

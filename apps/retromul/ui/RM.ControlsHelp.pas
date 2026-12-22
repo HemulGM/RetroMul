@@ -94,9 +94,10 @@ type
 implementation
 
 uses
-  System.SysUtils, System.Math, System.IniFiles, System.Generics.Collections,
-  System.Generics.Defaults, FMX.TextLayout, FMX.BehaviorManager, RM.LibraryView,
-  Core.Emulation, RM.Input, RM.Input.Gamepads, RM.Settings.Rendering, RM.Styles;
+  RM.PictureAudio, RM.PictureMotion, System.SysUtils, System.Math,
+  System.IniFiles, System.Generics.Collections, System.Generics.Defaults,
+  FMX.TextLayout, FMX.BehaviorManager, RM.LibraryView, Core.Emulation, RM.Input,
+  RM.Input.Gamepads, RM.Settings.Rendering, RM.Styles;
 
 {$R *.fmx}
 

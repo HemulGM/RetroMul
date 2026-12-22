@@ -43,6 +43,16 @@ object RetroDialog: TRetroDialog
         TextSettings.Trimming = None
         TabOrder = 0
       end
+      object CheckBoxDoNotShowAgain: TCheckBox
+        Align = Top
+        Margins.Top = 8.000000000000000000
+        Position.Y = 88.000000000000000000
+        Size.Width = 512.000000000000000000
+        Size.Height = 32.000000000000000000
+        Size.PlatformDefault = False
+        TabOrder = 2
+        Visible = False
+      end
       object LayoutPlatform: TLayout
         Align = Top
         Position.Y = 80.000000000000000000

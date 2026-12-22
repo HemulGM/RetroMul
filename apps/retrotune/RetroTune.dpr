@@ -2,7 +2,7 @@
 
 uses
   Audio.Types,
-  RetroTune.Formats in 'RetroTune.Formats.pas',
+  RetroTune.Formats in '..\..\source\media\audio\RetroTune.Formats.pas',
   A5200.ASAP.CPU in '..\..\source\cores\at5200\A5200.ASAP.CPU.pas',
   A5200.ASAP.Info in '..\..\source\cores\at5200\A5200.ASAP.Info.pas',
   A5200.ASAP.Types in '..\..\source\cores\at5200\A5200.ASAP.Types.pas',

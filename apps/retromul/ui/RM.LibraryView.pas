@@ -10,7 +10,7 @@ uses
   FMX.Graphics, FMX.TextLayout, FMX.Controls, FMX.Forms, FMX.Layouts,
   FMX.StdCtrls, FMX.Edit, FMX.Objects, Core.Storage, FMX.Controls.Presentation,
   FMX.ListBox, FMXInput, RM.LibraryNavigation, FMX.DisplayLink, FMX.Ani,
-  Core.RomMetadata, RA.Account, RA.GameData, RM.ScreenScraper;
+  Core.RomMetadata, RA.Account, RA.GameData, RM.ScreenScraper, RM.Tune.View;
 
 type
   TPicturePanel = (None, Preferences, SaveList, SaveActions, CopySave, ConfirmCopy,
@@ -147,6 +147,8 @@ type
     ButtonNav1: TButton;
     PathNavIcon1: TPath;
     ButtonNav2: TButton;
+    ButtonRetroTune: TButton;
+    PathRetroTune: TPath;
     PathNavIcon2: TPath;
     LayoutPlatforms: TLayout;
     ButtonHelp: TButton;
@@ -437,8 +439,9 @@ type
     FMetadataCache: TDictionary<string, IRomMetadata>;
     FSidebarPlatformButtons: TList<TButton>;
     FSidebarPlatformBorders: TList<TRectangle>;
-    FNavButtons: array[0..2] of TButton;
-    FNavIcons: array[0..2] of TPath;
+    FTune: TTuneView;
+    FNavButtons: array[0..3] of TButton;
+    FNavIcons: array[0..3] of TPath;
     FCards: TList<TLibraryCard>;
     FTimerCoverResize: TTimer;
     FListMode, FBuilding, FArranging, FLayouting, FShowPlatform, FShowLetters: Boolean;
@@ -514,6 +517,9 @@ type
     procedure LoadContinueGamePreview;
     procedure ArrangeContinuePreview;
     procedure OpenClick(Sender: TObject);
+    function TuneCover(const Title, PlatformId: string): string;
+    procedure TuneClick(Sender: TObject);
+    procedure TuneBack(Sender: TObject);
     procedure SettingsClick(Sender: TObject);
     procedure FilterClick(Sender: TObject);
     procedure BuildSidebarPlatforms(GroupByKind: Boolean);
@@ -546,7 +552,7 @@ type
     destructor Destroy; override;
     procedure PollLibraryInput(Input: TInputManager; Active: Boolean);
     procedure LibraryKeyUp(Key: Word);
-    function LibraryKey(Key: Word; PhysicalKeyboard: Boolean = True): Boolean;
+    function LibraryKey(Key: Word; PhysicalKeyboard: Boolean = True; KeyChar: WideChar = #0): Boolean;
     property GamepadMode: Boolean read FPadMode;
     procedure ApplyOrientationPresentation(Landscape: Boolean);
     procedure Reload;
@@ -600,7 +606,7 @@ implementation
 {$R *.fmx}
 
 uses
-  RM.Version,
+  RM.PictureAudio, RM.PictureMotion, RM.Version,
   {$IFDEF ANDROID}
   Core.Storage.Android, FMX.Platform,
   {$ENDIF}
@@ -812,6 +818,7 @@ begin
   FSidebarPlatformBorders := TList<TRectangle>.Create;
   FState := FStorage.ReadConfig(FStorage.ConfigFile('library'));
   FPictureMotion := FState.ReadBool('View', 'PictureMotion', True);
+  SetPictureAnimation(Owner, FPictureMotion);
   FPictureRemember := FState.ReadBool('View', 'PictureRemember', True);
   LoadContinueDisc;
   FCardEnd := CardPageSize;
@@ -858,6 +865,9 @@ begin
   FNavIcons[1] := PathNavIcon1;
   FSaveImages[1] := ImageSavePreview1;
   FSaveButtons[1] := ButtonSaveButton1;
+  FNavButtons[3] := ButtonRetroTune;
+  FNavIcons[3] := PathRetroTune;
+  ButtonRetroTune.OnClick := TuneClick;
   FNavButtons[2] := ButtonNav2;
   FNavIcons[2] := PathNavIcon2;
   FSaveImages[2] := ImageSavePreview2;
@@ -1417,6 +1427,10 @@ begin
     FLastAchievementUser := ReadRALastProgressUser(Ini);
     FListMode := Ini.ReadString('Library', 'View', 'grid') = 'list';
     FGamepadStartup := Ini.ReadString('Library', 'GamepadStartup', 'remember');
+    ButtonRetroTune.Visible := Ini.ReadBool('Library', 'ShowRetroTune', True);
+    LayoutSidebarNavigation.Height := 162 + 54 * Ord(ButtonRetroTune.Visible);
+    if not ButtonRetroTune.Visible and (FTune <> nil) and FTune.Visible then
+      TuneBack(Self);
     FShowPlatform := Ini.ReadBool('Library', 'ShowPlatform', True);
     FShowLetters := Ini.ReadBool('Library', 'ShowLetters', False);
     FShowHiddenGames := Ini.ReadBool('Library', 'ShowHiddenGames', False);
@@ -1759,6 +1773,8 @@ begin
   FPadSystemNames.Clear;
   FPadLabels.Clear;
   FormStyles.RelocalizeUI(Self, PreviousLanguage);
+  if FTune <> nil then
+    FTune.RefreshLanguage;
   if PanelLibraryScan.Visible then
     SetScrapingPlatform(FScrapeSystemId);
   if PhysicalCDSupported then
@@ -3527,6 +3543,12 @@ procedure TLibraryView.Resize;
 begin
   if (csLoading in ComponentState) or FBuilding or FLayouting or (LayoutBody = nil) then
     Exit;
+  if (FTune <> nil) and FTune.Visible then
+  begin
+    inherited;
+    FTune.BringToFront;
+    Exit;
+  end;
   ScheduleAchievementScan;
   TimerPictureClock.Enabled := FPadMode;
   if FPadMode and PanelLibraryScan.Visible then
@@ -3593,7 +3615,7 @@ begin
       if CompactNav.Visible then
       begin
         FNavButtons[i].Align := TAlignLayout.Left;
-        FNavButtons[i].Width := Max(1, (CompactNav.Width - 8) / 3);
+        FNavButtons[i].Width := Max(1, CompactNav.Width / (3 + Ord(ButtonRetroTune.Visible)) - 4);
         FNavButtons[i].Margins.Rect := RectF(0, 0, 4, 0);
         FNavButtons[i].Position.X := i * 1000; // Left-alignment order.
         FNavButtons[i].TextSettings.HorzAlign := TTextAlign.Center;
@@ -4124,6 +4146,7 @@ end;
 procedure TLibraryView.SavePictureOptions(Sky: Integer; Motion, Remember: Boolean);
 begin
   FPictureMotion := Motion;
+  SetPictureAnimation(Self, Motion);
   FPictureRemember := Remember;
   FState.WriteInteger('View', 'SettingsSky', Sky);
   FState.WriteBool('View', 'PictureMotion', Motion);
@@ -4134,6 +4157,48 @@ end;
 function TLibraryView.PictureSky(Index: Integer): TBitmap;
 begin
   Result := FPictureSkies[EnsureRange(Index, 0, High(FPictureSkies))].Bitmap;
+end;
+
+function TLibraryView.TuneCover(const Title, PlatformId: string): string;
+begin
+  Result := '';
+  if (Title = '') or (FLoadThread <> nil) then
+    Exit;
+  for var Game in FGames do
+    if SameText(Game.Title, Title) and ((PlatformId = '') or SameText(Game.SystemId, PlatformId)) then
+      Exit(Game.GamepadCover);
+end;
+
+procedure TLibraryView.TuneClick(Sender: TObject);
+begin
+  if not ButtonRetroTune.Visible then
+    Exit;
+  try
+    if FTune = nil then
+    begin
+      FTune := TTuneView.CreatePage(Self, FStorage, TuneBack, SettingsClick);
+      FTune.OnFindCover := TuneCover;
+      FTune.Align := TAlignLayout.Contents;
+      FTune.Parent := Self;
+    end;
+    FShelfKey := 0;
+    if FPadMode then
+      PictureTransition(LayoutGamepadLibrary, ptEnter);
+    FTune.EnterPage(FPadMode, FNavigation.Device.Kind = TInputDeviceKind.Controller);
+  except
+    on E: Exception do
+      ShowRetroMessage(Self, E.Message);
+  end;
+end;
+
+procedure TLibraryView.TuneBack(Sender: TObject);
+begin
+  if FTune.PictureActive then
+    PictureTransition(FTune, ptReturn);
+  FTune.LeavePage;
+  Resize;
+  if not FPadMode and ButtonRetroTune.CanFocus then
+    ButtonRetroTune.SetFocus;
 end;
 
 procedure TLibraryView.SettingsClick(Sender: TObject);
@@ -4397,7 +4462,11 @@ procedure TLibraryView.PlayClick(Sender: TObject);
 begin
   FSnapshotName := '';
   if (FSelected <> nil) and Assigned(FOnPlay) then
+  begin
+    if FPadMode then
+      PlayPictureSound(TPictureSound.Launch);
     FOnPlay(Self);
+  end;
 end;
 
 procedure TLibraryView.ResumeClick(Sender: TObject);
@@ -4607,6 +4676,8 @@ begin
   {$ENDIF}
   if FPadMode = Enabled then
     Exit;
+  if Persist then
+    PictureTransition(Self, ptScreen, IfThen(Enabled, 1, -1));
   CancelPadTouch;
   SetPicturePanel(TPicturePanel.None);
   FPadMode := Enabled;
@@ -4814,6 +4885,11 @@ begin
   FPadPlatformDown := False;
   if FPadPlatformMoving then
   begin
+    if not FPictureMotion then
+    begin
+      CancelPadPlatformTouch;
+      Exit;
+    end;
     if TThread.GetTickCount64 - FPadPlatformLastTick > 100 then
       FPadPlatformVelocity := 0;
     FPadPlatformSnapping := Abs(FPadPlatformVelocity) < 70;
@@ -5027,6 +5103,11 @@ begin
     PaintBoxPictureShelf.Repaint;
   if FPadTouchScrolling then
   begin
+    if not FPictureMotion then
+    begin
+      EndPadScroll;
+      Exit;
+    end;
     if TThread.GetTickCount64 - FPadTouchLastTick > 100 then
       FPadScrollVelocity := 0;
     FPadScrollSnapping := Abs(FPadScrollVelocity) < 70;
@@ -5183,6 +5264,8 @@ begin
   if Length(FPadSystems) = 0 then
     Exit;
   var N := Length(FPadSystems);
+  if Delta mod N <> 0 then
+    PlayPictureSound(TPictureSound.Section);
   SelectPadTab(FPadSystems[(PicturePlatform + Delta + N * 2) mod N]);
 end;
 
@@ -5213,6 +5296,7 @@ begin
     CancelPadTouch;
   if Command = 3 then
   begin
+    PlayPictureSound(TPictureSound.Back);
     if FPictureQuery <> '' then
       ApplyPictureSearch('')
     else if (FSelected = nil) and ((FMode <> 0) or (FSystemFilter <> '')) then
@@ -5229,6 +5313,7 @@ begin
   end;
   if Command = 9 then
   begin
+    PlayPictureSound(TPictureSound.Menu);
     SettingsClick(Self);
     Exit;
   end;
@@ -5240,7 +5325,10 @@ begin
         var Delta := IfThen(Command = 0, -1, 1);
         case FPadRow of
           0:
-            PictureSection((FPadHeader + Delta + PictureHeaderCount) mod PictureHeaderCount);
+            begin
+              PlayPictureSound(TPictureSound.Section);
+              PictureSection((FPadHeader + Delta + PictureHeaderCount) mod PictureHeaderCount);
+            end;
           1:
             ChangePadPlatform(Delta);
           2:
@@ -5249,8 +5337,9 @@ begin
               var Index := FPadGames.IndexOf(FSelected);
               var Target := (Index + Delta + FPadGames.Count) mod FPadGames.Count;
               FSelected := FPadGames[Target];
+              PlayPictureSound(TPictureSound.Move);
               if FPictureMotion and (Abs(Target - Index) = 1) then
-                AnimatePadSelection(Delta)
+                AnimatePadSelection(Target - Index)
               else
               begin
                 SetPadTransition(False);
@@ -5261,6 +5350,7 @@ begin
             end;
           3:
             begin
+              PlayPictureSound(TPictureSound.Move);
               FPadAction := (FPadAction + Delta + 5) mod 5;
               PictureFocus(3);
             end;
@@ -5269,10 +5359,15 @@ begin
     2:
       PictureActivate;
     4:
-      SetPicturePanel(TPicturePanel.Details);
+      if FSelected <> nil then
+      begin
+        PlayPictureSound(TPictureSound.Menu);
+        SetPicturePanel(TPicturePanel.Details);
+      end;
     5:
       if FSelected <> nil then
       begin
+        PlayPictureSound(TPictureSound.Toggle);
         FavoriteClick(Self);
         PaintBoxPictureShelf.Repaint;
         PaintBoxPictureHero.Repaint;
@@ -5287,7 +5382,12 @@ begin
     8:
       PlayClick(Self);
     10, 11:
-      PictureFocus(FPadRow + IfThen(Command = 10, -1, 1));
+      begin
+        var Previous := FPadRow;
+        PictureFocus(FPadRow + IfThen(Command = 10, -1, 1));
+        if Previous <> FPadRow then
+          PlayPictureSound(TPictureSound.Move);
+      end;
   end;
 end;
 
@@ -5304,8 +5404,17 @@ begin
     FShelfKey := 0;
 end;
 
-function TLibraryView.LibraryKey(Key: Word; PhysicalKeyboard: Boolean): Boolean;
+function TLibraryView.LibraryKey(Key: Word; PhysicalKeyboard: Boolean; KeyChar: WideChar): Boolean;
 begin
+  if (FTune <> nil) and FTune.Visible then
+  begin
+    if FTune.PictureActive then
+      Exit(FTune.PictureKey(Key, KeyChar));
+    Result := Key = vkEscape;
+    if Result then
+      FTune.Back;
+    Exit;
+  end;
   if LayoutAchievementsOverlay.Visible then
   begin
     case Key of
@@ -5341,6 +5450,8 @@ begin
     FNavigation.PointerUsed;
   UpdatePadHints;
   Result := True;
+  if FPadMode and (Key in [vkF1, vkH, vkF2, vkF3, vkF4]) then
+    PlayPictureSound(TPictureSound.Menu);
   if Key = vkF3 then
     TogglePadView(nil)
   else if Key = vkF2 then
@@ -5508,6 +5619,14 @@ begin
     FNavigation.Reset;
     Exit;
   end;
+  if (FTune <> nil) and FTune.Visible then
+  begin
+    var TuneCommand := FNavigation.Poll(Input.Devices, Input.Values, TThread.GetTickCount64,
+      True, False, FTune.PictureActive);
+    if TuneCommand >= 0 then
+      FTune.PadCommand(TuneCommand);
+    Exit;
+  end;
   if not FCheckedStartupController then
   begin
     FCheckedStartupController := True;
@@ -5520,9 +5639,23 @@ begin
             SetPadMode(True, False);
             Exit;
           end;
-          ShowRetroConfirmation(Self, Translate('Gamepad detected. Switch to gamepad mode?'),
-            procedure(Confirmed: Boolean)
+          ShowRetroRememberableConfirmation(Self, Translate('Gamepad detected. Switch to gamepad mode?'),
+            procedure(Confirmed, Remember: Boolean)
             begin
+              if Remember then
+              begin
+                var Ini := FStorage.ReadConfig(FStorage.ConfigFile('config'));
+                try
+                  if Confirmed then
+                    FGamepadStartup := 'always'
+                  else
+                    FGamepadStartup := 'never';
+                  Ini.WriteString('Library', 'GamepadStartup', FGamepadStartup);
+                  FStorage.WriteConfig(Ini);
+                finally
+                  Ini.Free;
+                end;
+              end;
               if Confirmed then
                 SetPadMode(True, True);
             end);

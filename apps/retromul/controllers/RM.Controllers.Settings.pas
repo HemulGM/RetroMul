@@ -32,10 +32,11 @@ type
 implementation
 
 uses
-  System.Classes, System.Math, System.UITypes, FMX.Types, RM.Gamepad,
-  RM.Controls.Lifetime, RM.Input.Runtime, RM.Settings, RM.ControlsHelp,
-  RM.Styles, RM.Dialogs, RM.Gamepad.Base, RM.Main.State, Core.Emulation,
-  Core.Storage, Core.Audio.Output, PCM.Audio.Backend, RA.Account, RA.Protocol;
+  RM.PictureAudio, RM.PictureMotion, System.Classes, System.Math, System.UITypes,
+  FMX.Types, RM.Gamepad, RM.Controls.Lifetime, RM.Input.Runtime, RM.Settings,
+  RM.ControlsHelp, RM.Styles, RM.Dialogs, RM.Gamepad.Base, RM.Main.State,
+  Core.Emulation, Core.Storage, Core.Audio.Output, PCM.Audio.Backend, RA.Account,
+  RA.Protocol;
 
 function TSettingsController.RuntimeContext: TSettingsRuntimeContext;
 begin
@@ -91,6 +92,7 @@ begin
       if FState.Session.Emulation = nil then
         FView.SetStatus(Translate('Open ROM'));
     end;
+    SetPictureVolume(Ini.ReadInteger('Audio', PictureVolumeKey, DefaultPictureVolume));
     SetGameAudioBackend(Ini.ReadString('Audio', AUDIO_BACKEND_KEY, 'Auto'));
     SetPreferredAudioEndpoint(TAudioDeviceKind.Playback, Ini.ReadString('Audio', AUDIO_OUTPUT_DEVICE_KEY, ''));
     SetPreferredAudioEndpoint(TAudioDeviceKind.Capture, Ini.ReadString('Audio', AUDIO_MICROPHONE_DEVICE_KEY, ''));
@@ -151,6 +153,8 @@ begin
   if FState.Session.SnapshotBusy or (FState.Settings.View <> nil) or FState.Session.OpeningRom then
     Exit;
 
+  if Picture then
+    PictureTransition(FView.ScreenTabs, ptEnter);
   FState.Settings.LibraryVisible := (FState.Browser.View <> nil) and FState.Browser.View.Visible;
   if FState.Browser.View <> nil then
     FState.Browser.View.Visible := False;
@@ -173,7 +177,7 @@ begin
     GameSettingsId := FState.Session.Emulation.SystemId;
   end;
   FState.Settings.View := TSettingsView.CreateSettings(FView, FState.Session.Storage, FState.Input.Manager,
-    GameName, GameLocation, GameSettingsId, '', FState.AchievementAccount);
+    GameName, GameLocation, GameSettingsId, '', FState.AchievementAccount, Picture);
   // A paused library session has a live frame but is not a per-game settings editor.
   if FState.Session.HasPresentedFrame and (FState.Session.Emulation <> nil) and
     not FState.Session.EmulationFaulted and not Finished and ((GameSettingsId <> '') or Picture) then
@@ -289,6 +293,11 @@ begin
   if (FState.Settings.View = nil) or FState.Settings.Closing then
     Exit;
 
+  if FState.Settings.View.PaintBoxSettings.Visible and (FState.Browser.View <> nil) then
+  begin
+    SetPictureAnimation(FView, FState.Browser.View.PictureMotion);
+    PictureTransition(FState.Settings.View.PaintBoxSettings, ptReturn);
+  end;
   FState.Settings.Closing := True;
   FState.Settings.View.Visible := False;
   // Release through the UI queue so the clicked button finishes its event first.
@@ -397,6 +406,8 @@ begin
         ControlsApplied, FState.Browser.View.PictureMotion);
     end;
     FState.Help.View.BringToFront;
+    if FState.Help.View.PaintBoxPictureControls.Visible then
+      PictureTransition(FView.ScreenTabs, ptEnter);
   except
     FreeAndNil(FState.Help.View);
     if not FState.Help.WasPaused then
@@ -423,6 +434,7 @@ begin
   if (FState.Help.View = nil) or FState.Help.Closing then
     Exit;
 
+  PictureTransition(FState.Help.View.PaintBoxPictureControls, ptReturn);
   FState.Help.Closing := True;
   var Alive: TFunc<Boolean> := FState.Session.CallbackAlive;
   TThread.ForceQueue(nil,

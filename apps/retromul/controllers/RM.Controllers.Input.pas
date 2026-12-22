@@ -626,7 +626,7 @@ begin
   try
     for var i := 1 to High(Keys) do
       // Native F11 is handled before focused controls; never replay it as game input.
-      if {$IFNDEF ISMOBILE}(i <> vkF11) and {$ENDIF}(Keys[i] <> FState.Input.KeysDown[i]) then
+      if {$IFNDEF ISMOBILE} (i <> vkF11) and {$ENDIF}(Keys[i] <> FState.Input.KeysDown[i]) then
       begin
         var Code := Word(i);
         var Ch: WideChar := #0;
@@ -732,7 +732,7 @@ begin
     if (ssCtrl in Shift) and (LibraryCode = vkF) then
       LibraryCode := vkF4;
     if (FState.Browser.View <> nil) and
-      FState.Browser.View.LibraryKey(LibraryCode, IsPhysicalLibraryKeyboard(Key)) then
+      FState.Browser.View.LibraryKey(LibraryCode, IsPhysicalLibraryKeyboard(Key), KeyChar) then
     begin
       Key := 0;
       KeyChar := #0;

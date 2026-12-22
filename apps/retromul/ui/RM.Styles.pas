@@ -40,6 +40,7 @@ type
     function LoadTranslation(const Storage: IStorage; const FileName, Language: string): TStringList;
     procedure SaveTranslationTemplate(const Storage: IStorage; const FileName: string);
     procedure SetLanguage(const Language: string; const Translation: TStrings = nil);
+    function HasTranslationKey(const Key: string): Boolean;
     function TranslateKey(const Key: string): string;
     procedure RelocalizeUI(Root: TFmxObject; const PreviousLanguage: string);
     property SelectedLanguage: string read FSelectedLanguage;
@@ -55,7 +56,8 @@ var
 implementation
 
 uses
-  System.TypInfo, Core.SavePaths, FMX.Edit, FMX.ListBox, RM.Gamepad.Base, RM.Keyboard;
+  System.TypInfo, Core.SavePaths, FMX.Edit, FMX.ListBox, RM.Gamepad.Base,
+  RM.Keyboard;
 
 {$R *.fmx}
 
@@ -105,26 +107,31 @@ begin
   inherited;
 end;
 
-// TStrings.Names splits at the first '='. Diagnostic keys such as PC=%s
-// contain that character themselves, so use the longest known original key.
-function TFormStyles.OriginalTranslationKey(const Line: string): string;
+function TFormStyles.HasTranslationKey(const Key: string): Boolean;
 begin
   if FTranslationKeys = nil then
   begin
     FTranslationKeys := TDictionary<string, Boolean>.Create;
-    for var Key in Lang.Original do
+    for var Original in Lang.Original do
     begin
-      FTranslationKeys.AddOrSetValue(Key, True);
-      if Key.Contains('=') then
-        FComplexTranslationKeys := FComplexTranslationKeys + [Key];
+      FTranslationKeys.AddOrSetValue(Original, True);
+      if Original.Contains('=') then
+        FComplexTranslationKeys := FComplexTranslationKeys + [Original];
     end;
   end;
+  Result := FTranslationKeys.ContainsKey(Key);
+end;
+
+// TStrings.Names splits at the first '='. Diagnostic keys such as PC=%s
+// contain that character themselves, so use the longest known original key.
+function TFormStyles.OriginalTranslationKey(const Line: string): string;
+begin
   Result := '';
   var Separator := Pos('=', Line);
   if Separator <= 1 then
     Exit;
   var Candidate := Copy(Line, 1, Separator - 1);
-  if FTranslationKeys.ContainsKey(Candidate) then
+  if HasTranslationKey(Candidate) then
     Result := Candidate;
   for var Key in FComplexTranslationKeys do
     if (Key.Length > Result.Length) and Line.StartsWith(Key + '=') then

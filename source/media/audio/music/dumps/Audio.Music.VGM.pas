@@ -667,6 +667,18 @@ begin
       FInfo.Title := Fields[0];
     if (Length(Fields) > 1) and (FInfo.Title = '') then
       FInfo.Title := Fields[1];
+    if Length(Fields) > 5 then
+    begin
+      SetLength(FInfo.Metadata, 2);
+      FInfo.Metadata[0].Name := 'Game';
+      FInfo.Metadata[1].Name := 'System';
+      for var I := 0 to 1 do
+      begin
+        FInfo.Metadata[I].Value := Fields[2 + 2 * I];
+        if FInfo.Metadata[I].Value = '' then
+          FInfo.Metadata[I].Value := Fields[3 + 2 * I];
+      end;
+    end;
     if Length(Fields) > 6 then
       FInfo.Artist := Fields[6];
     if (Length(Fields) > 7) and (FInfo.Artist = '') then

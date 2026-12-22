@@ -240,6 +240,8 @@
         <DCCReference Include="..\..\source\platforms\system18\RM.Platforms.System18.pas"/>
         <DCCReference Include="..\..\source\platforms\system16\RM.Platforms.System16.pas"/>
         <DCCReference Include="input\RM.LibraryNavigation.pas"/>
+        <DCCReference Include="ui\RM.PictureAudio.pas"/>
+        <DCCReference Include="ui\RM.PictureMotion.pas"/>
         <DCCReference Include="input\RM.Input.Gamepads.pas"/>
         <DCCReference Include="..\..\source\cores\at7800\A7800.Cartridge.pas"/>
         <DCCReference Include="..\..\source\cores\at7800\A7800.Console.pas"/>
@@ -307,6 +309,7 @@
         <DCCReference Include="..\..\source\hardware\floppy\HW.Floppy.IPF.pas"/>
         <DCCReference Include="..\..\source\hardware\HW.CIA.pas"/>
         <DCCReference Include="..\..\source\cores\amiga\Amiga.Disk.pas"/>
+        <DCCReference Include="..\..\source\cores\amiga\Amiga.BootFiles.pas"/>
         <DCCReference Include="..\..\source\hardware\HW.ATA.pas"/>
         <DCCReference Include="..\..\source\cores\amiga\Amiga.Gayle.pas"/>
         <DCCReference Include="..\..\source\cores\amiga\Amiga.Machine.pas"/>
@@ -484,6 +487,12 @@
         <DCCReference Include="ui\RM.FrameUpload.pas"/>
         <DCCReference Include="platform\RM.Rumble.pas"/>
         <DCCReference Include="..\..\dependencies\FMXVibration\FMX.Vibrate.pas"/>
+        <DCCReference Include="..\..\source\media\audio\RetroTune.Formats.pas"/>
+        <DCCReference Include="ui\RM.Tune.Playlists.pas"/>
+        <DCCReference Include="ui\RM.Tune.View.pas">
+            <Form>TuneView</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
         <DCCReference Include="ui\RM.Icons.pas"/>
         <DCCReference Include="ui\RM.SearchEdit.pas"/>
         <DCCReference Include="ui\RM.Dialogs.pas">

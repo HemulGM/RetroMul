@@ -85,6 +85,7 @@ end;
 
 procedure TControlsHelpView.FinishCapture;
 begin
+  if FCapture >= 0 then PictureTransition(PaintBoxPictureControls, ptClose);
   FCapture := -1;
   FInput.CancelCapture;
   FNavigation.Reset;
@@ -104,6 +105,7 @@ begin
       Exit;
     end;
   end;
+  PlayPictureSound(TPictureSound.Confirm);
   for var I := 0 to High(FChanges) do
     if SameSlot(FChanges[I], Binding) then
     begin
@@ -190,6 +192,11 @@ begin
   var N := Length(FRows);
   FStatus := '';
   FHover := -1;
+  var Previous := FChoice;
+  if (Code = 2) and (FChoice = N) then PlayPictureSound(TPictureSound.Toggle)
+  else if (Code = 2) and (FChoice = N+2) then PlayPictureSound(TPictureSound.Back)
+  else if (Code in [2,3,5,8]) or ((Code in [6,7]) and (FPlayers > 1)) or
+    ((Code = 9) and (Length(FChanges) = 0)) then PlayPictureCommand(Code);
   case Code of
     0, 1:
       if FChoice >= N then FChoice := EnsureRange(FChoice + Code*2-1, N, N+2)
@@ -202,6 +209,7 @@ begin
       else if FChoice = N+2 then CloseClick(Self)
       else
       begin
+        PictureTransition(PaintBoxPictureControls, ptOpen);
         FCapture := FRows[FChoice].Action;
         FNavigation.Reset;
         if FInput.Enabled then FInput.BeginCapture(FCapture);
@@ -212,6 +220,7 @@ begin
     6, 7:
       if FPlayers > 1 then
       begin
+        if FPlayers > 1 then PictureTransition(PaintBoxPictureControls, ptSection, IfThen(Code=6,-1,1));
         FPlayer := (FPlayers + FPlayer + IfThen(Code=6,-1,1)) mod FPlayers;
         BuildPlayer;
         ReadPicturePlayer;
@@ -219,6 +228,7 @@ begin
     8: SavePictureControls;
     9: if Length(FChanges) = 0 then SettingsClick(Self);
   end;
+  if (Code in [0,1,10,11]) and (Previous <> FChoice) then PlayPictureSound(TPictureSound.Move);
   PaintBoxPictureControls.Repaint;
 end;
 
@@ -252,7 +262,11 @@ begin
   FHeldKey := Key;
   if FCapture >= 0 then
   begin
-    if Key = vkEscape then FinishCapture
+    if Key = vkEscape then
+    begin
+      PlayPictureSound(TPictureSound.Back);
+      FinishCapture;
+    end
     else
     begin
       var Hid := HostKeyToHid(Key);
@@ -382,10 +396,11 @@ var
     if Index = FChoice then
     begin
       Tile(R,$345FCFEE);
-      R.Inflate(0.23*U,0.23*U);
+      var Border := PictureFocus(PaintBoxPictureControls, R);
+      Border.Inflate(0.23*U,0.23*U);
       Canvas.Stroke.Color := $FFE0FBFF;
       Canvas.Stroke.Thickness := Max(1.5,U*0.12);
-      Canvas.DrawRect(R,U,U,AllCorners,1);
+      Canvas.DrawRect(Border,U,U,AllCorners,1);
     end
     else if Index = FHover then Tile(R,$36FFFFFF)
     else Tile(R,$14FFFFFF);
@@ -457,6 +472,8 @@ begin
     Canvas.Fill.Gradient.Color1 := $FA080B18;
     Canvas.FillRect(RectF(0,0,W,H),0,0,AllCorners,1);
     Canvas.Fill.Kind := TBrushKind.Solid;
+    PictureTransform(PaintBoxPictureControls, Canvas, plPage);
+    PictureTransform(PaintBoxPictureControls, Canvas, plSection);
     var N := Length(FRows);
     FRects := nil;
     SetLength(FRects,N+5);
@@ -532,6 +549,7 @@ begin
     if FCapture >= 0 then
     begin
       Tile(RectF(0,0,W,H),$B3060815,0);
+      PictureTransform(PaintBoxPictureControls, Canvas, plDialog);
       var Extra: Single := 0;
       if FDiagram <> nil then Extra := 7.2;
       Tile(Box(11,13.4-Extra,42,11.2+2*Extra),$FF22283F,1.6);

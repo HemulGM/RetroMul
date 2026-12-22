@@ -74,7 +74,10 @@ begin
     SettingChoices(['None', '512 KiB'], ['0', '512']), '512', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
   Context.AddChoice('ChoiceAmigaFast', 'Fast RAM', Notice, 'Hardware', 'FastKiB',
     SettingChoices(['None', '2 MiB', '4 MiB'], ['0', '2048', '4096']), '0', True).ApplyMode := TSettingsApplyMode.OnNextLoad;
-  Context.AddPath('PathAmigaFirmware', 'Kickstart ROM', 'Leave empty to use the built-in BIOS.',
+  Context.AddBoolean('ToggleAmigaHLE', 'Kickstart HLE (experimental)',
+    'Use the internal floppy bootstrap instead of a ROM. Limited AmigaDOS support.',
+    'Firmware', 'HLE', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
+  Context.AddPath('PathAmigaFirmware', 'Kickstart ROM', 'Original ROM or 1 MiB AROS (extension first). Leave empty for built-in BIOS.',
     'Firmware', 'Kickstart', '', False, True).ApplyMode := TSettingsApplyMode.OnNextLoad;
 end;
 

@@ -16,7 +16,7 @@ type
   TAmigaConfig = class(TEmulatorConfigBase)
   public
     Model: TAmigaModel;
-    NTSC, ProtectRaw, AutoModel, AutoRegion, LegacyROM: Boolean;
+    NTSC, ProtectRaw, AutoModel, AutoRegion, LegacyROM, HLE: Boolean;
     FirmwareFile: string;
     SlowKiB, FastKiB: Integer;
     constructor Create(const FileName: string; const Storage: IStorage);
@@ -141,6 +141,7 @@ begin
   AutoRegion := Region.IsEmpty or SameText(Region, 'Auto');
   NTSC := SameText(Region, 'NTSC');
   ProtectRaw := Ini.ReadBool('Hardware', 'ReadOnly', True);
+  HLE := Ini.ReadBool('Firmware', 'HLE', False);
   FirmwareFile := Ini.ReadString('Firmware', 'Kickstart', '').Trim;
   SlowKiB := Ini.ReadInteger('Hardware', 'SlowKiB', 512);
   if (Model <> A500) or (SlowKiB <> 512) then
@@ -208,10 +209,10 @@ begin
         Result := JoinROM(Result, Bytes);
       end;
     end
-    else if (Image.Size <> $40000) and (Image.Size <> $80000) then
+    else if (Image.Size <> $40000) and (Image.Size <> $80000) and (Image.Size <> $100000) then
       raise EArgumentException.Create('Select a 256 or 512 KiB Kickstart ROM.')
     else
-      Result := ReadRomData(Image, $80000);
+      Result := ReadRomData(Image, $100000);
   finally
     Image.Free;
   end;
@@ -308,7 +309,8 @@ begin
   FConfig.Load;
   FPorts := LoadCoreInputPorts(Storage, AmigaSystemId, FConfig.FileName);
   FProtectRaw := Config.ProtectRaw;
-  if Config.FirmwareFile <> '' then
+  var UseHLE := Config.HLE;
+  if (Config.FirmwareFile <> '') and not UseHLE then
     FFirmware := LoadKickstart(Storage, Config.FirmwareFile, Config.AutoModel or (Config.Model = A1200));
   if Config.AutoModel then
     Config.Model := DetectModel(Name, ArchiveName, FFirmware, HardDisk);
@@ -321,7 +323,11 @@ begin
   end
   else
     MountImage(Data, Name, 0);
-  if Config.FirmwareFile = '' then
+  if UseHLE and HardDisk then
+    raise EArgumentException.Create('Kickstart HLE supports floppy disks only.');
+  if UseHLE then
+    FFirmware := AmigaHLEFirmware(Config.Model, Config.LegacyROM)
+  else if Config.FirmwareFile = '' then
     FFirmware := AmigaFirmware(Config.Model, Config.LegacyROM);
   if Config.Model = A500 then
     FSlowKiB := Config.SlowKiB;

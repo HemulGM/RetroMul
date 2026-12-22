@@ -2,7 +2,7 @@
 
 ![RetroMul](https://github.com/HemulGM/RetroMul/blob/main/screen/screen0_en.png?raw=true)
 
-RetroMul is a multi-system retro game emulator written in Delphi with a FireMonkey interface. It supports home consoles, handhelds, arcade boards, home computers, Adobe Flash and Java ME. The repository also includes RetroTune, a companion music player.
+RetroMul is a multi-system retro game emulator written in Delphi with a FireMonkey interface. It supports home consoles, handhelds, arcade boards, home computers, Adobe Flash and Java ME. The library includes RetroTune, a player for retro game music.
 
 ## Supported systems and ROM formats
 
@@ -406,7 +406,7 @@ RAD Studio and MSBuild include this file automatically when it exists. The build
 | Directory | Responsibility |
 | --- | --- |
 | `apps/retromul` | Emulator frontend, with `ui`, `controllers`, `settings`, `input` and `platform` modules |
-| `apps/retrotune` | Music player project and forms |
+| `apps/retromul/ui/RM.Tune.*` | RetroTune player and playlists |
 | `source/runtime` | Shared contracts, emulator factory, timing, snapshots, configuration, storage and catalog |
 | `source/platforms/<id>` | Adapters, registration, settings, controls and all frontend integration for the matching core folder |
 | `source/cores` | System-specific emulation, cartridges, audio machines and firmware |
@@ -425,19 +425,22 @@ Initialize dependencies with `git submodule update --init --recursive`. Their re
 <details>
 <summary>RetroTune features, supported music formats, and Delphi integration</summary>
 
-RetroTune is the companion player for retro game music, chiptunes, tracker modules, MIDI / General MIDI, and WAV audio. RetroMul's shared decoder registry and threaded PCM player can also be used in another Delphi application without the RetroTune interface.
+Open **RetroTune** below **Favorites** in the library or select the music note in Big Picture. To hide it, turn off **Settings → Library → Show RetroTune**. Returning to the library stops playback.
+
+**Open files** adds music to the selected list. Each subsong has its own entry. Use **+** beside **Playlists** to create a mixed-format list. Select the list and click **+** beside the track search to add the currently playing track. The heart toggles **Favorites**. **Recent** keeps the last 50 distinct tracks. The trash buttons remove entries or playlists without deleting audio files. Lists and playback preferences are stored in `retrotune.json` under the RetroMul data directory.
+
+Playback automatically advances through the playing list while you browse other lists. Choose a visualization from the header or click the visualization to cycle through all eleven modes. Shuffle plays each entry once per pass. Repeat cycles through off, playlist and single track. Tracks without a duration or an earlier end marker use a three-minute playback limit. For artwork, place a PNG or JPEG with the same base name as the song, or a cover.jpg in its folder. RetroTune also looks for matching games in the library.
+
+RetroMul's shared decoder registry and threaded PCM player can also be used in another Delphi application without the RetroTune interface.
 
 - Play NES NSF/NSFe, SNES SPC, Game Boy GBS, Commodore SID, Atari music, VGM/VGZ, and a wide range of Spectrum tracker and chip-dump formats.
 - Listen to MSX / Master System KSS, PC Engine HES, Amiga AHX/HVL/MOD, Dreamcast DSF/MiniDSF, TIATracker, TurboSound, TurboFM, IMF/DRO, XGM/XGM2, and digital tracker music.
-- Play MIDI with GeneralUser GS, TimGM6mb, FluidR3 GM, or a custom SF2 bank. Switching banks preserves the selected track, position, and playback state.
+- Play MIDI using the shared synthesizer and built-in TimGM6mb bank.
 - Extract supported music from Spectrum TAP and TR-DOS disk containers.
 - Select tracks, pause and resume playback, seek, and adjust volume.
-- Choose from eleven audio visualizations, including spectrograms, stereo spectra, phase correlation, and RMS/peak meters.
-- Inspect file information, track durations, metadata, and the supported-format reference.
+- View the live spectrum, file information, track durations and metadata.
 - Export a selected track to WAV in the background, with progress and cancellation.
-- Use an English or Russian interface. The system language is selected automatically at startup; other languages use English.
-
-See [RetroTune format details](apps/retrotune/FORMATS.md) for supported variants and limitations.
+- Use the selected RetroMul language.
 
 ### Supported music formats
 
@@ -496,67 +499,6 @@ The following table lists every extension registered by the RetroTune applicatio
 
 SID playback supports PSID; RSID is outside the supported variant. IMF uses 700 Hz timing. `.xgc` refers to compiled XGM2. `.sng` refers to raw SAM Coupe E-Tracker modules; `.txt` refers to Vortex Tracker modules. TAP/TRD/SCL are music containers, not general tape/disk program emulators. KAR plays the MIDI audio; lyrics are skipped. WAV supports mono/stereo PCM 8/16/24/32-bit and IEEE Float 32/64-bit, including the corresponding WAVE_FORMAT_EXTENSIBLE subformats.
 
-MiniDSF needs its referenced library files beside the source file. MD1 needs the companion `.d15` or `.d8` sample bank; `.d8` is a companion file, not a separately registered playable format. MIDI needs a SoundFont2 bank. Standard banks are plain `GeneralUser-GS.sf2`, `TimGM6mb.sf2`, and `FluidR3_GM.sf2` files in the `sf2` directory beside the executable, with their license notices. The Windows RetroTune build prepares that directory automatically. Custom SF2 files can be selected separately; the banks are not embedded in the EXE.
-
-### Using the player in another Delphi application
-
-`TAudioPlayer` in `source/runtime/audio/Core.Audio.Player.pas` owns the playback thread and PCM device; it does not depend on FireMonkey or `RetroTune.Main`. Add `source/media/audio`, `source/media/audio/common`, `source/media/audio/synthesis/soundfont`, `source/runtime/audio`, the relevant format subdirectories, `source/media/common`, `source/media/audio/processing`, and `dependencies/PCMAudio` to your project's unit search path. Other decoders can additionally require `source/media/audio/music/trackers` (including its `amiga` directory), `source/runtime`, the relevant `source/hardware` directories and system-specific core directories. The complete decoder set's paths are listed in `apps/retrotune/RetroTune.dproj`.
-
-Shared decoder units expose factories and do not register formats automatically. `Audio.Types` separates PCM (`IAudioSource`) from optional metadata, track selection and seeking. `Audio.Registry` provides independent registry instances; each application populates its own instance before starting playback. RetroTune calls `RegisterRetroTuneFormats` from `apps/retrotune/RetroTune.Formats.pas`; RetroMul's J2ME core directly creates only WAV and MIDI decoders. This standalone example explicitly registers WAV and MIDI. Container factories receive an `IAudioResolver` for their embedded formats. Export workers retain the resolver supplied by their caller; reusable modules never import RetroTune. For MIDI, prepare `sf2` beside your application's EXE, or call `SetMidiSoundFont` with a custom SF2 path.
-
-The example plays the default track for up to ten seconds, checks asynchronous playback errors, and releases the player even if playback fails:
-
-```pascal
-program StandaloneTune;
-
-{$APPTYPE CONSOLE}
-
-uses
-  Audio.Registry, Audio.Types, System.SysUtils, System.Classes,
-  Audio.Decoder, Core.Audio.Player,
-  Audio.Format.WAV, Audio.Format.MIDI;
-
-begin
-  try
-    var Formats: IAudioRegistry := TAudioRegistry.Create;
-    if ParamCount <> 1 then
-      raise Exception.Create('Usage: StandaloneTune <music.wav|music.mid>');
-
-    Formats.RegisterFormat('.wav', 'Wave audio', OpenWav);
-    Formats.RegisterFormat('.mid', 'Standard MIDI File', OpenMidi);
-    // Optional for MIDI: SetMidiSoundFont('C:\Music\MyBank.sf2');
-    var Decoder := Formats.Open(ParamStr(1));
-    var Info := GetAudioInfo(Decoder);
-    var Player := TAudioPlayer.Create(Decoder);
-    try
-      Player.SetVolume(80); // 0..100
-      Player.SelectTrack(Info.DefaultTrack); // Track indexes start at zero.
-      Player.Play;
-      var Started := TThread.GetTickCount64;
-      repeat
-        var State := Player.Status;
-        if State.Error <> '' then
-          raise Exception.Create(State.Error);
-        if State.State = TAudioPlayerState.Finished then
-          Break;
-        TThread.Sleep(20);
-      until TThread.GetTickCount64 - Started >= 10000;
-      Player.Stop;
-    finally
-      Player.Free; // Terminates and joins the worker; closes the audio device.
-    end;
-  except
-    on E: Exception do
-    begin
-      Writeln(E.ClassName, ': ', E.Message);
-      ExitCode := 1;
-    end;
-  end;
-end.
-```
-
-Run it as `StandaloneTune.exe "C:\Music\song.mid"` or pass a WAV file. `Player.Pause` pauses and `Player.Play` resumes; `Player.Seek(30.0)` requests an asynchronous seek to 30 seconds (`Player.Status.Seeking` reports progress). `SelectTrack` resets the selected track to its beginning. `Status` and the player control methods synchronize access internally. After creating the player, use those methods rather than calling the same decoder's `Render` or `SelectTrack` from another thread. Read metadata before handing the decoder to the player, as above.
-
-Audio output is selected by `PCM.Audio.Factory`: WaveOut on Windows, ALSA on Linux, AudioTrack on Android, and Audio Queue on macOS/iOS. Your own application still needs the normal platform audio setup. No RetroTune forms, `Application.Initialize`, or `Application.Run` are required for the console example.
+MiniDSF needs its referenced library files beside the source file. MD1 needs the companion `.d15` or `.d8` sample bank; `.d8` is a companion file, not a separately registered playable format. RetroMul provides a shared SoundFont2 bank for MIDI playback.
 
 </details>

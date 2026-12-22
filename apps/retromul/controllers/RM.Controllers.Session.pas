@@ -103,12 +103,12 @@ type
 implementation
 
 uses
-  RM.Version, RM.Input.Runtime, System.SyncObjs, System.UITypes, RM.Input,
-  System.IOUtils, System.Diagnostics, System.Net.URLClient, FMX.Forms,
-  FMX.Objects, FMX.OpenDialog, Core.Storage, Core.EmulatorFactory,
-  Core.InputConfig, Core.Platforms, Core.CD.Physical, RM.Gamepad, RM.Dialogs,
-  RM.Styles, Core.SavePaths, Core.PlatformServices, NES.Types, RA.Account,
-  RA.Console, RA.Hash, RA.Runtime, RA.Session,
+  RM.PictureMotion, RM.Version, RM.Input.Runtime, System.SyncObjs,
+  System.UITypes, RM.Input, System.IOUtils, System.Diagnostics,
+  System.Net.URLClient, FMX.Forms, FMX.Objects, FMX.OpenDialog, Core.Storage,
+  Core.EmulatorFactory, Core.InputConfig, Core.Platforms, Core.CD.Physical,
+  RM.Gamepad, RM.Dialogs, RM.Styles, Core.SavePaths, Core.PlatformServices,
+  NES.Types, RA.Account, RA.Console, RA.Hash, RA.Runtime, RA.Session,
   {$IFDEF MSWINDOWS}
   Winapi.Windows,
   {$ELSE}
@@ -1528,6 +1528,8 @@ begin
     if FState.Browser.View <> nil then
     begin
       FState.Browser.View.RecordSession(FileName, Directory, platform.Id, DisplayName, FState.Session.RomMetadata);
+      if FState.Browser.View.GamepadMode then
+        PictureTransition(FState.Browser.View, ptScreen);
       FState.Browser.View.Visible := False;
       FView.ScreenTabs.ActiveTab := FView.GameScreen;
       FView.LayoutClient.Visible := True;

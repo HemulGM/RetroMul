@@ -167,6 +167,7 @@ begin
     Cursor := 0;
     Selected := False;
   end;
+  PlayPictureSound(TPictureSound.Key);
   Insert(Value,Text,Cursor+1);
   Inc(Cursor,Length(Value));
 end;
@@ -178,13 +179,19 @@ begin
   if not (Code in [4,6,7]) then Typing := False;
   if Code in [0,1,10,11] then
   begin
+    var Previous := Focus;
     Navigate(Code);
+    if Previous <> Focus then PlayPictureSound(TPictureSound.Move);
     Exit;
   end;
   var K := Focus-4*Columns;
   case Code of
     2: ;
-    3,8: Exit(IfThen(Code=3,3,2));
+    3,8:
+      begin
+        PlayPictureCommand(Code);
+        Exit(IfThen(Code=3,3,2));
+      end;
     4: K := KeyErase;
     5: K := KeySpace;
     6: K := KeyPrevious;
@@ -192,6 +199,12 @@ begin
     9: K := KeyLanguage;
   else
     Exit;
+  end;
+  case K of
+    KeyShift, KeyLetters..KeyAccents, KeyLanguage: PlayPictureSound(TPictureSound.Toggle);
+    KeyPrevious, KeyNext: PlayPictureSound(TPictureSound.Move);
+    KeyCancel: PlayPictureSound(TPictureSound.Back);
+    KeyDone: PlayPictureSound(TPictureSound.Confirm);
   end;
   case K of
     KeyShift: Upper := not Upper;
@@ -203,6 +216,7 @@ begin
         if Selected then Edit('')
         else if Cursor>0 then
         begin
+          PlayPictureSound(TPictureSound.Key);
           var Last := Cursor;
           MoveCursor(-1);
           Delete(Text,Cursor+1,Last-Cursor);
@@ -253,7 +267,7 @@ begin
   end;
 end;
 
-procedure TPictureKeyboard.Paint(Canvas: TCanvas; W,H: Single; const Title: string; Hover: Integer; out Rects: TArray<TRectF>);
+procedure TPictureKeyboard.Paint(Control: TControl; Canvas: TCanvas; W,H: Single; const Title: string; Hover: Integer; out Rects: TArray<TRectF>);
 const
   White = $FFF6F7FF;
   Muted = $FFC4C6D6;
@@ -358,7 +372,7 @@ begin
         Tile(R,0.53,$24FFFFFF);
         Canvas.Stroke.Color := $FFE0FBFF;
         Canvas.Stroke.Thickness := Max(1,0.12*U);
-        Canvas.DrawRect(R,0.53*U,0.53*U,AllCorners,1);
+        Canvas.DrawRect(PictureFocus(Control,R),0.53*U,0.53*U,AllCorners,1);
       end;
       Color := White;
       if (K=KeyDone) or ((K=KeyShift) and Upper) or (K=KeyLetters+Layer) then Color := Ice;

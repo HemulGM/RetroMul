@@ -73,7 +73,7 @@ end;
 
 function TLibraryView.PictureSearchIndex: Integer;
 begin
-  Result := 3 + Ord(PanelLibraryScan.Visible) + Ord(Assigned(FOnCloseGame));
+  Result := 3 + Ord(PanelLibraryScan.Visible) + Ord(Assigned(FOnCloseGame)) + Ord(ButtonRetroTune.Visible);
 end;
 
 function TLibraryView.PictureHeaderCount: Integer;
@@ -225,12 +225,10 @@ function TLibraryView.PictureBackground: TBitmap;
 begin
   Result := TBitmap.Create(320, EnsureRange(Round(320*Height/Max(1,Width)), 1, 512));
   try
-    if Result.Canvas.BeginScene then
-    try
-      LayoutGamepadLibrary.PaintTo(Result.Canvas, Result.BoundsF);
-    finally
-      Result.Canvas.EndScene;
-    end;
+    if (FTune <> nil) and FTune.Visible and FTune.PictureActive then
+      PaintPictureBackdrop(FTune, Result)
+    else
+      PaintPictureBackdrop(LayoutGamepadLibrary, Result);
     SoftenLibraryBackdrop(Result);
   except
     Result.Free;
@@ -370,7 +368,7 @@ begin
   if (Target = PaintBoxPicturePanel) and (FPicturePanel in [TPicturePanel.SaveList, TPicturePanel.CopySave]) and
     (Index < Length(FPictureSaves)) then
     PreviewPictureSave(Index);
-  FPictureHoverTick := TThread.GetTickCount64;
+  if FPictureMotion then FPictureHoverTick := TThread.GetTickCount64;
   Target.Cursor := crHandPoint;
   Target.Repaint;
   TimerPictureEffects.Enabled := True;
@@ -590,6 +588,10 @@ begin
     TPicturePanel.Awards, TPicturePanel.Award]) and (FSelected = nil) then
     Exit;
   FinishPadSelection;
+  if Panel <> FPicturePanel then
+    if FPicturePanel = TPicturePanel.None then PictureTransition(LayoutGamepadLibrary, ptOpen)
+    else if Panel = TPicturePanel.None then PictureTransition(PaintBoxPicturePanel, ptClose)
+    else PictureTransition(PaintBoxPicturePanel, ptMenu);
   PictureMouseLeave(FPictureHover);
   if Panel = TPicturePanel.None then
   begin
@@ -654,6 +656,7 @@ begin
     Exit;
   end;
   PictureMouseLeave(FPictureHover);
+  PictureTransition(PaintBoxPicturePanel, ptMenu, -1);
   var Last := FPictureHistory[High(FPictureHistory)];
   SetLength(FPictureHistory, High(FPictureHistory));
   FPanelGesture.Stop;
@@ -681,9 +684,17 @@ begin
   var Count := PictureChoiceCount;
   if (Command in [6, 7]) or ((Count = 1) and (FPictureScrollMax > 0) and (Command in [10,11])) then
   begin
+    var Previous := FPictureScroll;
     ScrollPicture(IfThen(Command in [6,10], -3, 3));
+    if Previous <> FPictureScroll then PlayPictureSound(TPictureSound.Move);
     Exit;
   end;
+  if (Command in [0,1,10,11]) and (Count > 1) then
+    PlayPictureSound(TPictureSound.Move)
+  else if Command in [3,9] then
+    PlayPictureCommand(Command)
+  else if (Command = 2) and not (FPicturePanel in [TPicturePanel.Details, TPicturePanel.Preferences]) then
+    PlayPictureSound(TPictureSound.Confirm);
   case Command of
     0, 1, 10, 11:
       begin
@@ -728,6 +739,8 @@ begin
             var Action := FPictureChoice;
             if Command = 5 then Action := 1;
             if Command = 8 then Action := 0;
+            if Action = 1 then PlayPictureSound(TPictureSound.Toggle)
+            else if Action > 1 then PlayPictureSound(TPictureSound.Confirm);
             case Action of
               0:
                 begin
@@ -749,10 +762,23 @@ begin
           end;
         TPicturePanel.Preferences:
           if Command = 2 then
-            case PicturePreferences[FPictureChoice] of
+          begin
+            var Preference := PicturePreferences[FPictureChoice];
+            if Preference in [TPicturePreference.Motion, TPicturePreference.RememberPlatform, TPicturePreference.FullScreen] then
+              PlayPictureSound(TPictureSound.Toggle)
+            else if Preference <> TPicturePreference.AllSettings then
+              PlayPictureSound(TPictureSound.Menu);
+            case Preference of
               TPicturePreference.Motion:
                 begin
                   FPictureMotion := not FPictureMotion;
+                  SetPictureAnimation(Self, FPictureMotion);
+                  if not FPictureMotion then
+                  begin
+                    FPictureSkyTick := 0;
+                    UpdatePadFrameClock;
+                    PaintBoxPictureSky.Repaint;
+                  end;
                   FState.WriteBool('View', 'PictureMotion', FPictureMotion);
                   SaveState;
                 end;
@@ -767,6 +793,7 @@ begin
               TPicturePreference.AllSettings: PicturePanelCommand(9);
               TPicturePreference.ExitPicture: TogglePadView(nil);
             end;
+          end;
       end;
   end;
   PaintBoxPicturePanel.Repaint;
@@ -774,6 +801,7 @@ end;
 
 procedure TLibraryView.PictureActivate;
 begin
+  if FPadRow in [0,1] then PlayPictureSound(TPictureSound.Confirm);
   case FPadRow of
     0:
       if FPadHeader < 3 then
@@ -787,6 +815,8 @@ begin
           end)
       else if (FPadHeader = 3 + Ord(PanelLibraryScan.Visible)) and Assigned(FOnCloseGame) then
         SetPicturePanel(TPicturePanel.RunningGame)
+      else if ButtonRetroTune.Visible and (FPadHeader = PictureSearchIndex - 1) then
+        TuneClick(Self)
       else if FPadHeader = PictureSearchIndex then
         ShowGameSearch(Self, FPictureQuery)
       else if FPadHeader = PictureSearchIndex + 1 then
@@ -804,6 +834,7 @@ end;
 
 procedure TLibraryView.PictureGameAction(Action: Integer);
 begin
+  if Action in [1,3,4] then PlayPictureSound(TPictureSound.Menu);
   case Action of
     0: PlayClick(Self);
     1: SetPicturePanel(TPicturePanel.Details);
@@ -1212,6 +1243,10 @@ var
 
   procedure Ring(R: TRectF; Radius: Single);
   begin
+    // The shelf owns its focus geometry even after the scroll settles.
+    // A separate focus tween would restart at the previous card.
+    if Sender <> PaintBoxPictureShelf then
+      R := RM.PictureMotion.PictureFocus(TControl(Sender), R);
     R.Inflate(U * 0.29, U * 0.29);
     for var I := 1 to 8 do
       Surface(R, Radius + U*0.29, $0366EFFF, U*I*0.125);
@@ -1400,6 +1435,12 @@ var
       end
       else
       begin
+        if ButtonRetroTune.Visible and (I = Settings - 2) then
+        begin
+          R.Inflate(-0.49*U, -0.49*U);
+          Icon(PathRetroTune, R, Color);
+          Continue;
+        end;
         if I < Settings - 1 then
         begin
           if FRunningFrame <> nil then
@@ -1500,6 +1541,9 @@ var
   end;
 
   procedure Shelf;
+  const
+    CardSize = 6.36;
+    FocusGrowth = 1.9;
   begin
     FPadRects[2] := nil;
     if (Game = nil) or (FPadScrollFirst < 0) then
@@ -1515,21 +1559,24 @@ var
     var Position := FPadScrollPosition;
     if FPadTouchDown and (FPadTouchPreview <> 0) then
       Position := EnsureRange(Position + FPadTouchPreview / PadTouchStep, 0, FPadGames.Count - 1);
+    // Only the first step moves the focus slot itself. Use the same
+    // fractional position as the covers, including a mid-step reversal.
+    var MovingSlot := FPadKeyScrolling and (Position <= 1) and (FPadScrollTarget <= 1);
     SetLength(FPadRects[2], Length(FPadCovers));
     for var I := 0 to Min(High(FPadCovers), FPadGames.Count - FPadScrollFirst - 1) do
     begin
       var Index := I + FPadScrollFirst;
       var Delta := Index - Position;
       var X := Edge + (Index - Max(0.0, Position - 1))*PadTouchStep +
-        U*1.9*EnsureRange(Delta, 0.0, 1.0);
-      var Size := U * (6.36 + 1.9 * Max(0.0, 1 - Abs(Delta)));
+        U*FocusGrowth*EnsureRange(Delta, 0.0, 1.0);
+      var Size := U * (CardSize + FocusGrowth * Max(0.0, 1 - Abs(Delta)));
       if (X + Size <= 0) or (X > W) then
         Continue;
       var Item := FPadGames[Index];
       var R := Box(X, H * 0.127, Size, Size);
       FPadRects[2][I] := R;
       var Radius := U;
-      if (Item = Game) and (FPadRow = 2) then
+      if (Item = Game) and (FPadRow = 2) and not MovingSlot then
         Ring(R, Radius);
       var B := FPadCovers[I].Bitmap;
       Surface(R, Radius, $FF1F2336);
@@ -1555,6 +1602,11 @@ var
         Icon(PathPictureFavorite, Box(R.Right - 1.22*U, R.Top + 0.37*U, 0.84*U, 0.84*U), Pink);
       if (X < Edge * 0.5) or (X + Size > W - Edge * 0.5) then
         Surface(R, Radius, $70090B1A);
+    end;
+    if MovingSlot and (FPadRow = 2) then
+    begin
+      var Size := U * (CardSize + FocusGrowth);
+      Ring(Box(Edge + Position*PadTouchStep, H*0.127, Size, Size), U);
     end;
   end;
 
@@ -1910,11 +1962,12 @@ var
     if (Background <> nil) and not Background.IsEmpty then
       Canvas.DrawBitmap(Background, Background.BoundsF, Box(0,0,W,H), 1);
     Surface(Box(0,0,W,H), 0, $AA070917);
+    PictureTransform(TControl(Sender), Canvas, plDialog);
     if (Dialog <> nil) and Dialog.KeyboardActive then
     begin
       var KeyboardTitle := Translate('Rename save');
       if Dialog.GameSearch then KeyboardTitle := Translate('Search games');
-      Dialog.Keyboard.Paint(Canvas,W,H,KeyboardTitle,Dialog.PictureHover,Dialog.PictureRects);
+      Dialog.Keyboard.Paint(TControl(Sender),Canvas,W,H,KeyboardTitle,Dialog.PictureHover,Dialog.PictureRects);
       Exit;
     end;
 
@@ -2332,20 +2385,22 @@ var
     begin
       var S := Translate('Select');
       if I = 0 then
-        Surface(Box(X, Y, 1.3*U, 1.3*U), U*0.65, $FFB3F4DB)
+        Canvas.Fill.Color := $FFB3F4DB
       else
       begin
-        Surface(Box(X, Y, 1.3*U, 1.3*U), U*0.65, $FFFFADB6);
+        Canvas.Fill.Color := $FFFFADB6;
         S := Translate('Back');
       end;
-      var HintRect := Box(X-0.42*U, Y-0.4*U, 2.8*U+Measure(S, 0.85), 2.1*U);
+      var Badge := Box(X,Y,1.28*U,1.28*U);
+      Canvas.FillEllipse(Badge,1);
+      var HintRect := Box(X-0.3*U,Y-0.36*U,2.48*U+Measure(S,0.85),2*U);
       if Dialog <> nil then
         Dialog.PictureRects[Count+2+I] := HintRect
       else
         FPictureHints[I] := HintRect;
-      Hover(Count+2+I, HintRect, U*0.48);
-      Caption(Box(X, Y, 1.3*U, 1.3*U), Chr(65 + I), 0.8, $FF101822);
-      Caption(Box(X+1.9*U, Y, 8*U, 1.3*U), S, 0.85, Muted, True);
+      Caption(Badge, Chr(65 + I), 0.84, $FF141729);
+      Caption(Box(X+1.84*U, Y, 8*U, 1.28*U), S, 0.85, Muted, True);
+      Hover(Count+2+I, HintRect, U);
       X := X + 3.4*U + Measure(S, 0.85);
     end;
     var Counter := '';
@@ -2379,6 +2434,8 @@ var
             S := PictureLabel('Stop scanning')
           else if (FPadRow = 0) and (FPadHeader = 3 + Ord(PanelLibraryScan.Visible)) and Assigned(FOnCloseGame) then
             S := PictureLabel('Current game')
+          else if (FPadRow = 0) and ButtonRetroTune.Visible and (FPadHeader = PictureSearchIndex - 1) then
+            S := 'RetroTune'
           else if (FPadRow = 0) and (FPadHeader = PictureSearchIndex) then
             S := PictureLabel('Search games')
           else if (FPadRow < 2) then
@@ -2402,24 +2459,31 @@ var
       var Key := Keys[I];
       if FNavigation.Device.Kind = TInputDeviceKind.Controller then
         Key := FNavigation.Hint(I + 2);
-      var KeyW := Max(1.35*U, Measure(Key, 0.79) + 0.44*U);
-      var R := Box(X, Y-0.675*U, KeyW, 1.35*U);
-      Surface(R, 0.68*U, Colors[I]);
-      Caption(R, Key, 0.79, $FF101822);
+      var KeyW := 1.28*U;
+      if Length(Key) > 1 then KeyW := Max(KeyW, Measure(Key, 0.84) + 0.44*U);
+      var R := Box(X, Y-0.64*U, KeyW, 1.28*U);
+      if Length(Key) = 1 then
+      begin
+        Canvas.Fill.Color := Colors[I];
+        Canvas.FillEllipse(R,1);
+      end
+      else
+        Surface(R, 0.64*U, Colors[I]);
+      Caption(R, Key, 0.84, $FF141729);
       var Size := Measure(S, 0.86);
-      Caption(Box(R.Right + 0.5*U, 0, Size+1, H), S, 0.86, $FFE5E6F4, True);
-      FPadRects[4][I] := Box(X, 0, KeyW + U*0.5 + Size, H);
-      Hover(I, Box(X-0.25*U, Y-1.25*U, FPadRects[4][I].Width+0.5*U, 2.5*U), U*0.45);
-      X := FPadRects[4][I].Right + U*1.48;
+      Caption(Box(R.Right + 0.56*U, 0, Size+1, H), S, 0.86, $FFE5E6F4, True);
+      FPadRects[4][I] := Box(X-0.3*U, Y-U, KeyW + 1.2*U + Size, 2*U);
+      Hover(I, FPadRects[4][I], U);
+      X := FPadRects[4][I].Right + U*1.2;
     end;
     var Text := PictureLabel('Controls') + ' · F1';
     if FPictureQuery <> '' then
       Text := Format(PictureLabel('Matches: %d'), [FPadGames.Count]);
-    var TX := Max(X, W - Edge - Measure(Text, 0.85));
+    var TX := Max(X+1.55*U, W - Edge - Measure(Text, 0.85));
     if TX < W - Edge then
     begin
-      FPadRects[4][4] := RectF(TX - 1.55*U, 0, W - Edge, H);
-      Hover(4, Box(TX-1.8*U,Y-1.25*U,W-Edge-TX+2.05*U,2.5*U), U*0.45);
+      FPadRects[4][4] := RectF(TX-1.85*U, Y-U, W-Edge+0.3*U, Y+U);
+      Hover(4, FPadRects[4][4], 0.7*U);
       var HintGlyph := PathPictureKeyboard;
       if FPictureQuery <> '' then HintGlyph := PathPictureSearch;
       Icon(HintGlyph, Box(TX - 1.55*U, Y-0.5*U, U, U), $FFB1BAD4);

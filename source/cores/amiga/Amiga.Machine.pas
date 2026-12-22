@@ -48,10 +48,13 @@ type
     Sprites: array[0..7, 0..1, 0..3] of Word;
   end;
 
+  {$I Amiga.HLE.Types.inc}
   TAmigaMachine = class
   private
     S: TAmigaState;
     FModel: TAmigaModel;
+    FHLE: Boolean;
+    K: THLEKernel;
     FGayle: TGayle;
     FAGA: TAmigaAGA;
     FHold: Cardinal;
@@ -74,6 +77,8 @@ type
     FPlanes: array[0..7, 0..127] of Word;
     FCount: array[0..7] of Integer;
     FColor: Word;
+    procedure HLESchedule;
+    procedure HLECall(Vector: Word);
     procedure HorizontalWindow(out Start, Stop: Integer); inline;
     function PlaneCount: Integer; inline;
     function PlaneResolution: Integer; inline;
@@ -119,10 +124,12 @@ type
     property FrameRate: Double read GetRate;
   end;
 
+function AmigaHLEFirmware(Model: TAmigaModel; Legacy: Boolean): TBytes;
+
 implementation
 
 uses
-  System.Math, System.ZLib;
+  System.Math, System.ZLib, System.StrUtils, Amiga.BootFiles;
 
 const
   RasterLeft = 92;
@@ -201,40 +208,59 @@ begin
   Result := (Word(Data[A]) shl 8) or Data[A + 1];
 end;
 
+{$I Amiga.HLE.inc}
+
 constructor TAmigaMachine.Create(const ROM: TBytes; SlowKiB, FastKiB: Integer; NTSC: Boolean; Model: TAmigaModel);
 begin
   inherited Create;
-  if (Length(ROM) <> $40000) and (Length(ROM) <> $80000) then
-    raise EArgumentException.Create('Select a 256 or 512 KiB Kickstart ROM.');
-  var PC := (Cardinal(BigWord(ROM, 4)) shl 16) or BigWord(ROM, 6);
-  if (PC < $1000000 - Cardinal(Length(ROM))) or (PC > $FFFFFE) or Odd(PC) then
-    raise EArgumentException.Create('Invalid Kickstart reset vector.');
-  var Sum := UInt64(0);
-  for var I := 0 to Length(ROM) div 4 - 1 do
+  // Combined AROS images contain two independently checksummed ROMs.
+  var AROS := (Length(ROM) = $100000) and CompareMem(@ROM[24], PAnsiChar(AnsiString('AROS EXT')), 8) and
+    CompareMem(@ROM[$80018], PAnsiChar(AnsiString('AROS ROM')), 8);
+  FHLE := (Length(ROM) = $80000) and (BigWord(ROM, 8) = $524D) and (BigWord(ROM, 10) = $484C) and
+    (BigWord(ROM, 4) = $F8) and (BigWord(ROM, 6) = $100);
+  if not FHLE then
   begin
-    Sum := Sum + (Cardinal(BigWord(ROM, I * 4)) shl 16) + BigWord(ROM, I * 4 + 2);
-    Sum := (Sum and $FFFFFFFF) + (Sum shr 32);
+    if not AROS and (Length(ROM) <> $40000) and (Length(ROM) <> $80000) then
+      raise EArgumentException.Create('Select a 256/512 KiB Kickstart or 1 MiB AROS ROM.');
+    var Main := IfThen(AROS, $80000, 0);
+    var PC := (Cardinal(BigWord(ROM, Main + 4)) shl 16) or BigWord(ROM, Main + 6);
+    if (PC < $1000000 - Cardinal(Length(ROM) - Main)) or (PC > $FFFFFE) or Odd(PC) then
+      raise EArgumentException.Create('Invalid Kickstart reset vector.');
+    for var Bank := 0 to Ord(AROS) do
+    begin
+      var Sum := UInt64(0);
+      for var I := 0 to (Length(ROM) - Main) div 4 - 1 do
+      begin
+        var Addr := Bank * $80000 + I * 4;
+        Sum := Sum + (Cardinal(BigWord(ROM, Addr)) shl 16) + BigWord(ROM, Addr + 2);
+        Sum := (Sum and $FFFFFFFF) + (Sum shr 32);
+      end;
+      if Sum <> $FFFFFFFF then
+        raise EArgumentException.Create('Invalid Kickstart checksum.');
+    end;
   end;
-  var Version := BigWord(ROM, 12);
-  if Sum <> $FFFFFFFF then
-    raise EArgumentException.Create('Invalid Kickstart checksum.');
-  // Kickstart 3.x for A1200/A4000 has the same size as the A500 variants.
-  // Reject known 020+ builds even when their reset vectors look plausible.
-  var Revision := BigWord(ROM, 14);
-  if Model = A1200 then
+  if not (FHLE or AROS) then
   begin
-    var ID := crc32(0, @ROM[0], Length(ROM));
-    if (Length(ROM) <> $80000) or ((ID <> $6C9B07D2) and (ID <> $1483A091)) then
-      raise EArgumentException.Create('Select A1200 Kickstart 3.0 (39.106) or 3.1 (40.068).');
+    var Version := BigWord(ROM, 12);
+    // Kickstart 3.x for A1200/A4000 has the same size as the A500 variants.
+    // Reject known 020+ builds even when their reset vectors look plausible.
+    var Revision := BigWord(ROM, 14);
+    if Model = A1200 then
+    begin
+      var ID := crc32(0, @ROM[0], Length(ROM));
+      if (Length(ROM) <> $80000) or ((ID <> $6C9B07D2) and (ID <> $1483A091)) then
+        raise EArgumentException.Create('Select A1200 Kickstart 3.0 (39.106) or 3.1 (40.068).');
+    end
+    else if ((Version = 39) and (Revision = 106)) or
+      ((Version = 40) and ((Revision = 68) or (Revision = 70))) then
+      raise EArgumentException.Create('This Kickstart requires a newer Amiga model.');
+    // An A600 ROM switcher can mirror the 256 KiB 1.3 ROM in both banks.
+    var FloppyROM := (Model = A600) and (Length(ROM) = $40000) and (Version = 34) and (Revision = 5);
+    if (Model <> A500) and not FloppyROM and ((Length(ROM) <> $80000) or (Version < 37)) then
+      raise EArgumentException.Create('ECS requires a 512 KiB Kickstart 2.04 or later.');
+  end;
+  if Model = A1200 then
     FEC020 := @FControl;
-  end
-  else if ((Version = 39) and (Revision = 106)) or
-    ((Version = 40) and ((Revision = 68) or (Revision = 70))) then
-    raise EArgumentException.Create('This Kickstart requires a newer Amiga model.');
-  // An A600 ROM switcher can mirror the 256 KiB 1.3 ROM in both banks.
-  var FloppyROM := (Model = A600) and (Length(ROM) = $40000) and (Version = 34) and (Revision = 5);
-  if (Model <> A500) and not FloppyROM and ((Length(ROM) <> $80000) or (Version < 37)) then
-    raise EArgumentException.Create('ECS requires a 512 KiB Kickstart 2.04 or later.');
   FModel := Model;
   if FModel in [A600, A1200] then
     FGayle := TGayle.Create(FModel = A1200);
@@ -270,6 +296,8 @@ begin
   if FGayle <> nil then
     FGayle.Reset;
   S := Default(TAmigaState);
+  if FHLE then
+    FillChar(K, SizeOf(K), 0);
   FFastBase := 0;
   FConfigLow := 0;
   FPrefetch.Flush;
@@ -319,6 +347,28 @@ end;
 procedure TAmigaMachine.TransferState(const Field: TAmigaField; Loading, Legacy, LegacyFast: Boolean);
 begin
   Field(S, SizeOf(S));
+  if FHLE then
+  begin
+    Field(K, SizeOf(K));
+    if Loading and ((Cardinal(K.Current) > High(K.Tasks)) or (Cardinal(K.Depth) > Cardinal(Length(K.Scripts))) or
+      (Cardinal(K.BlockCount) > Cardinal(Length(K.Blocks)))) then
+      raise EArgumentException.Create('Invalid HLE state.');
+    if Loading then
+    begin
+      var EndAddress := Cardinal($8000);
+      for var I := 0 to K.BlockCount - 1 do
+      begin
+        var B := K.Blocks[I];
+        if (B.Address < EndAddress) or (B.Size = 0) or (B.Size > $400000) or
+          (B.Address > $C80000) or ((B.Address or B.Size) and 7 <> 0) then
+          raise EArgumentException.Create('Invalid HLE allocation.');
+        EndAddress := B.Address + B.Size;
+      end;
+      for var Task in K.Tasks do
+        if Task.Active and ((Task.Address < $400) or (Task.Address > Cardinal(Length(FChip) - 92))) then
+          raise EArgumentException.Create('Invalid HLE task.');
+    end;
+  end;
   if FModel <> A1200 then
     if Loading and Legacy then
       FPrefetch.Flush
@@ -406,6 +456,11 @@ end;
 
 procedure TAmigaMachine.Key(Scan: Byte; Pressed: Boolean);
 begin
+  if K.Running and ((K.Window <> 0) or (K.Handlers[0] <> 0)) then
+  begin
+    K.Key := Scan or (Ord(not Pressed) shl 7);
+    HLECall($FFFA);
+  end;
   if Byte(S.Tail + 1) = S.Head then
     Exit;
   S.Keys[S.Tail] := Byte(not ((Scan shl 1) or Ord(not Pressed)));
@@ -472,7 +527,9 @@ function TAmigaMachine.ReadBus(A: Cardinal; HighByte, LowByte: Byte): Word;
 begin
   Result := $FFFF;
   if (A >= $F80000) or ((A < $200000) and S.Overlay) then
-    Exit(BigWord(FRom, A and Cardinal(Length(FRom) - 1)));
+    Exit(BigWord(FRom, (Length(FRom) - 1) and (A or $80000)));
+  if (Length(FRom) = $100000) and (A and $F80000 = $E00000) then
+    Exit(BigWord(FRom, A and $7FFFF));
   if A < $200000 then
     Exit(Chip(A));
   if (FFastBase <> 0) and (A >= FFastBase) and (A - FFastBase < Cardinal(Length(FFast))) then
@@ -510,7 +567,15 @@ procedure TAmigaMachine.WriteBus(A: Cardinal; HighByte, LowByte: Byte; V: Word);
   end;
 
 begin
-  if A < $200000 then
+  if FHLE and (A = HleROM) and (HighByte <> 0) and (LowByte <> 0) then
+  begin
+    // Writes from RAM probing the ROM address are not HLE service calls.
+    var PC := S.CPU.ProgramCounter and $FFFFFF;
+    if (PC >= HleROM + 8) and (BigWord(FRom, PC - HleROM - 8) = $33FC) and
+      (BigWord(FRom, PC - HleROM - 6) = V) then
+      HLECall(V);
+  end
+  else if A < $200000 then
   begin
     if not S.Overlay then
       Store(FChip, A and FChipMask);
@@ -1523,6 +1588,8 @@ begin
       begin
         Clown68000Interrupt(S.CPU, IRQ);
         Dec(S.Credit, Integer(Clown68000DoCycles(S.CPU, FBus, S.Credit, -1, FProgramRead, FFlush, FEC020)));
+        if K.Switch then
+          HLESchedule;
       end;
     end;
     if FSuperStart >= 0 then
@@ -1572,6 +1639,11 @@ begin
   Height := Height * 2;
   SetLength(Samples, Count);
   Inc(S.Frame);
+  if K.Running then
+  begin
+    HLECall($FFFB);
+    HLESchedule;
+  end;
 end;
 
 end.

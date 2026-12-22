@@ -9,9 +9,6 @@
         <Projects Include="dependencies\FMXInput\examples\FMXDemo\FMXInputDemo.dproj">
             <Dependencies/>
         </Projects>
-        <Projects Include="apps\retrotune\RetroTune.dproj">
-            <Dependencies/>
-        </Projects>
         <Projects Include="apps\gpu_tests\GPUTest.dproj">
             <Dependencies/>
         </Projects>
@@ -44,15 +41,6 @@
     <Target Name="FMXInputDemo:Make">
         <MSBuild Projects="dependencies\FMXInput\examples\FMXDemo\FMXInputDemo.dproj" Targets="Make"/>
     </Target>
-    <Target Name="RetroTune">
-        <MSBuild Projects="apps\retrotune\RetroTune.dproj"/>
-    </Target>
-    <Target Name="RetroTune:Clean">
-        <MSBuild Projects="apps\retrotune\RetroTune.dproj" Targets="Clean"/>
-    </Target>
-    <Target Name="RetroTune:Make">
-        <MSBuild Projects="apps\retrotune\RetroTune.dproj" Targets="Make"/>
-    </Target>
     <Target Name="GPUTest">
         <MSBuild Projects="apps\gpu_tests\GPUTest.dproj"/>
     </Target>
@@ -72,13 +60,13 @@
         <MSBuild Projects="apps\template_emu\OneEmu.dproj" Targets="Make"/>
     </Target>
     <Target Name="Build">
-        <CallTarget Targets="RetroMul;FMXInputDemo;RetroTune;GPUTest;OneEmu"/>
+        <CallTarget Targets="RetroMul;FMXInputDemo;GPUTest;OneEmu"/>
     </Target>
     <Target Name="Clean">
-        <CallTarget Targets="RetroMul:Clean;FMXInputDemo:Clean;RetroTune:Clean;GPUTest:Clean;OneEmu:Clean"/>
+        <CallTarget Targets="RetroMul:Clean;FMXInputDemo:Clean;GPUTest:Clean;OneEmu:Clean"/>
     </Target>
     <Target Name="Make">
-        <CallTarget Targets="RetroMul:Make;FMXInputDemo:Make;RetroTune:Make;GPUTest:Make;OneEmu:Make"/>
+        <CallTarget Targets="RetroMul:Make;FMXInputDemo:Make;GPUTest:Make;OneEmu:Make"/>
     </Target>
     <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
 </Project>

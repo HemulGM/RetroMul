@@ -77,6 +77,7 @@ type
     Id, Title, Detail: string;
     Editor: TControl;
     Binding: TSettingsField;
+    Folder: TPathSetting;
     Row: TSettingsRowView;
     Destination: Integer;
   end;
@@ -92,6 +93,7 @@ type
     V: TSettingsView;
     L: TLibraryView;
     Surface: TPaintBox;
+    Platforms: TArray<TSettingsPlatform>;
     Page, Line, Top, Zone, Selection, Hover, VisibleRows: Integer;
     RowArea, ChoiceArea, DetailArea: TRectF;
     RowPitch, ChoicePitch, DetailPitch, DragFraction: Single;
@@ -112,6 +114,7 @@ type
     SkyIndex, PreviousSky: Integer;
     FadeStarted: UInt64;
     Motion, Remember, RangeMarked: Boolean;
+    UsedDesktopEditor: Boolean;
     OriginalValue: Single;
     NoticeUntil: UInt64;
     Clock: string;
@@ -120,21 +123,24 @@ type
     Backdrop: TBitmap;
     Hits: TArray<TRectF>;
     Commands: TArray<Integer>;
-    procedure RememberField(Field: TSettingsField);
-    procedure TrackField(Field: TSettingsField);
+    procedure RememberField(Field: TSettingsFieldDefinition);
+    procedure TrackField(Field: TSettingsFieldDefinition);
     procedure ChangeSky(Index: Integer);
     function Items: TArray<TPictureOption>;
     function PageTitle(Index: Integer): string;
+    function PlatformIndex: Integer;
     function CoreName: string;
     function Value(const Item: TPictureOption): string;
     function CanEdit(const Item: TPictureOption): Boolean;
     function FieldKey(const Item: TPictureOption): string;
     procedure Mark(const Id: string);
+    procedure Apply;
     procedure ShowPage(Index: Integer);
     procedure ChangePlatform(Index: Integer);
     procedure ShowMenu(Kind: TSettingsPopup; const Title, Detail: string; const Entries: TArray<string>; Index: Integer = 0);
     procedure MenuCommand(Code: Integer; const Item: TPictureOption);
     procedure Adjust(const Item: TPictureOption; Delta: Integer);
+    procedure EnsureFolderEditor(var Item: TPictureOption);
     procedure Activate(const Item: TPictureOption);
     procedure ResetItem(const Item: TPictureOption);
     procedure Notify(const S: string);
@@ -298,6 +304,8 @@ type
     FShaderResetRow: TSettingsRowView;
     FShaderParameterFields: TArray<TSettingsField>;
     FFields: TObjectList<TSettingsField>;
+    FPictureMode, FPlatformListPending: Boolean;
+    FFolderOptions: TArray<TPictureOption>;
     FDevices: TObjectList<TSettingsDevice>;
     FDeviceIds: array[0..11] of string;
     FAlive: TFunc<Boolean>;
@@ -308,6 +316,7 @@ type
     FCorePage: string;
     FPlatformSearch: TEdit;
     FPlatformPicker: TComboBox;
+    FAudioDeviceRequest: UInt64;
     FCategoryIcons: array[SETTINGS_CATEGORY_GENERAL..SETTINGS_CATEGORY_ACHIEVEMENTS] of TControl;
     FPage: string;
     FFixedPlatformPage: string;
@@ -375,6 +384,7 @@ type
     procedure SaveTemplateClick(Sender: TObject);
     procedure BuildPage(PreserveScroll: Boolean = False);
     procedure BuildPageContent(PreserveScroll: Boolean);
+    procedure BuildAudioDevices;
     procedure RequestRebuild;
     procedure StorePage;
     function CurrentCoreId: string;
@@ -444,7 +454,7 @@ type
     procedure PickTemplateLocation(const Callback: TStorageSelectionCallback); virtual;
   public
     Scraping: TSettingsScrapingActions;
-    constructor CreateSettings(AOwner: TComponent; const Storage: IStorage; Input: TInputManager; const GameName: string = ''; const GameRomName: string = ''; const GameSettingsId: string = ''; const FixedPlatformPage: string = ''; const AchievementAccount: IRAAccount = nil);
+    constructor CreateSettings(AOwner: TComponent; const Storage: IStorage; Input: TInputManager; const GameName: string = ''; const GameRomName: string = ''; const GameSettingsId: string = ''; const FixedPlatformPage: string = ''; const AchievementAccount: IRAAccount = nil; PictureMode: Boolean = False);
     destructor Destroy; override;
     {$IFDEF ISMOBILE}
     procedure SetSidebarInset(Value: Single);
@@ -480,14 +490,15 @@ type
 implementation
 
 uses
-  WinUI3.Form, FMX.Platform, RM.Version, RM.Settings.Template.Group,
-  RM.Settings.Template.Row, RM.Settings.Template.Path,
-  RM.Settings.Template.Interval, RM.Settings.Template.Volume,
-  RM.Settings.Template.Track, RM.Settings.Template.Preview,
-  RM.Settings.Template.Binding, System.Math, System.StrUtils, RM.Input,
-  FMX.OpenDialog, FMX.BehaviorManager, FMX.SpinBox.Style, FMX.Presentation.Style,
-  FMX.Presentation.Factory, RM.Icons, RM.SearchEdit, RM.Styles, FMX.TextLayout,
-  PCM.Audio.Backend, PCM.Audio.Factory, Core.Audio.Output, RA.Http, RA.Session
+  RM.PictureAudio, RM.PictureMotion, WinUI3.Form, FMX.Platform, RM.Version,
+  RM.Settings.Template.Group, RM.Settings.Template.Row,
+  RM.Settings.Template.Path, RM.Settings.Template.Interval,
+  RM.Settings.Template.Volume, RM.Settings.Template.Track,
+  RM.Settings.Template.Preview, RM.Settings.Template.Binding, System.Math,
+  System.StrUtils, RM.Input, FMX.OpenDialog, FMX.BehaviorManager,
+  FMX.SpinBox.Style, FMX.Presentation.Style, FMX.Presentation.Factory, RM.Icons,
+  RM.SearchEdit, RM.Styles, FMX.TextLayout, PCM.Audio.Backend, PCM.Audio.Factory,
+  Core.Audio.Output, RA.Http, RA.Session
   {$IFDEF ANDROID}, Core.Storage.Android{$ENDIF};
 
 {$R *.fmx}
@@ -706,10 +717,13 @@ begin
   // TStyledEditBox increments even when Handled is true; bypass that implementation.
 end;
 
-constructor TSettingsView.CreateSettings(AOwner: TComponent; const Storage: IStorage; Input: TInputManager; const GameName, GameRomName, GameSettingsId, FixedPlatformPage: string; const AchievementAccount: IRAAccount);
+constructor TSettingsView.CreateSettings(AOwner: TComponent; const Storage: IStorage; Input: TInputManager; const GameName, GameRomName, GameSettingsId, FixedPlatformPage: string; const AchievementAccount: IRAAccount; PictureMode: Boolean);
 begin
   FBuilding := True;
   inherited Create(AOwner);
+  FPictureMode := PictureMode;
+  if PictureMode then
+    ScaledLayoutSettings.Visible := False;
   LabelBrandVersion.Text := RetroMulVersionLabel;
   FCategory := SETTINGS_CATEGORY_GENERAL;
   FPage := 'main';
@@ -771,6 +785,10 @@ begin
   FContext.OnField :=
     procedure(Field: TSettingsFieldDefinition)
     begin
+      // Folder options use the draft directly until a user opens an editor.
+      if FPictureMode and (FCategory = SETTINGS_CATEGORY_LIBRARY) and
+        (Field is TPathSetting) and (Field.Section = 'RomFolders') then
+        Exit;
       RenderField(Field);
     end;
   FContext.OnBlock :=
@@ -1011,10 +1029,10 @@ begin
     begin
       // An absent override also follows a changed default in a newer shader.
       if FPicture <> nil then
-        FPicture.RememberField(Field);
+        FPicture.RememberField(Field.Definition);
       Field.Definition.Draft.DeleteKey(Field.Section, Field.Key);
       if FPicture <> nil then
-        FPicture.TrackField(Field);
+        FPicture.TrackField(Field.Definition);
       Field.Load;
     end;
   finally
@@ -1329,6 +1347,15 @@ begin
     PaintBoxSettings.Repaint;
 end;
 
+// Most platform names are proper names. Avoid a linear TLang scan for
+// every missing key when constructing either platform selector.
+function PlatformCaption(const Name: string): string;
+begin
+  if FormStyles.HasTranslationKey(Name) then
+    Exit(Translate(Name));
+  Result := Name;
+end;
+
 function AudioDeviceChoices(Kind: TAudioDeviceKind; const Selected: string): TArray<TSettingsChoiceItem>;
 begin
   Result := [SettingChoice('System default', '')];
@@ -1349,6 +1376,83 @@ begin
   end;
   if not Found then
     Result := Result + [SettingChoice('Unavailable device', Selected)];
+end;
+
+procedure TSettingsView.BuildAudioDevices;
+
+  function InitialChoices(Kind: TAudioDeviceKind; const Selected: string): TArray<TSettingsChoiceItem>;
+  begin
+    if not FPictureMode then
+      Exit(AudioDeviceChoices(Kind, Selected));
+    // Preserve the saved endpoint if the user leaves before enumeration ends.
+    Result := [SettingChoice('System default', '')];
+    if Selected <> '' then
+      Result := Result + [SettingChoice('Loading...', Selected)];
+  end;
+
+begin
+  var OutputId := FContext.Draft.ReadString('Audio', AUDIO_OUTPUT_DEVICE_KEY, '');
+  var MicId := FContext.Draft.ReadString('Audio', AUDIO_MICROPHONE_DEVICE_KEY, '');
+  FContext.AddChoice('RowAudioOutputDevice', 'Audio output device',
+    'Plays RetroMul audio through the selected device.', 'Audio', AUDIO_OUTPUT_DEVICE_KEY,
+    InitialChoices(TAudioDeviceKind.Playback, OutputId), '');
+  var Playback := FFields.Last;
+  FContext.AddChoice('RowMicrophoneDevice', 'Microphone device',
+    'Microphone input for supported games.', 'Audio', AUDIO_MICROPHONE_DEVICE_KEY,
+    InitialChoices(TAudioDeviceKind.Capture, MicId), '');
+  var Microphone := FFields.Last;
+  if not FPictureMode then
+    Exit;
+
+  Playback.Control.Enabled := False;
+  Microphone.Control.Enabled := False;
+  var Request := FAudioDeviceRequest;
+  var Alive: TFunc<Boolean> := FAlive;
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Outputs, Inputs: TArray<TSettingsChoiceItem>;
+      Error: string;
+    begin
+      try
+        Outputs := AudioDeviceChoices(TAudioDeviceKind.Playback, OutputId);
+        Inputs := AudioDeviceChoices(TAudioDeviceKind.Capture, MicId);
+      except
+        on E: Exception do
+          Error := E.Message;
+      end;
+      TThread.ForceQueue(nil,
+        procedure
+        begin
+          if not Alive() then
+            Exit;
+          if Request <> FAudioDeviceRequest then
+            Exit;
+          if Error <> '' then
+          begin
+            LabelStatus.Text := Error;
+            Outputs := [SettingChoice('System default', '')];
+            Inputs := [SettingChoice('System default', '')];
+            if OutputId <> '' then
+              Outputs := Outputs + [SettingChoice('Unavailable device', OutputId)];
+            if MicId <> '' then
+              Inputs := Inputs + [SettingChoice('Unavailable device', MicId)];
+          end;
+          var WasBuilding := FBuilding;
+          FBuilding := True;
+          try
+            TChoiceSetting(Playback.Definition).Items := Outputs;
+            TChoiceSetting(Microphone.Definition).Items := Inputs;
+            Playback.Load;
+            Microphone.Load;
+            Playback.Control.Enabled := True;
+            Microphone.Control.Enabled := True;
+          finally
+            FBuilding := WasBuilding;
+          end;
+          PaintBoxSettings.Repaint;
+        end);
+    end).Start;
 end;
 
 procedure TSettingsView.BuildPageContent(PreserveScroll: Boolean);
@@ -1433,6 +1537,7 @@ begin
       Combo('RowGamepadStartup', 'Big Picture at startup', 'When a gamepad is detected.', 'Library', 'GamepadStartup',
         ['Remember last mode', 'Ask', 'Always', 'Never'], ['remember', 'ask', 'always', 'never'], 'remember');
       {$ENDIF}
+      Check('RowShowRetroTune', 'Show RetroTune', 'Display the music player in the library.', 'Library', 'ShowRetroTune', True);
       Check('RowShowplatformoncards', 'Show platform on cards', 'Console name below each game cover.', 'Library', 'ShowPlatform', True);
       Check('RowLetternavigation', 'Letter navigation', 'Filter ROMs by their first letter using the column on the left.', 'Library', 'ShowLetters', False);
       Check('RowShowHiddenGames', 'Show hidden games', 'Include games marked as hidden in gamelist.xml.',
@@ -1445,16 +1550,33 @@ begin
       FContext.AddAction('RowDetectRomFolders', 'Detect platform folders',
         'Choose a parent folder to fill the platform paths below.',
         'Detect automatically', DetectRomFoldersClick);
-      for var Item in TPlatformRegistry.All do
+      var FolderCaptions: array[TPlatformKind] of string;
+      var FolderTitle := Translate('ROM folder');
+      for var Kind := Low(TPlatformKind) to High(TPlatformKind) do
+        FolderCaptions[Kind] := FolderTitle + ' · ' + Translate(PlatformKindCaption(Kind));
+      var DetectTitle := Translate('Detect automatically');
+      var Platforms := TPlatformRegistry.All;
+      if FPictureMode then
+        SetLength(FFolderOptions, Length(Platforms));
+      for var I := 0 to High(Platforms) do
       begin
-        var FolderDescription := Translate('ROM folder') + ' · ' + Translate(PlatformKindCaption(Item.Kind));
+        var Item := Platforms[I];
+        var FolderDescription := FolderCaptions[Item.Kind];
         var Names := Item.DetectableFolderNames;
         if Length(Names) > 0 then
-          FolderDescription := FolderDescription + ' · ' + Translate('Detect automatically') +
+          FolderDescription := FolderDescription + ' · ' + DetectTitle +
             ' (' + string.Join(', ', Names) + ')';
-        PathEdit('RowRomFolder' + Item.Folder.Substring(0, 1).ToUpper + Item.Folder.Substring(1),
+        var Path := FContext.AddPath('RowRomFolder' + Item.Folder.Substring(0, 1).ToUpper + Item.Folder.Substring(1),
           Item.Name.Replace(' (experimental)', ''),
           FolderDescription, 'RomFolders', Item.Id, '', True);
+        if FPictureMode then
+        begin
+          FFolderOptions[I].Folder := Path;
+          FFolderOptions[I].Id := Path.Id;
+          FFolderOptions[I].Title := PlatformCaption(Path.Caption);
+          FFolderOptions[I].Detail := FolderDescription;
+          FFolderOptions[I].Destination := -1;
+        end;
       end;
     end
     else if FCategory = SETTINGS_CATEGORY_SCRAPING then
@@ -1563,19 +1685,15 @@ begin
           BackendItems[0].Caption := '(Auto)';
         FContext.Draft := FSession.Drafts['main'];
         try
+          FContext.AddSlider('RowPictureVolume', 'Big Picture sound volume (%)',
+            'Menu feedback for Big Picture. Set to 0 to mute.', 'Audio', PictureVolumeKey,
+            DefaultPictureVolume, 0, 100, 1, True, 5);
           FContext.AddChoice('RowAudioBackend', 'Audio backend', 'Applies to all games.',
             'Audio', AUDIO_BACKEND_KEY, BackendItems, 'Auto');
           FFields.Last.Control.Enabled := Length(BackendItems) > 1;
 
           if PlatformSupportsAudioDeviceSelection then
-          begin
-            FContext.AddChoice('RowAudioOutputDevice', 'Audio output device',
-              'Plays RetroMul audio through the selected device.', 'Audio', AUDIO_OUTPUT_DEVICE_KEY,
-              AudioDeviceChoices(TAudioDeviceKind.Playback, FContext.Draft.ReadString('Audio', AUDIO_OUTPUT_DEVICE_KEY, '')), '');
-            FContext.AddChoice('RowMicrophoneDevice', 'Microphone device',
-              'Microphone input for supported games.', 'Audio', AUDIO_MICROPHONE_DEVICE_KEY,
-              AudioDeviceChoices(TAudioDeviceKind.Capture, FContext.Draft.ReadString('Audio', AUDIO_MICROPHONE_DEVICE_KEY, '')), '');
-          end;
+            BuildAudioDevices;
         finally
           FContext.Draft := FSession.Drafts[FPage];
         end;
@@ -1714,10 +1832,13 @@ end;
 
 procedure TSettingsView.WireConfigurationChanges;
 begin
-  // Every typed binding is wired when it is constructed. Page providers add
-  // semantic callbacks without replacing the editor's storage notification.
+  // Providers may refine defaults or limits after creating a field. The
+  // choice lists were already populated in RenderField, only reselect here.
   for var Field in FFields do
-    Field.Load;
+    if Field is TChoiceSettingsBinding then
+      TComboBox(Field.Control).ItemIndex := TChoiceSetting(Field.Definition).SelectionIndex
+    else
+      Field.Load;
   UpdateConditions;
 end;
 
@@ -1729,11 +1850,11 @@ begin
     if F.Control = Sender then
     begin
       if FPicture <> nil then
-        FPicture.RememberField(F);
+        FPicture.RememberField(F.Definition);
       if not F.Pull then
         Exit;
       if FPicture <> nil then
-        FPicture.TrackField(F);
+        FPicture.TrackField(F.Definition);
       // Multiple panels can edit a shared setting (for example a keyboard
       // connected through different ports). Keep their editors in agreement.
       FBuilding := True;
@@ -1885,12 +2006,14 @@ end;
 
 procedure TSettingsView.ReleasePage;
 begin
+  Inc(FAudioDeviceRequest);
   if TimerScraperStatus <> nil then
   begin
     TimerScraperStatus.Enabled := False;
     TimerScraperStatus.OnTimer := nil;
   end;
   DisconnectPreview;
+  FFolderOptions := nil;
   FLastRow := nil;
   FNextRow := nil;
   FNextEditor := nil;
@@ -2269,7 +2392,7 @@ begin
     Exit;
 
   inherited;
-  if (LayoutBody = nil) or FArranging then
+  if FPictureMode or (LayoutBody = nil) or FArranging then
     Exit;
 
   // FMX can call Resize from inside an unfinished parent alignment. Settle
@@ -2535,6 +2658,8 @@ end;
 
 procedure TSettingsView.RowResize(Sender: TObject);
 begin
+  if FPictureMode then
+    Exit;
   var P := TPanel(Sender);
   var R := RowView(P);
   if R = nil then
@@ -3134,6 +3259,14 @@ begin
     ((FFixedPlatformPage <> '') and not SameText(FFixedPlatformPage, PageId)) then
     Exit;
 
+  // The shared pages do not depend on the chosen platform.
+  if FPictureMode and PreserveCategory and not IsPlatformCategory(FCategory) then
+  begin
+    FCorePage := SettingsPlatforms.Require(PageId).PageId;
+    FPlayer := 0;
+    SyncPlatformSelection;
+    Exit;
+  end;
   StorePage;
   FCorePage := SettingsPlatforms.Require(PageId).PageId;
   FPlayer := 0;
@@ -3185,9 +3318,13 @@ end;
 
 procedure TSettingsView.RefreshPlatformList;
 begin
+  FPlatformListPending := FPictureMode;
+  if FPlatformListPending then
+    Exit;
   var WasBuilding := FBuilding;
   FBuilding := True;
   ListBoxPlatforms.BeginUpdate;
+  FPlatformPicker.Items.BeginUpdate;
   try
     while ListBoxPlatforms.Count > 0 do
       RetireSettingsControl(ListBoxPlatforms.ListItems[0]);
@@ -3203,17 +3340,16 @@ begin
         Header.StyledSettings := Header.StyledSettings - [TStyledSetting.Other];
         Header.TextSettings.WordWrap := False;
         Header.TextSettings.Trimming := TTextTrimming.Character;
-        Header.Parent := ListBoxPlatforms;
-        Header.Text := Translate(Brand);
+        Header.Text := PlatformCaption(Brand);
         Header.Height := 36;
         Header.HitTest := False;
         Header.Selectable := False;
+        Header.Parent := ListBoxPlatforms;
       end;
       var Item := TListBoxItem.Create(ListBoxPlatforms);
-      Item.Parent := ListBoxPlatforms;
       Item.Name := PlatformItemName(Match.PageId);
       Item.TagString := Match.PageId;
-      Item.Text := Translate(Match.Name);
+      Item.Text := PlatformCaption(Match.Name);
       Item.Height := 44;
       Item.TextSettings.HorzAlign := TTextAlign.Leading;
       Item.TextSettings.Trimming := TTextTrimming.Character;
@@ -3221,13 +3357,14 @@ begin
       Item.StylesData['text.Margins.Left'] := 44;
       CreatePlatformIcon(Item, Match.CoreId);
       Item.StyleLookup := 'listboxitemstyle';
+      Item.Parent := ListBoxPlatforms;
       if Match.PageId = FCorePage then
         ListBoxPlatforms.ItemIndex := Item.Index;
     end;
     // The compact selector remains complete even when the sidebar is filtered.
     for var Match in SettingsPlatforms.Matching('') do
     begin
-      var Index := FPlatformPicker.Items.AddObject(Translate(Match.Brand) + ' · ' + Translate(Match.Name), Match);
+      var Index := FPlatformPicker.Items.AddObject(PlatformCaption(Match.Brand) + ' · ' + PlatformCaption(Match.Name), Match);
       if Match.PageId = FCorePage then
         FPlatformPicker.ItemIndex := Index;
     end;
@@ -3235,8 +3372,12 @@ begin
     LabelNoPlatforms.Text := Translate('No platforms found');
     FPlatformSearch.TextPrompt := Translate('Search platforms');
   finally
-    ListBoxPlatforms.EndUpdate;
-    FBuilding := WasBuilding;
+    try
+      FPlatformPicker.Items.EndUpdate;
+    finally
+      ListBoxPlatforms.EndUpdate;
+      FBuilding := WasBuilding;
+    end;
   end;
 end;
 
@@ -3642,6 +3783,8 @@ begin
     Exit;
 
   CancelCapture;
+  if FPicture <> nil then
+    PictureTransition(PaintBoxSettings, ptOpen);
   FCaptureButton := TButton(Sender);
   FCaptureAction := FCaptureButton.Tag;
   var Port := StrToIntDef(FCaptureButton.TagString, 0);
@@ -3677,6 +3820,8 @@ begin
   FPendingButtonSet := False;
   if FCaptureButton <> nil then
     FCaptureButton.Text := Translate('Assign · ') + BindingCaption(FInput, FCaptureAction, CurrentCoreId);
+  if (FPicture <> nil) and (FCaptureButton <> nil) then
+    PictureTransition(PaintBoxSettings, ptClose);
   FCaptureButton := nil;
   if ButtonCancelCapture <> nil then
     ButtonCancelCapture.Visible := False;
@@ -3933,11 +4078,12 @@ begin
   if FDetectingFolders and (FCategory = SETTINGS_CATEGORY_LIBRARY) then
     SetDetectingFolders(False);
   CancelCapture;
-  for var Field in FFields do
+  // Include draft-only fields which have no desktop editor yet.
+  for var Field in FContext.Fields do
   begin
     if FPicture <> nil then
       FPicture.RememberField(Field);
-    Field.Definition.Reset;
+    Field.Reset;
     if FPicture <> nil then
       FPicture.TrackField(Field);
   end;

@@ -360,7 +360,7 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
-        <DCCReference Include="RetroTune.Formats.pas"/>
+        <DCCReference Include="..\..\source\media\audio\RetroTune.Formats.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.CPU.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.Info.pas"/>
         <DCCReference Include="..\..\source\cores\at5200\A5200.ASAP.Types.pas"/>

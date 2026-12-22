@@ -63,10 +63,10 @@ type
     procedure Reset;
     procedure KeyboardUsed;
     procedure PointerUsed;
-    function Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; PictureTriggers: Boolean = False; AccelerateShelf: Boolean = False): Integer;
+    function Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; PictureTriggers: Boolean = False; AccelerateShelf: Boolean = False; Music: Boolean = False): Integer;
     class function ShelfRepeatDelay(HeldMS: UInt64): Cardinal; static;
     function Hint(Command: Integer): string;
-    class function Decode(const Device: TInputDevice; const Value: TInputValue; PictureTriggers: Boolean = False): Integer; static;
+    class function Decode(const Device: TInputDevice; const Value: TInputValue; PictureTriggers: Boolean = False; Music: Boolean = False): Integer; static;
     property Device: TInputDevice read FDevice;
   end;
 
@@ -394,7 +394,7 @@ begin
   end;
 end;
 
-class function TLibraryNavigation.Decode(const Device: TInputDevice; const Value: TInputValue; PictureTriggers: Boolean): Integer;
+class function TLibraryNavigation.Decode(const Device: TInputDevice; const Value: TInputValue; PictureTriggers, Music: Boolean): Integer;
 begin
   Result := -1;
   if (Device.Kind <> TInputDeviceKind.Controller) or not Device.Available or
@@ -403,6 +403,28 @@ begin
   var N: TInputValue;
   if NormalizeGamepadValue(Device, Value, N) then
   begin
+    // RetroTune needs distinct commands for both triggers and stick presses.
+    if Music and (N.Value > 0.55) then
+      case N.Kind of
+        TInputElementKind.Axis:
+          case TGamepadAxis(N.Code) of
+            TGamepadAxis.LeftTrigger:
+              Exit(12);
+            TGamepadAxis.RightTrigger:
+              Exit(13);
+          end;
+        TInputElementKind.Button:
+          case TGamepadButton(N.Code) of
+            TGamepadButton.LeftTrigger:
+              Exit(12);
+            TGamepadButton.RightTrigger:
+              Exit(13);
+            TGamepadButton.LeftStick:
+              Exit(14);
+            TGamepadButton.RightStick:
+              Exit(15);
+          end;
+      end;
     // L2 and R2 advance the platform only in Big Picture.
     if PictureTriggers and (N.Value > 0.55) and
       (((N.Kind = TInputElementKind.Axis) and
@@ -660,7 +682,7 @@ begin
   Result := 130 - (HeldMS - 400) * 98 div 1800;
 end;
 
-function TLibraryNavigation.Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; PictureTriggers, AccelerateShelf: Boolean): Integer;
+function TLibraryNavigation.Poll(const Devices: TArray<TInputDevice>; const Values: TArray<TInputValue>; Tick: UInt64; PictureTriggers, AccelerateShelf, Music: Boolean): Integer;
 begin
   Result := -1;
   var ActiveMask: Cardinal := 0;
@@ -681,19 +703,20 @@ begin
             Continue;
           if (V.Kind = TInputElementKind.Axis) and (V.Code = 4) then
             LT := V.Value;
-          var Action := Decode(D, V, PictureTriggers);
+          var Action := Decode(D, V, PictureTriggers, Music);
           if Action >= 0 then
             Mask := Mask or (Cardinal(1) shl Action);
         end;
         // Some two-shoulder XInput pads send L as LB and R as a digital LT.
-        // A real RB or intermediate LT travel rules out this fallback until disconnect.
-        if (LT > 0) or (Mask and (1 shl 7) <> 0) then
+        // A real RB, RT or intermediate LT travel rules out this fallback until disconnect.
+        var Standard := Mask and ((1 shl 7) or (1 shl 13)) <> 0;
+        if (LT > 0) or Standard then
           if D.Id.StartsWith('windows:xinput:') and not FStandardShoulders.Contains(D.Id) then
           begin
-            if (Mask and (1 shl 7) <> 0) or (LT < 1) then
+            if Standard or (LT < 1) then
               FStandardShoulders.Add(D.Id)
             else
-              Mask := Mask or (1 shl 7);
+              Mask := (Mask and not Cardinal(1 shl 12)) or (1 shl 7);
           end;
         if Mask and $C00 = $C00 then
           Mask := Mask and not Cardinal($C00);
@@ -748,7 +771,7 @@ begin
       FRepeatAt := Tick + 400;
     end;
     FHeld := ActiveMask;
-    for var I := 0 to 11 do
+    for var I := 0 to 15 do
       if Pressed and (Cardinal(1) shl I) <> 0 then
         Exit(I);
   finally

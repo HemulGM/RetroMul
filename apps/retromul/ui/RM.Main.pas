@@ -86,6 +86,7 @@ type
     GameAudio: TLabel;
     LayoutVideoOutput: TLayout;
     TimerUpdate: TTimer;
+    PaintBoxPictureTransition: TPaintBox;
     TimerAchievementNotice: TTimer;
     ImageLogo: TImage;
     RectangleBG: TRectangle;
@@ -312,14 +313,14 @@ var
 implementation
 
 uses
-  RM.Version, System.IOUtils, System.Math, System.Messaging, FMX.Forms,
-  FMX.Graphics, FMX.TextLayout, FMX.OpenDialog, FMX.BehaviorManager,
-  Core.EmulatorFactory, RM.Storage.Dialogs, RM.Feedback, RM.Controllers.Browser,
-  RM.Controllers.Window, RM.Controllers.Settings, RM.Controllers.Snapshots,
-  RM.Controllers.Input, RM.Controllers.Mobile, RM.Controllers.Session,
-  RM.Dialogs, RM.Styles, RM.Rumble, FMX.Image, RM.Input.Gamepads,
-  RM.Help.Content, RM.Settings.Catalog, RM.Settings.Platform, RM.SearchEdit,
-  RM.Icons, RM.Controls.Lifetime, RA.Connection, RA.Http
+  RM.PictureAudio, RM.PictureMotion, RM.Version, System.IOUtils, System.Math,
+  System.Messaging, FMX.Forms, FMX.Graphics, FMX.TextLayout, FMX.OpenDialog,
+  FMX.BehaviorManager, Core.EmulatorFactory, RM.Storage.Dialogs, RM.Feedback,
+  RM.Controllers.Browser, RM.Controllers.Window, RM.Controllers.Settings,
+  RM.Controllers.Snapshots, RM.Controllers.Input, RM.Controllers.Mobile,
+  RM.Controllers.Session, RM.Dialogs, RM.Styles, RM.Rumble, FMX.Image,
+  RM.Input.Gamepads, RM.Help.Content, RM.Settings.Catalog, RM.Settings.Platform,
+  RM.SearchEdit, RM.Icons, RM.Controls.Lifetime, RA.Connection, RA.Http
   {$IF not Defined(LINUX)}
     , System.Sensors.Components
   {$ENDIF}
@@ -391,6 +392,7 @@ begin
   FControllers := TMainControllers.Create(Self);
   FormStyles := TFormStyles.Create(Application);
   inherited;
+  InstallPictureMotion(Self, PaintBoxPictureTransition);
   ButtonHelpBack.StylesData['text.Margins.Left'] := 44;
   ComboBoxHelpPlatforms.ListBox.ScrollAnimation := TBehaviorBoolean.True;
   ComboBoxHelpPlatforms.ListBox.OnMouseWheel := HelpPlatformPickerMouseWheel;
@@ -885,6 +887,7 @@ end;
 
 destructor TFormMain.Destroy;
 begin
+  SetPictureAnimation(Self, False);
   {$IF Defined(LINUX)}
   SetFramePollEnabled(False);
   {$ENDIF}
@@ -1360,6 +1363,10 @@ end;
 
 procedure TFormMain.SyncActivity;
 begin
+  {$IFDEF MSWINDOWS}
+  SetPictureAudioActive((State.Browser.View <> nil) and State.Browser.View.GamepadMode and
+    (State.Browser.ViewingLibrary or (State.Settings.View <> nil) or (State.Help.View <> nil)));
+  {$ENDIF}
   TMainControllers(FControllers).Window.SyncLibrarySystemUI;
   TMainControllers(FControllers).Session.SyncActivity;
   UpdateAchievementNoticeBounds(Self);
@@ -1816,7 +1823,7 @@ begin
     KeyChar := #0;
     Exit;
   end;
-  if {$IFNDEF ISMOBILE}(Key = vkF11) or {$ENDIF}((State.Help.View <> nil) and State.Help.View.PaintBoxPictureControls.Visible) or
+  if {$IFNDEF ISMOBILE} (Key = vkF11) or {$ENDIF}((State.Help.View <> nil) and State.Help.View.PaintBoxPictureControls.Visible) or
     ((Key = vkF1) and (State.Browser.View <> nil) and State.Browser.View.GamepadMode and
     not State.Browser.ViewingLibrary and (State.Settings.View = nil)) then
   begin

@@ -82,8 +82,8 @@ type
 implementation
 
 uses
-  RM.Input.Runtime, System.Types, System.Math, System.StrUtils, FMX.Types,
-  FMX.Controls,
+  RM.PictureAudio, RM.PictureMotion, RM.Input.Runtime, System.Types, System.Math,
+  System.StrUtils, FMX.Types, FMX.Controls,
   {$IFNDEF ISMOBILE}
   FMX.StdCtrls,
   {$ENDIF}
@@ -168,6 +168,7 @@ begin
   FMenuTab := 0;
   FMenuPortrait := FView.LayoutClient.Height >= FView.LayoutClient.Width;
   PrepareGameActionsMenu(nil);
+  PlayPictureSound(TPictureSound.Menu);
   FView.LayoutMobileMenuOverlay.Visible := True;
   FView.LayoutMobileMenuOverlay.BringToFront;
   RenderMobileMenu(nil);
@@ -395,6 +396,8 @@ begin
         Target := Button;
       end;
     end;
+  if Target <> nil then
+    PlayPictureSound(TPictureSound.Move);
   SetMobileMenuFocus(Target);
 end;
 
@@ -439,7 +442,10 @@ begin
   if (Item = nil) or not Item.Enabled then
     Exit;
   if Item.ItemsCount > 0 then
-    RenderMobileMenu(Item)
+  begin
+    PlayPictureSound(TPictureSound.Confirm);
+    RenderMobileMenu(Item);
+  end
   else
   begin
     var Back: TNotifyEvent := MobileMenuBack;
@@ -447,6 +453,7 @@ begin
       MobileMenuBack(Sender)
     else
     begin
+      PlayPictureSound(TPictureSound.Confirm);
       try
         if Assigned(Item.OnClick) then
           Item.OnClick(Item);
@@ -480,6 +487,7 @@ begin
     6, 7:
       if FView.LayoutMobileMenuTabs.Visible then
       begin
+        PlayPictureSound(TPictureSound.Section);
         FMenuTab := (FMenuTab + IfThen(Command = 6, 2, 1)) mod 3;
         RenderMobileMenu(nil);
       end;
@@ -536,6 +544,7 @@ end;
 
 procedure TBrowserController.MobileMenuBack(Sender: TObject);
 begin
+  PlayPictureSound(TPictureSound.Back);
   if FMenuParent = nil then
     CloseMobileMenu(Sender)
   else if FMenuParent.Parent is TMenuItem then
@@ -1017,6 +1026,9 @@ end;
 
 procedure TBrowserController.LibraryPresentationChanged(Sender: TObject);
 begin
+  {$IFDEF MSWINDOWS}
+  SetPictureAudioActive(FState.Browser.ViewingLibrary and FState.Browser.View.GamepadMode);
+  {$ENDIF}
   {$IFNDEF ISMOBILE}
   if FState.Browser.ViewingLibrary and
     (FView.FullScreen <> (FState.Browser.View.GamepadMode and FState.Window.PictureFullScreen)) then
@@ -1117,6 +1129,8 @@ begin
 
   // Return to the paused core, even if a different library card is selected.
   FState.Input.SuppressInputUntilRelease := True;
+  if FState.Browser.View.GamepadMode then
+    PictureTransition(FState.Browser.View, ptScreen);
   FState.Browser.View.Visible := False;
   FState.Browser.ViewingLibrary := False;
   FView.ScreenTabs.ActiveTab := FView.GameScreen;
@@ -1175,6 +1189,8 @@ begin
       end;
     end;
   end;
+  if LeavingGame and FState.Browser.View.GamepadMode then
+    PictureTransition(FView.ScreenTabs, ptScreen, -1);
   FView.LayoutClient.Visible := False;
   FView.ScreenTabs.ActiveTab := FView.LibraryScreen;
   FState.Browser.View.Visible := True;

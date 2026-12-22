@@ -21,6 +21,7 @@ begin
   L := LibraryView;
   Changes := TDictionary<string,Integer>.Create;
   Initial := TDictionary<string,string>.Create;
+  Platforms := SettingsPlatforms.Matching('');
   Page := PicturePages[V.FCategory];
   if (V.FGameName = '') and (V.FGameFrame = nil) and (L.Selected <> nil) then
     for var P in SettingsPlatforms.Items do
@@ -72,6 +73,17 @@ begin
   Popup := TSettingsPopup.None;
   Keyboard := Default(TPictureKeyboard);
   V.CancelCapture;
+  V.FPictureMode := ShowPicture;
+  if not ShowPicture then
+  begin
+    UsedDesktopEditor := True;
+    if V.FPlatformListPending then V.RefreshPlatformList;
+    if Length(V.FFolderOptions) > 0 then
+    begin
+      V.StorePage;
+      V.BuildPage;
+    end;
+  end;
   V.ScaledLayoutSettings.Visible := not ShowPicture;
   V.LayoutPictureSettings.Visible := ShowPicture;
   V.TimerSettingsPicture.Enabled := ShowPicture;
@@ -90,12 +102,14 @@ begin
     Surface.Repaint;
   end
   else
+  begin
+    V.Resize;
     V.Navigate(11);
+  end;
 end;
 
-function PictureFieldValue(Field: TSettingsField): string;
+function PictureFieldValue(D: TSettingsFieldDefinition): string;
 begin
-  var D := Field.Definition;
   if D is TBooleanSetting then Exit(BoolToStr(TBooleanSetting(D).Value,True));
   if D is TIntegerSetting then Exit(IntToStr(TIntegerSetting(D).Value));
   if D is TSliderSetting then Exit(FloatToStr(TSliderSetting(D).Value));
@@ -103,13 +117,13 @@ begin
   Result := TTextSetting(D).Value;
 end;
 
-procedure TPictureSettings.RememberField(Field: TSettingsField);
+procedure TPictureSettings.RememberField(Field: TSettingsFieldDefinition);
 begin
   var Key := V.FPage + ':' + Field.Section + ':' + Field.Key;
   if not Initial.ContainsKey(Key) then Initial.Add(Key, PictureFieldValue(Field));
 end;
 
-procedure TPictureSettings.TrackField(Field: TSettingsField);
+procedure TPictureSettings.TrackField(Field: TSettingsFieldDefinition);
 begin
   var Key := V.FPage + ':' + Field.Section + ':' + Field.Key;
   if Initial[Key] <> PictureFieldValue(Field) then Mark(Key)
@@ -138,11 +152,18 @@ begin
   Result := Translate(PicturePageNames[Index]);
 end;
 
+function TPictureSettings.PlatformIndex: Integer;
+begin
+  for var I := 0 to High(Platforms) do
+    if Platforms[I].PageId = V.FCorePage then Exit(I);
+  Result := -1;
+end;
+
 function TPictureSettings.CoreName: string;
 begin
   var P := SettingsPlatforms.Find(V.FCorePage);
   if P = nil then Exit(Translate('Platform'));
-  Result := Translate(P.Name);
+  Result := PlatformCaption(P.Name);
 end;
 
 function TPictureSettings.Items: TArray<TPictureOption>;
@@ -168,7 +189,7 @@ var
     if Id.StartsWith('RowShader') or (Id = 'RowResetShaderParameters') then
       Exit(Page = 4);
     if MatchStr(Id,['RowGraphicsBackend','RowFrameScale','RowImagescaling',
-      'RowAudioBackend','RowAudioOutputDevice','RowMicrophoneDevice','RowVolume']) then
+      'RowAudioBackend','RowAudioOutputDevice','RowMicrophoneDevice','RowVolume','RowPictureVolume']) then
       Exit(Page = 3);
     Result := Page = 2;
   end;
@@ -197,6 +218,7 @@ begin
   try
     for var R in V.FRows do
     begin
+      if R.Folder and (Length(V.FFolderOptions) > 0) then Continue;
       if (R.Panel = V.FPreviewRow) or not R.Panel.Visible or (R.Panel.Parent = nil) or
         not TControl(R.Panel.Parent).Visible or not Belongs(R.Id) then Continue;
       var Found := False;
@@ -260,7 +282,8 @@ begin
     if Page=3 then
     begin
       Place('RowVolume',0);
-      Place('Link4',1);
+      Place('RowPictureVolume',1);
+      Place('Link4',2);
       Place('RowAudioBackend',Rows.Count-1);
     end;
     if (Page=4) and (Rows.Count>1) then
@@ -273,6 +296,7 @@ begin
     end;
     if Page = 1 then
     begin
+      Rows.AddRange(V.FFolderOptions);
       Place('RowCardsize',1);
       var InsertAt := Min(4,Rows.Count);
       Add('Sky',Translate('Settings background'),Translate('Big Picture landscapes. Changes immediately.'));
@@ -299,6 +323,12 @@ function TPictureSettings.Value(const Item: TPictureOption): string;
 begin
   Result := '';
   var C := Item.Editor;
+  if Item.Folder <> nil then
+  begin
+    Result := Item.Folder.Value;
+    if Result = '' then Exit(Translate('Browse'));
+    Exit(ExtractFileName(ExcludeTrailingPathDelimiter(Result)));
+  end;
   if Item.Id='AutosaveMinutes' then Exit(TSpinBox(C).Text+' '+Translate('min'));
   if (Item.Row<>nil) and (Item.Row.Browse<>nil) and (C is TEdit) and (TEdit(C).Text='') then Exit(Translate('Browse'));
   if Item.Id = 'Sky' then Exit(Translate(PictureSkyNames[SkyIndex]));
@@ -320,7 +350,7 @@ begin
     if (Item.Row <> nil) and (Item.Row.ValueLabel <> nil) then
       Result := Item.Row.ValueLabel.Text;
     if Result = '' then Result := FormatFloat('0.###',TTrackBar(C).Value);
-    if Item.Id='RowVolume' then Result := Result.TrimRight(['%'])+' %';
+    if MatchStr(Item.Id,['RowVolume','RowPictureVolume']) then Result := Result.TrimRight(['%'])+' %';
   end
   else if C is TEdit then
   begin
@@ -347,6 +377,9 @@ end;
 
 function TPictureSettings.FieldKey(const Item: TPictureOption): string;
 begin
+  if MatchStr(Item.Id, ['Motion','Sky','Remember']) then Exit('main:'+Item.Id);
+  if Item.Folder <> nil then
+    Exit(V.FPage+':'+Item.Folder.Section+':'+Item.Folder.Key);
   if Item.Binding <> nil then
     Exit(V.FPage+':'+Item.Binding.Section+':'+Item.Binding.Key);
   if (Item.Editor is TButton) and (V.FBindingDevices.ContainsKey(TButton(Item.Editor)) or
@@ -364,6 +397,32 @@ begin
   Surface.Repaint;
 end;
 
+procedure TPictureSettings.Apply;
+begin
+  // These preferences live in library.ini. Any other changes, including
+  // possible edits outside Big Picture, need the complete validation path.
+  var LibraryOnly := (Changes.Count > 0) and not UsedDesktopEditor and
+    not V.FDetectingFolders and (V.FPageBuildError = '');
+  for var Id in Changes.Keys do
+    if not MatchStr(Id, ['main:Motion', 'main:Sky', 'main:Remember']) then
+    begin
+      LibraryOnly := False;
+      Break;
+    end;
+  if not LibraryOnly then
+  begin
+    V.ApplyClick(V);
+    Exit;
+  end;
+  try
+    L.SavePictureOptions(SkyIndex, Motion, Remember);
+    Changes.Clear;
+    Notify(Translate('Settings saved'));
+  except
+    on E: Exception do Notify(Translate('Unable to save settings: ') + E.Message);
+  end;
+end;
+
 procedure TPictureSettings.Notify(const S: string);
 begin
   Notice := S;
@@ -375,22 +434,26 @@ procedure TPictureSettings.ShowPage(Index: Integer);
 begin
   StopScroll;
   var Count := Length(PictureCategories) - Ord(V.FAchievementAccount = nil);
+  var Previous := Page;
   Page := (Index + Count) mod Count;
   Line := 0;
   Top := 0;
   V.SelectCategory(PictureCategories[Page]);
   LastStatus := V.LabelStatus.Text;
+  if Page <> Previous then SlidePictureContent(Surface, Sign(Index-Previous));
   Notice := '';
   Surface.Repaint;
 end;
 
 procedure TPictureSettings.ChangePlatform(Index: Integer);
 begin
-  var N := V.FPlatformPicker.Items.Count;
+  var N := Length(Platforms);
   if N = 0 then Exit;
-  var P := TSettingsPlatform(V.FPlatformPicker.Items.Objects[(Index+N) mod N]);
+  var Previous := PlatformIndex;
+  var P := Platforms[(Index+N) mod N];
   if not V.IsPlatformCategory(V.Category) and (Zone<>2) then Page := 2;
   V.SelectCore(P.PageId,Zone=2);
+  if Previous <> PlatformIndex then SlidePictureContent(Surface, Sign(Index-Previous));
   LastStatus := V.LabelStatus.Text;
   Line := 0;
   Top := 0;
@@ -401,16 +464,13 @@ procedure TPictureSettings.ShowMenu(Kind: TSettingsPopup; const Title, Detail: s
   const Entries: TArray<string>; Index: Integer);
 begin
   StopScroll;
+  if Popup = TSettingsPopup.None then PictureTransition(Surface, ptOpen)
+  else PictureTransition(Surface, ptMenu);
   if Popup=TSettingsPopup.None then
   begin
     FreeAndNil(Backdrop);
     Backdrop := TBitmap.Create(320,EnsureRange(Round(320*Surface.Height/Max(1,Surface.Width)),1,512));
-    if Backdrop.Canvas.BeginScene then
-    try
-      Surface.PaintTo(Backdrop.Canvas,Backdrop.BoundsF);
-    finally
-      Backdrop.Canvas.EndScene;
-    end;
+    PaintPictureBackdrop(Surface, Backdrop);
     SoftenLibraryBackdrop(Backdrop);
   end;
   Hits := nil;
@@ -433,7 +493,16 @@ begin
   if not CanEdit(Item) then Exit;
   if Item.Id = 'Sky' then
     ChangeSky((SkyIndex + Delta + Length(PictureSkyNames)) mod Length(PictureSkyNames))
-  else if Item.Id = 'Motion' then Motion := Delta > 0
+  else if Item.Id = 'Motion' then
+  begin
+    Motion := Delta > 0;
+    SetPictureAnimation(Surface, Motion);
+    if not Motion then
+    begin
+      FadeStarted := 0;
+      V.TimerSettingsPicture.Interval := 200;
+    end;
+  end
   else if Item.Id = 'Remember' then Remember := Delta > 0
   else if C is TComboBox then
   begin
@@ -457,6 +526,22 @@ begin
   if Item.Binding = nil then Mark(FieldKey(Item));
 end;
 
+procedure TPictureSettings.EnsureFolderEditor(var Item: TPictureOption);
+begin
+  // Reuse the desktop binding for browsing, keyboard entry and reset. The
+  // options retain their display order regardless of the order of edits.
+  V.RenderField(Item.Folder);
+  Item.Binding := V.FFields.Last;
+  Item.Row := Item.Binding.RowView;
+  Item.Editor := Item.Binding.Control;
+  for var I := 0 to High(V.FFolderOptions) do
+    if V.FFolderOptions[I].Folder = Item.Folder then
+    begin
+      V.FFolderOptions[I] := Item;
+      Break;
+    end;
+end;
+
 procedure TPictureSettings.Activate(const Item: TPictureOption);
 begin
   if not CanEdit(Item) then Exit;
@@ -469,9 +554,9 @@ begin
     for var A in Items do
       if (A.Binding<>nil) and (A.Editor is TTrackBar) then
       begin
-        RememberField(A.Binding);
+        RememberField(A.Binding.Definition);
         A.Binding.Definition.Reset;
-        TrackField(A.Binding);
+        TrackField(A.Binding.Definition);
       end;
     V.BuildPage(True);
   end
@@ -516,9 +601,9 @@ begin
   if Item.Binding <> nil then
   begin
     V.StorePage;
-    RememberField(Item.Binding);
+    RememberField(Item.Binding.Definition);
     Item.Binding.Definition.Reset;
-    TrackField(Item.Binding);
+    TrackField(Item.Binding.Definition);
     V.BuildPage(True);
   end
   else if Item.Id = 'Defaults' then Activate(Item)
@@ -543,6 +628,7 @@ begin
       else if C is TSpinBox then TSpinBox(C).Value := OriginalValue;
       if not RangeMarked then Changes.Remove(FieldKey(Item));
     end;
+    PictureTransition(Surface, ptClose);
     Popup := TSettingsPopup.None;
     Keyboard := Default(TPictureKeyboard);
     Exit;
@@ -552,6 +638,7 @@ begin
     var Action := Keyboard.Command(Code);
     if Action in [2,3] then
     begin
+      PictureTransition(Surface, ptClose);
       Popup := TSettingsPopup.None;
       if (Action=2) and (C is TEdit) and (TEdit(C).Text <> Keyboard.Text) then
       begin
@@ -581,6 +668,7 @@ begin
     Exit;
   end;
   if not (Code in [2,8]) then Exit;
+  PictureTransition(Surface, ptClose);
   Popup := TSettingsPopup.None;
   case Kind of
     TSettingsPopup.Choice:
@@ -612,7 +700,7 @@ begin
         end;
     TSettingsPopup.Quit:
       begin
-        if Selection=1 then V.ApplyClick(V);
+        if Selection=1 then Apply;
         if (Selection=2) or ((Selection=1) and (Changes.Count=0)) then V.BackClick(V);
       end;
     TSettingsPopup.Help: if Selection=1 then ToggleEditor;
@@ -625,9 +713,9 @@ begin
           for var A in Items do
             if A.Binding <> nil then
             begin
-              RememberField(A.Binding);
+              RememberField(A.Binding.Definition);
               A.Binding.Definition.Reset;
-              TrackField(A.Binding);
+              TrackField(A.Binding.Definition);
             end;
           V.BuildPage(True);
         end
@@ -637,6 +725,7 @@ begin
         begin
           ChangeSky(0);
           Motion := True;
+          SetPictureAnimation(Surface, Motion);
           Remember := True;
           Mark('main:Sky');
           Mark('main:Motion');
@@ -651,13 +740,44 @@ procedure TPictureSettings.Command(Code: Integer);
 begin
   StopScroll;
   if V.FBuilding or V.FRebuildPending or not V.Visible or (V.FCaptureButton <> nil) then Exit;
+  Hover := -1;
+  if (Popup = TSettingsPopup.None) and
+    ((Code in [6,7]) or ((Zone in [1,2]) and (Code in [10,11]))) then
+  begin
+    var Next := Page + IfThen(Code in [6,10], -1, 1);
+    // The platform selector sits between the last and first sidebar entries.
+    // Shoulder buttons still cycle through sections directly.
+    if Code in [10,11] then
+    begin
+      var Last := High(PictureCategories) - Ord(V.FAchievementAccount = nil);
+      if Zone = 2 then
+      begin
+        Zone := 1;
+        Next := IfThen(Code = 10, Last, 0);
+      end
+      else if (Length(Platforms) > 0) and ((Next < 0) or (Next > Last)) then
+        Zone := 2;
+      if (Zone = 2) or (Next = Page) then
+      begin
+        PlayPictureCommand(Code);
+        Surface.Repaint;
+        Exit;
+      end;
+    end;
+    PlayPictureSound(TPictureSound.Section);
+    ShowPage(Next);
+    Exit;
+  end;
   var Rows := Items;
   Line := EnsureRange(Line,0,High(Rows));
   var A := Rows[Line];
-  Hover := -1;
+  if (A.Folder <> nil) and (A.Binding = nil) and (Zone = 0) and
+    (Popup = TSettingsPopup.None) and (Code in [1,2,4]) then
+    EnsureFolderEditor(A);
   Surface.Repaint;
   if Popup <> TSettingsPopup.None then
   begin
+    if (Popup <> TSettingsPopup.Text) or (Code = 3) then PlayPictureCommand(Code);
     MenuCommand(Code,A);
     if Popup=TSettingsPopup.None then
     begin
@@ -667,13 +787,25 @@ begin
     end;
     Exit;
   end;
-  var Delta := IfThen(Code in [0,6,10],-1,1);
+  // Nested commands for help and platform selection provide their own feedback.
+  if Code = 5 then
+    PlayPictureSound(TPictureSound.Confirm)
+  else if (Zone = 0) and (Code in [0,1,2]) and
+    ((A.Editor is TCheckBox) or MatchStr(A.Id,['Motion','Remember'])) then
+    PlayPictureSound(TPictureSound.Toggle)
+  else if not (((Zone = 1) and (Code = 0)) or ((Zone = 2) and (Code = 2))) then
+    PlayPictureCommand(Code);
+  var Delta := IfThen(Code in [0,10],-1,1);
   case Code of
-    6,7: ShowPage(Page+Delta);
     9:
-      if V.FPlatformPicker.Items.Count>0 then
+      if Length(Platforms)>0 then
+      begin
+        var Names: TArray<string>;
+        SetLength(Names,Length(Platforms));
+        for var I := 0 to High(Platforms) do Names[I] := PlatformCaption(Platforms[I].Name);
         ShowMenu(TSettingsPopup.Platforms,Translate('Platform'),Translate('This selection applies to emulation, video, shaders, controls and peripherals.'),
-          V.FPlatformPicker.Items.ToStringArray,V.FPlatformPicker.ItemIndex);
+          Names,PlatformIndex);
+      end;
     12:
       ShowMenu(TSettingsPopup.Help,Translate('Controls'),
         '↑ ↓   '+Translate('Move between rows')+sLineBreak+'← →   '+Translate('Change value')+sLineBreak+
@@ -681,8 +813,7 @@ begin
         sLineBreak+'Start / Y   '+Translate('Apply')+sLineBreak+'F2   '+Translate('Standard settings'),
         [Translate('OK'),Translate('Standard settings')]);
     3:
-      if Zone=0 then Zone := 1
-      else if Zone=2 then Zone := 0
+      if Zone in [0,2] then Zone := 1
       else if Changes.Count=0 then V.BackClick(V)
       else ShowMenu(TSettingsPopup.Quit,Translate('Apply changes?'),Translate('Unsaved changes'),
         [Translate('Stay'),Translate('Apply and exit'),Translate('Discard and exit')]);
@@ -690,38 +821,33 @@ begin
       if Zone=1 then
         ShowMenu(TSettingsPopup.Reset,Translate('Reset section?'),PageTitle(Page),[Translate('Cancel'),Translate('Reset')])
       else if Zone=0 then ResetItem(A);
-    5,8: V.ApplyClick(V);
+    5,8: Apply;
     0,1,2,10,11:
       if Zone=1 then
       begin
-        if Code in [10,11] then ShowPage(Page+Delta)
-        else if Code=0 then Command(12)
+        if Code=0 then Command(12)
         else Zone := 0;
       end
       else if Zone=2 then
       begin
         if Code=2 then Command(9)
-        else if Code in [0,1] then ChangePlatform(V.FPlatformPicker.ItemIndex+Delta)
-        else
-        begin
-          Zone := 0;
-          Line := IfThen(Code=10,High(Rows),0);
-        end;
+        else if Code in [0,1] then ChangePlatform(PlatformIndex+Delta);
       end
       else if Code in [10,11] then
       begin
-        repeat
-          Inc(Line,Delta);
-          if (Line<0) or (Line>High(Rows)) then
+        var Next := Line;
+        for var I := 1 to Length(Rows) do
+        begin
+          Next := (Next + Delta + Length(Rows)) mod Length(Rows);
+          if CanEdit(Rows[Next]) then
           begin
-            Zone := 2;
-            Line := 0;
+            Line := Next;
             Break;
           end;
-        until CanEdit(Rows[Line]);
+        end;
       end
       else if Code=2 then Activate(A)
-      else if (A.Destination>=0) or (A.Editor is TButton) or (A.Editor is TEdit) and not (A.Editor is TSpinBox) then
+      else if (A.Folder<>nil) or (A.Destination>=0) or (A.Editor is TButton) or (A.Editor is TEdit) and not (A.Editor is TSpinBox) then
       begin
         if Code=0 then Zone := 1 else Activate(A);
       end
@@ -998,7 +1124,9 @@ const
   HintColors: array[0..3] of TAlphaColor = ($FFB3F4DB,$FFFFADB6,$FF9CDAFA,$FFFFDA8B);
 var
   W,H,U,Edge,ContentX,ContentW,ContentY,BodyBottom: Single;
-  Portrait, FX: Boolean;
+  Portrait, FX, Modal: Boolean;
+  FocusRect: TRectF;
+  FocusRadius, FocusY: Single;
   Rows: TArray<TPictureOption>;
   Active: TPictureOption;
 
@@ -1044,11 +1172,21 @@ var
     Commands := Commands + [Code];
     if Code=Hover then Fill(R,Radius,$20FFFFFF);
     if not Focus then Exit;
-    var Border := R;
+    FocusRect := R;
+    if FocusY >= 0 then FocusRect.SetLocation(R.Left,FocusY);
+    FocusRadius := Radius+0.29*U;
+  end;
+
+  // Paint once above every row, outside the list's clip. The outline can
+  // cross the gap between the sidebar, platform selector and option list.
+  procedure DrawFocus;
+  begin
+    if FocusRect.IsEmpty then Exit;
+    var Border := PictureFocus(Surface, FocusRect, IfThen(ScrollPart=TSettingsScroll.None, 150, 0));
     Border.Inflate(0.29*U,0.29*U);
     for var I := 1 to 5 do
-      Fill(Border,Radius+0.29*U,$0472DEFF,U*I*0.14);
-    Fill(Border,Radius+0.29*U,$FFF1FBFF,Max(1.4,U*0.113));
+      Fill(Border,FocusRadius,$0472DEFF,U*I*0.14);
+    Fill(Border,FocusRadius,$FFF1FBFF,Max(1.4,U*0.113));
   end;
 
   procedure Font(Size: Single; Bold: Boolean);
@@ -1117,7 +1255,7 @@ var
   begin
     var Id := A.Id.ToLower;
     if A.Destination>=0 then Result := PageIcon(A.Destination)
-    else if (A.Row<>nil) and (A.Row.Browse<>nil) then Result := V.PathSettingsFolder
+    else if (A.Folder<>nil) or ((A.Row<>nil) and (A.Row.Browse<>nil)) then Result := V.PathSettingsFolder
     else if Id='rowgraphicsbackend' then Result := V.PathSettingsDesktop
     else if Id.Contains('language') or Id.Contains('region') then Result := V.PathSettingsGlobe
     else if Id.Contains('fullscreen') or Id.Contains('scale') then Result := V.PathSettingsFullScreenMaximize
@@ -1341,10 +1479,15 @@ var
     Top := EnsureRange(Top,Max(0,Line-VisibleRows+1),Min(Line,Max(0,RowCount-VisibleRows)));
     var Fraction: Single := 0;
     if ScrollPart=TSettingsScroll.Rows then Fraction := DragFraction;
+    if not Modal then
+      Fraction := PictureListPosition(Surface, Top+Fraction, ScrollPart=TSettingsScroll.Rows)-Top;
+    // The logical row, not its animated position, is the focus destination.
+    if ScrollPart<>TSettingsScroll.Rows then FocusY := ContentY+(Line-Top)*RowPitch;
     var Clip := Canvas.SaveState;
     try
       Canvas.IntersectClipRect(RowArea);
-      for var I := Max(0,Top-Ord(Fraction<0)) to Min(High(Rows),Top+VisibleRows-1+Ord(Fraction>0)) do
+      for var I := Max(0,Top+Min(0,Floor(Fraction))) to
+        Min(High(Rows),Top+VisibleRows-1+Max(0,Ceil(Fraction))) do
         DrawRow(I,Box(ContentX,ContentY+(I-Top-Fraction)*RowPitch,ContentW,RowPitch-0.62*U));
     finally
       Canvas.RestoreState(Clip);
@@ -1452,17 +1595,20 @@ var
 
   procedure DialogBox;
   begin
+    FocusRect := TRectF.Empty;
+    FocusY := -1;
     Hits := nil;
     Commands := nil;
     if (Backdrop<>nil) and (V.FCaptureButton=nil) then
       Canvas.DrawBitmap(Backdrop,Backdrop.BoundsF,Box(0,0,W,H),1);
     Fill(Box(0,0,W,H),0,$A7060916);
+    PictureTransform(Surface, Canvas, plDialog);
     DetailArea := TRectF.Empty;
     ChoiceArea := TRectF.Empty;
     var Capture := V.FCaptureButton<>nil;
     if Popup=TSettingsPopup.Text then
     begin
-      Keyboard.Paint(Canvas,W,H,PopupTitle,Hover-1000,Hits);
+      Keyboard.Paint(Surface,Canvas,W,H,PopupTitle,Hover-1000,Hits);
       SetLength(Commands,Length(Hits));
       for var I := 0 to High(Commands) do Commands[I] := 1000+I;
       Exit;
@@ -1581,19 +1727,22 @@ var
       var First := EnsureRange(Selection-Count div 2,0,Length(Choices)-Count);
       var Fraction: Single := 0;
       if ScrollPart=TSettingsScroll.Choices then Fraction := DragFraction;
+      Fraction := PictureListPosition(Surface, First+Fraction, ScrollPart=TSettingsScroll.Choices)-First;
+      if ScrollPart<>TSettingsScroll.Choices then FocusY := Y+(Selection-First)*ChoicePitch;
       var Clip := Canvas.SaveState;
       try
         var Bounds := ChoiceArea;
         Bounds.Bottom := Bounds.Bottom-0.55*U;
         Bounds.Inflate(0.52*U,0.42*U);
         Canvas.IntersectClipRect(Bounds);
-        for var I := Max(0,First-Ord(Fraction<0)) to Min(High(Choices),First+Count-1+Ord(Fraction>0)) do
+        for var I := Max(0,First+Min(0,Floor(Fraction))) to
+          Min(High(Choices),First+Count-1+Max(0,Ceil(Fraction))) do
         begin
           var Option := Box(X,Y+(I-First-Fraction)*ChoicePitch,Width,2.85*U);
           Fill(Option,0.78*U,$0FFFFFFF);
           if I=Selection then Fill(Option,0.78*U,$12FFFFFF);
           Touch(1000+I,Option,0.78*U,I=Selection);
-          var Selected := ((Popup=TSettingsPopup.Platforms) and (I=V.FPlatformPicker.ItemIndex)) or
+          var Selected := ((Popup=TSettingsPopup.Platforms) and (Platforms[I].PageId=V.FCorePage)) or
             ((Popup=TSettingsPopup.Choice) and (Choices[I]=Value(Active)));
           var Offset := U;
           var Name := Choices[I];
@@ -1605,10 +1754,9 @@ var
           end
           else if Popup=TSettingsPopup.Platforms then
           begin
-            var Platform := TSettingsPlatform(V.FPlatformPicker.Items.Objects[I]);
-            Caption(Box(X+U,Option.Top,5*U,Option.Height),Translate(Platform.Brand),0.81,Soft,False);
+            var Platform := Platforms[I];
+            Caption(Box(X+U,Option.Top,5*U,Option.Height),PlatformCaption(Platform.Brand),0.81,Soft,False);
             Offset := 6.25*U;
-            Name := Translate(Platform.Name);
           end;
           Caption(Box(X+Offset,Option.Top,Width-Offset-2.5*U,Option.Height),Name,1,IfThen(Selected,Ice,White));
           if Selected then
@@ -1679,15 +1827,26 @@ begin
     end;
     if Portrait then Fill(Box(0,0,W,H),0,$77090B1A)
     else Gradient(Box(0.12*W,0,0.2*W,H),$FF090B1A,$00090B1A);
-    if FX then Fill(Box(0,0,W,H),0,$43090B1A);
+    Modal := (Popup<>TSettingsPopup.None) or (V.FCaptureButton<>nil);
+    FocusRect := TRectF.Empty;
+    FocusY := -1;
+    FocusRadius := 0;
+    PictureTransform(Surface, Canvas, plPage);
     Header;
     Navigation;
-    Body;
-    if FX then Preview;
+    var SectionState := Canvas.SaveState;
+    try
+      TransformPictureContent(Surface, Canvas);
+      Body;
+      if FX then Preview;
+    finally
+      Canvas.RestoreState(SectionState);
+    end;
     Fill(Box(Edge,H*0.906,W-2*Edge,1),0,$33FFFFFF);
     Footer(Edge,H*0.954,W-Edge,False);
-    if (Popup<>TSettingsPopup.None) or (V.FCaptureButton<>nil) then DialogBox
-    else if Notice<>'' then
+    if Modal then DialogBox;
+    DrawFocus;
+    if not Modal and (Notice<>'') then
     begin
       var Width := Min(W-2*Edge,Measure(Notice,0.96)+3*U);
       var Lines := EnsureRange(Ceil(Measure(Notice,0.96)/Max(1,Width-2*U)),1,5);

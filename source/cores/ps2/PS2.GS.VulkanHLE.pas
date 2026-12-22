@@ -6959,15 +6959,16 @@ begin
   end;
   if Item.Bind then
     BindPass(Item.Pass);
-  // The alpha-fail pass can test depth before the first pass retires its late writes.
+  // The next range may test or replace depth written by late fragment tests.
   if Item.Barrier then
   begin
     var Dep := Default(VkMemoryBarrier);
     Dep.sType := VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     Dep.srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    Dep.dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    Dep.dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT or VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     FAPI.vkCmdPipelineBarrier(Cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, @Dep, 0, nil, 0, nil);
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT or VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+      VK_DEPENDENCY_BY_REGION_BIT, 1, @Dep, 0, nil, 0, nil);
   end;
   FAPI.vkCmdDraw(Cmd, Item.Count, 1, Item.First, 0);
 end;
@@ -7342,7 +7343,7 @@ begin
     Item.Pass := FPasses[P];
     FBoundPass := P;
   end;
-  Item.Barrier := (P = 1) and FDepthWrites;
+  Item.Barrier := FDepthWrites and ((P = 1) or ((FPassCount = 2) and not Item.Bind));
   Item.Count := Count;
   Item.First := First;
   PublishJob;
@@ -7362,7 +7363,10 @@ begin
     or FBlended or FFeedback or FRecheckOwnRead or not FNextLocal or FLast.DATE
     or ((FPasses[1].NativeKey and (UInt64(1) shl 18)) <> 0)
     or ((FPasses[0].Push.AlphaTest shr 12) <> 1) or ((FPasses[1].Push.AlphaTest shr 12) <> 2)
-    or (FDrawCount - FPassPrefix - FFailPrefix <> Expected) then
+    or (FDrawCount - FPassPrefix - FFailPrefix <> Expected)
+    // Disjointness holds within a group only. Finish its depth writes
+    // before another group can cover the same samples.
+    or (FDepthWrites and (FFailPrefix <> 0)) then
   begin
     FinishBatch;
     Exit;

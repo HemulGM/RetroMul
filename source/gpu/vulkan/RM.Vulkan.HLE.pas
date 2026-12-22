@@ -1136,9 +1136,9 @@ begin
   // Allow a local depth dependency between the GS alpha-test passes.
   Deps[2] := Default(VkSubpassDependency);
   Deps[2].srcStageMask := VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-  Deps[2].dstStageMask := VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+  Deps[2].dstStageMask := VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT or VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   Deps[2].srcAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-  Deps[2].dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+  Deps[2].dstAccessMask := VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT or VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
   Deps[2].dependencyFlags := VK_DEPENDENCY_BY_REGION_BIT;
   Info.dependencyCount := 3;
   Info.pDependencies := @Deps[0];

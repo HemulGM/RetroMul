@@ -932,6 +932,12 @@ begin
     case Cmd of
       $00..$05, $07:
         Continue;
+      $60:
+        begin
+          if ((W shr 16) and $FF) <> 1 then
+            Break;
+          Inc(At);
+        end;
       $68, $6C, $6E:
         begin
           var Num := Integer((W shr 16) and $FF);
@@ -944,7 +950,7 @@ begin
           else
             Inc(At, Num);
         end;
-      $20, $30, $31, $60..$67, $69..$6B, $6D, $6F:
+      $20, $30, $31, $61..$67, $69..$6B, $6D, $6F:
         Break;
     else
       Exit;
@@ -990,7 +996,7 @@ begin
       Break;
     // Release can write these formats straight from the held words.
     // Avoid copying the FIFO and waking a worker just to copy them back.
-    if (Num > 0) and not (Cmd in [$68, $6C, $6E]) then
+    if (Num > 0) and not (Cmd in [$68, $6C, $6E]) and not ((Cmd = $60) and (Num = 1)) then
       NeedsWorker := True;
     Inc(At, Need + 1);
     Inc(Vectors, Num);
@@ -1595,6 +1601,14 @@ procedure TPS2VIF.WriteContiguous(Data: PCardinal; Target: PPS2Reg128; Kind, Mas
 begin
   var Unsigned := (S.CODE and $4000) <> 0;
   case Kind of
+    $0:
+      begin
+        // A single S-32 vector repeats its word in all four lanes.
+        var Pair := UInt64(Data^) or (UInt64(Data^) shl 32);
+        Target.Lo := Pair;
+        Target.Hi := Pair;
+        Inc(Data);
+      end;
     $C:
       Move(Data^, Target^, N * 16);
     $8:
@@ -2462,7 +2476,7 @@ begin
     Exit;
   // The header already supplies the exact count and format. No fill,
   // skip or interrupt can occur before the entire payload is written.
-  if Cmd in [$68, $6C, $6E] then
+  if (Cmd in [$68, $6C, $6E]) or ((Cmd = $60) and (Num = 1)) then
   begin
     var Addr := Integer(W and $3FF);
     if (W and $8000) <> 0 then
@@ -2505,14 +2519,14 @@ begin
             PerVector := 3;
           $6C:
             PerVector := 4;
-          $6E:
+          $60, $6E:
             PerVector := 1;
         else
           Exit;
         end;
         Num := Integer((W shr 16) and $FF);
         Need := Num * PerVector;
-        if (Num = 0) or (Need >= Count - Result) then
+        if (Num = 0) or ((Cmd = $60) and (Num <> 1)) or (Need >= Count - Result) then
           Exit;
         Addr := Integer(W and $3FF);
         if (W and $8000) <> 0 then

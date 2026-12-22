@@ -10218,6 +10218,18 @@ begin
 {$ENDIF}
   if FEmitStickyPoll then
   begin
+    if FBlockMap.PollMadd and FLazyPending then
+    begin
+      // Sign and zero are already sticky. A zero overflow/underflow
+      // mask leaves the pending group unchanged.
+      var Same := J.NewLabel;
+      J.BranchTest(jcEq, jw32, JT0, JT0, Same);
+      if Mask <> 15 then
+        J.Alu(jaAnd, jw32, JT0, JImm((Mask shl 8) or (Mask shl 12)));
+      J.Alu(jaOr, jw32, JMem(jrSelf, Integer(NativeInt(@FJitLazyMAC) - NativeInt(Self))), JT0);
+      J.Bind(Same);
+      Exit;
+    end;
     J.Move(jw32, JT3, JT0);
     if Mask <> 15 then
       J.Alu(jaAnd, jw32, JT3, JImm((Mask shl 8) or (Mask shl 12)));

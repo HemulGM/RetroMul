@@ -1643,6 +1643,16 @@ asm
         vpmovm2d xmm4, k4
         vpaddd  xmm5, xmm5, xmm4
 @@Plain:
+  // The low four bits of k1 mark nonzero lanes of the first factor.
+  // Where it and ACC never overlap, every addition has a zero operand.
+  // Still add to preserve the sign when both operands are zero.
+        vptestmd k5, xmm2, [rip + CExpMask]
+        ktestw  k5, k1
+        jnz     @@Align
+        vaddps  xmm0, xmm2, xmm5
+        XOR     eax, eax
+        ret
+@@Align:
         vpslld  xmm3, xmm5, 1
         vpslld  xmm4, xmm2, 1
         vpsrld  xmm3, xmm3, 24

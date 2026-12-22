@@ -1606,14 +1606,23 @@ asm
         or      eax, ebx
 end;
 
+const
+  CMaddStart: array[0..15] of Cardinal = ($60000000, $60000000, $60000000, $60000000,
+    $60000000, $60000000, $60000000, $60000000, $40000000, $40000000, $40000000, $40000000, 0, 0, 0, 0);
+  CMaddWidth: array[0..15] of Cardinal = ($5DFFFFFF, $5DFFFFFF, $5DFFFFFF, $5DFFFFFF,
+    $5DFFFFFF, $5DFFFFFF, $5DFFFFFF, $5DFFFFFF, $BCFFFFFF, $BCFFFFFF, $BCFFFFFF, $BCFFFFFF, 0, 0, 0, 0);
+
+// For nonzero factors, exponents 96..189 give a product exponent
+// in 65..252. Check ACC alongside them before either operation.
 function PollMaddRZ(Context: Pointer): NativeUInt;
 asm
         .       NOFRAME
         vinserti128 ymm5, ymm0, xmm1, 1
-        vpslld  ymm5, ymm5, 1
-        vpsubd  ymm3, ymm5, [rip + CMulRangeStart]
-        vptestmd k1, ymm5, ymm5
-        vpcmpud k2, ymm3, [rip + CMulRangeWidth], 6
+        vinserti32x4 zmm5, zmm5, xmm2, 2
+        vpslld  zmm5, zmm5, 1
+        vpsubd  zmm3, zmm5, [rip + CMaddStart]
+        vptestmd k1, zmm5, zmm5
+        vpcmpud k2, zmm3, [rip + CMaddWidth], 6
         vptestnmd k4, xmm0, [rip + CMantissa]
         ktestw  k1, k2
         vzeroupper
@@ -1634,9 +1643,21 @@ asm
         vpmovm2d xmm4, k4
         vpaddd  xmm5, xmm5, xmm4
 @@Plain:
-        vmovdqa xmm1, xmm5
-        vmovdqa xmm0, xmm2
-        jmp     AddGuardRZ512
+        vpslld  xmm3, xmm5, 1
+        vpslld  xmm4, xmm2, 1
+        vpsrld  xmm3, xmm3, 24
+        vpsrld  xmm4, xmm4, 24
+        vpsubusw xmm0, xmm3, xmm4
+        vpsubusw xmm1, xmm4, xmm3
+        vmovdqu xmm4, [rip + CGuardSeed]
+        vpsllvd xmm0, xmm4, xmm0
+        vpsllvd xmm1, xmm4, xmm1
+        vpsrad  xmm0, xmm0, 8
+        vpsrad  xmm1, xmm1, 8
+        vpand   xmm0, xmm0, xmm2
+        vpand   xmm1, xmm1, xmm5
+        vaddps  xmm0, xmm0, xmm1
+        xor     eax, eax
 end;
 
 // MulRegistersRZ and AddRegistersRZ where the host rounds to nearest: the

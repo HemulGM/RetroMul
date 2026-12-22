@@ -10938,20 +10938,54 @@ function EFUInverseLength(V: PPS2Reg128): Cardinal; forward;
 // RSQRT keeps its Double root through the division. Even a zero
 // numerator must evaluate the root before returning the requested sign.
 function VUScalarRootQuotient(A, B, Status: PCardinal): Cardinal;
-begin
-  var Numerator := A^;
-  var Divisor := B^;
-  if (Divisor and $7F800000) = 0 then
-  begin
-    Status^ := Status^ or $820;
-    Exit((Numerator and $80000000) or $7FFFFFFF);
-  end;
-  if (Divisor and $80000000) <> 0 then
-    Status^ := Status^ or $410;
-  var Value: Single := EEFloatIn(Numerator) / Sqrt(Abs(EEFloatIn(Divisor)));
-  Result := PCardinal(@Value)^;
-  if (Numerator and $7F800000) = 0 then
-    Result := Numerator and $80000000;
+asm
+        .       NOFRAME
+        mov     eax, [rdx]
+        mov     r11d, [rcx]
+        test    eax, $7F800000
+        jz      @@ZeroDenom
+        test    eax, eax
+        js      @@Negative
+
+@@Positive:
+  // Lift the nonzero magnitude, including exponent 255, to Double.
+  // The exponent bias increases by 896 and the fraction gains 29 bits.
+        mov     r9, $3800000000000000
+        SHL     rax, 29
+        add     rax, r9
+        movq    xmm5, rax
+        sqrtsd  xmm5, xmm5
+        mov     eax, r11d
+        mov     r10d, eax
+        AND     eax, $7FFFFFFF
+        AND     r10d, $80000000
+        SHL     r10, 32
+        test    eax, $7F800000
+        jz      @@Zero
+        SHL     rax, 29
+        add     rax, r9
+        OR      rax, r10
+        movq    xmm4, rax
+        divsd   xmm4, xmm5
+        cvtsd2ss xmm4, xmm4
+        movd    eax, xmm4
+        ret
+
+@@Zero:
+        mov     eax, r11d
+        AND     eax, $80000000
+        ret
+
+@@ZeroDenom:
+        OR      dword ptr[r8], $820
+        mov     eax, r11d
+        OR      eax, $7FFFFFFF
+        ret
+
+@@Negative:
+        OR      dword ptr[r8], $410
+        AND     eax, $7FFFFFFF
+        jmp     @@Positive
 end;
 
 // The DIV datapath. Unlike host Singles the VU uses exponent 255 for

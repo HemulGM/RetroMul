@@ -613,7 +613,6 @@ type
   TPS2GSHLE = class(TPS2GSAccelerator)
   private
     FRenderer: TPS2GSVulkanHLE;
-    FCalls: Integer;
     FDisplayPending: Boolean;
     procedure Update;
   public
@@ -1299,19 +1298,12 @@ end;
 function TPS2GSHLE.Sprite(const D: TPS2GSDraw; const V0, V: TPS2GSVertex; X0, Y0, X1, Y1: Integer; Lod: Single): Boolean;
 begin
   Result := FRenderer.Sprite(D, V0, V, X0, Y0, X1, Y1);
-  // A long list starts on the GPU while the rest is recorded.
-  Inc(FCalls);
-  if (FCalls and 63) = 0 then
-    FRenderer.Release;
   Update;
 end;
 
 function TPS2GSHLE.Triangle(const D: TPS2GSDraw; const V0, V1, V2: TPS2GSVertex; X0, Y0, X1, Y1: Integer): Boolean;
 begin
   Result := FRenderer.Triangle(D, V0, V1, V2, X0, Y0, X1, Y1);
-  Inc(FCalls);
-  if (FCalls and 63) = 0 then
-    FRenderer.Release;
   Update;
 end;
 
@@ -6396,6 +6388,10 @@ begin
     var Watch := TStopwatch.StartNew;
     Inc(FSetups);
     FinishBatch;
+    // A fence becoming ready must not split a pair of alpha passes
+    // or change which triangles share a draw.
+    if FBlendCount = 0 then
+      Release;
     FStateValid := False;
     FPassCount := 0;
     FZScale := DepthRange(D.ZPSM);

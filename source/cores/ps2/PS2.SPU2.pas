@@ -952,23 +952,35 @@ begin
       Inc(VoicesER, Rt);
   end;
 
-  // MEMIN: the AutoDMA samples of this position (read once).
   var Half := Cardinal(C.PlayHalf) * $100 + Cardinal(C.PlayPos);
+  // The dry and effects voice sums are also readable through SPU DMA.
+  // Each channel has a 512-sample ring, before MMIX and input routing.
+  var MixPos := ($1000 + Cardinal(Core) * $800 + Half) * 2;
+  PSmallInt(@RAM[MixPos])^ := Clamp16(VoicesL);
+  PSmallInt(@RAM[MixPos + $400])^ := Clamp16(VoicesR);
+  PSmallInt(@RAM[MixPos + $800])^ := Clamp16(VoicesEL);
+  PSmallInt(@RAM[MixPos + $C00])^ := Clamp16(VoicesER);
+
+  // MEMIN: the AutoDMA samples of this position (read once).
   var AL := (MemInBase + Cardinal(Core) * $400 + Half) * 2;
   var AR := AL + $400;
   var MemL := Integer(PSmallInt(@RAM[AL])^);
   var MemR := Integer(PSmallInt(@RAM[AR])^);
   PWord(@RAM[AL])^ := 0;
   PWord(@RAM[AR])^ := 0;
-  Inc(C.PlayPos);
-  if C.PlayPos >= $100 then
+  // Refill the opposite half on entry to the new half, so MADR and
+  // the first mixer sample become visible in the same scheduler tick.
+  if C.PlayPos = 0 then
   begin
-    // The half just played is free for the next AutoDMA block.
-    C.PlayPos := 0;
-    C.PlayHalf := C.PlayHalf xor 1;
     C.MemInLoaded := False;
     if C.AdmaLeft > 0 then
       LoadMemIn(Core);
+  end;
+  Inc(C.PlayPos);
+  if C.PlayPos >= $100 then
+  begin
+    C.PlayPos := 0;
+    C.PlayHalf := C.PlayHalf xor 1;
   end;
   var VolBase := RegVolumes + Cardinal(Core) * VolumesStride;
   MemL := Sar32(MemL * Signed(VolBase + VolMemIn), 15);
@@ -1063,7 +1075,8 @@ begin
     // transfer may read IOP RAM and schedule an interrupt or another DMA.
     if (FCores[Core].PlayPos < 0) or (FCores[Core].PlayPos >= $100) then
       Exit;
-    if (FCores[Core].AdmaLeft > 0) and (Samples >= $100 - FCores[Core].PlayPos) then
+    if (FCores[Core].AdmaLeft > 0) and
+      ((FCores[Core].PlayPos = 0) or (Samples > $100 - FCores[Core].PlayPos)) then
       Exit;
   end;
   Result := True;
@@ -1201,7 +1214,10 @@ begin
       end;
     RegADMA:
       if (Value and (1 shl Core)) = 0 then
+      begin
         C.AdmaLeft := 0;
+        C.MemInLoaded := False;
+      end;
     RegKON:
       KeyOn(Core, Value);
     RegKON + 2:
@@ -1256,7 +1272,8 @@ begin
       OnAutoDMA(Core, Address, True);
     Exit;
   end;
-  LoadMemIn(Core);
+  if C.PlayPos <> 0 then
+    LoadMemIn(Core);
 end;
 
 procedure TPS2SPU2.LoadMemIn(Core: Integer);

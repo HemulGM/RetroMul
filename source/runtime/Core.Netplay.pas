@@ -198,10 +198,13 @@ begin
   if Posix.SysSocket.setsockopt(FSocket.Handle, IPPROTO_TCP, TCP_NODELAY,
     Enabled, SizeOf(Enabled)) <> 0 then
     raise ENetplay.Create('Unable to set TCP_NODELAY');
-  {$IF Declared(SO_NOSIGPIPE)}
+  {$IFDEF MACOS}
+  // Darwin-only socket option, marked platform in the Delphi RTL.
+  {$WARN SYMBOL_PLATFORM OFF}
   if Posix.SysSocket.setsockopt(FSocket.Handle, SOL_SOCKET, SO_NOSIGPIPE,
     Enabled, SizeOf(Enabled)) <> 0 then
     raise ENetplay.Create('Unable to set SO_NOSIGPIPE');
+  {$WARN SYMBOL_PLATFORM DEFAULT}
   {$ENDIF}
   {$ENDIF}
 

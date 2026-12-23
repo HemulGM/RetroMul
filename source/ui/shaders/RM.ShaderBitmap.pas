@@ -85,7 +85,9 @@ type
     function OutputScale: Single;
     function FrameBounds(Scale: Single): TRectF;
     function ScreenBounds(Index: Integer; const Frame: TRectF; Scale: Single; out PixelSize: TSize): TRectF;
+    {$IFDEF VULKAN_POST}
     function ParameterValues(Ini: TCustomIniFile): TArray<Single>;
+    {$ENDIF}
     function UseOriginalOnFailure: Boolean;
     function PaintScreens: Boolean;
     procedure SetResponseClock(Enabled: Boolean);
@@ -311,12 +313,14 @@ begin
   FOutputHeight := 0;
 end;
 
+{$IFDEF VULKAN_POST}
 function TShaderBitmap.ParameterValues(Ini: TCustomIniFile): TArray<Single>;
 begin
   SetLength(Result, Length(FShaderParameters));
   for var I := 0 to High(FShaderParameters) do
     Result[I] := FShaderParameters[I].ReadValue(Ini, FParameterSection);
 end;
+{$ENDIF}
 
 procedure TShaderBitmap.RefreshShaderParameters(Ini: TCustomIniFile);
 begin

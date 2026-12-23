@@ -223,12 +223,16 @@ type
       FSignal: TEvent;
       FInlineOnly: Boolean;
       FDrawJobs: array[0..1023] of TPS2HLEDrawItem;
-      FPosted, FRecorded: Int64;
-      FPostedPadding: array[0..63] of Byte;
-      FDone: Int64;
-      FWaiting, FEnding: Integer;
-      FError: string;
-      FDonePadding: array[0..63] of Byte;
+      FProducer: record
+        Posted, Recorded: Int64;
+        Padding: array[0..63] of Byte;
+      end;
+      FConsumer: record
+        Done: Int64;
+        Waiting, Ending: Integer;
+        Error: string;
+        Padding: array[0..63] of Byte;
+      end;
     procedure StartRecorder;
     procedure WakeRecorder; inline;
     function NextJob: PPS2HLEDrawItem;
@@ -1448,13 +1452,13 @@ begin
   end;
   if FRecorder <> nil then
   begin
-    while LoadShared(FDone) < FPosted do
+    while LoadShared(FConsumer.Done) < FProducer.Posted do
     begin
       WakeRecorder;
       YieldProcessor;
     end;
-    FRecorded := FPosted;
-    TInterlocked.Exchange(FEnding, 1);
+    FProducer.Recorded := FProducer.Posted;
+    TInterlocked.Exchange(FConsumer.Ending, 1);
     FSignal.SetEvent;
     FRecorder.WaitFor;
     FreeAndNil(FRecorder);
@@ -4852,7 +4856,7 @@ begin
           T.ZFlagAt := Bytes + ZBytes;
           Length := ZBytes + 4;
           T.ZPacked := True;
-          HasPackedDepth := True;
+          HasPackedDepth := CanPackDepth;
         end;
       end;
       if (Bytes > Cap) or (Length > Cap - Bytes) then
@@ -4870,7 +4874,7 @@ begin
   begin
     // A lone raw plane gains nothing from batching. A packed depth plane
     // still avoids transferring the scaled samples and unpacking them on the CPU.
-    if (Planes < 2) and (PackedCount = 0) and not (HasPackedDepth and CanPackDepth) then
+    if (Planes < 2) and (PackedCount = 0) and not HasPackedDepth then
       Exit;
     Inc(FPartialBatches);
   end;
@@ -6837,7 +6841,7 @@ begin
     FRecorder.Start;
   except
     FInlineOnly := True;
-    TInterlocked.Exchange(FEnding, 1);
+    TInterlocked.Exchange(FConsumer.Ending, 1);
     FreeAndNil(FRecorder);
     FreeAndNil(FSignal);
   end;
@@ -6845,32 +6849,32 @@ end;
 
 procedure TPS2GSVulkanHLE.WakeRecorder;
 begin
-  if LoadShared(FWaiting) <> 0 then
+  if LoadShared(FConsumer.Waiting) <> 0 then
     FSignal.SetEvent;
 end;
 
 function TPS2GSVulkanHLE.NextJob: PPS2HLEDrawItem;
 begin
-  while FPosted - FRecorded >= Length(FDrawJobs) do
+  while FProducer.Posted - FProducer.Recorded >= Length(FDrawJobs) do
   begin
-    FRecorded := LoadShared(FDone);
-    if (FRecorded = FPosted) and (FError <> '') then
-      raise Exception.Create(FError);
-    if FPosted - FRecorded >= Length(FDrawJobs) then
+    FProducer.Recorded := LoadShared(FConsumer.Done);
+    if (FProducer.Recorded = FProducer.Posted) and (FConsumer.Error <> '') then
+      raise Exception.Create(FConsumer.Error);
+    if FProducer.Posted - FProducer.Recorded >= Length(FDrawJobs) then
     begin
       WakeRecorder;
       YieldProcessor;
     end;
   end;
-  Result := @FDrawJobs[FPosted and High(FDrawJobs)];
+  Result := @FDrawJobs[FProducer.Posted and High(FDrawJobs)];
 end;
 
 procedure TPS2GSVulkanHLE.PublishJob;
 begin
   // Record locally when close to the producer. Once a stream is
   // handed over, only a fully drained boundary transfers ownership back.
-  var Item: PPS2HLEDrawItem := @FDrawJobs[FPosted and High(FDrawJobs)];
-  if FRecorded = FPosted then
+  var Item: PPS2HLEDrawItem := @FDrawJobs[FProducer.Posted and High(FDrawJobs)];
+  if FProducer.Recorded = FProducer.Posted then
   begin
     if (GSQueuedEntries >= RecordThreshold) and (FRecorder = nil) and not FInlineOnly then
       StartRecorder;
@@ -6883,33 +6887,34 @@ begin
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   Item.Control := ReadHostMXCSR;
 {$ENDIF}
-  StoreShared(FPosted, FPosted + 1);
+  // Publish before checking Waiting, paired with the recorder parking.
+  TInterlocked.Exchange(FProducer.Posted, FProducer.Posted + 1);
   WakeRecorder;
 end;
 
 procedure TPS2GSVulkanHLE.DrainJobs;
 begin
-  if FRecorded = FPosted then
+  if FProducer.Recorded = FProducer.Posted then
     Exit;
-  while LoadShared(FDone) < FPosted do
+  while LoadShared(FConsumer.Done) < FProducer.Posted do
   begin
     // Also cover a concurrent transition to sleep at the last post.
     WakeRecorder;
     YieldProcessor;
   end;
-  FRecorded := FPosted;
-  if FError <> '' then
-    raise Exception.Create(FError);
+  FProducer.Recorded := FProducer.Posted;
+  if FConsumer.Error <> '' then
+    raise Exception.Create(FConsumer.Error);
 end;
 
 procedure TPS2GSVulkanHLE.RecordJobs;
 begin
   TThread.NameThreadForDebugging('PS2 GS recorder');
   var Done: Int64 := 0;
-  while LoadShared(FEnding) = 0 do
+  while LoadShared(FConsumer.Ending) = 0 do
   begin
     var Spins := 0;
-    while (Done = LoadShared(FPosted)) and (LoadShared(FEnding) = 0) do
+    while (Done = LoadShared(FProducer.Posted)) and (LoadShared(FConsumer.Ending) = 0) do
     begin
       if Spins < RecordSpins then
       begin
@@ -6917,16 +6922,16 @@ begin
         YieldProcessor;
         Continue;
       end;
-      TInterlocked.Exchange(FWaiting, 1);
-      if (Done = LoadShared(FPosted)) and (LoadShared(FEnding) = 0) then
+      TInterlocked.Exchange(FConsumer.Waiting, 1);
+      if (Done = LoadShared(FProducer.Posted)) and (LoadShared(FConsumer.Ending) = 0) then
         FSignal.WaitFor(High(Cardinal));
-      TInterlocked.Exchange(FWaiting, 0);
+      TInterlocked.Exchange(FConsumer.Waiting, 0);
       Spins := 0;
     end;
-    var Stop := LoadShared(FPosted);
+    var Stop := LoadShared(FProducer.Posted);
     while Done < Stop do
     begin
-      if FError = '' then
+      if FConsumer.Error = '' then
         try
           var Item: PPS2HLEDrawItem := @FDrawJobs[Done and High(FDrawJobs)];
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
@@ -6936,11 +6941,11 @@ begin
           RecordJob(Item);
         except
           on E: Exception do
-            FError := E.ClassName + ': ' + E.Message;
+            FConsumer.Error := E.ClassName + ': ' + E.Message;
         end;
       Inc(Done);
     end;
-    StoreShared(FDone, Done);
+    StoreShared(FConsumer.Done, Done);
   end;
 end;
 
@@ -8067,6 +8072,22 @@ begin
     UB := V1.U;
     TA := V0.V;
     TB := V1.V;
+    // At 1:1, native samples land on exact fixed-point integers. Keep
+    // interpolation roundoff from truncating them to the previous texel.
+    if D.TME and (FScale = 1) then
+    begin
+      const Guard = 1 / 64; // 1/1024 texel, well below a GS UV step
+      if UB - UA = V1.X - V0.X then
+      begin
+        UA := UA + Guard;
+        UB := UB + Guard;
+      end;
+      if TB - TA = V1.Y - V0.Y then
+      begin
+        TA := TA + Guard;
+        TB := TB + Guard;
+      end;
+    end;
   end
   else
   begin

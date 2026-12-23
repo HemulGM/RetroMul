@@ -275,7 +275,7 @@
         var Source := WordToken(Line);
         if SameText(Source, 'from') then Source := WordToken(Line);
         Source := Resolve(Source);
-        var Done := False;
+        var Done: Boolean;
         if Cmd = 'makedir' then
           Done := RamStore(Source, True, nil)
         else if Cmd = 'delete' then

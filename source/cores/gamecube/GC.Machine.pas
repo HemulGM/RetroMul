@@ -47,7 +47,9 @@ type
     FMIProtection, FMIMask, FMICause: Word;
     FMIAddress: Cardinal;
     procedure AccessRAM(Address, Count: Cardinal); inline;
+    {$IFDEF VULKAN_PRESENT}
     procedure ReadAudioRAM(Address, Count: Cardinal);
+    {$ENDIF}
     procedure AccessExternalRAM(Address, Count: Cardinal);
     function IsLockedCache(Address, Count: Cardinal): Boolean;
     procedure CheckRAMProtection(Offset, Count: Cardinal; Writing: Boolean);
@@ -87,7 +89,9 @@ type
     procedure SampleInterrupts;
     procedure ScheduleGX;
     procedure GatherBurstPublished(Clock: UInt64);
+    {$IFDEF VULKAN_PRESENT}
     function TryTimedGather(Clock: UInt64): Boolean;
+    {$ENDIF}
     procedure WriteGather(Value: Cardinal; Size: Integer);
     function RunTimed(MaxInstructions: Integer; Deadline: UInt64; StopAtVideoField: Boolean): Integer;
   public
@@ -414,6 +418,7 @@ begin
   {$ENDIF}
 end;
 
+{$IFDEF VULKAN_PRESENT}
 procedure TGameCubeMachine.ReadAudioRAM(Address, Count: Cardinal);
 begin
   // AI DMA only reads. Disjoint transfers neither invalidate texture
@@ -421,6 +426,7 @@ begin
   FGX.SynchronizeFifoRead(Address, Count);
   AccessRAM(Address, Count);
 end;
+{$ENDIF}
 
 procedure TGameCubeMachine.AccessExternalRAM(Address, Count: Cardinal);
 begin
@@ -544,6 +550,7 @@ begin
   Result := True;
 end;
 
+{$IFDEF VULKAN_PRESENT}
 function TGameCubeMachine.TryTimedGather(Clock: UInt64): Boolean;
 begin
   // Only an already scheduled, timed FIFO can publish without scheduling
@@ -555,6 +562,7 @@ begin
     GatherBurstPublished(Clock);
   end;
 end;
+{$ENDIF}
 
 procedure TGameCubeMachine.CommitNativeGatherPipe;
 begin

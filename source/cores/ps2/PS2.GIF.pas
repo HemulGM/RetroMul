@@ -171,6 +171,7 @@ type
     // waits (Held) until ReleasePath3; BurstQuads counts its quadwords.
     Path3Burst, Path3Held: Boolean;
     Path3BurstQuads: Integer;
+    DMA: TPS2DMAC;
     // PATH3 may move again (unmasked): the GIF DMA channel goes on.
     OnPath3Resume: TProc;
     // A PATH3 DMA burst ended after Cycles (EE cycles): ReleasePath3 then.
@@ -270,7 +271,7 @@ type
     // The register at Address with PATH3 masked or not as given (running
     // ahead: as the domain had it at the EE time; the rest is the GS
     // side's).
-    function ReadRegister(Address: Cardinal; Masked3: Boolean): Cardinal;
+    function ReadRegister(Address: Cardinal; Masked3: Boolean; Pending: Cardinal = 0): Cardinal;
     procedure Write(Address: Cardinal; Value: UInt64; Size: Integer); override;
     procedure WriteFIFO(Address: Cardinal; const Value: TPS2Reg128); override;
     procedure SerializeState(State: TStateArchive);
@@ -1968,10 +1969,13 @@ end;
 function TPS2GIF.Read(Address: Cardinal; Size: Integer): UInt64;
 begin
   Domain.Check;
-  Result := ReadRegister(Address, MaskedPath3);
+  var Pending: Cardinal := 0;
+  if (DMA <> nil) and ((DMA.Ch[DMAGIF].CHCR and CHCRSTR) <> 0) then
+    Pending := DMA.Ch[DMAGIF].QWC;
+  Result := ReadRegister(Address, MaskedPath3, Pending);
 end;
 
-function TPS2GIF.ReadRegister(Address: Cardinal; Masked3: Boolean): Cardinal;
+function TPS2GIF.ReadRegister(Address: Cardinal; Masked3: Boolean; Pending: Cardinal): Cardinal;
 begin
   Join;
   case Address and $FF0 of
@@ -1983,6 +1987,14 @@ begin
       begin
       // STAT: M3R, M3P, IMT, OPH and APATH while a path is active.
         Result := (MODE and 1) or (Cardinal(Ord(Masked3)) shl 1) or (MODE and 4);
+        // Masking stalls the decoder. The DMA port retains the queued
+        // quadwords until PATH3 resumes. Expose them as FIFO occupancy.
+        if Masked3 or ((MODE and 1) <> 0) then
+        begin
+          if Pending > 16 then
+            Pending := 16;
+          Result := Result or (Pending shl 24);
+        end;
       // PATH1 (XGKICK) runs to completion at once: never reported busy (an
       // unterminated VU packet left it 'active' and sceGsSyncPath timed out).
         for var K := 2 to 3 do

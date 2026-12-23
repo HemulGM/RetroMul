@@ -36,6 +36,9 @@ const
   // the RPC server buffers.
   SIFIOPCmdBuffer = $00010000;
   SIFIOPServerData = $00010100;
+  // The page between server descriptors and data holds 64 IOP client
+  // packets. NOWAIT replies can release a packet directly by DMA.
+  SIFIOPClientPackets = $00011000;
   SIFIOPServerBuffers = $00012000;
   SIFIOPServerBufferSize = $2000;
   // Servers beyond this share the last buffers (below the IOP heap).

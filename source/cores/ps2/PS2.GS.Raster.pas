@@ -309,6 +309,9 @@ type
   TPS2GSDrawer = class
   private
     FOwner: TPS2GSRaster;
+    FFeedbackCopy: TArray<Cardinal>;
+    FFeedbackPages: TPS2GSPages;
+    FReadFeedback: Boolean;
     FMemory: TPS2GSMemory;
     FD: TPS2GSDraw;
     FClut: PWord;
@@ -340,6 +343,7 @@ type
     function InBand(Y: Integer): Boolean; inline;
     procedure DrawPoint(const V: TPS2GSVertex);
     procedure DrawLine(const V0, V1: TPS2GSVertex);
+    procedure CaptureFeedback(X0, Y0, X1, Y1: Integer);
     procedure DrawTriangle(const V0, V1, V2: TPS2GSVertex; AlreadyOffered: Boolean);
     procedure FillTriangle(const T: TPS2GSTriangle; Y, X0, X1: Integer; E0, E1, Step0, Step1: Int64);
     procedure PrepareLevel(Level: Integer);
@@ -2939,10 +2943,12 @@ begin
     or PagesOverlap(Writes, FPendingWrites)
     or PagesOverlap(Writes, FPendingReads) then
   begin
-    // Mostly software lately (over three primitives in four the accelerator
-    // cannot take): a small draw joins the band threads rather than waiting
-    // for them (both paths draw the same pixels).
-    if (Area < 65536) and (FRecentFallbacks > 3 * FRecentAccepted) then
+    // In a software-heavy stream, draining all bands for an overlapping
+    // LLE draw can cost more than keeping it in the same queue. Budget
+    // 32K pixels per band (the original 64K for two), up to 512 x 512.
+    const PixelsPerBand = 32 * 1024;
+    if (FRecentFallbacks > 3 * FRecentAccepted) and
+      (Area < PixelsPerBand * Min(FThreads, 8)) then
     begin
       FRoute := rtDeclined;
       Exit(False);
@@ -4232,6 +4238,27 @@ begin
   FCountOnly := CountOnly;
 end;
 
+// An in-place textured triangle can sample pixels already covered by
+// earlier scanlines. Keep the pre-draw contents of the destination pages
+// so the filter does not feed its own output back across the whole screen.
+// Only these pages belong to this draw. Other pages can be in flight.
+procedure TPS2GSDrawer.CaptureFeedback(X0, Y0, X1, Y1: Integer);
+begin
+  if FFeedbackCopy = nil then
+    SetLength(FFeedbackCopy, PS2GSMemorySize div SizeOf(Cardinal));
+  FillChar(FFeedbackPages, SizeOf(FFeedbackPages), 0);
+  AddRectPages(FFeedbackPages, FD.FBP, FD.FBW, FD.FPSM, X0, Y0, X1, Y1);
+  for var I := 0 to High(FFeedbackPages) do
+    if FFeedbackPages[I] <> 0 then
+      for var J := 0 to 31 do
+        if (FFeedbackPages[I] and (Cardinal(1) shl J)) <> 0 then
+        begin
+          var Page := I * 32 + J;
+          Move(FMemory.Data[Page * 8192], FFeedbackCopy[Page * 2048], 8192);
+        end;
+  FReadFeedback := True;
+end;
+
 function TPS2GSDrawer.InBand(Y: Integer): Boolean;
 begin
   Result := (FBandCount <= 1) or ((Cardinal(Y) shr 3) mod Cardinal(FBandCount) = Cardinal(FBand));
@@ -4240,6 +4267,7 @@ end;
 procedure TPS2GSDrawer.Draw(const Command: TPS2GSCommand; AlreadyOffered: Boolean);
 begin
   FD := Command.D;
+  FReadFeedback := False;
   FWatch := (FOwner.WatchX >= 0) and (FOwner.PrimLog <> nil);
   if not FCountOnly then
   begin
@@ -4304,6 +4332,12 @@ end;
 // The texel at GS address Address (in the texture format's units).
 function TPS2GSDrawer.TexelFrom(Address: Cardinal): Cardinal;
 begin
+  if FReadFeedback then
+  begin
+    var Page := Address shr 11;
+    if (FFeedbackPages[Page shr 5] and (Cardinal(1) shl (Page and 31))) <> 0 then
+      Exit(FFeedbackCopy[Address]);
+  end;
   var Raw := FMemory.ReadAt(Integer(FD.TPSM), Address);
   case FD.TPSM of
     PSMCT32, PSMZ32:
@@ -5794,6 +5828,9 @@ begin
     end;
     Exit;
   end;
+  if FD.TME and (FD.TBP = FD.FBP) and (FD.TPSM = PSMCT32) and (FD.FPSM = PSMCT32)
+    and (FBandCount <= 1) then
+    CaptureFeedback(MinX, MinY, MaxX, MaxY);
   var T: TPS2GSTriangle;
   T.InvArea := 1.0 / Area;
   // Attribute values per vertex.

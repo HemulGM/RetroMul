@@ -522,9 +522,10 @@ type
     function CachedBlock(PC: Cardinal): Pointer;
     procedure ClearBody(Slot: Cardinal); inline;
     procedure PublishBody(const Block: TPS2VUCompiledBlock; Index: Integer);
-    function FastSuccessor(Run: PPS2VURun): Pointer;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     procedure EmitFastSuccessor(const Block: TPS2VUCompiledBlock; Pending: Cardinal; Recheck: Boolean; Chain, Done: TJitLabel);
+{$ELSE}
+    function FastSuccessor(Run: PPS2VURun): Pointer;
 {$ENDIF}
     function CompileBlock(PC: Cardinal): Pointer;
     procedure EmitPair(const P: TPS2VUPair; ReuseAddress: Boolean = False; AddressReg: TJitReg = jrT3);
@@ -620,7 +621,10 @@ type
     FLoopInside, FLoopMemoModel: Boolean;
     FMacroBatchJit: TJitAsm;
     FMacroBatches: TDictionary<string, PPS2VUMacroBatch>;
-    FEmitMacroFlags, FEmitMacroPrefix: Boolean;
+    FEmitMacroFlags: Boolean;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    FEmitMacroPrefix: Boolean;
+{$ENDIF}
     FAccMathCached: array[Boolean] of Pointer;
     FKeepDirty: Cardinal;
     FKeepWriteBack: Boolean;
@@ -651,7 +655,9 @@ type
     procedure PrepareMatrixStage(Run: PPS2VURun; Plan: PPS2VUMatrixStage);
     function StageAddress(Value: Pointer): TJitOp;
     function PlanVertexBatch(const Vertex: TPS2VUVertexStage; out Batch: TPS2VUVertexSources): Boolean;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     procedure PrepareVertexStage(Run: PPS2VURun; Plan: PPS2VUVertexStage);
+{$ENDIF}
     function PrepareMixedNumerical(Plan: PPS2VUMixedNumericalRegion): NativeUInt;
     procedure KeepFlushSlot(Slot: Integer);
     procedure KeepFlushRegister(Reg: Integer);
@@ -659,8 +665,10 @@ type
     function VectorWriteBackPair(const P: TPS2VUPair): Boolean;
     procedure EmitMacroOperation(Op: Cardinal);
     function MacroBatchCode(const Ops: array of Cardinal; out Count: Integer): PPS2VUMacroBatch;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     function PlanIndependentLoop(HeadPC: Cardinal): TPS2VUIndependentLoopPlan;
     procedure PlanWideLoop(Loop: TPS2VUIndependentLoopPlan);
+{$ENDIF}
     function FindIndependentLoop(const Block: TPS2VUCompiledBlock): TPS2VUIndependentLoopPlan;
     function TryLoopMemo(Run: PPS2VURun; Loop: TPS2VUIndependentLoopPlan): NativeUInt;
     procedure CompleteFinalMemo(Run: PPS2VURun; Loop: TPS2VUIndependentLoopPlan);
@@ -2702,6 +2710,7 @@ begin
   end;
 end;
 
+{$IF NOT (DEFINED(MSWINDOWS) AND DEFINED(CPUX64))}
 // Enter the very same scheduled body as the ordinary native successor.
 // The caller is a completed fast run leaving no pending VF results and
 // valid ordered flag queues. No cold block or alternate region is used.
@@ -2722,7 +2731,7 @@ begin
   Result := Entry.Entry;
 end;
 
-{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+{$ELSE}
 // A separate jump site per predecessor keeps unrelated successor histories
 // apart. Only the table slot is constant, never the code it points to.
 procedure TPS2VUCore.EmitFastSuccessor(const Block: TPS2VUCompiledBlock; Pending: Cardinal; Recheck: Boolean; Chain, Done: TJitLabel);
@@ -3578,6 +3587,7 @@ begin
 {$ENDIF}
 end;
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 // Prove affine memory accesses and the live-in values of a loop. Carried
 // VF values are restored on a hit; the original final native turn remains
 // responsible for the complete architectural and private pipeline state.
@@ -4116,6 +4126,7 @@ begin
       Plan.Free;
   end;
 end;
+{$ENDIF}
 
 // Certify the actual source fields of each unchanged numerical version.
 // A later masked write invalidates only the fields it replaces.
@@ -4184,6 +4195,7 @@ end;
 // The affine memory-order proof allows all original read bytes to be
 // gathered privately. Interleaved loads and stores still observe the
 // numerical register versions at their original pair positions.
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 procedure TPS2VUCore.PlanWideLoop(Loop: TPS2VUIndependentLoopPlan);
 var
   Delta: array[0..15] of Integer;
@@ -4652,7 +4664,6 @@ begin
   SetLength(Loop.WideTerms, TermCount);
   Move(Terms[0], Loop.WideTerms[0], TermCount * SizeOf(TPS2VUWideLoopTerm));
   PlanFinal;
-{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   for var K := 0 to Loop.CarriedCount - 1 do
   begin
     var Input := Loop.WideInputs[Loop.WideCarryInputs[K]];
@@ -4675,8 +4686,8 @@ begin
     Loop.WideGather[G].Span := Input.Span;
     Inc(Loop.WideGatherCount);
   end;
-{$ENDIF}
 end;
+{$ENDIF}
 
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 type
@@ -6009,9 +6020,9 @@ begin
 end;
 
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 procedure TPS2VUCore.PrepareVertexStage(Run: PPS2VURun; Plan: PPS2VUVertexStage);
 
-{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   procedure Publish;
   begin
     // Certified arithmetic cannot raise U/O. When Z/S are sticky the
@@ -6030,10 +6041,8 @@ procedure TPS2VUCore.PrepareVertexStage(Run: PPS2VURun; Plan: PPS2VUVertexStage)
     FBlockMap.StagedRandom := (S.R shl 5) or ((S.R xor (S.R shr 18)) and 31);
     Run.StagedVertex := @FBlockMap.StagedVertex[0];
   end;
-{$ENDIF}
 
 begin
-{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   var CSR := ReadHostMXCSR;
   // Original partial arithmetic may already have raised host precision on
   // an inactive field. The wave may omit it only when the bit is sticky.
@@ -6098,8 +6107,8 @@ begin
   for var I := 0 to Plan.OutputCount - 1 do
     FBlockMap.StagedVertex[I] := Scratch[Plan.WavePlan.TermOutput[Plan.Outputs[I]]];
   Publish;
-{$ENDIF}
 end;
+{$ENDIF}
 
 
 function TPS2VUCore.PrepareMixedNumerical(Plan: PPS2VUMixedNumericalRegion): NativeUInt;

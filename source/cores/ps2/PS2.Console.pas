@@ -311,6 +311,7 @@ begin
   GS.Raster.OnFinish := GSFinishWritten;
   Bus.GS := GS;
   GIF := TPS2GIF.Create(GS);
+  GIF.DMA := DMAC;
   GIF.Domain := VU1Domain;
   GIF.Clock := @VU1Domain.Now;
   // Speculative execution restores the guest's exact host floating-point state.
@@ -1594,7 +1595,12 @@ begin
   Result := True;
   case Address of
     $10003000..$100037FF:
-      Value := GIF.ReadRegister(Address, V.MaskedPath3);
+      begin
+        var Pending: Cardinal := 0;
+        if (V.Ch[DMAGIF].CHCR and CHCRSTR) <> 0 then
+          Pending := V.Ch[DMAGIF].QWC;
+        Value := GIF.ReadRegister(Address, V.MaskedPath3, Pending);
+      end;
     $10003C00..$10003FFF:
       Value := TPS2VIF.RegisterValue(V.VIF, 1, Address and $1F0, V.VU1Running or (Scheduler.Now < V.VU1BusyUntil));
   else

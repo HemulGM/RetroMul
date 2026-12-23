@@ -1581,6 +1581,14 @@ begin
   end;
 end;
 
+function RpcClientBusy(K: TPS2IOPKernel; Client: Cardinal): Boolean;
+begin
+  var Slot := K.R32(Client);
+  Result := (Slot >= SIFIOPClientPackets) and (Slot < SIFIOPServerBuffers) and
+    ((Slot and 63) = 0) and ((K.R32(Slot + 16) and 1) <> 0) and
+    (K.R32(Slot + 24) = K.R32(Client + 4)) and (K.R32(Slot + 28) = Client);
+end;
+
 function SifcmdCall(K: TPS2IOPKernel; Fn: Integer): Cardinal;
 begin
   Result := 0;
@@ -1623,16 +1631,63 @@ begin
         K.SIF.SendRawCommand(P);
         Result := 1;
       end;
-    15:
+    15, 16:
       begin
-        // Binding EE servers from the IOP is not supported: 'not there'.
-        K.W32(K.Arg(0) + 36, 0);
-        K.Warn(Format('sceSifBindRpc from IOP for %.8x', [K.Arg(1)]));
+        var Client := K.Arg(0);
+        var Mode := K.Arg(2);
+        if (Client = 0) or ((Client and PS2IOPRAMMask) > PS2IOPRAMSize - 40) or
+          (((Mode and 1) = 0) and (K.CurrentThread <= 0)) or RpcClientBusy(K, Client) then
+          Exit(Cardinal(-1));
+        // Keep the packet and its busy bit in IOP RAM, including across
+        // snapshots. A second request must not overwrite an active one.
+        var Slot: Cardinal := SIFIOPClientPackets;
+        while (Slot < SIFIOPServerBuffers) and ((K.R32(Slot + 16) and 1) <> 0) do
+          Inc(Slot, 64);
+        if Slot >= SIFIOPServerBuffers then
+          Exit(Cardinal(-1));
+        var Packet: TBytes;
+        SetLength(Packet, 64);
+        var Cmd: Cardinal := SIFCmdRPCBind;
+        if Fn = 15 then
+          K.W32(Client + 36, 0)
+        else
+        begin
+          Cmd := SIFCmdRPCCall;
+          var Server := K.R32(Client + 36);
+          if (Server = 0) or (K.Arg(4) > PS2IOPRAMSize) then
+            Exit(Cardinal(-1));
+          K.CopyToEE(K.Arg(3), K.R32(Client + 20), Integer(K.Arg(4)));
+          SetPacketU32(Packet, 36, K.Arg(4));
+          SetPacketU32(Packet, 40, K.Arg(5));
+          SetPacketU32(Packet, 44, K.Arg(6));
+          K.W32(Client + 28, K.Arg(7));
+          K.W32(Client + 32, K.Arg(8));
+          if ((Mode and 1) = 0) or (K.Arg(7) <> 0) then
+            SetPacketU32(Packet, 48, 1);
+          SetPacketU32(Packet, 52, Server);
+        end;
+        var Id := K.R32(Client + 4);
+        if Id = High(Cardinal) then
+          Id := 0;
+        Inc(Id);
+        K.W32(Client, Slot);
+        K.W32(Client + 4, Id);
+        K.W32(Client + 12, Mode);
+        SetPacketU32(Packet, 16, ((Slot - SIFIOPClientPackets) shr 4) or 1);
+        SetPacketU32(Packet, 20, Slot);
+        SetPacketU32(Packet, 24, Id);
+        SetPacketU32(Packet, 28, Client);
+        SetPacketU32(Packet, 32, K.Arg(1));
+        K.SIF.SendCommand(Cmd, Packet);
+        for var I := 0 to 15 do
+          K.W32(Slot + Cardinal(I * 4), PacketU32(Packet, I * 4));
+        if (Mode and 1) = 0 then
+          K.Block(WaitRpcReply, 0, Client);
       end;
-    16:
-      Result := Cardinal(-1);
     17:
       K.RegisterServer(K.Arg(0), K.Arg(1), K.Arg(2), K.Arg(3), K.Arg(4), K.Arg(5), K.Arg(6));
+    18:
+      Result := Ord(RpcClientBusy(K, K.Arg(0)));
     19:
       K.SetQueue(K.Arg(0), Integer(K.Arg(1)));
     20:

@@ -24,9 +24,10 @@ type
     FFrameRateStatus: TEmulatorFrame;
     FFrameRateTime, FLastRateDisplay: Int64;
     FShowingFinished: Boolean;
-    FControlsHintUntil: UInt64;
     {$IFDEF ISMOBILE}
     FStartupMenuPending: Boolean;
+    {$ELSE}
+    FControlsHintUntil: UInt64;
     {$ENDIF}
     FLoadGeneration: Integer;
     FCancelLoad: TProc;

@@ -312,11 +312,13 @@ type
     FJobs: array[gsEFBTransfer..gsAttachmentImageTransfer, -3..LastSlot] of TGXPipelineJob;
     FQueue: array[0..(Ord(gsAttachmentImageTransfer) - Ord(gsEFBTransfer) + 1) * (LastSlot + 4) - 1] of PGXPipelineJob;
     FCount: Integer;
-    procedure LoadProfile(const Title: string);
     function ProfileIndex(Kind: TGXShaderKind; Slot: Integer): Integer; inline;
+    {$IFDEF GC_PARALLEL_GX}
+    procedure LoadProfile(const Title: string);
     procedure PrimeDirect(Kind: TGXGeometryShaderKind; Rule: Integer);
     procedure Prime(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0);
     procedure FinishStartup;
+    {$ENDIF}
     function Enqueue(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0; Path: TGXRasterPath = rpBase): PGXPipelineJob;
     function Request(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule = 0; Path: TGXRasterPath = rpBase): PGXPipelineJob;
     function RequestKernel(Kind: TGXShaderKind; Alternate: Boolean): PGXPipelineJob;
@@ -504,7 +506,9 @@ type
     procedure PrepareRasterResources(Programmable: Boolean = False);
     procedure PrepareDisplay;
     procedure PrepareDeviceEFB;
+    {$IFDEF GC_PARALLEL_GX}
     procedure PrimePipelines(const Title: string);
+    {$ENDIF}
     procedure PrimeGeometry;
     procedure FinishGeometryPrep;
     function PrepareSpanPipeline(Kind: TGXShaderKind): Boolean;
@@ -1545,6 +1549,12 @@ begin
   end;
 end;
 
+function TGXPipelineCompiler.ProfileIndex(Kind: TGXShaderKind; Slot: Integer): Integer;
+begin
+  Result := (Ord(Kind) - Ord(gsEFBTransfer)) * (LastSlot + 4) + Slot + 3;
+end;
+
+{$IFDEF GC_PARALLEL_GX}
 procedure TGXPipelineCompiler.LoadProfile(const Title: string);
 begin
   if (Title = '') or (FOwner.FShaderStorage = nil) then
@@ -1558,11 +1568,6 @@ begin
   if not ReadCachePayload(FOwner.FShaderStorage, FProfileFile, FProfileKey, Length(FRequested), FPrevious) or
     (Length(FPrevious) <> Length(FRequested)) then
     FPrevious := nil;
-end;
-
-function TGXPipelineCompiler.ProfileIndex(Kind: TGXShaderKind; Slot: Integer): Integer;
-begin
-  Result := (Ord(Kind) - Ord(gsEFBTransfer)) * (LastSlot + 4) + Slot + 3;
 end;
 
 procedure TGXPipelineCompiler.Prime(Kind: TGXShaderKind; Slot: Integer; Vertex: VkShaderModule);
@@ -1604,6 +1609,7 @@ begin
     if FReady.WaitFor(INFINITE) <> wrSignaled then
       raise EVulkanError.Create('GameCube pipeline warmup wait failed');
 end;
+{$ENDIF}
 
 function TGXPipelineCompiler.KernelPending(Kind: TGXShaderKind): Boolean;
 begin
@@ -2830,6 +2836,7 @@ begin
   end;
 end;
 
+{$IFDEF GC_PARALLEL_GX}
 procedure TGXVulkanTextures.PrimePipelines(const Title: string);
 const
   LessOrEqual = 3;
@@ -2976,6 +2983,7 @@ begin
   end;
   Compiler.FinishStartup;
 end;
+{$ENDIF}
 
 procedure TGXVulkanTextures.PrimeGeometry;
 begin

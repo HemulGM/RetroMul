@@ -51,6 +51,7 @@ const
   WaitCd = 9;
   WaitModule = 10;
   WaitVpl = 11;
+  WaitRpcReply = 12;
 
   // Thread attribute TH_NO_FILLSTACK; the register context at the top of a
   // started thread's stack and the saved registers in it.
@@ -431,6 +432,7 @@ begin
   FillChar(Queues, SizeOf(Queues), 0);
   FillChar(CmdHandlers, SizeOf(CmdHandlers), 0);
   FillChar(SifRegs, SizeOf(SifRegs), 0);
+  FillChar((RAM + SIFIOPClientPackets)^, SIFIOPServerBuffers - SIFIOPClientPackets, 0);
   Requests.Clear;
   Calls.Clear;
   PendingImports.Clear;
@@ -1597,6 +1599,32 @@ end;
 
 procedure TPS2IOPKernel.GuestCommand(Kind: Cardinal; const P: TBytes);
 begin
+  if Kind = SIFCmdRPCEnd then
+  begin
+    var Client := PacketU32(P, 28);
+    if (Length(P) < 48) or (Client = 0) or ((Client and PS2IOPRAMMask) > PS2IOPRAMSize - 40) then
+      Exit;
+    var Slot := R32(Client);
+    if (Slot < SIFIOPClientPackets) or (Slot >= SIFIOPServerBuffers) or
+      (R32(Slot + 8) <> PacketU32(P, 32)) or
+      ((Slot and 63) <> 0) or (R32(Slot + 28) <> Client) or ((R32(Slot + 16) and 1) = 0) then
+      Exit;
+    if PacketU32(P, 32) = SIFCmdRPCBind then
+    begin
+      W32(Client + 36, PacketU32(P, 36));
+      W32(Client + 20, PacketU32(P, 40));
+      W32(Client + 24, PacketU32(P, 44));
+    end;
+    if (PacketU32(P, 32) = SIFCmdRPCCall) and (R32(Client + 28) <> 0) then
+      QueueCall(CallCmd, R32(Client + 28), R32(Client + 32), 0, 0, 0, Kind);
+    W32(Slot + 16, 0);
+    W32(Client, 0);
+    for var K := 1 to IOPMaxThreads do
+      if Threads[K].Used and (Threads[K].State = ThWaiting) and
+        (Threads[K].Wait = WaitRpcReply) and (Threads[K].WaitA = Client) then
+        Wake(K, 0);
+    Exit;
+  end;
   if Kind = SIFCmdSetSReg then
   begin
     // The EE sets one of the software registers modules read with

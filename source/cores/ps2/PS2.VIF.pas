@@ -129,15 +129,18 @@ type
     FPreparedParser: TPS2VIF;
     FPreparedWorker: TThread;
     FPreparedWake: TEvent;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
     FPreparedSleeping: Integer;
     FPreparedWorkerFailed: Boolean;
     function EnsurePreparedWorker: Boolean;
-    procedure CancelPreparedPrefix;
     function PreparedPrefixLength(StartWord: Integer): Integer;
-    function PreparedFIFOContains(const Current: TPS2VIFState): Boolean;
     function PreparedMatches(StartWord: Integer; const Before: TPS2VIFState): Boolean;
+    procedure PublishPreparedPrefix;
     procedure ExtendPreparedPrefix(StartWord: Integer; const Before: TPS2VIFState);
     procedure OfferPreparedPrefix(StartWord: Integer; Waiting: Boolean = False);
+{$ENDIF}
+    procedure CancelPreparedPrefix;
+    function PreparedFIFOContains(const Current: TPS2VIFState): Boolean;
     procedure OfferWaitingPrefix;
     function ApplyPreparedPrefix(var Taken: Integer): Boolean;
     procedure OfferOwnerCheckpoint(Taken: Integer);
@@ -496,19 +499,18 @@ begin
       YieldProcessor;
       Continue;
     end;
-    StoreShared(FOwner.FPreparedSleeping, 1);
+    // Both sides need store-load ordering. On Win64 StoreShared is a plain MOV.
+    TInterlocked.Exchange(FOwner.FPreparedSleeping, 1);
     if not Terminated and not FOwner.PreparedPrefixPending then
       FOwner.FPreparedWake.WaitFor(INFINITE);
     StoreShared(FOwner.FPreparedSleeping, 0);
     Spins := 0;
   end;
 end;
-{$ENDIF}
 
 function TPS2VIF.EnsurePreparedWorker: Boolean;
 begin
   Result := FPreparedWorker <> nil;
-{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   if Result or FPreparedWorkerFailed then
     Exit;
   try
@@ -526,8 +528,8 @@ begin
     end;
     FreeAndNil(FPreparedWake);
   end;
-{$ENDIF}
 end;
+{$ENDIF}
 
 constructor TPS2VIF.Create(Index: Integer; VU: TPS2VUCore; GIF: TPS2GIF; Code, Data: PByte; CodeSize, DataSize: Cardinal);
 begin
@@ -914,6 +916,7 @@ end;
 
 // The actual held words after MSCAL; only complete commands without an IRQ,
 // VU/GIF dependency or a read of old VU RAM can be prepared out of order.
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 function TPS2VIF.PreparedPrefixLength(StartWord: Integer): Integer;
 begin
   Result := 0;
@@ -1004,6 +1007,7 @@ begin
   if NeedsWorker and (At - StartWord >= 32) and (Vectors >= 8) then
     Result := At - StartWord;
 end;
+{$ENDIF}
 
 // DMA may have appended further held words while the preparation worker
 // was decoding its immutable input. Every previously held word must still
@@ -1020,6 +1024,7 @@ begin
   Result := CompareMem(@FPrepared.Before.Held[0], @Current.Held[0], Bytes);
 end;
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
 function TPS2VIF.PreparedMatches(StartWord: Integer; const Before: TPS2VIFState): Boolean;
 begin
   var StateBytes := NativeUInt(@Before.Held) - NativeUInt(@Before);
@@ -1027,6 +1032,15 @@ begin
     and (StartWord = FPrepared.StartWord) and (StartWord >= 0)
     and (FPrepared.Count <= S.HeldCount - StartWord)
     and CompareMem(@Before, @FPrepared.Before, StateBytes) and PreparedFIFOContains(Before);
+end;
+
+procedure TPS2VIF.PublishPreparedPrefix;
+begin
+  // Pair with the worker parking before its final status check.
+  StoreShared(FPrepared.OwnerStatus, PrepIdle);
+  TInterlocked.Exchange(FPrepared.Status, PrepReady);
+  if (FPreparedWake <> nil) and (LoadShared(FPreparedSleeping) <> 0) then
+    FPreparedWake.SetEvent;
 end;
 
 // Only an unclaimed or completed job can grow its immutable snapshot.
@@ -1050,10 +1064,7 @@ begin
     FPrepared.ResumeCount := FPrepared.Count;
   Move(Before, FPrepared.Before, SizeOf(Before));
   FPrepared.Count := Count;
-  StoreShared(FPrepared.OwnerStatus, PrepIdle);
-  StoreShared(FPrepared.Status, PrepReady);
-  if (FPreparedWake <> nil) and (LoadShared(FPreparedSleeping) <> 0) then
-    FPreparedWake.SetEvent;
+  PublishPreparedPrefix;
 end;
 
 procedure TPS2VIF.OfferPreparedPrefix(StartWord: Integer; Waiting: Boolean);
@@ -1118,11 +1129,9 @@ begin
   // Its immutable snapshot is also the worker's exact input.
   Assert((Before.HeldCount = S.HeldCount) and CompareMem(@Before.Held[0], @S.Held[0], SizeOf(S.Held)));
   Move(Before, FPrepared.Before, SizeOf(Before));
-  StoreShared(FPrepared.OwnerStatus, PrepIdle);
-  StoreShared(FPrepared.Status, PrepReady);
-  if (FPreparedWake <> nil) and (LoadShared(FPreparedSleeping) <> 0) then
-    FPreparedWake.SetEvent;
+  PublishPreparedPrefix;
 end;
+{$ENDIF}
 
 // As soon as a waiting MSCAL has enough complete independent commands
 // behind it, start preparing that immutable prefix. More held words may
@@ -1204,7 +1213,7 @@ procedure TPS2VIF.PrepareHeldPrefix;
 begin
   if TInterlocked.CompareExchange(FPrepared.Status, PrepWorking, PrepReady) <> PrepReady then
     Exit;
-  var Success := False;
+  var Success: Boolean;
   try
     if FPreparedParser = nil then
       FPreparedParser := TPS2VIF.Create(1, nil, nil, nil, @FPrepared.Values[0], FCodeMask + 1, FDataMask + 1);

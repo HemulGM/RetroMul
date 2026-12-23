@@ -20,7 +20,9 @@ type
     FSize: Integer;
     FSection: NativeUInt;
     FBytes: TBytes;
+    {$IFDEF GC_FASTMEM_ARENA}
     FView: IInterface;
+    {$ENDIF}
   public
     class function Allocate(Size: Integer; Shared: Boolean): TGameCubeRAM; static;
     class operator Implicit(const Bytes: TBytes): TGameCubeRAM;

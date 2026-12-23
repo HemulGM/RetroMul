@@ -7632,14 +7632,13 @@ begin
     // A carried entry can arrive with any kept home already dirty.
     Dirty := Kept;
   end;
-  var ExtendedRegisterRuns := False;
 {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
   var EmittedPast := 0;
   var MappedPast := 0;
   var MappedDone: TJitLabel;
   var FloatEnabled := not FJitDiagnostics and (J.VectorKeepCount > 0)
     and PS2VectorAVX512 and HostWaveInstructions;
-  ExtendedRegisterRuns := not FJitDiagnostics;
+  var ExtendedRegisterRuns := not FJitDiagnostics;
   if FloatEnabled then
   begin
     // Keep the established mapped-region discovery boundaries in blocks
@@ -7663,6 +7662,8 @@ begin
         FloatSpan := 0;
     end;
   end;
+{$ELSE}
+  var ExtendedRegisterRuns := False;
 {$ENDIF}
   for var K := 0 to B.Count - 1 do
   begin

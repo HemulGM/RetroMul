@@ -112,10 +112,14 @@ type
       FOut: array[0..OutSize - 1] of TPS2DomainOutput;
       // Producer and consumer advance different cursors. Keep the hot
       // writes off each other's cache lines, independently of object alignment.
-      FOutPosted: Int64;
-      FOutPostedPadding: array[0..63] of Byte;
-      FOutDone: Int64;
-      FOutDonePadding: array[0..63] of Byte;
+      FOutProducer: record
+        Posted: Int64;
+        Padding: array[0..63] of Byte;
+      end;
+      FOutConsumer: record
+        Done: Int64;
+        Padding: array[0..63] of Byte;
+      end;
       FRequestPending, FRequestKind: Integer;
       FRequestTime, FRequestResult: Int64;
       FFailure: string;
@@ -124,10 +128,14 @@ type
       // The session's reads (in blocks), posted and checked; a read whose
       // copy differed from memory at its time (High(Int64): none).
       FReadBlocks: array[0..MaxReadBlocks - 1] of PByte;
-      FReadPosted: Int64;
-      FReadPostedPadding: array[0..63] of Byte;
-      FReadChecked, FConflictAt: Int64;
-      FReadCheckedPadding: array[0..63] of Byte;
+      FReadProducer: record
+        Posted: Int64;
+        Padding: array[0..63] of Byte;
+      end;
+      FReadConsumer: record
+        Checked, ConflictAt: Int64;
+        Padding: array[0..63] of Byte;
+      end;
       // Copies: blocks, the one in use (-1: none) and where in it; larger
       // copies; bytes in the session.
       FCopyBlocks, FCopyLarge: TList<PByte>;
@@ -231,7 +239,7 @@ begin
   FCopyLarge := TList<PByte>.Create;
   FAnswers := TList<TPS2DomainAnswer>.Create;
   FCopyBlock := -1;
-  FConflictAt := High(Int64);
+  FReadConsumer.ConflictAt := High(Int64);
   inherited Create(False);
 end;
 
@@ -399,17 +407,17 @@ begin
   if LoadShared(FQuiet) <> 0 then
     Exit;
   var Rounds := 0;
-  while FOutPosted - LoadShared(FOutDone) >= OutSize do
+  while FOutProducer.Posted - LoadShared(FOutConsumer.Done) >= OutSize do
   begin
     if LoadShared(FQuiet) <> 0 then
       Exit;
     WaitRound(Rounds);
   end;
-  var O: ^TPS2DomainOutput := @FOut[FOutPosted and (OutSize - 1)];
+  var O: ^TPS2DomainOutput := @FOut[FOutProducer.Posted and (OutSize - 1)];
   O.Time := Time;
   O.Kind := Kind;
   O.Value := Value;
-  StoreShared(FOutPosted, FOutPosted + 1);
+  StoreShared(FOutProducer.Posted, FOutProducer.Posted + 1);
   NoteProgress;
 end;
 
@@ -436,30 +444,30 @@ end;
 
 function TPS2VU1Thread.SessionFull: Boolean;
 begin
-  Result := (FReadPosted >= SessionReads) or (FSessionBytes >= SessionBytes);
+  Result := (FReadProducer.Posted >= SessionReads) or (FSessionBytes >= SessionBytes);
 end;
 
 function TPS2VU1Thread.OutputHead: Int64;
 begin
   Result := High(Int64);
-  if FOutDone < LoadShared(FOutPosted) then
-    Result := FOut[FOutDone and (OutSize - 1)].Time;
+  if FOutConsumer.Done < LoadShared(FOutProducer.Posted) then
+    Result := FOut[FOutConsumer.Done and (OutSize - 1)].Time;
 end;
 
 function TPS2VU1Thread.PostedOutputs: Int64;
 begin
-  Result := LoadShared(FOutPosted);
+  Result := LoadShared(FOutProducer.Posted);
 end;
 
 procedure TPS2VU1Thread.TakeOutputs(UpTo, Posted: Int64; Apply: TPS2DomainApply);
 begin
-  while FOutDone < Posted do
+  while FOutConsumer.Done < Posted do
   begin
-    var O := FOut[FOutDone and (OutSize - 1)];
+    var O := FOut[FOutConsumer.Done and (OutSize - 1)];
     if O.Time > UpTo then
       Break;
     Apply(O.Kind, O.Value);
-    StoreShared(FOutDone, FOutDone + 1);
+    StoreShared(FOutConsumer.Done, FOutConsumer.Done + 1);
   end;
 end;
 
@@ -537,7 +545,7 @@ end;
 
 function TPS2VU1Thread.PostRead(Key: Integer; Time: Int64; Source, Data: PByte; Size: Integer; out R: PPS2DomainRead): Int64;
 begin
-  Result := FReadPosted;
+  Result := FReadProducer.Posted;
   var B := Result shr ReadShift;
   if B > High(FReadBlocks) then
     raise EPS2Replay.Create('VU1 session reads too much');
@@ -555,7 +563,7 @@ begin
   R.Key := Key;
   R.Check := False;
   R.Ready := 0;
-  StoreShared(FReadPosted, Result + 1);
+  StoreShared(FReadProducer.Posted, Result + 1);
 end;
 
 // ReadHead must expose the deadline before the first source load.
@@ -570,7 +578,7 @@ function TPS2VU1Thread.PostCheck(Time: Int64; Source: PCardinal; Mask, Offset, V
 begin
   if FReplaying then
   begin
-    if FReplayRead >= FReadPosted then
+    if FReplayRead >= FReadProducer.Posted then
       raise EPS2Replay.Create('VU1 replay decides more than the session');
     var R := Read(FReplayRead);
     if not R.Check or (R.Source <> PByte(Source)) or (R.Value <> Value) or (R.Time <> Time) then
@@ -578,7 +586,7 @@ begin
     Inc(FReplayRead);
     Exit(R.Expect);
   end;
-  var Index := FReadPosted;
+  var Index := FReadProducer.Posted;
   var B := Index shr ReadShift;
   if B > High(FReadBlocks) then
     raise EPS2Replay.Create('VU1 session reads too much');
@@ -597,7 +605,7 @@ begin
   R.Value := Value;
   R.Expect := Decided;
   R.Ready := 0;
-  StoreShared(FReadPosted, Index + 1);
+  StoreShared(FReadProducer.Posted, Index + 1);
   // (Decided from the register once the check is posted: TPS2DomainRead.)
   Result := (((Source^ and Mask) or Offset) = Value);
   R.Expect := Result;
@@ -709,7 +717,7 @@ begin
   if FReplaying then
   begin
     // (The same reads come again, in their order, from their copies.)
-    if FReplayRead >= FReadPosted then
+    if FReplayRead >= FReadProducer.Posted then
       raise EPS2Replay.Create('VU1 replay reads more than the session');
     var R := Read(FReplayRead);
     if (R.Key <> Key) or (R.Source <> Source) or (R.Size <> Size) or (R.Time <> Time) then
@@ -790,7 +798,7 @@ begin
   if FReplaying then
   begin
     // (A read that differs fails in ReadCopy.)
-    if FReplayRead < FReadPosted then
+    if FReplayRead < FReadProducer.Posted then
     begin
       var R := Read(FReplayRead);
       if (R.Key = Key) and (R.Size div 16 < Count) then
@@ -812,21 +820,21 @@ end;
 
 function TPS2VU1Thread.ReadHead: Int64;
 begin
-  if FConflictAt <> High(Int64) then
-    Exit(FConflictAt);
+  if FReadConsumer.ConflictAt <> High(Int64) then
+    Exit(FReadConsumer.ConflictAt);
   Result := High(Int64);
-  if FReadChecked < LoadShared(FReadPosted) then
-    Result := Read(FReadChecked).Time;
+  if FReadConsumer.Checked < LoadShared(FReadProducer.Posted) then
+    Result := Read(FReadConsumer.Checked).Time;
 end;
 
 procedure TPS2VU1Thread.CheckReads(UpTo: Int64);
 begin
-  if FConflictAt <> High(Int64) then
+  if FReadConsumer.ConflictAt <> High(Int64) then
     Exit;
-  var Posted := LoadShared(FReadPosted);
-  while FReadChecked < Posted do
+  var Posted := LoadShared(FReadProducer.Posted);
+  while FReadConsumer.Checked < Posted do
   begin
-    var R := Read(FReadChecked);
+    var R := Read(FReadConsumer.Checked);
     if R.Time > UpTo then
       Break;
     // (Its copy is being taken. A thread that parked without it failed
@@ -835,7 +843,7 @@ begin
     begin
       if (LoadShared(FState) = 0) and (LoadShared(R.Ready) = 0) then
       begin
-        FConflictAt := R.Time;
+        FReadConsumer.ConflictAt := R.Time;
         Exit;
       end;
       YieldProcessor;
@@ -850,16 +858,16 @@ begin
       Same := SameRead(R.Source, R.Data, Size);
     if not Same then
     begin
-      FConflictAt := R.Time;
+      FReadConsumer.ConflictAt := R.Time;
       Exit;
     end;
-    Inc(FReadChecked);
+    Inc(FReadConsumer.Checked);
   end;
 end;
 
 function TPS2VU1Thread.ConflictAt: Int64;
 begin
-  Result := FConflictAt;
+  Result := FReadConsumer.ConflictAt;
 end;
 
 procedure TPS2VU1Thread.Quieten;
@@ -869,7 +877,7 @@ end;
 
 procedure TPS2VU1Thread.DropOutputs;
 begin
-  FOutDone := FOutPosted;
+  FOutConsumer.Done := FOutProducer.Posted;
 end;
 
 procedure TPS2VU1Thread.BeginReplay;
@@ -883,7 +891,7 @@ end;
 procedure TPS2VU1Thread.EndReplay(Applied: Int64);
 begin
   FReplaying := False;
-  if (FReplayRead < FReadPosted) and (Read(FReplayRead).Time <= Applied) then
+  if (FReplayRead < FReadProducer.Posted) and (Read(FReplayRead).Time <= Applied) then
     raise EPS2Replay.Create('VU1 replay reads less than the session');
   if (FReplayAnswer < FAnswers.Count) and (FAnswers[FReplayAnswer].Time <= Applied) then
     raise EPS2Replay.Create('VU1 replay asks less than the session');
@@ -891,9 +899,9 @@ end;
 
 procedure TPS2VU1Thread.EndSession;
 begin
-  StoreShared(FReadPosted, 0);
-  FReadChecked := 0;
-  FConflictAt := High(Int64);
+  StoreShared(FReadProducer.Posted, 0);
+  FReadConsumer.Checked := 0;
+  FReadConsumer.ConflictAt := High(Int64);
   for var K := 0 to High(FTails) do
     FTails[K].Kept := False;
   FCopyBlock := -1;
@@ -909,7 +917,7 @@ begin
   end;
   FAnswers.Clear;
   FReplaying := False;
-  FOutDone := FOutPosted;
+  FOutConsumer.Done := FOutProducer.Posted;
   FRequestPending := 0;
   StoreShared(FQuiet, 0);
 end;

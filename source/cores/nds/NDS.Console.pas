@@ -2481,13 +2481,19 @@ begin
     $1C:
       begin
         var Attenuation := 723 - Integer(Min(C.R[0], Cardinal(723)));
-        if Attenuation >= 240 then
-          Dec(Attenuation, 240)
-        else if Attenuation >= 120 then
-          Dec(Attenuation, 120)
-        else if Attenuation >= 60 then
-          Dec(Attenuation, 60);
-        C.R[0] := EnsureRange(Round(127 * Power(10, -Attenuation / 200.0)), 0, 127);
+        // At exactly 6, 12 or 24 dB the driver still uses the smaller divider.
+        var Divisor := 1;
+        if Attenuation > 240 then
+          Divisor := 16
+        else if Attenuation > 120 then
+          Divisor := 4
+        else if Attenuation > 60 then
+          Divisor := 2;
+        var Gain: Double := 128 * Divisor * Power(10, -Attenuation / 200.0);
+        C.R[0] := Round(Gain);
+        // The hardware encodes full gain (128) as 127 and skips 127/128.
+        if C.R[0] >= 127 then
+          Dec(C.R[0]);
       end;
     $1F:
       if CPU = 0 then

@@ -299,6 +299,7 @@ end;
 procedure TNDSWorker.Execute;
 const
   FrameRate = NDS_BUS_CLOCK / NDS_FRAME_CLOCKS;
+  AudioTargetBlocks = 6; // About 100 ms of stereo PCM, one submission per frame.
 var
   Audio: TPCMAudio;
   Performance: TEmulationPerformanceHints;
@@ -311,10 +312,11 @@ begin
   Audio := nil;
   Performance := nil;
   var AudioFailed := False;
+  var Priming := False;
   var WasPaused := False;
   var TriedHostMicrophone := False;
   var HostMicrophone, Source: IMicrophoneSource;
-  var Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
+  var Deadline: Double := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
   var OutputRate: TEmulationFrameRate;
   try
     try
@@ -413,8 +415,8 @@ begin
             FLock.Release;
           end;
         end;
-        if Audio <> nil then
-          Audio.SetPaused(Paused or not Enabled);
+        if not Enabled and (Audio <> nil) then
+          FreeAndNil(Audio);
         if (Source <> nil) and (Reset or RestoredState or (Paused <> WasPaused)) then
           Source.Clear;
         if Paused or not UseHostMicrophone or not FConsole.MicrophonePowered then
@@ -482,15 +484,35 @@ begin
             var Format: TPCMAudioFormat;
             Format.SampleRate := NDS_SAMPLE_RATE;
             Format.Channels := 2;
-            Format.BlockFrames := 2048;
-            Format.BlockCount := 4;
+            Format.BlockFrames := 1024;
+            Format.BlockCount := 12;
             Audio := CreateGameAudio(Format);
+          end;
+          var Queue := Audio.QueueState;
+          // Refill before starting playback, also after a restore or underrun.
+          if Queue.DeviceOpen and (Queue.QueuedBlocks = 0) then
+          begin
+            Priming := Audio.SetPaused(True);
+            if Priming then
+              Deadline := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
           end;
           var Samples := Copy(FConsole.Sound.Samples, 0, FConsole.Sound.SampleFrames * 2);
           if Volume <> 1 then
             for var I := 0 to High(Samples) do
               Samples[I] := Round(Samples[I] * Volume);
           Audio.Submit(Samples, Length(Samples) div 2);
+          if Priming and (Queue.QueuedBlocks + 1 >= AudioTargetBlocks) then
+          begin
+            if not Audio.SetPaused(False) then
+              raise EInOutError.Create('Nintendo DS audio playback could not start');
+            Priming := False;
+          end
+          else if not Priming and Queue.DeviceOpen then
+          begin
+            // Follow slow device clock drift without pacing video in bursts.
+            var Ahead: Double := (Queue.QueuedBlocks + 1 - AudioTargetBlocks) / FrameRate;
+            Deadline := Deadline + EnsureRange(Ahead * 0.01, -0.00025, 0.00025);
+          end;
         except
           on E: Exception do
           begin
@@ -512,7 +534,7 @@ begin
           if not Performance.WaitUntil(FWake, Round(Deadline * TStopwatch.Frequency)) then
             Break;
         end;
-        var Now := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
+        var Now: Double := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
         if Deadline < Now - 0.1 then
           Deadline := Now;
       end;

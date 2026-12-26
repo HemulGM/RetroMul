@@ -8,13 +8,83 @@ uses
 type
   TNDSBIOSCall = function(Address, R0, R1, R2: Cardinal): Cardinal of object;
 
-  // Original HLE implementations of the public NDS decompression ABI.
+  // High-level implementations of the NDS BIOS services used after direct boot.
   TNDSBIOS = class
+  private
+    class var FSine: array[0..63] of Word;
+    class var FPitch: array[0..767] of Word;
+    class var FVolume: array[0..723] of Byte;
   public
+    class constructor Create;
+    class function Sine(Index: Cardinal): Word; static; inline;
+    class function Pitch(Index: Cardinal): Word; static; inline;
+    class function Volume(Index: Cardinal): Byte; static; inline;
+    class procedure CRC16(CPU: TARMProcessor; Read: TARMRead); static;
     class procedure Unpack(Number: Integer; CPU: TARMProcessor; Read: TARMRead; Write: TARMWrite; Call: TNDSBIOSCall); static;
   end;
 
 implementation
+
+class constructor TNDSBIOS.Create;
+begin
+  for var I := 0 to High(FSine) do
+    FSine[I] := Round(Sin(I * Pi / 128) * 32767);
+  for var I := 0 to High(FPitch) do
+    FPitch[I] := Round((Power(2, I / 768) - 1) * 65536);
+  for var I := 0 to High(FVolume) do
+  begin
+    var Attenuation := High(FVolume) - I;
+    // At exactly 6, 12 or 24 dB the driver still uses the smaller divider.
+    var Divisor := 1;
+    if Attenuation > 240 then
+      Divisor := 16
+    else if Attenuation > 120 then
+      Divisor := 4
+    else if Attenuation > 60 then
+      Divisor := 2;
+    var Gain: Double := 128 * Divisor * Power(10, -Attenuation / 200.0);
+    FVolume[I] := Round(Gain);
+    // The hardware encodes full gain (128) as 127 and skips 127/128.
+    if FVolume[I] >= 127 then
+      Dec(FVolume[I]);
+  end;
+end;
+
+class function TNDSBIOS.Sine(Index: Cardinal): Word;
+begin
+  Result := FSine[Index and 63];
+end;
+
+class function TNDSBIOS.Pitch(Index: Cardinal): Word;
+begin
+  Result := FPitch[Index mod 768];
+end;
+
+class function TNDSBIOS.Volume(Index: Cardinal): Byte;
+begin
+  Result := FVolume[Min(Index, Cardinal(High(FVolume)))];
+end;
+
+class procedure TNDSBIOS.CRC16(CPU: TARMProcessor; Read: TARMRead);
+begin
+  var CRC := CPU.R[0] and $FFFF;
+  var Address := CPU.R[1] and $FFFFFFFE;
+  var Count := CPU.R[2] shr 1;
+  while Count <> 0 do
+  begin
+    // SWI 0E leaves the last halfword in r3, unchanged on an empty range.
+    CPU.R[3] := Read(Address, 2);
+    CRC := CRC xor CPU.R[3];
+    for var Bit := 1 to 16 do
+      if CRC and 1 <> 0 then
+        CRC := (CRC shr 1) xor $A001
+      else
+        CRC := CRC shr 1;
+    Address := ARMAdd(Address, 2);
+    Dec(Count);
+  end;
+  CPU.R[0] := CRC;
+end;
 
 class procedure TNDSBIOS.Unpack(Number: Integer; CPU: TARMProcessor; Read: TARMRead; Write: TARMWrite; Call: TNDSBIOSCall);
 var

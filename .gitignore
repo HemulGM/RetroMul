@@ -47,6 +47,8 @@ __recovery/
 /apps/terminal/PS2GS.Pascal.res
 /apps/retromul/PS2GS.Pascal.res
 /source/gpu/shaders/PS2GS.Pascal.res
+/source/gpu/shaders/NDS.Pascal.res
+/apps/retromul/NDS.Pascal.res
 tests/*
 /credentials/ScreenScraper.Application.inc
 /BIOS-originals/

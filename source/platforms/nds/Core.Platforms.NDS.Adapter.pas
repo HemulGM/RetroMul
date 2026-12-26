@@ -2,6 +2,8 @@
 
 interface
 
+{$I ..\..\Core.Definitions.Inc}
+
 uses
   Core.Emulation.Types, System.SysUtils, System.Classes, System.IniFiles,
   System.SyncObjs, System.Types, Core.Storage, Core.Emulation, Core.Snapshots,
@@ -24,6 +26,11 @@ type
     procedure SaveCoreSettings(Ini: TCustomIniFile); override;
   public
     SaveSize: Integer;
+    Language: Integer;
+    Nickname: string;
+    UseJit: Boolean;
+    Renderer, TextureFilter: string;
+    Resolution, TextureScale: Integer;
     ScreenMode: TNDSDisplayMode;
     ScreenGap: Integer;
     function DisplayLayout: TNDSDisplayLayout;
@@ -42,7 +49,9 @@ type
     FLastBattery: TBytes;
     FInput: TEmulatorButtons;
     FMicrophone: IMicrophoneSource;
-    FMicrophoneOverridden: Boolean;
+    FMicrophoneOverridden, FUseJit: Boolean;
+    FRenderer, FTextureFilter: string;
+    FResolution, FTextureScale: Integer;
     FTouchX, FTouchY: Integer;
     FPen, FPaused, FReset, FAvailable, FAudioEnabled, FFaulted: Boolean;
     FVolume: Single;
@@ -52,7 +61,7 @@ type
   protected
     procedure Execute; override;
   public
-    constructor Create(const Data: TBytes; SaveSize: Integer; const Storage: IStorage; const SavePath, SnapshotDirectory: string);
+    constructor Create(const Data: TBytes; SaveSize: Integer; const Storage: IStorage; const SavePath, SnapshotDirectory: string; Config: TNDSConfig = nil);
     destructor Destroy; override;
     procedure Join;
     procedure StopAndSave;
@@ -125,7 +134,8 @@ implementation
 
 uses
   System.UITypes, System.Math, System.Diagnostics, System.Hash, NDS.Cartridge,
-  NDS.Sound, Core.SavePaths, Core.PerformanceHints, PCM.Audio, Core.Audio.Output;
+  NDS.Sound, Core.SavePaths, Core.PerformanceHints, PCM.Audio, Core.Audio.Output
+  {$IFDEF VULKAN_PRESENT}, NDS.Vulkan, RM.Vulkan.TexScale{$ENDIF};
 
 const
   KeyNames: array[TEmulatorButton] of string =
@@ -140,6 +150,10 @@ begin
   inherited Create(FileName, Storage);
   FKeys := Defaults;
   SaveSize := 0;
+  Language := 1;
+  Renderer := 'cpu';
+  Resolution := 1;
+  TextureFilter := 'xbrz';
   ScreenMode := TNDSDisplayMode.Stacked;
   ScreenGap := 0;
 end;
@@ -151,6 +165,13 @@ end;
 
 procedure TNDSConfig.LoadCoreSettings(Ini: TCustomIniFile);
 begin
+  UseJit := SameText(Ini.ReadString('Emulation', 'Execution', 'interpreter'), 'jit');
+  Language := EnsureRange(Ini.ReadInteger('System', 'Language', 1), 0, 5);
+  Nickname := Ini.ReadString('System', 'Nickname', '');
+  Renderer := Ini.ReadString('Video', 'Renderer', 'cpu');
+  Resolution := Ini.ReadInteger('Video', 'Resolution', 1);
+  TextureScale := Ini.ReadInteger('Video', 'TextureScale', 0);
+  TextureFilter := Ini.ReadString('Video', 'TextureFilter', 'xbrz');
   ScreenMode := TNDSDisplayMode.Stacked;
   if SameText(Ini.ReadString('Video', 'ScreenLayout', ScreenLayoutIds[TNDSDisplayMode.Stacked]),
     ScreenLayoutIds[TNDSDisplayMode.SideBySide]) then
@@ -169,6 +190,16 @@ end;
 
 procedure TNDSConfig.SaveCoreSettings(Ini: TCustomIniFile);
 begin
+  if UseJit then
+    Ini.WriteString('Emulation', 'Execution', 'jit')
+  else
+    Ini.WriteString('Emulation', 'Execution', 'interpreter');
+  Ini.WriteString('Video', 'Renderer', Renderer);
+  Ini.WriteInteger('Video', 'Resolution', Resolution);
+  Ini.WriteInteger('Video', 'TextureScale', TextureScale);
+  Ini.WriteString('Video', 'TextureFilter', TextureFilter);
+  Ini.WriteInteger('System', 'Language', Language);
+  Ini.WriteString('System', 'Nickname', Nickname);
   Ini.WriteString('Video', 'ScreenLayout', ScreenLayoutIds[ScreenMode]);
   Ini.WriteInteger('Video', 'ScreenGap', DisplayLayout.Gap);
   Ini.WriteInteger('Cartridge', 'SaveSize', SaveSize);
@@ -176,7 +207,7 @@ begin
     Ini.WriteInteger('Keys', KeyNames[B], FKeys[B]);
 end;
 
-constructor TNDSWorker.Create(const Data: TBytes; SaveSize: Integer; const Storage: IStorage; const SavePath, SnapshotDirectory: string);
+constructor TNDSWorker.Create(const Data: TBytes; SaveSize: Integer; const Storage: IStorage; const SavePath, SnapshotDirectory: string; Config: TNDSConfig);
 begin
   inherited Create(True);
   FreeOnTerminate := False;
@@ -186,7 +217,17 @@ begin
   FSavePath := SavePath;
   FSnapshotDirectory := SnapshotDirectory;
   FSnapshots := TSnapshotQueue.Create;
-  FConsole := TNDSConsole.Create(Data, SaveSize);
+  if Config <> nil then
+  begin
+    FUseJit := Config.UseJit;
+    FRenderer := Config.Renderer;
+    FResolution := Config.Resolution;
+    FTextureScale := Config.TextureScale;
+    FTextureFilter := Config.TextureFilter;
+    FConsole := TNDSConsole.Create(Data, SaveSize, Config.Language, Config.Nickname);
+  end
+  else
+    FConsole := TNDSConsole.Create(Data, SaveSize);
   if FStorage.Exists(FSavePath) then
   begin
     FLastBattery := FStorage.ReadBytes(FSavePath);
@@ -318,8 +359,31 @@ begin
   var HostMicrophone, Source: IMicrophoneSource;
   var Deadline: Double := TStopwatch.GetTimeStamp / TStopwatch.Frequency;
   var OutputRate: TEmulationFrameRate;
+  {$IFDEF VULKAN_PRESENT}
+  var GPU: TNDSVulkan := nil;
+  {$ENDIF}
   try
     try
+      FConsole.EnableJit(FUseJit);
+      {$IFDEF VULKAN_PRESENT}
+      if SameText(FRenderer, 'vulkan') or SameText(FRenderer, 'vulkan-lle') or SameText(FRenderer, 'vulkan-hle') then
+      try
+        GPU := TNDSVulkan.Create(SameText(FRenderer, 'vulkan-hle'), FResolution,
+          FTextureScale, TexScaleFilterFromName(FTextureFilter));
+        GPU.Attach(FConsole.Video);
+      except
+        on E: Exception do
+        begin
+          FreeAndNil(GPU);
+          FLock.Acquire;
+          try
+            FError := 'Nintendo DS Vulkan: ' + E.Message;
+          finally
+            FLock.Release;
+          end;
+        end;
+      end;
+      {$ENDIF}
       Performance := TEmulationPerformanceHints.Create(Round(1000000000.0 / FrameRate), 'Nintendo DS', True);
       while not Terminated do
       begin
@@ -340,6 +404,11 @@ begin
                     Candidate.SerializeState(State);
                     TransferAchievementProgress(State);
                   end, FStorage);
+                Candidate.EnableJit(FUseJit);
+                {$IFDEF VULKAN_PRESENT}
+                if GPU <> nil then
+                  GPU.Attach(Candidate.Video);
+                {$ENDIF}
                 var Previous := FConsole;
                 FConsole := Candidate;
                 Candidate := nil;
@@ -403,6 +472,10 @@ begin
         begin
           Persist;
           FConsole.Reset;
+          {$IFDEF VULKAN_PRESENT}
+          if GPU <> nil then
+            GPU.Reset;
+          {$ENDIF}
           ResetAchievements;
           if Audio <> nil then
             Audio.Clear;
@@ -463,12 +536,33 @@ begin
         if Terminated then
           Break;
         var Frame: TEmulatorFrame;
-        Frame.Width := 256;
-        Frame.Height := 384;
         Frame.FrameNumber := FConsole.FrameNumber;
         Frame.Pixels := nil;
-        SetLength(Frame.Pixels, 256 * 384);
-        Move(FConsole.Video.Pixels, Frame.Pixels[0], Length(Frame.Pixels) * 4);
+        {$IFDEF VULKAN_PRESENT}
+        if (GPU = nil) or not GPU.ReadFrame(Frame) then
+        {$ENDIF}
+        begin
+          {$IFDEF VULKAN_PRESENT}
+          if (GPU <> nil) and (GPU.Error <> '') then
+          begin
+            FConsole.Video.OnVBlank := nil;
+            FConsole.Video.Geometry.OnPrepared := nil;
+            FConsole.Video.Display := nil;
+            FConsole.Video.CaptureMap := nil;
+            FLock.Acquire;
+            try
+              FError := 'Nintendo DS Vulkan: ' + GPU.Error;
+            finally
+              FLock.Release;
+            end;
+            FreeAndNil(GPU);
+          end;
+          {$ENDIF}
+          Frame.Width := 256;
+          Frame.Height := 384;
+          SetLength(Frame.Pixels, 256 * 384);
+          Move(FConsole.Video.Pixels, Frame.Pixels[0], Length(Frame.Pixels) * 4);
+        end;
         FLock.Acquire;
         try
           Frame.FramesPerSecond := OutputRate.Sample;
@@ -553,6 +647,9 @@ begin
   finally
     HostMicrophone := nil;
     Audio.Free;
+    {$IFDEF VULKAN_PRESENT}
+    GPU.Free;
+    {$ENDIF}
     Performance.Free;
     try
       Persist;
@@ -670,7 +767,7 @@ begin
     Exit;
   FSourceFrame := Default(TEmulatorFrame);
   FPresentedLayout := FConfigObject.DisplayLayout;
-  FWorker := TNDSWorker.Create(FData, FConfigObject.SaveSize, FStorage, FSavePath, FSnapshotDirectory);
+  FWorker := TNDSWorker.Create(FData, FConfigObject.SaveSize, FStorage, FSavePath, FSnapshotDirectory, FConfigObject);
   Configure;
   FWorker.Touch(FPointerX, FPointerY, FPen and FPointerValid);
   if FMicrophoneOverridden then
@@ -763,6 +860,7 @@ begin
   if NewFrame then
     FSourceFrame := Source;
   var Layout := FConfigObject.DisplayLayout;
+  Layout.Scale := FSourceFrame.Width div 256;
   if (Length(FSourceFrame.Pixels) = 0) or (not NewFrame and Layout.SameAs(FPresentedLayout)) then
     Exit;
   Layout.Compose(FSourceFrame, Frame);
@@ -879,7 +977,9 @@ end;
 
 procedure TNDSCoreAdapter.ApplyLiveSettings;
 begin
-  if not FPresentedLayout.SameAs(FConfigObject.DisplayLayout) then
+  var Layout := FConfigObject.DisplayLayout;
+  Layout.Scale := FPresentedLayout.Scale;
+  if not FPresentedLayout.SameAs(Layout) then
   begin
     FPen := False;
     FPointerValid := False;

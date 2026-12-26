@@ -364,6 +364,8 @@ Support can vary by submapper and peripheral. The grid covers catalogued numbers
 - Switch to fullscreen, resize the game display, and capture screenshots.
 - Choose nearest-neighbor or smooth scaling and preview per-system display shaders, including Scanlines, CRT, LCD, and color correction. Load custom shaders supported by the active graphics backend.
 - Arrange Nintendo DS screens vertically or side by side and adjust the gap between them.
+- Choose the Nintendo DS interpreter or experimental ARM9/ARM7 recompiler on supported hosts. The default is the interpreter. Both use the built-in high-level BIOS. Firmware language and nickname changes take effect on a fresh boot; loading a snapshot restores its firmware settings.
+- Use software rendering (default), Vulkan LLE for native-resolution DS display mixing, or Vulkan HLE for GPU rasterization of supported 3D scenes at 1x to 8x. HLE can also enlarge static textures by 2x to 6x with xBRZ, hybrid or bicubic filtering. Native rendering remains authoritative for capture and snapshots. Reopen the game after changing these options.
 - Configure audio, Game Boy palettes and boot ROMs, and system-specific hardware and peripherals. Supported settings can be applied during a game.
 - Customize Game Boy / Game Boy Color frame blending, separate monochrome background and sprite palettes, layer visibility, sprite limits, CPU speed (100–400%), and individual sound-channel volume. Game Boy Color also offers LCD color correction. Higher CPU speeds and relaxed sprite limits can change game behavior.
 - Use Game Boy / Game Boy Color / Game Boy Advance cartridge rumble and cartridge motion inputs on supported devices; tilt and rotation depend on available device sensors.

@@ -289,6 +289,10 @@ uses
   RM.Platforms.Lynx.Settings in '..\..\source\platforms\lynx\RM.Platforms.Lynx.Settings.pas',
   RM.Platforms.Lynx.Gamepads in '..\..\source\platforms\lynx\RM.Platforms.Lynx.Gamepads.pas',
   NDS.BIOS in '..\..\source\cores\nds\NDS.BIOS.pas',
+  NDS.JIT in '..\..\source\cores\nds\NDS.JIT.pas',
+  {$IFDEF VULKAN_PRESENT}
+  NDS.Vulkan in '..\..\source\cores\nds\NDS.Vulkan.pas',
+  {$ENDIF}
   NDS.RTC in '..\..\source\cores\nds\NDS.RTC.pas',
   NDS.Geometry in '..\..\source\cores\nds\NDS.Geometry.pas',
   RM.Platforms.NDS.Settings in '..\..\source\platforms\nds\RM.Platforms.NDS.Settings.pas',

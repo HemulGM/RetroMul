@@ -16,6 +16,12 @@ const
 type
   TNDSPixelLine = array[0..255] of Integer;
 
+  // Inputs to the display mixer, sampled at the scanline that produced them.
+  TNDSDisplayPixel = record
+    Colors, Effects, Layer: Cardinal;
+  end;
+  PNDSDisplayPixel = ^TNDSDisplayPixel;
+
   TNDSVideo = class
   private
     FBankControl: array[0..8] of Byte;
@@ -26,7 +32,11 @@ type
     FFIFOHead, FFIFOCount: Integer;
     FFIFOLast: Word;
     FGraphicsLine, FFIFOLine: array[0..255] of Word;
+    FLayerSource: array[0..4, 0..255] of Cardinal;
+    FCaptureSource: array[0..255] of Cardinal;
+    FCaptureBank: Integer;
     FSingleMap: array[0..1, 0..4671] of Integer;
+    function CapturedPixel(Address: Cardinal; Color: Word): Cardinal;
     function FIFOPixel: Word;
     procedure CaptureLine(Y: Integer);
     function GetBankControl(Index: Integer): Byte;
@@ -51,6 +61,10 @@ type
     Power: Word;
     OnDisplayFIFO: TNotifyEvent;
     Geometry: TNDSGeometry;
+    Display: TArray<TNDSDisplayPixel>;
+    CaptureMap: TArray<Cardinal>;
+    OnVBlank: TNotifyEvent;
+    property CaptureBank: Integer read FCaptureBank;
     constructor Create;
     destructor Destroy; override;
     procedure Reset;
@@ -60,6 +74,7 @@ type
     function DirectMemory(Address: Cardinal; CPU: Integer): PByte;
     procedure WriteMemory(Address: Cardinal; Value: Byte; CPU: Integer = 0);
     procedure RenderLine(Y: Integer);
+    function UpdateTextureSnapshot(var Previous: TBytes): Boolean;
     procedure WriteDisplayFIFO(Value: Cardinal; Size: Integer);
     procedure WriteRegister(Engine, Offset: Integer; Value: Byte);
     procedure VBlank;
@@ -125,6 +140,35 @@ begin
   Result := ReadMemory(Address);
 end;
 
+function TNDSVideo.UpdateTextureSnapshot(var Previous: TBytes): Boolean;
+begin
+  // Direct CPU and DMA writes can bypass WriteMemory. Compare only the
+  // banks currently mapped as textures or texture palettes at raster time.
+  Result := Length(Previous) = SizeOf(VRAM) + SizeOf(FBankControl);
+  if not Result then
+    SetLength(Previous, SizeOf(VRAM) + SizeOf(FBankControl));
+  for var I := 0 to 6 do
+  begin
+    var Mapping := FBankControl[I];
+    if Mapping and $87 <> $83 then
+      Mapping := 0;
+    var Changed := Previous[SizeOf(VRAM) + I] <> Mapping;
+    if Changed then
+    begin
+      Result := False;
+      Previous[SizeOf(VRAM) + I] := Mapping;
+    end;
+    if Mapping = 0 then
+      Continue;
+    var Start := BankStart[I];
+    if Changed or not CompareMem(@VRAM[Start], @Previous[Start], BankSize[I]) then
+    begin
+      Move(VRAM[Start], Previous[Start], BankSize[I]);
+      Result := False;
+    end;
+  end;
+end;
+
 function TNDSVideo.GeometryPage(Address: Cardinal): PByte;
 begin
   Result := nil;
@@ -152,6 +196,9 @@ begin
   FLastLine := -1;
   FillChar(FAffine, SizeOf(FAffine), 0);
   FCaptureActive := False;
+  FCaptureBank := -1;
+  if Length(CaptureMap) <> 0 then
+    FillChar(CaptureMap[0], Length(CaptureMap) * SizeOf(Cardinal), 0);
   FFIFOHead := 0;
   FFIFOCount := 0;
   FFIFOLast := 0;
@@ -399,11 +446,27 @@ begin
     Dec(Result, $10000000);
 end;
 
+function TNDSVideo.CapturedPixel(Address: Cardinal; Color: Word): Cardinal;
+begin
+  Result := 0;
+  var Memory := DirectMemory(Address, 0);
+  if Memory = nil then
+    Exit;
+  var Offset := (NativeUInt(Memory) - NativeUInt(@VRAM[0])) shr 1;
+  if Offset >= Cardinal(Length(CaptureMap)) then
+    Exit;
+  var Entry := CaptureMap[Offset];
+  // A CPU or DMA write can replace a captured pixel through a different map.
+  if (Word(Entry) <> 0) and (Entry shr 16 = Color) then
+    Result := (Cardinal((Offset shr 16) + 1) shl 18) or Cardinal(Word(Entry) - 1);
+end;
+
 procedure TNDSVideo.BGAffineLine(Engine, BG, Y: Integer; DisplayControl: Cardinal; out Line: TNDSPixelLine);
 var
   Kind, Width, Height, PaletteBase: Integer;
   CharAddress, MapAddress, ExtendedPalette: Cardinal;
   Wrap, Bitmap, DirectColor: Boolean;
+  Origin: Cardinal;
 
   function Pixel(X, Y: Integer): Integer;
   begin
@@ -424,6 +487,8 @@ var
       if DirectColor then
       begin
         var Color := Read16(MapAddress + Offset * 2);
+        if Length(CaptureMap) <> 0 then
+          Origin := CapturedPixel(MapAddress + Offset * 2, Color);
         if Color and $8000 <> 0 then
           Result := Color and $7FFF;
         Exit;
@@ -537,11 +602,14 @@ begin
   begin
     var SX := Integer((StartX + StepX * X - ShiftX) shr 8);
     var SY := Integer((StartY + StepY * X - ShiftY) shr 8);
+    Origin := 0;
     var Color := Pixel(SX, SY);
     var Last := Min(256, X + MosaicWidth);
     while X < Last do
     begin
       Line[X] := Color;
+      if Origin <> 0 then
+        FLayerSource[BG, X] := Origin;
       Inc(X);
     end;
   end;
@@ -694,6 +762,8 @@ end;
 
 procedure TNDSVideo.VBlank;
 begin
+  if Assigned(OnVBlank) then
+    OnVBlank(Self);
   if FCaptureActive then
     Registers[0, $67] := Registers[0, $67] and $7F;
   FCaptureActive := False;
@@ -721,6 +791,14 @@ begin
   if D and $30000 = $20000 then
     ReadOffset := 0;
   var WriteOffset: Integer := ((C shr 18) and 3) * $8000;
+  if (Length(CaptureMap) <> 0) and (FCaptureBank <> Bank) then
+  begin
+    FCaptureBank := Bank;
+    // A full-size capture reads the previous contents one scanline ahead
+    // of overwriting them. A partial capture cannot retain older coordinates.
+    if (Size <> 3) or (WriteOffset <> 0) then
+      FillChar(CaptureMap[Bank * $10000], $10000 * SizeOf(Cardinal), 0);
+  end;
   for var X := 0 to Widths[Size] - 1 do
   begin
     var A := FGraphicsLine[X];
@@ -756,6 +834,17 @@ begin
     var P := Bank * $20000 + ((WriteOffset + (Y * Widths[Size] + X) * 2) and $1FFFF);
     VRAM[P] := Byte(Color);
     VRAM[P + 1] := Byte(Color shr 8);
+    if Length(CaptureMap) <> 0 then
+    begin
+      var Origin := FCaptureSource[X];
+      if C and $01000000 <> 0 then
+        Origin := Y * 256 + X + 1;
+      if (Origin <> 0) and (SourceMode <> 1) and (Color and $8000 <> 0) and
+        (Color and $7FFF = Geometry.Pixels[Origin - 1] and $7FFF) then
+        CaptureMap[P shr 1] := (Cardinal(Color) shl 16) or Origin
+      else
+        CaptureMap[P shr 1] := 0;
+    end;
   end;
 end;
 
@@ -805,7 +894,10 @@ begin
     Exit;
 
   if Y = 0 then
+  begin
     FCaptureActive := Registers[0, $67] and $80 <> 0;
+    FCaptureBank := -1;
+  end;
   for var E := 0 to 1 do
     for var B := 0 to 1 do
       for var Axis := 0 to 1 do
@@ -819,6 +911,8 @@ begin
   for var E := 0 to 1 do
   begin
     var D := Register32(E, 0);
+    if Length(CaptureMap) <> 0 then
+      FillChar(FLayerSource, SizeOf(FLayerSource), 0);
     var OutputY := Y + E * 192;
     if Power and $8000 = 0 then
       OutputY := Y + (1 - E) * 192;
@@ -955,6 +1049,11 @@ begin
             end;
           end;
           ObjColors[PX] := Color;
+          if Length(CaptureMap) <> 0 then
+            if Mode = 3 then
+              FLayerSource[4, PX] := CapturedPixel(Address, Color)
+            else
+              FLayerSource[4, PX] := 0;
           ObjPriorities[PX] := Priority;
           ObjSemi[PX] := Mode in [1, 3];
           ObjAlpha[PX] := 0;
@@ -1031,6 +1130,10 @@ begin
     var DisplayBank := (D shr 18) and 3;
     var VRAMMapped := FBankControl[DisplayBank] and $87 = $80;
     var VRAMOffset := DisplayBank * $20000 + Cardinal(Y * 512);
+    var Line: PNDSDisplayPixel := nil;
+    if Length(Display) <> 0 then
+      Line := @Display[OutputY * 256];
+    var MasterEffect := Cardinal(MasterMode shl 16 or MasterFactor shl 18);
     for var X := 0 to 255 do
     begin
       var Mask := Masks[X];
@@ -1049,15 +1152,20 @@ begin
           BelowLayers[X] := 4;
         end;
       var Color := Colors[X];
+      var Effect: Cardinal := 0;
+      var GX := (X + Scroll3D) and $1FF;
       if Mask and $20 <> 0 then
       begin
-        var GX := (X + Scroll3D) and $1FF;
         if (Layers[X] = 4) and (ObjAlpha[X] <> 0) and (Blend and (1 shl (8 + BelowLayers[X])) <> 0) then
-          Color := Mix(Color, Below[X], ObjAlpha[X], 16 - ObjAlpha[X])
+        begin
+          Effect := 1 or (ObjAlpha[X] shl 3) or ((16 - ObjAlpha[X]) shl 9);
+          Color := Mix(Color, Below[X], ObjAlpha[X], 16 - ObjAlpha[X]);
+        end
         else if (E = 0) and (D and 8 <> 0) and (Layers[X] = 0) and (GX < 256) and
           (Blend and (1 shl (8 + BelowLayers[X])) <> 0) then
         begin
           var A := Geometry.Alpha[Y * 256 + GX] + 1;
+          Effect := 4 or (A shl 3);
           var B := 32 - A;
           var Under := Below[X];
           var RB := ((Color and $7C1F) * A + (Under and $7C1F) * B) shr 5;
@@ -1066,9 +1174,15 @@ begin
         end
         else if ((Semi[X] or ((BlendMode = 1) and (Blend and (1 shl Layers[X]) <> 0))) and
           (Blend and (1 shl (8 + BelowLayers[X])) <> 0)) then
-          Color := Mix(Color, Below[X], EVA, EVB)
+        begin
+          Effect := 1 or (EVA shl 3) or (EVB shl 9);
+          Color := Mix(Color, Below[X], EVA, EVB);
+        end
         else if (BlendMode in [2, 3]) and (Blend and (1 shl Layers[X]) <> 0) then
+        begin
+          Effect := BlendMode or (EVY shl 3);
           Color := Brighten(Color, EVY, BlendMode = 2);
+        end;
       end;
       if E = 0 then
         FGraphicsLine[X] := Color or $8000;
@@ -1085,6 +1199,47 @@ begin
           3:
             Color := FFIFOLine[X];
         end;
+      if Line <> nil then
+      begin
+        if (E = 0) and FCaptureActive then
+        begin
+          FCaptureSource[X] := 0;
+          if (D and 8 <> 0) and (Layers[X] = 0) and (GX < 256) then
+            FCaptureSource[X] := Y * 256 + GX + 1;
+        end;
+        Line.Layer := 0;
+        if ForcedWhite or ((E = 0) and (DisplayMode <> 1)) then
+        begin
+          Line.Colors := Color;
+          Line.Effects := MasterEffect;
+          if (Length(CaptureMap) <> 0) and not ForcedWhite and (DisplayMode = 2) and VRAMMapped then
+          begin
+            var Origin := CapturedPixel($06800000 + VRAMOffset + Cardinal(X) * 2, Color);
+            if Origin <> 0 then
+              Line.Layer := $10000 or Origin;
+          end;
+        end
+        else
+        begin
+          Line.Colors := Cardinal(Colors[X]) or (Cardinal(Below[X]) shl 16);
+          Line.Effects := MasterEffect or Effect;
+          if (E = 0) and (D and 8 <> 0) and (GX < 256) then
+          begin
+            if Layers[X] = 0 then
+              Line.Layer := $10000 or (Y * 256 + GX)
+            else if BelowLayers[X] = 0 then
+              Line.Layer := $20000 or (Y * 256 + GX);
+          end;
+          if (Line.Layer = 0) and (Length(CaptureMap) <> 0) then
+          begin
+            if (Layers[X] < 5) and (FLayerSource[Layers[X], X] <> 0) then
+              Line.Layer := $10000 or FLayerSource[Layers[X], X]
+            else if (BelowLayers[X] < 5) and (FLayerSource[BelowLayers[X], X] <> 0) then
+              Line.Layer := $20000 or FLayerSource[BelowLayers[X], X];
+          end;
+        end;
+        Inc(Line);
+      end;
       if MasterMode in [1, 2] then
         Color := Brighten(Color, MasterFactor, MasterMode = 1);
       Pixels[OutputY * 256 + X] := RGB555ToARGB[Color and $7FFF];

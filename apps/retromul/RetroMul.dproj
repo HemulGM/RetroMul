@@ -294,6 +294,8 @@
         <DCCReference Include="..\..\source\platforms\lynx\RM.Platforms.Lynx.Settings.pas"/>
         <DCCReference Include="..\..\source\platforms\lynx\RM.Platforms.Lynx.Gamepads.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.BIOS.pas"/>
+        <DCCReference Include="..\..\source\cores\nds\NDS.JIT.pas"/>
+        <DCCReference Include="..\..\source\cores\nds\NDS.Vulkan.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.RTC.pas"/>
         <DCCReference Include="..\..\source\cores\nds\NDS.Geometry.pas"/>
         <DCCReference Include="..\..\source\platforms\nds\RM.Platforms.NDS.Settings.pas"/>
@@ -1331,6 +1333,7 @@
         <None Include="..\..\source\cores\cps\CPS.RomData.inc"/>
         <None Include="..\..\source\hardware\sega8\HW.Sega8.SMSRegion.inc"/>
         <RcCompile Include="..\..\source\gpu\shaders\PSPGE.Pascal.rc"/>
+        <RcCompile Include="..\..\source\gpu\shaders\NDS.Pascal.rc"/>
         <None Include="..\..\source\gpu\shaders\PS2GSColorLoad2.pasm"/>
         <None Include="..\..\source\gpu\shaders\PS2GSDecodeImage.pasm"/>
         <None Include="..\..\source\gpu\shaders\PS2GSDepthPack.pasm"/>

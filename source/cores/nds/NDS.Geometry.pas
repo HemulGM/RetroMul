@@ -119,6 +119,14 @@ type
     ClearColor: Cardinal;
     ClearDepth: Word;
     IRQMode: Byte;
+    OnPrepared: TNotifyEvent;
+    property Prepared: TArray<TNDSPreparedTriangle> read FPrepared;
+    property PreparedCount: Integer read FPreparedCount;
+    property Control: Word read FControl;
+    property AlphaTest: Byte read FAlphaTest;
+    property RenderFlags: Cardinal read FRenderFlags;
+    procedure WriteShadingTables(Dest: PCardinal);
+    procedure DecodeTexture(Texture, Palette: Cardinal; var Data: TArray<Cardinal>);
     constructor Create(Read: TNDSVRAMRead; GetPage: TNDSVRAMPage = nil);
     destructor Destroy; override;
     procedure Reset;
@@ -1022,6 +1030,36 @@ begin
   Result := FPaletteCache[Entry];
 end;
 
+procedure TNDSGeometry.WriteShadingTables(Dest: PCardinal);
+begin
+  for var I := 0 to 31 do
+  begin
+    Dest^ := FToon[I] or (Cardinal(FFogTable[I]) shl 16);
+    Inc(Dest);
+  end;
+  Dest^ := FFogColor;
+  Inc(Dest);
+  Dest^ := FFogOffset;
+end;
+
+procedure TNDSGeometry.DecodeTexture(Texture, Palette: Cardinal; var Data: TArray<Cardinal>);
+begin
+  var W := 8 shl ((Texture shr 20) and 7);
+  var H := 8 shl ((Texture shr 23) and 7);
+  if Length(Data) < W * H then
+    SetLength(Data, W * H);
+  FillChar(FPaletteValid, SizeOf(FPaletteValid), 0);
+  for var Y := 0 to H - 1 do
+    for var X := 0 to W - 1 do
+    begin
+      var A: Integer;
+      var Color := Texel(Texture, Palette, X, Y, A);
+      var Channels := Cardinal(Color and 31) or (Cardinal(Color and $3E0) shl 3) or
+        (Cardinal(Color and $7C00) shl 6) or (Cardinal(A) shl 24);
+      Data[Y * W + X] := (Channels shl 3) or ((Channels shr 2) and $07070707);
+    end;
+end;
+
 procedure TNDSGeometry.PreparePolygon(const Polygon: TNDSPolygon);
 type
   TClipVertices = array[0..15] of TNDSVertex;
@@ -1646,6 +1684,8 @@ begin
     for var Index := 0 to FRenderingCount - 1 do
       if Translucent(FRendering[Index]) then
         PreparePolygon(FRendering[Index]);
+    if Assigned(OnPrepared) then
+      OnPrepared(Self);
     if (FRenderingCount >= 32) and (TThread.ProcessorCount >= 4) then
     begin
       var StripCount := 4;

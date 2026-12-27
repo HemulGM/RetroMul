@@ -117,7 +117,8 @@ begin
       PA := 31;
     end;
     var Tex := Triangles[Base + 29];
-    var Factor := Integer(Triangles[Base + 31]);
+    var Sampling := Triangles[Base + 31];
+    var Factor := Integer(Sampling and 255);
     var RGBA := Cardinal($FFFFFFFF);
     if Factor <> 0 then
     begin
@@ -128,6 +129,9 @@ begin
       var TX := Coord(U * Single(Factor), W, Integer(Tex shr 16));
       var TY := Coord(V * Single(Factor), H, Integer(Tex shr 17));
       RGBA := Textures[Triangles[Base + 30] + Cardinal(TY * W + TX)];
+      // Opaque backing shares filtered RGB with its keyed foreground.
+      if Sampling and $100 <> 0 then
+        RGBA := RGBA or $FF000000;
     end;
     var TA := RGBA shr 27;
     var Opacity := ((PA + 1) * (TA + 1) - 1) shr 5;

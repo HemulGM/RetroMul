@@ -12,6 +12,9 @@ type
   TNDSVulkan = class
   private
     type
+      TTextureKey = record
+        Texture, Palette, Mask, MaskPalette: Cardinal;
+      end;
       TTexture = record
         Source: TArray<Cardinal>;
         Offset, Factor, Frame: Integer;
@@ -33,18 +36,19 @@ type
       FScale, FTextureScale, FFrame, FUsed: Integer;
       FValidLayers: Cardinal;
       FFilter: TTexScaleFilter;
-      FTextures: TDictionary<UInt64, TTexture>;
+      FTextures: TDictionary<TTextureKey, TTexture>;
       FVideo: TNDSVideo;
       FPrevious: TBytes;
       FUnchanged: Boolean;
-      FScratch: TArray<Cardinal>;
+      FScratch, FMask: TArray<Cardinal>;
       FPending, FValid, FReady, FComposing: Boolean;
       FError: string;
       FDraws, FScaled, FFallbacks: UInt64;
     procedure VBlank(Sender: TObject);
     procedure Prepare(Sender: TObject);
     function Build(G: TNDSGeometry): Boolean;
-    function TextureFor(G: TNDSGeometry; Texture, Palette: Cardinal; out Item: TTexture): Boolean;
+    function TextureFor(G: TNDSGeometry; const P: TNDSPolygon; Mask: PNDSPolygon; out Item: TTexture): Boolean;
+    procedure ScaleMasked(const Item: TTexture; W, H: Integer; Dst: PCardinal);
     procedure WaitLayer;
     procedure WaitDisplay;
   public
@@ -72,6 +76,7 @@ const
   ShadingWords = 34;
   MaxTriangles = 8192;
   AtlasTexels = 8 * 1024 * 1024;
+  OpaqueBacking = $100;
 
 var
   ShaderLock: TCriticalSection;
@@ -142,7 +147,7 @@ begin
   if not HLE then
     Exit;
   FDraw := FDevice.CreateCommands;
-  FTextures := TDictionary<UInt64, TTexture>.Create;
+  FTextures := TDictionary<TTextureKey, TTexture>.Create;
   FTriangles := FDevice.CreateBuffer(MaxTriangles * SizeOf(TTriangle), vbkUpload);
   FBins := FDevice.CreateBuffer((MaxTriangles * TileCount + TileCount + 1 + ShadingWords) * 4, vbkUpload);
   FAtlas := FDevice.CreateBuffer(AtlasTexels * 4, vbkShared);
@@ -212,10 +217,42 @@ begin
   Reset;
 end;
 
-function TNDSVulkan.TextureFor(G: TNDSGeometry; Texture, Palette: Cardinal; out Item: TTexture): Boolean;
+procedure TNDSVulkan.ScaleMasked(const Item: TTexture; W, H: Integer; Dst: PCardinal);
+begin
+  // Filter visible colours together, then restore binary coverage so the
+  // two original triangles still write depth at their respective planes.
+  for var I := 0 to W * H - 1 do
+    FScratch[I] := Item.Source[I] or $FF000000;
+  ScaleTexture(@FScratch[0], W, H, Item.Factor, Dst, FFilter);
+  for var Y := 0 to H * Item.Factor - 1 do
+  begin
+    var Row := (Y div Item.Factor) * W;
+    for var X := 0 to W - 1 do
+    begin
+      if Item.Source[Row + X] shr 24 = 0 then
+        for var K := 0 to Item.Factor - 1 do
+        begin
+          // Avoid reading back from write-combined upload memory.
+          (PByte(Dst) + 3)^ := 0;
+          Inc(Dst);
+        end
+      else
+        Inc(Dst, Item.Factor);
+    end;
+  end;
+end;
+
+function TNDSVulkan.TextureFor(G: TNDSGeometry; const P: TNDSPolygon; Mask: PNDSPolygon; out Item: TTexture): Boolean;
 begin
   // Addressing and coordinate generation do not change the decoded texels.
-  var Key := (UInt64(Palette) shl 32) or (Texture and $3FF0FFFF);
+  var Key := Default(TTextureKey);
+  Key.Texture := P.Texture and $3FF0FFFF;
+  Key.Palette := P.Palette;
+  if Mask <> nil then
+  begin
+    Key.Mask := Mask.Texture and $3FF0FFFF;
+    Key.MaskPalette := Mask.Palette;
+  end;
   var Found := FTextures.TryGetValue(Key, Item);
   if Found and (Item.Frame = FFrame) then
     Exit(True);
@@ -225,9 +262,18 @@ begin
     FTextures.AddOrSetValue(Key, Item);
     Exit(True);
   end;
-  var W := 8 shl ((Texture shr 20) and 7);
-  var H := 8 shl ((Texture shr 23) and 7);
-  G.DecodeTexture(Texture, Palette, FScratch);
+  var W := 8 shl ((P.Texture shr 20) and 7);
+  var H := 8 shl ((P.Texture shr 23) and 7);
+  G.DecodeTexture(P.Texture, P.Palette, FScratch);
+  if Mask <> nil then
+  begin
+    G.DecodeTexture(Mask.Texture, Mask.Palette, FMask);
+    for var I := 0 to W * H - 1 do
+      if FMask[I] shr 24 <> 0 then
+        FScratch[I] := FMask[I]
+      else
+        FScratch[I] := FScratch[I] and $FFFFFF;
+  end;
   if Found and CompareMem(@FScratch[0], @Item.Source[0], W * H * 4) then
   begin
     Item.Frame := FFrame;
@@ -252,13 +298,38 @@ begin
   Item.Frame := FFrame;
   if Item.Factor > 1 then
   begin
-    ScaleTexture(@Item.Source[0], W, H, Item.Factor, PCardinal(FAtlas.Data + Item.Offset * 4), FFilter);
+    var Dest := PCardinal(FAtlas.Data + Item.Offset * 4);
+    if Mask <> nil then
+      ScaleMasked(Item, W, H, Dest)
+    else
+      ScaleTexture(@Item.Source[0], W, H, Item.Factor, Dest, FFilter);
     FAtlas.Flush(Item.Offset * 4, W * H * Sqr(Item.Factor) * 4);
     Inc(FScaled);
   end
   else
     FAtlas.Write(Item.Offset * 4, Item.Source[0], W * H * 4);
   FTextures.AddOrSetValue(Key, Item);
+  Result := True;
+end;
+
+function MatchingMask(const Front, Back: TNDSPolygon): Boolean;
+begin
+  Result := False;
+  // Only fully opaque, modulated indexed layers with matching sampling
+  // coordinates can share a filtered image. The front uses colour key zero.
+  if (Front.Attributes <> Back.Attributes) or (Front.Attributes and $1F4030 <> $1F0000) or
+    (Front.Texture and $20000000 = 0) or (Back.Texture and $20000000 <> 0) or
+    not (((Front.Texture shr 26) and 7) in [2, 3, 4]) or not (((Back.Texture shr 26) and 7) in [2, 3, 4]) or
+    ((Front.Texture xor Back.Texture) and $03FF0000 <> 0) then
+    Exit;
+  for var K := 0 to 2 do
+  begin
+    var A := Front.V[K];
+    var B := Back.V[K];
+    if (A.Z >= B.Z) or (A.X <> B.X) or (A.Y <> B.Y) or (A.W <> B.W) or
+      (A.U <> B.U) or (A.V <> B.V) or (A.R <> B.R) or (A.G <> B.G) or (A.B <> B.B) then
+      Exit;
+  end;
   Result := True;
 end;
 
@@ -302,8 +373,21 @@ begin
     Target.Factor := 0;
     if (G.Control and 1 <> 0) and (P.Texture and $1C000000 <> 0) then
     begin
+      var Mask: PNDSPolygon := nil;
+      var Front: PTriangle := nil;
+      // Triangle pairs and quads can draw a cutout before its backing at
+      // the same UVs. Filtering separately would reveal hidden colours.
+      if (FTextureScale > 1) and (G.RenderFlags and 2 = 0) and (P.Texture and $20000000 = 0) then
+        for var Distance := 1 to Min(I, 2) do
+          if MatchingMask(G.Prepared[I - Distance].Polygon, P^) then
+          begin
+            Mask := @G.Prepared[I - Distance].Polygon;
+            Front := Target;
+            Dec(Front, Distance);
+            Break;
+          end;
       var Item: TTexture;
-      if not TextureFor(G, P.Texture, P.Palette, Item) then
+      if not TextureFor(G, P^, Mask, Item) then
       begin
         FTextures.Clear;
         FUsed := 0;
@@ -311,6 +395,13 @@ begin
       end;
       Target.Offset := Item.Offset;
       Target.Factor := Item.Factor;
+      if Front <> nil then
+      begin
+        Front.Offset := Item.Offset;
+        Front.Factor := Item.Factor;
+        // The shared alpha channel controls only the front layer.
+        Target.Factor := Target.Factor or OpaqueBacking;
+      end;
     end;
     Inc(Target);
     for var Y := T.Y0 shr 4 to T.Y1 shr 4 do

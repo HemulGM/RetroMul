@@ -103,6 +103,7 @@ type
     procedure AddVertex;
     procedure Light(Normal: Cardinal);
     procedure AddTriangle(const A, B, C: TNDSVertex);
+    function Translucent(const P: TNDSPolygon): Boolean; inline;
     procedure PreparePolygon(const Polygon: TNDSPolygon);
     procedure PrepareTriangle(const Polygon: TNDSPolygon);
     procedure RasterizeTriangle(const Triangle: TNDSPreparedTriangle);
@@ -140,6 +141,8 @@ type
     procedure WriteRegister(Offset: Integer; Value: Byte);
     procedure Effects;
   end;
+
+function NDSClearZ(Value: Word): Double; inline;
 
 implementation
 
@@ -1157,6 +1160,13 @@ begin
   end;
 end;
 
+// Clear and rear-plane depths fill the low nine bits. A far-plane vertex
+// reaches $FFFE00 and must still pass a strict test against $FFFFFF.
+function NDSClearZ(Value: Word): Double;
+begin
+  Result := (((Value and $7FFF) shl 9) or $1FF) / 8388608.0 - 1;
+end;
+
 function Edge(const A, B: TNDSVertex; X, Y: Double): Double; inline;
 begin
   Result := (X - A.X) * (B.Y - A.Y) - (Y - A.Y) * (B.X - A.X);
@@ -1172,8 +1182,15 @@ begin
     if V[i].W <= 0.00001 then
       Exit;
     V[i].X := ((V[i].X / V[i].W + 1) * 0.5) * ViewW + (FViewport and 255);
-    V[i].Y := 191 - (((V[i].Y / V[i].W + 1) * 0.5) * ViewH + ((FViewport shr 8) and 255));
+    // Viewport endpoints are inclusive. Project the top edge to the first
+    // row and the bottom edge just beyond the last pixel center.
+    V[i].Y := (191 - Integer(FViewport shr 24)) + (1 - V[i].Y / V[i].W) * 0.5 * ViewH;
     V[i].Z := V[i].Z / V[i].W;
+    if FPendingFlags and 2 = 0 then
+    begin
+      var DepthCode := Max(0, Integer(Trunc(V[i].Z * 16384)) + $3FFF);
+      V[i].Z := DepthCode / 16384.0 - 1;
+    end;
   end;
   var Area := Edge(V[0], V[1], V[2].X, V[2].Y);
   if Abs(Area) < 0.00001 then
@@ -1198,6 +1215,14 @@ begin
   Prepared^.Y0 := Y0;
   Prepared^.Y1 := Y1;
   Inc(FPreparedCount);
+end;
+
+function TNDSGeometry.Translucent(const P: TNDSPolygon): Boolean;
+begin
+  var Mode: Integer := (P.Attributes shr 4) and 3;
+  var A: Integer := (P.Attributes shr 16) and 31;
+  var TextureAlpha := (FControl and 1 <> 0) and (((P.Texture shr 26) and 7) in [1, 6]) and (Mode <> 1);
+  Result := ((A <> 0) and (A < 31)) or TextureAlpha or (Mode = 3);
 end;
 
 procedure TNDSGeometry.RasterizeTriangle(const Triangle: TNDSPreparedTriangle);
@@ -1249,7 +1274,9 @@ begin
   var RadiusC := 0.25 * (Abs(V[1].Y - V[0].Y) + Abs(V[1].X - V[0].X)) / Abs(Area) + 1E-10;
   var UnitW := (V[0].W = 1) and (V[1].W = 1) and (V[2].W = 1);
   var Textured := (FControl and 1 <> 0) and (Triangle.Polygon.Texture and $1C000000 <> 0);
-  var Antialias := FControl and $10 <> 0;
+  // Translucent polygons use the pixel center. Sampling beyond an edge
+  // can wrap the opposite side of an alpha texture into the background.
+  var Antialias := (FControl and $10 <> 0) and not Translucent(Triangle.Polygon);
   var MinimumA: Extended := 0;
   var MinimumB: Extended := 0;
   var MinimumC: Extended := 0;
@@ -1609,7 +1636,7 @@ begin
   if FControl and $4000 = 0 then
   begin
     var Color := Word(ClearColor and $7FFF);
-    var ClearZ := ClearDepth / 16383.5 - 1;
+    var ClearZ: Double := NDSClearZ(ClearDepth);
     for var i := First to Last do
     begin
       Pixels[i] := Color;
@@ -1625,7 +1652,7 @@ begin
       var Z := Read16(TextureBase + $60000 + Cardinal(Y * 256 + X) * 2);
       Pixels[i] := Color and $7FFF;
       Alpha[i] := Ord(Color and $8000 <> 0) * 31;
-      Depth[i] := (Z and $7FFF) / 16383.5 - 1;
+      Depth[i] := NDSClearZ(Z);
       FFogFlags[i] := Z and $8000 <> 0;
     end;
 end;
@@ -1638,14 +1665,6 @@ begin
 end;
 
 procedure TNDSGeometry.Render;
-
-  function Translucent(const P: TNDSPolygon): Boolean;
-  begin
-    var Mode: Integer := (P.Attributes shr 4) and 3;
-    var A: Integer := (P.Attributes shr 16) and 31;
-    var TextureAlpha := (FControl and 1 <> 0) and (((P.Texture shr 26) and 7) in [1, 6]) and (Mode <> 1);
-    Result := ((A <> 0) and (A < 31)) or TextureAlpha or (Mode = 3);
-  end;
 
   procedure CopyStrip(Source, Target: TNDSGeometry; First, Count: Integer);
   begin
@@ -1878,7 +1897,7 @@ begin
               Inc(NY);
           end;
           var ID: Byte := (ClearColor shr 24) and 63;
-          var Z := ClearDepth / 16383.5 - 1;
+          var Z: Double := NDSClearZ(ClearDepth);
           if (NX >= 0) and (NX < 256) and (NY >= 0) and (NY < 192) then
           begin
             ID := FPolygonID[NY * 256 + NX];

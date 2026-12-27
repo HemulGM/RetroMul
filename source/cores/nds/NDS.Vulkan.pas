@@ -344,7 +344,7 @@ begin
   var State: TLayerState;
   State.Scale := FScale;
   State.Clear := G.ClearColor;
-  State.ClearZ := G.ClearDepth / 16383.5 - 1;
+  State.ClearZ := NDSClearZ(G.ClearDepth);
   State.Control := G.Control;
   State.AlphaTest := G.AlphaTest;
   State.WBuffer := G.RenderFlags and 2;

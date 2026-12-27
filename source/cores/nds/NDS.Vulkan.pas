@@ -38,7 +38,7 @@ type
       FPrevious: TBytes;
       FUnchanged: Boolean;
       FScratch: TArray<Cardinal>;
-      FPending, FValid, FReady: Boolean;
+      FPending, FValid, FReady, FComposing: Boolean;
       FError: string;
       FDraws, FScaled, FFallbacks: UInt64;
     procedure VBlank(Sender: TObject);
@@ -46,6 +46,7 @@ type
     function Build(G: TNDSGeometry): Boolean;
     function TextureFor(G: TNDSGeometry; Texture, Palette: Cardinal; out Item: TTexture): Boolean;
     procedure WaitLayer;
+    procedure WaitDisplay;
   public
     constructor Create(HLE: Boolean; Scale, TextureScale: Integer; Filter: TTexScaleFilter);
     destructor Destroy; override;
@@ -175,6 +176,15 @@ begin
   begin
     FPending := False;
     FDraw.Wait;
+  end;
+end;
+
+procedure TNDSVulkan.WaitDisplay;
+begin
+  if FComposing then
+  begin
+    FComposing := False;
+    FCompose.Wait;
   end;
 end;
 
@@ -368,7 +378,9 @@ begin
   if FError <> '' then
     Exit;
   try
-    WaitLayer;
+    // Both passes use the same queue. The geometry barrier orders the
+    // display read; only the previous scanline upload needs a host wait.
+    WaitDisplay;
     var Video := TNDSVideo(Sender);
     FScanlines.Write(0, Video.Display[0], FScanlines.Size);
     var Push: array[0..1] of Cardinal;
@@ -390,7 +402,9 @@ begin
       else
         FValidLayers := FValidLayers and not (Cardinal(1) shl Layer);
     end;
-    FCompose.Run;
+    // Let the CPUs run the remaining blanking lines during composition.
+    FCompose.Submit;
+    FComposing := True;
     FReady := True;
   except
     on E: Exception do
@@ -407,6 +421,7 @@ begin
     Frame.Width := 256 * FScale;
     Frame.Height := 384 * FScale;
     SetLength(Frame.Pixels, Frame.Width * Frame.Height);
+    WaitDisplay;
     FOutput.Read(0, Frame.Pixels[0], FOutput.Size);
   except
     on E: Exception do

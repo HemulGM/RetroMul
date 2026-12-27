@@ -16,6 +16,8 @@ type
     const
       MaxOps = 12;
       HotCount = 24;
+      BucketCount = 8192;
+      WaysPerBucket = 4;
     type
       PBlock = ^TBlock;
       TEntry = function(Registers, Context: Pointer; Reserved1, Reserved2: NativeUInt): NativeInt;
@@ -23,25 +25,35 @@ type
         Entry: Pointer;
         Successor: PBlock;
         PC: Cardinal;
-        Heat, Cycles, Size, Count, StartLimit: Byte;
-        Source: array[0..MaxOps - 1] of Cardinal;
+        Source: array[0..1] of Cardinal;
+        Cycles, Size, StartLimit: Byte;
+        // A cold slot counts visits. After compilation it guards the exact
+        // source span, including instructions past the prefetch pair.
+        case Boolean of
+          False:
+            (Heat: Byte);
+          True:
+            (SourceBytes: Byte);
       end;
       TContext = record
         Pages, CodePage: PByte;
       end;
       TBucket = record
-        Ways: array[0..3] of TBlock;
-        Next: Integer;
+        Ways: array[0..WaysPerBucket - 1] of TBlock;
       end;
       PBucket = ^TBucket;
     var
       FCode: TJitAsm;
       FRecent: array[0..16383] of PBlock;
-      FBlocks: array[0..8191] of TBucket;
+      FBlocks: array[0..BucketCount - 1] of TBucket;
+      FNext: array[0..BucketCount - 1] of Byte;
+      FLong: array[0..BucketCount * WaysPerBucket - 1, 0..MaxOps - 1] of Cardinal;
       FContext: TContext;
       FPages: array[0..$3FFF] of PByte;
       FExecuted, FCompiled, FResets, FChained: UInt64;
     procedure Compile(var Block: TBlock; Source: PByte);
+    function FindBlock(Key, PC: Cardinal; Size: Integer; Code: PByte): PBlock;
+    function CodeMatches(Block: PBlock; Code: PByte): Boolean; inline;
   public
     constructor Create;
     destructor Destroy; override;
@@ -90,6 +102,7 @@ begin
   Inc(FResets);
   FillChar(FRecent, SizeOf(FRecent), 0);
   FillChar(FBlocks, SizeOf(FBlocks), 0);
+  FillChar(FNext, SizeOf(FNext), 0);
   if FCode <> nil then
     FCode.Reset;
 end;
@@ -543,38 +556,45 @@ begin
   end;
   ExitBlock(Last);
   J.Flush;
-  Block.Count := Count;
   Block.Cycles := Cycles + 2 * Ord(Stop);
   if Count > 0 then
   begin
-    Move(Source^, Block.Source[0], Count * Step);
+    Block.SourceBytes := Count * Step;
+    // Keep short blocks and their guards in 32 bytes. Longer guards live
+    // in the same slot of a separate array, outside the hot dispatch data.
+    if Block.SourceBytes <= SizeOf(Block.Source) then
+      Move(Source^, Block.Source[0], Block.SourceBytes)
+    else
+    begin
+      var Index := (NativeUInt(@Block) - NativeUInt(@FBlocks[0])) div SizeOf(TBlock);
+      Move(Source^, FLong[Index, 0], Block.SourceBytes);
+    end;
     Block.Entry := Entry;
     Inc(FCompiled);
-  end;
+  end
+  else
+    Block.Heat := HotCount;
 end;
 
-function CodeMatches(Block: TNDSJit.PBlock; Code: PByte): Boolean; inline;
+function TNDSJit.CodeMatches(Block: PBlock; Code: PByte): Boolean;
 begin
-  var Bytes := Block.Count * Block.Size;
+  var Bytes := Integer(Block.SourceBytes);
   if Bytes = 2 then
     Exit(PWord(Code)^ = Word(Block.Source[0]));
   if Bytes <= 8 then
     Exit((PCardinal(Code)^ = Block.Source[0]) and
       (PCardinal(Code + Bytes - 4)^ = PCardinal(PByte(@Block.Source[0]) + Bytes - 4)^));
+  var Index := (NativeUInt(Block) - NativeUInt(@FBlocks[0])) div SizeOf(TBlock);
+  var Stored := PByte(@FLong[Index, 0]);
   if Bytes <= 16 then
-    Exit((PUInt64(Code)^ = PUInt64(@Block.Source[0])^) and
-      (PUInt64(Code + Bytes - 8)^ = PUInt64(PByte(@Block.Source[0]) + Bytes - 8)^));
-  Result := CompareMem(Code, @Block.Source[0], Bytes);
+    Exit((PUInt64(Code)^ = PUInt64(Stored)^) and
+      (PUInt64(Code + Bytes - 8)^ = PUInt64(Stored + Bytes - 8)^));
+  Result := CompareMem(Code, Stored, Bytes);
 end;
 
-function TNDSJit.Run(Processor: TARMProcessor; Code: PByte; Budget: Integer): Integer;
+function TNDSJit.FindBlock(Key, PC: Cardinal; Size: Integer; Code: PByte): PBlock;
 begin
-  Result := 0;
-  var PC := Processor.R[15];
-  if (FCode = nil) or (PC and $FFF > MaxPageOffset) then
-    Exit;
-  var Size := 4 - Integer(Processor.PSR shr 4 and 2);
-  var Key := (PC shr 1) xor (PC shr 14) xor (PC shr 20);
+  Result := nil;
   var Block := FRecent[Key and High(FRecent)];
   if (Block = nil) or (Block.PC <> PC) or (Block.Size <> Size) then
   begin
@@ -588,8 +608,9 @@ begin
       end;
     if Block = nil then
     begin
-      Block := @Bucket.Ways[Bucket.Next];
-      Bucket.Next := (Bucket.Next + 1) and 3;
+      var Index := Key and High(FBlocks);
+      Block := @Bucket.Ways[FNext[Index]];
+      FNext[Index] := (FNext[Index] + 1) mod WaysPerBucket;
       Block.Entry := nil;
       Block.Successor := nil;
       Block.PC := PC;
@@ -627,7 +648,21 @@ begin
     if Block.Entry = nil then
       Exit;
   end;
-  if (Budget < Block.StartLimit) or not Processor.MatchesTwoStage(Code) then
+  Result := Block;
+end;
+
+function TNDSJit.Run(Processor: TARMProcessor; Code: PByte; Budget: Integer): Integer;
+begin
+  Result := 0;
+  var PC := Processor.R[15];
+  if (FCode = nil) or (PC and $FFF > MaxPageOffset) then
+    Exit;
+  var Size := 4 - Integer(Processor.PSR shr 4 and 2);
+  var Key := (PC shr 1) xor (PC shr 14) xor (PC shr 20);
+  var Block := FRecent[Key and High(FRecent)];
+  if (Block = nil) or (Block.PC <> PC) or (Block.Size <> Size) or (Block.Entry = nil) then
+    Block := FindBlock(Key, PC, Size, Code);
+  if (Block = nil) or (Budget < Block.StartLimit) or not Processor.MatchesTwoStage(Code) then
     Exit;
   FContext.CodePage := Code - (PC and $FFF);
   var Sequential := True;

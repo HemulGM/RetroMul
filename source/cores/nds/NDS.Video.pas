@@ -36,6 +36,7 @@ type
     FCaptureSource: array[0..255] of Cardinal;
     FCaptureBank: Integer;
     FSingleMap: array[0..1, 0..4671] of Integer;
+    function CaptureOrigin(Offset: Cardinal; Color: Word): Cardinal; inline;
     function CapturedPixel(Address: Cardinal; Color: Word): Cardinal;
     function FIFOPixel: Word;
     procedure CaptureLine(Y: Integer);
@@ -448,11 +449,15 @@ end;
 
 function TNDSVideo.CapturedPixel(Address: Cardinal; Color: Word): Cardinal;
 begin
-  Result := 0;
   var Memory := DirectMemory(Address, 0);
   if Memory = nil then
-    Exit;
-  var Offset := (NativeUInt(Memory) - NativeUInt(@VRAM[0])) shr 1;
+    Exit(0);
+  Result := CaptureOrigin((NativeUInt(Memory) - NativeUInt(@VRAM[0])) shr 1, Color);
+end;
+
+function TNDSVideo.CaptureOrigin(Offset: Cardinal; Color: Word): Cardinal;
+begin
+  Result := 0;
   if Offset >= Cardinal(Length(CaptureMap)) then
     Exit;
   var Entry := CaptureMap[Offset];
@@ -597,6 +602,39 @@ begin
   var ShiftY := Signed16(Register16(Engine, Offset + 6)) * MosaicY;
   var StartX := FAffine[Engine, BG - 2, 0];
   var StartY := FAffine[Engine, BG - 2, 1];
+  // A direct-colour background often displays one untransformed capture row.
+  if DirectColor and (MosaicWidth = 1) and (StepX = 256) and (StepY = 0) and (Width >= 256) then
+  begin
+    var SX := Integer((StartX - ShiftX) shr 8);
+    var SY := Integer((StartY - ShiftY) shr 8);
+    if Wrap then
+    begin
+      SX := SX and (Width - 1);
+      SY := SY and (Height - 1);
+    end;
+    if (SX >= 0) and (SX <= Width - 256) and (SY >= 0) and (SY < Height) then
+    begin
+      var Address := MapAddress + Cardinal(SY * Width + SX) * 2;
+      var Memory := DirectMemory(Address, 0);
+      if (Memory <> nil) and (Address and $3FFF <= $3E00) then
+      begin
+        var First := Cardinal((NativeUInt(Memory) - NativeUInt(@VRAM[0])) shr 1);
+        for var I := 0 to 255 do
+        begin
+          var Color := PWord(Memory + I * 2)^;
+          if Color and $8000 = 0 then
+            Line[I] := -1
+          else
+          begin
+            Line[I] := Color and $7FFF;
+            if Length(CaptureMap) <> 0 then
+              FLayerSource[BG, I] := CaptureOrigin(First + Cardinal(I), Color);
+          end;
+        end;
+        Exit;
+      end;
+    end;
+  end;
   var X := 0;
   while X < 256 do
   begin
@@ -697,23 +735,54 @@ begin
       var TileRow := Base + CharBase + Cardinal((Tile and $3FF) * 32 + TY * 4);
       if C and $80 <> 0 then
         TileRow := Base + CharBase + Cardinal((Tile and $3FF) * 64 + TY * 8);
-      for var TX := 0 to 7 do
+      // Aligned tile rows never straddle a 16 KiB VRAM mapping. Preserve
+      // the OR of overlapping banks through the ordinary read path.
+      var TileData := DirectMemory(TileRow, 0);
+      var Bits: UInt64;
+      if TileData <> nil then
       begin
-        var Index: Integer;
         if C and $80 <> 0 then
-          Index := ReadMemory(TileRow + Cardinal(TX))
+          Bits := PUInt64(TileData)^
         else
-          Index := (ReadMemory(TileRow + Cardinal(TX shr 1)) shr ((TX and 1) * 4)) and 15;
-        var Color := -1;
-        if Index <> 0 then
-          if Extended <> 0 then
-            Color := Read16(Extended + Cardinal(Index * 2))
+          Bits := PCardinal(TileData)^;
+      end
+      else
+      begin
+        Bits := 0;
+        var Bytes := 4;
+        if C and $80 <> 0 then
+          Bytes := 8;
+        for var I := 0 to Bytes - 1 do
+          Bits := Bits or (UInt64(ReadMemory(TileRow + Cardinal(I))) shl (I * 8));
+      end;
+      if Bits = 0 then
+        FillChar(Row, SizeOf(Row), $FF)
+      else
+      begin
+        for var TX := 0 to 7 do
+        begin
+          var Index: Integer;
+          if C and $80 <> 0 then
+          begin
+            Index := Byte(Bits);
+            Bits := Bits shr 8;
+          end
           else
-            Color := Palette16(PaletteBase + Index * 2);
-        var TargetX := TX;
-        if Tile and $400 <> 0 then
-          TargetX := 7 - TX;
-        Row[TargetX] := Color;
+          begin
+            Index := Bits and 15;
+            Bits := Bits shr 4;
+          end;
+          var Color := -1;
+          if Index <> 0 then
+            if Extended <> 0 then
+              Color := Read16(Extended + Cardinal(Index * 2))
+            else
+              Color := Palette16(PaletteBase + Index * 2);
+          var TargetX := TX;
+          if Tile and $400 <> 0 then
+            TargetX := 7 - TX;
+          Row[TargetX] := Color;
+        end;
       end;
     end;
     Line[X] := Row[SX and 7];
@@ -799,6 +868,26 @@ begin
     if (Size <> 3) or (WriteOffset <> 0) then
       FillChar(CaptureMap[Bank * $10000], $10000 * SizeOf(Cardinal), 0);
   end;
+  // Capturing the display at full weight is a copy, including bit 15.
+  // Neither source B nor the old contents of this bank contribute.
+  if (C and $01000000 = 0) and ((SourceMode = 0) or
+    ((SourceMode >= 2) and (C and $1F10 = $10))) then
+  begin
+    var Width := Widths[Size];
+    var Dest := Bank * $20000 + ((WriteOffset + Y * Width * 2) and $1FFFF);
+    Move(FGraphicsLine[0], VRAM[Dest], Width * SizeOf(Word));
+    if Length(CaptureMap) <> 0 then
+      for var X := 0 to Width - 1 do
+      begin
+        var Origin := FCaptureSource[X];
+        var Color := FGraphicsLine[X];
+        if (Origin <> 0) and (Color and $7FFF = Geometry.Pixels[Origin - 1] and $7FFF) then
+          CaptureMap[(Dest shr 1) + X] := (Cardinal(Color) shl 16) or Origin
+        else
+          CaptureMap[(Dest shr 1) + X] := 0;
+      end;
+    Exit;
+  end;
   for var X := 0 to Widths[Size] - 1 do
   begin
     var A := FGraphicsLine[X];
@@ -856,12 +945,65 @@ var
   Colors, Below: array[0..255] of Word;
   Priorities, Layers, BelowLayers: array[0..255] of Byte;
   Semi, ObjWindow: array[0..255] of Boolean;
-  ObjColors: array[0..255] of Integer;
+  ObjColors: TNDSPixelLine;
   ObjPriorities, ObjAlpha: array[0..255] of Byte;
   BGPriority: array[0..3] of Byte;
   ObjSemi: array[0..255] of Boolean;
   Background: TNDSPixelLine;
   Masks: array[0..255] of Byte;
+
+  procedure AdvanceAffine(Engine: Integer);
+  begin
+    for var B := 0 to 1 do
+      for var Axis := 0 to 1 do
+        Inc(FAffine[Engine, B, Axis], Signed16(Register16(Engine, $22 + B * 16 + Axis * 4)));
+  end;
+
+  // Engine B often shows a capture through a single background or bitmap
+  // objects. Only the backdrop can be below this layer, so no sort is needed.
+  procedure SingleLayer(const Source: TNDSPixelLine; Layer, OutputY, Backdrop, Blend: Integer);
+  begin
+    var Line: PNDSDisplayPixel := nil;
+    if Length(Display) <> 0 then
+      Line := @Display[OutputY * 256];
+    var EVA := Min(16, Register16(1, $52) and 31);
+    var EVB := Min(16, (Register16(1, $52) shr 8) and 31);
+    var MixBackdrop := Blend and $2000 <> 0;
+    var MixLayer := (Blend and $40 <> 0) and (Blend and (1 shl Layer) <> 0);
+    for var X := 0 to 255 do
+    begin
+      var Color := Source[X];
+      var Effect: Cardinal := 0;
+      if Color < 0 then
+        Color := Backdrop
+      else if MixBackdrop and (MixLayer or ((Layer = 4) and ObjSemi[X])) then
+      begin
+        var A := EVA;
+        var B := EVB;
+        if (Layer = 4) and (ObjAlpha[X] <> 0) then
+        begin
+          A := ObjAlpha[X];
+          B := 16 - A;
+        end;
+        Effect := 1 or (A shl 3) or (B shl 9);
+        if (A <> 16) or (B <> 0) then
+          Color := Mix(Color, Backdrop, A, B);
+      end;
+      Pixels[OutputY * 256 + X] := RGB555ToARGB[Color and $7FFF];
+      if Line <> nil then
+      begin
+        if Source[X] >= 0 then
+          Line.Colors := Cardinal(Source[X]) or (Cardinal(Backdrop) shl 16)
+        else
+          Line.Colors := Cardinal(Backdrop) or (Cardinal(Backdrop) shl 16);
+        Line.Effects := Effect;
+        Line.Layer := 0;
+        if (Source[X] >= 0) and (Length(CaptureMap) <> 0) and (FLayerSource[Layer, X] <> 0) then
+          Line.Layer := $10000 or FLayerSource[Layer, X];
+        Inc(Line);
+      end;
+    end;
+  end;
 
   function InRange(V, First, Last: Integer): Boolean;
   begin
@@ -967,6 +1109,41 @@ begin
         if OX >= 256 then
           Dec(OX, 512);
         var Affine := A and $100 <> 0;
+        // A bank captured by engine A can be displayed as a grid of bitmap
+        // objects on engine B. Resolve each contiguous run only once.
+        if (Mode = 3) and not Affine and (MosaicX = 1) and (B and $3000 = 0) then
+        begin
+          var Address: Cardinal := $06400000 + Cardinal(E) * $200000;
+          if D and $40 <> 0 then
+            Inc(Address, Cardinal(C and $3FF) * (128 shl ((D shr 22) and 1)) + Cardinal(OY * W) * 2)
+          else
+          begin
+            var Mask := 15;
+            if D and $20 <> 0 then
+              Mask := 31;
+            Inc(Address, Cardinal((C and Mask) * $10 + ((C and $3FF) and not Mask) * $80 + OY * (Mask + 1) * 16));
+          end;
+          var Memory := DirectMemory(Address, 0);
+          if (Memory <> nil) and (Integer(Address and $3FFF) + W * 2 <= $4000) then
+          begin
+            var First := Integer((NativeUInt(Memory) - NativeUInt(@VRAM[0])) shr 1);
+            for var PX := Max(0, OX) to Min(255, OX + W - 1) do
+            begin
+              if Priority > ObjPriorities[PX] then
+                Continue;
+              var Color := PWord(Memory + (PX - OX) * 2)^;
+              if Color and $8000 = 0 then
+                Continue;
+              ObjColors[PX] := Color;
+              if Length(CaptureMap) <> 0 then
+                FLayerSource[4, PX] := CaptureOrigin(First + PX - OX, Color);
+              ObjPriorities[PX] := Priority;
+              ObjSemi[PX] := True;
+              ObjAlpha[PX] := (C shr 12) + 1;
+            end;
+            Continue;
+          end;
+        end;
         var PA, PC, CenterX, BaseTX, BaseTY: Integer;
         if Affine then
         begin
@@ -1063,6 +1240,24 @@ begin
       end;
 
     var Backdrop := Palette16(E * $400);
+    var Blend := Register16(E, $50);
+    var Master := Register16(E, $6C);
+    var LayerMask := D and $FF00;
+    if (E = 1) and (Power and 1 <> 0) and (D and $30000 <> 0) and (D and $80 = 0) and
+      (Blend and $A0 = 0) and (Master = 0) and
+      ((LayerMask = $1000) or (LayerMask = $800) or (LayerMask = $400)) then
+    begin
+      if LayerMask = $1000 then
+        SingleLayer(ObjColors, 4, OutputY, Backdrop, Blend)
+      else
+      begin
+        var BG := 2 + Ord(LayerMask = $800);
+        BGLine(E, BG, Y, Background);
+        SingleLayer(Background, BG, OutputY, Backdrop, Blend);
+      end;
+      AdvanceAffine(E);
+      Continue;
+    end;
     for var X := 0 to 255 do
     begin
       Colors[X] := Backdrop;
@@ -1116,13 +1311,11 @@ begin
           end;
         end;
       end;
-    var Blend := Register16(E, $50);
     var BlendMode := (Blend shr 6) and 3;
     var EVA := Min(16, Register16(E, $52) and 31);
     var EVB := Min(16, (Register16(E, $52) shr 8) and 31);
     var EVY := Min(16, Register16(E, $54) and 31);
     var Scroll3D := Register16(0, $10) and $1FF;
-    var Master := Register16(E, $6C);
     var MasterMode := Master shr 14;
     var MasterFactor := Min(16, Master and 31);
     var DisplayMode := (D shr 16) and 3;
@@ -1214,7 +1407,7 @@ begin
           Line.Effects := MasterEffect;
           if (Length(CaptureMap) <> 0) and not ForcedWhite and (DisplayMode = 2) and VRAMMapped then
           begin
-            var Origin := CapturedPixel($06800000 + VRAMOffset + Cardinal(X) * 2, Color);
+            var Origin := CaptureOrigin((VRAMOffset shr 1) + Cardinal(X), Color);
             if Origin <> 0 then
               Line.Layer := $10000 or Origin;
           end;
@@ -1246,9 +1439,7 @@ begin
     end;
     if E = 0 then
       CaptureLine(Y);
-    for var B := 0 to 1 do
-      for var Axis := 0 to 1 do
-        Inc(FAffine[E, B, Axis], Signed16(Register16(E, $22 + B * 16 + Axis * 4)));
+    AdvanceAffine(E);
   end;
   FLastLine := Y;
 end;

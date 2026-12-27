@@ -2107,7 +2107,7 @@ begin
 
   if AllowJit and not Pending and RunBlock(CPU) then
     Exit;
-  var Cycles := Processor.Step(Pending and (FIME[CPU] <> 0));
+  var Cycles := Processor.StepTwoStage(Pending and (FIME[CPU] <> 0));
   if Cycles < 1 then
     Cycles := 1;
   {$IFDEF CPUX86}

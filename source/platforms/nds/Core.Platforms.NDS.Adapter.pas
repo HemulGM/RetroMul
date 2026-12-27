@@ -385,6 +385,9 @@ begin
       end;
       {$ENDIF}
       Performance := TEmulationPerformanceHints.Create(Round(1000000000.0 / FrameRate), 'Nintendo DS', True);
+      {$IFDEF MSWINDOWS}
+      Performance.PrioritizeWorker := True;
+      {$ENDIF}
       while not Terminated do
       begin
         var RestoredState := False;

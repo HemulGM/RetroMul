@@ -103,7 +103,6 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     procedure StepARM(Op: Cardinal);
     procedure StepThumb(Op: Word);
     function StepARMv5(Op: Cardinal): Boolean;
-    function StepTwoStage(IRQ: Boolean): Integer;
     function AddFlags(A, B, Carry: Cardinal): Cardinal;
     procedure BranchExchange(Value: Cardinal);
     function Condition(Code: Integer): Boolean; inline;
@@ -120,6 +119,8 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     procedure InvalidateInstructionPage;
     procedure InvalidateMemoryPages;
     function Step(IRQ: Boolean): Integer;
+    // For cores that supply IRQ at instruction boundaries and never set IRQSample.
+    function StepTwoStage(IRQ: Boolean): Integer;
     function CachedInstruction: PByte; inline;
     function MatchesTwoStage(Code: PByte): Boolean; inline;
     procedure FinishTwoStage(PC: Cardinal; Code: PByte; Sequential: Boolean); inline;

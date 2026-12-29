@@ -95,14 +95,28 @@ begin
     Exit;
   Frame.Pixels := nil;
   SetLength(Frame.Pixels, Frame.Width * Frame.Height);
-  if Gap > 0 then
-    for var I := 0 to High(Frame.Pixels) do
+  // Both screens cover the output except for the gap. Avoid painting over
+  // the full scaled frame immediately before copying the LCDs into it.
+  var Half := Length(Source.Pixels) div 2;
+  var Space := Gap * Scale;
+  if Mode = TNDSDisplayMode.Stacked then
+  begin
+    var Next := Half + Space * Frame.Width;
+    Move(Source.Pixels[0], Frame.Pixels[0], Half * SizeOf(TAlphaColor));
+    for var I := Half to Next - 1 do
       Frame.Pixels[I] := TAlphaColors.Black;
-  var Bounds := Screens;
-  for var Screen := 0 to 1 do
-    for var Y := 0 to 192 * Scale - 1 do
-      Move(Source.Pixels[(Screen * 192 * Scale + Y) * Source.Width],
-        Frame.Pixels[(Bounds[Screen].Top + Y) * Frame.Width + Bounds[Screen].Left], Source.Width * SizeOf(TAlphaColor));
+    Move(Source.Pixels[Half], Frame.Pixels[Next], Half * SizeOf(TAlphaColor));
+    Exit;
+  end;
+  for var Y := 0 to Frame.Height - 1 do
+  begin
+    var Row := Y * Frame.Width;
+    var Start := Y * Source.Width;
+    Move(Source.Pixels[Start], Frame.Pixels[Row], Source.Width * SizeOf(TAlphaColor));
+    for var I := 0 to Space - 1 do
+      Frame.Pixels[Row + Source.Width + I] := TAlphaColors.Black;
+    Move(Source.Pixels[Half + Start], Frame.Pixels[Row + Source.Width + Space], Source.Width * SizeOf(TAlphaColor));
+  end;
 end;
 
 end.

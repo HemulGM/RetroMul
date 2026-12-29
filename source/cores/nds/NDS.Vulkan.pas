@@ -150,7 +150,10 @@ begin
   FTextures := TDictionary<TTextureKey, TTexture>.Create;
   FTriangles := FDevice.CreateBuffer(MaxTriangles * SizeOf(TTriangle), vbkUpload);
   FBins := FDevice.CreateBuffer((MaxTriangles * TileCount + TileCount + 1 + ShadingWords) * 4, vbkUpload);
-  FAtlas := FDevice.CreateBuffer(AtlasTexels * 4, vbkShared);
+  // Alternating screens can evict each other's textures on every draw.
+  // Grow with the texture scale while keeping the atlas within 128 MiB.
+  var Capacity := Max(AtlasTexels, Min(32, Sqr(FTextureScale)) * 1024 * 1024);
+  FAtlas := FDevice.CreateBuffer(Capacity * 4, vbkShared);
   FGeometry := FDevice.CreateKernel(Shader(True), 4, SizeOf(TLayerState));
   FGeometry.Bind(0, FTriangles);
   FGeometry.Bind(1, FBins);
@@ -286,7 +289,7 @@ begin
     if (FTextureScale > 1) and (W * H * Sqr(FTextureScale) <= AtlasTexels div 2) then
       Item.Factor := FTextureScale;
     var Size := W * H * Sqr(Item.Factor);
-    if FUsed + Size > AtlasTexels then
+    if UInt64(FUsed + Size) * 4 > FAtlas.Size then
       Exit(False);
     Item.Offset := FUsed;
     Inc(FUsed, Size);

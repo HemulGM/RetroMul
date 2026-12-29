@@ -24,6 +24,9 @@ type
 
   TNDSVideo = class
   private
+    FLastObjects: array[0..1023] of Byte;
+    FObjectLines: array[0..383] of Byte;
+    FObjectLinesValid: Boolean;
     FBankControl: array[0..8] of Byte;
     FCaptureActive: Boolean;
     FAffine: array[0..1, 0..1, 0..1] of Int64;
@@ -47,6 +50,9 @@ type
     function BankAddress(Bank, CPU: Integer): Int64;
     procedure BGAffineLine(Engine, BG, Y: Integer; DisplayControl: Cardinal; out Line: TNDSPixelLine);
     procedure BGLine(Engine, BG, Y: Integer; out Line: TNDSPixelLine);
+    function EmptyOverlay(BG, Y: Integer; D: Cardinal): Boolean;
+    function ObjectsOnLine(Y: Integer): Boolean;
+    procedure GeometryLine(Y, OutputY: Integer; D: Cardinal; Backdrop: Word);
     function Register16(Engine, Offset: Integer): Word; inline;
     function Register32(Engine, Offset: Integer): Cardinal; inline;
     function Read16(Address: Cardinal): Word;
@@ -162,7 +168,7 @@ begin
     if Mapping = 0 then
       Continue;
     var Start := BankStart[I];
-    if Changed or not CompareMem(@VRAM[Start], @Previous[Start], BankSize[I]) then
+    if Changed or not NDSBuffersEqual(@VRAM[Start], @Previous[Start], BankSize[I]) then
     begin
       Move(VRAM[Start], Previous[Start], BankSize[I]);
       Result := False;
@@ -653,6 +659,116 @@ begin
   end;
 end;
 
+function TNDSVideo.EmptyOverlay(BG, Y: Integer; D: Cardinal): Boolean;
+begin
+  // A 256-wide map can repeat one transparent tile across a row.
+  // Inspect the current mapping and tile bytes again on every scanline.
+  Result := False;
+  var C := Register16(0, 8 + BG * 2);
+  var Extended := (BG = 3) and (D and 7 = 3);
+  if Extended then
+  begin
+    // With no vertical step, the entire affine line samples one tile row.
+    if (C and $C0C0 <> $4000) or (Register16(0, $34) <> 0) then
+      Exit;
+    Y := Integer(FAffine[0, 1, 1] shr 8);
+    if C and $2000 <> 0 then
+      Y := Y and 255
+    else if (Y < 0) or (Y >= 256) then
+      Exit(True);
+  end
+  else
+  begin
+    if C and $C0C0 <> 0 then
+      Exit;
+    Y := (Y + Register16(0, $12 + BG * 4)) and 255;
+  end;
+  var Map := DirectMemory($06000000 + ((D shr 27) and 7) * $10000 +
+    Cardinal(((C shr 8) and 31) * $800 + (Y shr 3) * 64), 0);
+  if (Map = nil) or not NDSBuffersEqual(Map, Map + 2, 62) then
+    Exit;
+  var Tile := PWord(Map)^;
+  if Tile and $800 <> 0 then
+    Y := Y xor 7;
+  var Stride := 4 shl Ord(Extended);
+  var Row := DirectMemory($06000000 + ((D shr 24) and 7) * $10000 +
+    Cardinal(((C shr 2) and 15) * $4000 + ((Tile and $3FF) * 8 + (Y and 7)) * Stride), 0);
+  if Row <> nil then
+    if Extended then
+      Result := PUInt64(Row)^ = 0
+    else
+      Result := PCardinal(Row)^ = 0;
+end;
+
+procedure TNDSVideo.GeometryLine(Y, OutputY: Integer; D: Cardinal; Backdrop: Word);
+begin
+  // BG0 is the only visible layer. Display capture still takes the mixed
+  // graphics line even when the LCD itself is showing a previous VRAM bank.
+  var FromBank := D and $30000 = $20000;
+  var Bank := Integer((D shr 18) and 3);
+  var Offset := Bank * $20000 + Y * 512;
+  var Mapped := FBankControl[Bank] and $87 = $80;
+  var Line: PNDSDisplayPixel := nil;
+  if Length(Display) <> 0 then
+    Line := @Display[OutputY * 256];
+  for var X := 0 to 255 do
+  begin
+    var I := Y * 256 + X;
+    var A := Integer(Geometry.Alpha[I]) + 1;
+    var Color := Backdrop;
+    var Top := Backdrop;
+    var Layer: Cardinal := 0;
+    var Effect: Cardinal := 0;
+    if A > 1 then
+    begin
+      Top := Geometry.Pixels[I];
+      Color := Top and $7FFF;
+      if A < 32 then
+      begin
+        var B := 32 - A;
+        var RB := ((Top and $7C1F) * A + (Backdrop and $7C1F) * B) shr 5;
+        var Green := ((Top and $03E0) * A + (Backdrop and $03E0) * B) shr 5;
+        Color := (RB and $7C1F) or (Green and $03E0);
+      end;
+      Layer := $10000 or Cardinal(I);
+      Effect := 4 or (A shl 3);
+    end;
+    FGraphicsLine[X] := Color or $8000;
+    if FCaptureActive and (Length(CaptureMap) <> 0) then
+      FCaptureSource[X] := Cardinal((I + 1) * Ord(A > 1));
+    if FromBank then
+    begin
+      Color := 0;
+      if Mapped then
+        Color := PWord(@VRAM[Offset + X * 2])^;
+    end;
+    if Line <> nil then
+    begin
+      if FromBank then
+      begin
+        Line.Colors := Color;
+        Line.Effects := 0;
+        Line.Layer := 0;
+        if Mapped and (Length(CaptureMap) <> 0) then
+        begin
+          var Origin := CaptureOrigin((Offset shr 1) + X, Color);
+          if Origin <> 0 then
+            Line.Layer := $10000 or Origin;
+        end;
+      end
+      else
+      begin
+        Line.Colors := Cardinal(Top) or (Cardinal(Backdrop) shl 16);
+        Line.Effects := Effect;
+        Line.Layer := Layer;
+      end;
+      Inc(Line);
+    end;
+    Pixels[OutputY * 256 + X] := RGB555ToARGB[Color and $7FFF];
+  end;
+  CaptureLine(Y);
+end;
+
 procedure TNDSVideo.BGLine(Engine, BG, Y: Integer; out Line: TNDSPixelLine);
 begin
   var D := Register32(Engine, 0);
@@ -937,10 +1053,34 @@ begin
   end;
 end;
 
+const
+  ObjHeight: array[0..2, 0..3] of Integer = ((8, 16, 32, 64), (8, 8, 16, 32), (16, 32, 32, 64));
+
+function TNDSVideo.ObjectsOnLine(Y: Integer): Boolean;
+begin
+  // Engine A can capture a clean geometry line when no sprite intersects
+  // it. Recheck OAM on each scanline, including changes made by DMA.
+  if not FObjectLinesValid or not NDSBuffersEqual(@OAM[0], @FLastObjects[0], SizeOf(FLastObjects)) then
+  begin
+    Move(OAM[0], FLastObjects[0], SizeOf(FLastObjects));
+    FillChar(FObjectLines, SizeOf(FObjectLines), 0);
+    for var N := 0 to 127 do
+    begin
+      var A := OAM16(N * 8);
+      if (A and $300 = $200) or (A shr 14 = 3) then
+        Continue;
+      var B := OAM16(N * 8 + 2);
+      var H := ObjHeight[A shr 14, B shr 14] shl Ord(A and $300 = $300);
+      FillChar(FObjectLines[A and 255], H, 1);
+    end;
+    FObjectLinesValid := True;
+  end;
+  Result := (FObjectLines[Y] <> 0) or ((Y < 128) and (FObjectLines[Y + 256] <> 0));
+end;
+
 procedure TNDSVideo.RenderLine(Y: Integer);
 const
   ObjWidth: array[0..2, 0..3] of Integer = ((8, 16, 32, 64), (16, 32, 32, 64), (8, 8, 16, 32));
-  ObjHeight: array[0..2, 0..3] of Integer = ((8, 16, 32, 64), (8, 8, 16, 32), (16, 32, 32, 64));
 var
   Colors, Below: array[0..255] of Word;
   Priorities, Layers, BelowLayers: array[0..255] of Byte;
@@ -1053,8 +1193,6 @@ begin
   for var E := 0 to 1 do
   begin
     var D := Register32(E, 0);
-    if Length(CaptureMap) <> 0 then
-      FillChar(FLayerSource, SizeOf(FLayerSource), 0);
     var OutputY := Y + E * 192;
     if Power and $8000 = 0 then
       OutputY := Y + (1 - E) * 192;
@@ -1070,6 +1208,27 @@ begin
         for var X := 0 to Count - 1 do
           FFIFOLine[X] := FIFOPixel;
     end;
+    var Backdrop := Palette16(E * $400);
+    var Blend := Register16(E, $50);
+    var Master := Register16(E, $6C);
+    var LayerMask := D and $FF00;
+    if (E = 0) and (D and 7 in [0, 3]) then
+      for var BG := 1 to 3 do
+        if (LayerMask and (Cardinal($100) shl BG) <> 0) and EmptyOverlay(BG, Y, D) then
+          LayerMask := LayerMask and not (Cardinal($100) shl BG);
+    if (E = 0) and (Power and 1 <> 0) and (D and $88 = 8) and
+      (LayerMask and $F00 = $100) and
+      ((D shr 16 and 3) in [1, 2]) and (Master = 0) and (Blend and $2020 = $2000) and
+      (Register16(0, $10) and $1FF = 0) and ((D and $E000 = 0) or
+      ((Register16(0, $4A) and $21 = $21) and (Register32(0, $44) = 0))) and
+      ((D and $1000 = 0) or not ObjectsOnLine(Y)) then
+    begin
+      GeometryLine(Y, OutputY, D, Backdrop);
+      AdvanceAffine(E);
+      Continue;
+    end;
+    if Length(CaptureMap) <> 0 then
+      FillChar(FLayerSource, SizeOf(FLayerSource), 0);
     FillChar(ObjWindow, SizeOf(ObjWindow), 0);
     FillChar(ObjColors, SizeOf(ObjColors), $FF);
     FillChar(ObjPriorities, SizeOf(ObjPriorities), 4);
@@ -1239,10 +1398,6 @@ begin
         end;
       end;
 
-    var Backdrop := Palette16(E * $400);
-    var Blend := Register16(E, $50);
-    var Master := Register16(E, $6C);
-    var LayerMask := D and $FF00;
     if (E = 1) and (Power and 1 <> 0) and (D and $30000 <> 0) and (D and $80 = 0) and
       (Blend and $A0 = 0) and (Master = 0) and
       ((LayerMask = $1000) or (LayerMask = $800) or (LayerMask = $400)) then
@@ -1285,7 +1440,7 @@ begin
         ApplyWindow(E, 0);
     end;
     for var BG := 3 downto 0 do
-      if (D and (Cardinal($100) shl BG) <> 0) then
+      if (LayerMask and (Cardinal($100) shl BG) <> 0) then
       begin
         BGLine(E, BG, Y, Background);
         var Priority := BGPriority[BG];
@@ -1378,7 +1533,15 @@ begin
         end;
       end;
       if E = 0 then
+      begin
         FGraphicsLine[X] := Color or $8000;
+        if FCaptureActive and (Length(CaptureMap) <> 0) then
+        begin
+          FCaptureSource[X] := 0;
+          if (D and 8 <> 0) and (Layers[X] = 0) and (GX < 256) then
+            FCaptureSource[X] := Y * 256 + GX + 1;
+        end;
+      end;
       if ForcedWhite then
         Color := $7FFF
       else if E = 0 then
@@ -1394,12 +1557,6 @@ begin
         end;
       if Line <> nil then
       begin
-        if (E = 0) and FCaptureActive then
-        begin
-          FCaptureSource[X] := 0;
-          if (D and 8 <> 0) and (Layers[X] = 0) and (GX < 256) then
-            FCaptureSource[X] := Y * 256 + GX + 1;
-        end;
         Line.Layer := 0;
         if ForcedWhite or ((E = 0) and (DisplayMode <> 1)) then
         begin

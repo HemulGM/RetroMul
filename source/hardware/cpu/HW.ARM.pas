@@ -121,9 +121,13 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     function Step(IRQ: Boolean): Integer;
     // For cores that supply IRQ at instruction boundaries and never set IRQSample.
     function StepTwoStage(IRQ: Boolean): Integer;
+    function NextOpcode: Cardinal; inline;
     function CachedInstruction: PByte; inline;
-    function MatchesTwoStage(Code: PByte): Boolean; inline;
+    function MatchesTwoStage(Code: PByte): Boolean; {$IF NOT (DEFINED(MSWINDOWS) AND DEFINED(CPUX64))}inline;{$ENDIF}
     procedure FinishTwoStage(PC: Cardinal; Code: PByte; Sequential: Boolean); inline;
+    procedure FinishMappedTwoStage(PC: Cardinal; Code: PByte; FetchState: Integer);
+    procedure RefillTwoStage;
+    function BranchCode: PByte;
     procedure SetStatus(Value: Cardinal);
     procedure SerializeState(State: TStateArchive);
     procedure Capture(out State: TARMCheckpoint); inline;
@@ -1606,6 +1610,48 @@ begin
   FFetchSequential := True;
 end;
 
+procedure TARMProcessor.RefillTwoStage;
+begin
+  // A compiled branch already charged both fetches to its cycle count.
+  FBusCount := 0;
+  Refill;
+end;
+
+function TARMProcessor.BranchCode: PByte;
+begin
+  // The next block checks the actual bytes of its target. On a directly
+  // mapped page, materialize the fetch pair only when returning to the bus.
+  var Thumb := PSR and $20;
+  var PC := R[15] and not Cardinal(3 - (Thumb shr 4));
+  var Page := PC and $FFFFC000;
+  if (PC and $FFF <= $FF8) and Assigned(FCodePageRead) then
+  begin
+    if FCodePageTag <> Page then
+    begin
+      if FCodeAccessFlag <> nil then
+        FCodeAccessFlag^ := True;
+      FCodePage := FCodePageRead(Page);
+      if FCodePage <> nil then
+        FCodePageTag := Page
+      else
+        FCodePageTag := $FFFFFFFF;
+    end;
+    if FCodePageTag = Page then
+    begin
+      FPipelineThumb := Thumb;
+      R[15] := PC;
+      Exit(FCodePage + (PC and $3FFF));
+    end;
+  end;
+  RefillTwoStage;
+  Result := nil;
+end;
+
+function TARMProcessor.NextOpcode: Cardinal;
+begin
+  Result := FPipeline[0];
+end;
+
 function TARMProcessor.CachedInstruction: PByte;
 begin
   Result := nil;
@@ -1615,6 +1661,39 @@ end;
 
 // A write to code does not replace instructions already fetched by the CPU.
 function TARMProcessor.MatchesTwoStage(Code: PByte): Boolean;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+asm
+  .NOFRAME
+  XOR EAX, EAX
+  CMP BYTE PTR [RCX].TARMProcessor.FPipelineValid, 0
+  JE @@Done
+  MOV R8D, DWORD PTR [RCX].TARMProcessor.R + 60
+  CMP DWORD PTR [RCX].TARMProcessor.FPipelinePC, R8D
+  JNE @@Done
+  CMP DWORD PTR [RCX].TARMProcessor.FLDMGlitch, 0
+  JNE @@Done
+  CMP QWORD PTR [RCX].TARMProcessor.FIRQSample, 0
+  JNE @@Done
+  MOV R8D, DWORD PTR [RCX].TARMProcessor.PSR
+  AND R8D, $20
+  CMP R8D, DWORD PTR [RCX].TARMProcessor.FPipelineThumb
+  JNE @@Done
+  TEST R8D, R8D
+  JNZ @@Thumb
+  MOV R8, QWORD PTR [RCX].TARMProcessor.FPipeline
+  CMP R8, [RDX]
+  SETE AL
+  JMP @@Done
+@@Thumb:
+  MOVZX R8D, WORD PTR [RDX]
+  CMP R8D, DWORD PTR [RCX].TARMProcessor.FPipeline
+  JNE @@Done
+  MOVZX R8D, WORD PTR [RDX+2]
+  CMP R8D, DWORD PTR [RCX].TARMProcessor.FPipeline + 4
+  SETE AL
+@@Done:
+end;
+{$ELSE}
 begin
   Result := FPipelineValid and (FPipelinePC = R[15]) and (FPipelineThumb = PSR and $20) and
     (FLDMGlitch = 0) and not Assigned(FIRQSample);
@@ -1623,6 +1702,22 @@ begin
       Result := (FPipeline[0] = PCardinal(Code)^) and (FPipeline[1] = PCardinal(Code + 4)^)
     else
       Result := (FPipeline[0] = PWord(Code)^) and (FPipeline[1] = PWord(Code + 2)^);
+end;
+{$ENDIF}
+
+procedure TARMProcessor.FinishMappedTwoStage(PC: Cardinal; Code: PByte; FetchState: Integer);
+begin
+  // A native chain may have crossed several cached instruction pages.
+  // Only the final fetch pair must become visible to the interpreter.
+  if Assigned(FCodePageRead) and (FCodePageTag <> $FFFFFFFF) then
+  begin
+    FCodePageTag := PC and $FFFFC000;
+    FCodePage := Code - (PC and $3FFF);
+  end;
+  FPipelineThumb := PSR and $20;
+  FinishTwoStage(PC, Code, FetchState = 1);
+  if (FetchState = 2) and (FCodeAccessFlag <> nil) then
+    FCodeAccessFlag^ := True;
 end;
 
 procedure TARMProcessor.FinishTwoStage(PC: Cardinal; Code: PByte; Sequential: Boolean);

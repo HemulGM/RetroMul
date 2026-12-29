@@ -55,8 +55,9 @@ type
     FTouchX, FTouchY: Integer;
     FPen, FPaused, FReset, FAvailable, FAudioEnabled, FFaulted: Boolean;
     FVolume: Single;
-    FFrame: TEmulatorFrame;
+    FFrame, FSpare: TEmulatorFrame;
     FError, FAudioError, FSaveError: string;
+    function ExchangeFrame(var Frame: TEmulatorFrame; Recycle: Boolean): Boolean;
     procedure Persist;
   protected
     procedure Execute; override;
@@ -89,6 +90,7 @@ type
     FPaused, FPointerValid, FPen: Boolean;
     FPointerX, FPointerY: Integer;
     FSourceFrame: TEmulatorFrame;
+    FSourceShared: Boolean;
     FPresentedLayout: TNDSDisplayLayout;
     FSavePath, FSnapshotDirectory, FError, FAudioError: string;
     procedure Configure;
@@ -540,7 +542,13 @@ begin
           Break;
         var Frame: TEmulatorFrame;
         Frame.FrameNumber := FConsole.FrameNumber;
-        Frame.Pixels := nil;
+        FLock.Acquire;
+        try
+          Frame.Pixels := FSpare.Pixels;
+          FSpare.Pixels := nil;
+        finally
+          FLock.Release;
+        end;
         {$IFDEF VULKAN_PRESENT}
         if (GPU = nil) or not GPU.ReadFrame(Frame) then
         {$ENDIF}
@@ -672,12 +680,23 @@ end;
 
 function TNDSWorker.TryGetFrame(out Frame: TEmulatorFrame): Boolean;
 begin
+  Frame := Default(TEmulatorFrame);
+  Result := ExchangeFrame(Frame, False);
+end;
+
+function TNDSWorker.ExchangeFrame(var Frame: TEmulatorFrame; Recycle: Boolean): Boolean;
+begin
   FLock.Acquire;
   try
     Result := FAvailable;
     if Result then
     begin
+      // Only the adapter's private readback can be returned. A frame shared
+      // with the frontend may survive a layout change or a snapshot request.
+      if Recycle then
+        FSpare.Pixels := Frame.Pixels;
       Frame := FFrame;
+      FFrame.Pixels := nil;
       FAvailable := False;
     end;
   finally
@@ -769,6 +788,7 @@ begin
   if FWorker <> nil then
     Exit;
   FSourceFrame := Default(TEmulatorFrame);
+  FSourceShared := False;
   FPresentedLayout := FConfigObject.DisplayLayout;
   FWorker := TNDSWorker.Create(FData, FConfigObject.SaveSize, FStorage, FSavePath, FSnapshotDirectory, FConfigObject);
   Configure;
@@ -858,15 +878,16 @@ begin
   Result := False;
   if FWorker = nil then
     Exit;
-  var Source: TEmulatorFrame;
-  var NewFrame := FWorker.TryGetFrame(Source);
+  var NewFrame := FWorker.ExchangeFrame(FSourceFrame, not FSourceShared);
   if NewFrame then
-    FSourceFrame := Source;
+    FSourceShared := False;
   var Layout := FConfigObject.DisplayLayout;
   Layout.Scale := FSourceFrame.Width div 256;
   if (Length(FSourceFrame.Pixels) = 0) or (not NewFrame and Layout.SameAs(FPresentedLayout)) then
     Exit;
   Layout.Compose(FSourceFrame, Frame);
+  if Pointer(Frame.Pixels) = Pointer(FSourceFrame.Pixels) then
+    FSourceShared := True;
   // Pointer coordinates refer to the frame actually delivered to the frontend,
   // including while paused and immediately after a live layout change.
   FPresentedLayout := Layout;

@@ -17,7 +17,7 @@ type
       end;
       TTexture = record
         Source: TArray<Cardinal>;
-        Offset, Factor, Frame: Integer;
+        Offset, Factor, Epoch: Integer;
       end;
       TTriangle = packed record
         Vertex: array[0..2, 0..8] of Single;
@@ -33,13 +33,13 @@ type
       FDisplay, FGeometry: TVulkanKernel;
       FDraw, FCompose: TVulkanCommands;
       FScanlines, FOutput, FLayer, FTriangles, FBins, FAtlas: TVulkanBuffer;
-      FScale, FTextureScale, FFrame, FUsed: Integer;
+      FScale, FTextureScale, FUsed: Integer;
       FValidLayers: Cardinal;
       FFilter: TTexScaleFilter;
       FTextures: TDictionary<TTextureKey, TTexture>;
       FVideo: TNDSVideo;
       FPrevious: TBytes;
-      FUnchanged: Boolean;
+      FTextureEpoch: Integer;
       FScratch, FMask: TArray<Cardinal>;
       FPending, FValid, FReady, FComposing: Boolean;
       FError: string;
@@ -257,14 +257,10 @@ begin
     Key.MaskPalette := Mask.Palette;
   end;
   var Found := FTextures.TryGetValue(Key, Item);
-  if Found and (Item.Frame = FFrame) then
+  // Alternating screens often use disjoint textures. A cached entry stays
+  // valid across any number of draws until texture or palette VRAM changes.
+  if Found and (Item.Epoch = FTextureEpoch) then
     Exit(True);
-  if Found and FUnchanged and (Item.Frame = FFrame - 1) then
-  begin
-    Item.Frame := FFrame;
-    FTextures.AddOrSetValue(Key, Item);
-    Exit(True);
-  end;
   var W := 8 shl ((P.Texture shr 20) and 7);
   var H := 8 shl ((P.Texture shr 23) and 7);
   G.DecodeTexture(P.Texture, P.Palette, FScratch);
@@ -277,9 +273,9 @@ begin
       else
         FScratch[I] := FScratch[I] and $FFFFFF;
   end;
-  if Found and CompareMem(@FScratch[0], @Item.Source[0], W * H * 4) then
+  if Found and NDSBuffersEqual(@FScratch[0], @Item.Source[0], W * H * 4) then
   begin
-    Item.Frame := FFrame;
+    Item.Epoch := FTextureEpoch;
     FTextures.AddOrSetValue(Key, Item);
     Exit(True);
   end;
@@ -298,7 +294,7 @@ begin
     // Keep dynamic textures native without relocating any live atlas entries.
     Item.Factor := 1;
   Item.Source := Copy(FScratch, 0, W * H);
-  Item.Frame := FFrame;
+  Item.Epoch := FTextureEpoch;
   if Item.Factor > 1 then
   begin
     var Dest := PCardinal(FAtlas.Data + Item.Offset * 4);
@@ -348,8 +344,8 @@ begin
   // Edge marking and rear-plane images use the native layer.
   if (G.PreparedCount = 0) or (G.PreparedCount > MaxTriangles) or (G.Control and $4020 <> 0) then
     Exit;
-  Inc(FFrame);
-  FUnchanged := FVideo.UpdateTextureSnapshot(FPrevious);
+  if not FVideo.UpdateTextureSnapshot(FPrevious) then
+    Inc(FTextureEpoch);
   FillChar(Cursor, SizeOf(Cursor), 0);
   var Target := PTriangle(FTriangles.Data);
   for var I := 0 to G.PreparedCount - 1 do

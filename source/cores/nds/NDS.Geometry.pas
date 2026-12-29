@@ -97,7 +97,7 @@ type
     FBuildingCount, FPendingCount, FRenderingCount: Integer;
     FSwapPending, FStackError: Boolean;
     FPositionResult: array[0..3] of Cardinal;
-    procedure SelectCommand(Command: Integer);
+    procedure SelectCommand(Command: Integer); inline;
     procedure ExecuteCommand;
     procedure Multiply(const M: TNDSMatrix);
     procedure AddVertex;
@@ -133,6 +133,7 @@ type
     procedure Reset;
     procedure SerializeState(State: TStateArchive; Version: Cardinal = 2);
     procedure FIFO(Value: Cardinal);
+    procedure FIFOBlock(Words: PCardinal; Count: Integer);
     procedure Direct(Command: Integer; Value: Cardinal);
     procedure VBlank;
     procedure SwapBuffers;
@@ -143,6 +144,8 @@ type
   end;
 
 function NDSClearZ(Value: Word): Double; inline;
+
+function NDSBuffersEqual(A, B: Pointer; Count: NativeInt): Boolean;
 
 implementation
 
@@ -305,6 +308,82 @@ const
   TextureBase = $12000000;
   PaletteBase = $13000000;
 
+function NDSBuffersEqual(A, B: Pointer; Count: NativeInt): Boolean;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+asm
+  .NOFRAME
+  // Whole banks and polygon lists usually match. Reduce four comparisons
+  // before branching, and overlap the final vector without reading past it.
+  XOR EAX, EAX
+  CMP R8, 16
+  JL @@Small
+  CMP R8, 64
+  JB @@Tail
+@@Loop:
+  MOVDQU XMM0, [RCX]
+  MOVDQU XMM1, [RDX]
+  MOVDQU XMM2, [RCX+16]
+  MOVDQU XMM3, [RDX+16]
+  PCMPEQB XMM0, XMM1
+  PCMPEQB XMM2, XMM3
+  MOVDQU XMM4, [RCX+32]
+  MOVDQU XMM5, [RDX+32]
+  PAND XMM0, XMM2
+  PCMPEQB XMM4, XMM5
+  MOVDQU XMM1, [RCX+48]
+  MOVDQU XMM3, [RDX+48]
+  PAND XMM0, XMM4
+  PCMPEQB XMM1, XMM3
+  PAND XMM0, XMM1
+  PMOVMSKB R9D, XMM0
+  CMP R9D, $FFFF
+  JNE @@Done
+  ADD RCX, 64
+  ADD RDX, 64
+  SUB R8, 64
+  JZ @@Equal
+  CMP R8, 64
+  JAE @@Loop
+@@Tail:
+  CMP R8, 16
+  JBE @@Last
+  MOVDQU XMM0, [RCX]
+  MOVDQU XMM1, [RDX]
+  PCMPEQB XMM0, XMM1
+  PMOVMSKB R9D, XMM0
+  CMP R9D, $FFFF
+  JNE @@Done
+  ADD RCX, 16
+  ADD RDX, 16
+  SUB R8, 16
+  JMP @@Tail
+@@Last:
+  MOVDQU XMM0, [RCX+R8-16]
+  MOVDQU XMM1, [RDX+R8-16]
+  PCMPEQB XMM0, XMM1
+  PMOVMSKB R9D, XMM0
+  CMP R9D, $FFFF
+  SETE AL
+  JMP @@Done
+@@Small:
+  TEST R8, R8
+  JLE @@Equal
+@@ByteLoop:
+  MOV R9B, [RCX+R8-1]
+  CMP R9B, [RDX+R8-1]
+  JNE @@Done
+  DEC R8
+  JNZ @@ByteLoop
+@@Equal:
+  MOV AL, 1
+@@Done:
+end;
+{$ELSE}
+begin
+  Result := CompareMem(A, B, Count);
+end;
+{$ENDIF}
+
 procedure Identity(out M: TNDSMatrix);
 begin
   FillChar(M, SizeOf(M), 0);
@@ -313,6 +392,38 @@ begin
 end;
 
 function Product(const A, B: TNDSMatrix): TNDSMatrix;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+asm
+  .NOFRAME
+  // Four rows in parallel, retaining the zero seed and the four ordered
+  // multiply/add pairs. Matrix storage need not be 16-byte aligned.
+  MOV RAX, RCX
+  XOR R9D, R9D
+@@Column:
+  XORPD XMM0, XMM0
+  XORPD XMM1, XMM1
+  XOR R10D, R10D
+  LEA R11, [R8+R9]
+@@Term:
+  MOVSD XMM2, [R11]
+  UNPCKLPD XMM2, XMM2
+  MOVUPD XMM3, [RDX+R10]
+  MOVUPD XMM4, [RDX+R10+16]
+  MULPD XMM3, XMM2
+  MULPD XMM4, XMM2
+  ADDPD XMM0, XMM3
+  ADDPD XMM1, XMM4
+  ADD R11, 8
+  ADD R10D, 32
+  CMP R10D, 128
+  JNE @@Term
+  MOVUPD [RCX+R9], XMM0
+  MOVUPD [RCX+R9+16], XMM1
+  ADD R9D, 32
+  CMP R9D, 128
+  JNE @@Column
+end;
+{$ELSE}
 begin
   for var C := 0 to 3 do
     for var R := 0 to 3 do
@@ -322,8 +433,42 @@ begin
         Result[C * 4 + R] := Result[C * 4 + R] + A[K * 4 + R] * B[C * 4 + K];
     end;
 end;
+{$ENDIF}
 
 function Transform(const V: TNDSVertex; const M: TNDSMatrix): TNDSVertex;
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+asm
+  .NOFRAME
+  MOV RAX, RCX
+  MOVSD XMM2, [RDX]
+  UNPCKLPD XMM2, XMM2
+  MOVUPD XMM0, [R8]
+  MOVUPD XMM1, [R8+16]
+  MULPD XMM0, XMM2
+  MULPD XMM1, XMM2
+  MOV R9D, 8
+@@Term:
+  MOVSD XMM2, [RDX+R9]
+  UNPCKLPD XMM2, XMM2
+  MOVUPD XMM3, [R8+R9*4]
+  MOVUPD XMM4, [R8+R9*4+16]
+  MULPD XMM3, XMM2
+  MULPD XMM4, XMM2
+  ADDPD XMM0, XMM3
+  ADDPD XMM1, XMM4
+  ADD R9D, 8
+  CMP R9D, 32
+  JNE @@Term
+  MOVUPD XMM2, [RDX+32]
+  MOVUPD XMM3, [RDX+48]
+  MOVSD XMM4, [RDX+64]
+  MOVUPD [RCX], XMM0
+  MOVUPD [RCX+16], XMM1
+  MOVUPD [RCX+32], XMM2
+  MOVUPD [RCX+48], XMM3
+  MOVSD [RCX+64], XMM4
+end;
+{$ELSE}
 begin
   Result := V;
   Result.X := M[0] * V.X + M[4] * V.Y + M[8] * V.Z + M[12] * V.W;
@@ -331,15 +476,15 @@ begin
   Result.Z := M[2] * V.X + M[6] * V.Y + M[10] * V.Z + M[14] * V.W;
   Result.W := M[3] * V.X + M[7] * V.Y + M[11] * V.Z + M[15] * V.W;
 end;
+{$ENDIF}
 
-function SignedBits(Value: Cardinal; Bits: Integer): Integer;
+function SignedBits(Value: Cardinal; Bits: Integer): Integer; inline;
 begin
-  Result := Integer(Value and ((Cardinal(1) shl Bits) - 1));
-  if Value and (Cardinal(1) shl (Bits - 1)) <> 0 then
-    Dec(Result, 1 shl Bits);
+  var Sign := Cardinal(1) shl (Bits - 1);
+  Result := Integer((Value and (Sign * 2 - 1)) xor Sign) - Integer(Sign);
 end;
 
-function CountParameters(Command: Integer): Integer;
+function CountParameters(Command: Integer): Integer; inline;
 begin
   Result := 1;
   case Command of
@@ -492,6 +637,49 @@ begin
     SelectCommand(Command);
     if FExpected <> 0 then
       Break;
+  end;
+end;
+
+procedure TNDSGeometry.FIFOBlock(Words: PCardinal; Count: Integer);
+begin
+  // A transfer can start or end inside a parameter list. Keep the same
+  // decoder state as individual port writes, including trailing commands.
+  while Count > 0 do
+  begin
+    if FExpected > FParameterCount then
+    begin
+      var N := Min(Count, FExpected - FParameterCount);
+      case N of
+        1:
+          FParameters[FParameterCount] := Words^;
+        2:
+          PUInt64(@FParameters[FParameterCount])^ := PUInt64(Words)^;
+      else
+        Move(Words^, FParameters[FParameterCount], N * SizeOf(Cardinal));
+      end;
+      Inc(Words, N);
+      Dec(Count, N);
+      Inc(FParameterCount, N);
+      if FParameterCount < FExpected then
+        Exit;
+      ExecuteCommand;
+    end
+    else
+    begin
+      FPackedCommands := Words^;
+      FCommandsLeft := 4;
+      Inc(Words);
+      Dec(Count);
+    end;
+    while FCommandsLeft > 0 do
+    begin
+      var Command := FPackedCommands and $FF;
+      FPackedCommands := FPackedCommands shr 8;
+      Dec(FCommandsLeft);
+      SelectCommand(Command);
+      if FExpected <> 0 then
+        Break;
+    end;
   end;
 end;
 
@@ -1046,11 +1234,54 @@ begin
 end;
 
 procedure TNDSGeometry.DecodeTexture(Texture, Palette: Cardinal; var Data: TArray<Cardinal>);
+var
+  Colors: array[0..255] of Cardinal;
 begin
   var W := 8 shl ((Texture shr 20) and 7);
   var H := 8 shl ((Texture shr 23) and 7);
   if Length(Data) < W * H then
     SetLength(Data, W * H);
+  // Atlas uploads visit each texel once in storage order. Expand indexed
+  // palettes once instead of running the coordinate sampler per pixel.
+  var Format := (Texture shr 26) and 7;
+  if Format in [2, 3, 4] then
+  begin
+    var Address := TextureBase + (Texture and $FFFF) * 8;
+    var PaletteAddress := PaletteBase + Palette * 16;
+    if Format = 2 then
+      PaletteAddress := PaletteBase + Palette * 8;
+    var Bits := 1 shl (Format - 1);
+    for var I := 0 to (1 shl Bits) - 1 do
+    begin
+      var Color := Read16(PaletteAddress + Cardinal(I * 2));
+      var RGB := Cardinal(Color and 31) or (Cardinal(Color and $3E0) shl 3) or
+        (Cardinal(Color and $7C00) shl 6);
+      Colors[I] := $FF000000 or (RGB shl 3) or ((RGB shr 2) and $070707);
+    end;
+    if Texture and $20000000 <> 0 then
+      Colors[0] := Colors[0] and $FFFFFF;
+    for var I := 0 to W * H * Bits div 8 - 1 do
+    begin
+      var PackedIndices := Read8(Address + Cardinal(I));
+      case Format of
+        2:
+          begin
+            Data[I * 4] := Colors[PackedIndices and 3];
+            Data[I * 4 + 1] := Colors[PackedIndices shr 2 and 3];
+            Data[I * 4 + 2] := Colors[PackedIndices shr 4 and 3];
+            Data[I * 4 + 3] := Colors[PackedIndices shr 6];
+          end;
+        3:
+          begin
+            Data[I * 2] := Colors[PackedIndices and 15];
+            Data[I * 2 + 1] := Colors[PackedIndices shr 4];
+          end;
+        4:
+          Data[I] := Colors[PackedIndices];
+      end;
+    end;
+    Exit;
+  end;
   FillChar(FPaletteValid, SizeOf(FPaletteValid), 0);
   for var Y := 0 to H - 1 do
     for var X := 0 to W - 1 do

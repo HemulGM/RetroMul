@@ -1,0 +1,2 @@
+NDS_DISPLAY RCDATA "NDSDisplay.pasm"
+NDS_GEOMETRY RCDATA "NDSGeometry.pasm"

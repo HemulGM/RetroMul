@@ -103,7 +103,6 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     procedure StepARM(Op: Cardinal);
     procedure StepThumb(Op: Word);
     function StepARMv5(Op: Cardinal): Boolean;
-    function StepTwoStage(IRQ: Boolean): Integer;
     function AddFlags(A, B, Carry: Cardinal): Cardinal;
     procedure BranchExchange(Value: Cardinal);
     function Condition(Code: Integer): Boolean; inline;
@@ -120,6 +119,11 @@ $6A9A, $565A, $6996, $5556, $6A99, $6659, $6A95, $6655);
     procedure InvalidateInstructionPage;
     procedure InvalidateMemoryPages;
     function Step(IRQ: Boolean): Integer;
+    // For cores that supply IRQ at instruction boundaries and never set IRQSample.
+    function StepTwoStage(IRQ: Boolean): Integer;
+    function CachedInstruction: PByte; inline;
+    function MatchesTwoStage(Code: PByte): Boolean; inline;
+    procedure FinishTwoStage(PC: Cardinal; Code: PByte; Sequential: Boolean); inline;
     procedure SetStatus(Value: Cardinal);
     procedure SerializeState(State: TStateArchive);
     procedure Capture(out State: TARMCheckpoint); inline;
@@ -1600,6 +1604,44 @@ begin
     FPipeline[2] := Fetch(ARMAdd(R[15], Size * 2), Size, True);
   FPipelineValid := True;
   FFetchSequential := True;
+end;
+
+function TARMProcessor.CachedInstruction: PByte;
+begin
+  Result := nil;
+  if FCodePageTag = R[15] and $FFFFC000 then
+    Result := FCodePage + (R[15] and $3FFF);
+end;
+
+// A write to code does not replace instructions already fetched by the CPU.
+function TARMProcessor.MatchesTwoStage(Code: PByte): Boolean;
+begin
+  Result := FPipelineValid and (FPipelinePC = R[15]) and (FPipelineThumb = PSR and $20) and
+    (FLDMGlitch = 0) and not Assigned(FIRQSample);
+  if Result then
+    if FPipelineThumb = 0 then
+      Result := (FPipeline[0] = PCardinal(Code)^) and (FPipeline[1] = PCardinal(Code + 4)^)
+    else
+      Result := (FPipeline[0] = PWord(Code)^) and (FPipeline[1] = PWord(Code + 2)^);
+end;
+
+procedure TARMProcessor.FinishTwoStage(PC: Cardinal; Code: PByte; Sequential: Boolean);
+begin
+  R[15] := PC;
+  FPipelinePC := PC;
+  FFetchSequential := Sequential;
+  if FCodeAccessFlag <> nil then
+    FCodeAccessFlag^ := Sequential;
+  if FPipelineThumb = 0 then
+  begin
+    FPipeline[0] := PCardinal(Code)^;
+    FPipeline[1] := PCardinal(Code + 4)^;
+  end
+  else
+  begin
+    FPipeline[0] := PWord(Code)^;
+    FPipeline[1] := PWord(Code + 2)^;
+  end;
 end;
 
 function TARMProcessor.StepTwoStage(IRQ: Boolean): Integer;

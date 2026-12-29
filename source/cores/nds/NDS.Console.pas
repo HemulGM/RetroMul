@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Math, HW.ARM, NDS.Cartridge, NDS.Video,
-  NDS.Sound, NDS.RTC, Core.Emulation.Types, Core.Microphone, Core.Snapshots;
+  NDS.Sound, NDS.RTC, NDS.JIT, Core.Emulation.Types, Core.Microphone, Core.Snapshots;
 
 const
   NDS_FRAME_CLOCKS = 2130 * 263;
@@ -41,6 +41,7 @@ type
       MIC_FRAME_CAPACITY = ( MIC_CLOCKS_PER_FRAME + NDS_BUS_CLOCK - 1) div NDS_BUS_CLOCK;
   private
     FCPU: array[0..1] of TARMProcessor;
+    FJit: array[0..1] of TNDSJit;
     FCallbackDepth: Integer;
     FMain: array[0..$3FFFFF] of Byte;
     FShared: array[0..$7FFF] of Byte;
@@ -148,7 +149,10 @@ type
     procedure BIOSStub(CPU: Integer);
     procedure UndefinedInstruction(CPU: Integer);
     function WaitingForInterrupt(CPU: Integer; Pending: Boolean): Boolean;
-    procedure StepCPU(CPU: Integer); inline;
+    procedure StepCPU(CPU: Integer; AllowJit: Boolean = False); inline;
+    procedure InvalidatePages(CPU: Integer);
+    function RunBlock(CPU: Integer): Boolean; inline;
+    function GetJit(CPU: Integer): TNDSJit;
     procedure CatchUpBus(Now: Int64);
     procedure SyncBus; inline;
     {$IFDEF CPUX86}
@@ -164,12 +168,14 @@ type
     Sound: TNDSSound;
     RTC: TNDSRTC;
     function ReadAchievementRAM(Address: Cardinal; Buffer: PByte; Count: Cardinal): Cardinal;
-    constructor Create(const Data: TBytes; SaveSize: Integer = 0);
+    constructor Create(const Data: TBytes; SaveSize: Integer = 0; Language: Integer = 1; const Nickname: string = '');
     destructor Destroy; override;
     procedure Reset;
     procedure SerializeState(State: TStateArchive);
     procedure Step; inline;
     procedure RunFrame;
+    procedure EnableJit(Enabled: Boolean);
+    property Jit[CPU: Integer]: TNDSJit read GetJit;
     procedure SetInput(const Buttons: TEmulatorButtons);
     procedure SetTouch(X, Y: Integer; Pressed: Boolean);
     function MicrophonePowered: Boolean;
@@ -186,7 +192,7 @@ type
 implementation
 
 uses
-  NDS.BIOS;
+  NDS.BIOS, HW.JIT;
 
 function TNDSConsole.CPU9: TARMProcessor;
 begin
@@ -343,7 +349,7 @@ begin
   PCardinal(@FIO[CPU, Offset])^ := Value;
 end;
 
-constructor TNDSConsole.Create(const Data: TBytes; SaveSize: Integer);
+constructor TNDSConsole.Create(const Data: TBytes; SaveSize, Language: Integer; const Nickname: string);
 begin
   inherited Create;
   Cartridge := TNDSCartridge.Create(Data, SaveSize);
@@ -375,12 +381,18 @@ begin
   FFirmware[$36] := $02;
   FFirmware[$3B] := 1;
   InitializeWifiCalibration;
+  var NameLength := Min(Length(Nickname), 10);
+  if (NameLength > 0) and (Ord(Nickname[NameLength]) and $FC00 = $D800) then
+    Dec(NameLength);
   for var Page := 0 to 1 do
   begin
     var P := $3FE00 + Page * $100;
     FFirmware[P] := 5;
     FFirmware[P + 2] := 1;
     FFirmware[P + 3] := 1;
+    if NameLength > 0 then
+      Move(Nickname[1], FFirmware[P + 6], NameLength * SizeOf(Char));
+    FFirmware[P + $1A] := NameLength;
     FFirmware[P + $58] := $00;
     FFirmware[P + $59] := $02;
     FFirmware[P + $5A] := $00;
@@ -393,7 +405,7 @@ begin
     FFirmware[P + $61] := $0E;
     FFirmware[P + $62] := 255;
     FFirmware[P + $63] := 191;
-    FFirmware[P + $64] := 1;
+    FFirmware[P + $64] := EnsureRange(Language, 0, 5);
     // The SDK rereads both flash pages and discards their calibration unless
     // the user-settings CRC is valid, even on a direct boot.
     FFirmware[P + $70] := Byte(Page);
@@ -415,6 +427,8 @@ end;
 
 destructor TNDSConsole.Destroy;
 begin
+  FJit[0].Free;
+  FJit[1].Free;
   RTC.Free;
   Sound.Free;
   FCPU[1].Free;
@@ -422,6 +436,30 @@ begin
   Video.Free;
   Cartridge.Free;
   inherited;
+end;
+
+function TNDSConsole.GetJit(CPU: Integer): TNDSJit;
+begin
+  Result := FJit[CPU];
+end;
+
+procedure TNDSConsole.EnableJit(Enabled: Boolean);
+begin
+  for var I := 0 to 1 do
+    if not Enabled or not JitSupported then
+      FreeAndNil(FJit[I])
+    else if FJit[I] = nil then
+    begin
+      FJit[I] := TNDSJit.Create;
+      FJit[I].Map(FCPU[I]);
+    end;
+end;
+
+procedure TNDSConsole.InvalidatePages(CPU: Integer);
+begin
+  FCPU[CPU].InvalidateMemoryPages;
+  if FJit[CPU] <> nil then
+    FJit[CPU].Map(FCPU[CPU]);
 end;
 
 procedure TNDSConsole.BIOSStub(CPU: Integer);
@@ -551,6 +589,11 @@ begin
   for var C := 0 to 1 do
   begin
     PutIO32(C, $204, $E880);
+    if FJit[C] <> nil then
+    begin
+      FJit[C].Clear;
+      FJit[C].Map(FCPU[C]);
+    end;
     FIO[C, $300] := 1;
     BIOSStub(C);
   end;
@@ -610,7 +653,7 @@ begin
       1:
         begin
           FCPControl := Value;
-          FCPU[0].InvalidateMemoryPages;
+          InvalidatePages(0);
           if Value and $2000 <> 0 then
             FCPU[0].VectorBase := $FFFF0000
           else
@@ -624,13 +667,13 @@ begin
           if O = 0 then
           begin
             FDTCMControl := Value;
-            FCPU[0].InvalidateMemoryPages;
+            InvalidatePages(0);
             BIOSStub(0);
           end
           else if O = 1 then
           begin
             FITCMControl := Value;
-            FCPU[0].InvalidateMemoryPages;
+            InvalidatePages(0);
           end;
     end;
   end;
@@ -1154,8 +1197,8 @@ begin
         if CPU = 0 then
         begin
           FWRAM := Value and 3;
-          FCPU[0].InvalidateMemoryPages;
-          FCPU[1].InvalidateMemoryPages;
+          InvalidatePages(0);
+          InvalidatePages(1);
         end;
         Exit;
       end;
@@ -2046,7 +2089,7 @@ begin
   Result := (FWaitMask[CPU] <> 0) and (FCPU[CPU].PSR and 31 <> $12) and not (Pending and (FIME[CPU] <> 0));
 end;
 
-procedure TNDSConsole.StepCPU(CPU: Integer);
+procedure TNDSConsole.StepCPU(CPU: Integer; AllowJit: Boolean);
 begin
   var Processor := FCPU[CPU];
   if (Processor.PSR and 31 = $1B) and (Processor.R[15] = Processor.VectorBase + 4) then
@@ -2056,13 +2099,15 @@ begin
   var Pending := FIE[CPU] and FIF[CPU] <> 0;
   if Pending then
     FHalted[CPU] := False;
-  if ((FWaitMask[CPU] <> 0) and WaitingForInterrupt(CPU, Pending)) or FHalted[CPU] then
+  if FHalted[CPU] or ((FWaitMask[CPU] <> 0) and WaitingForInterrupt(CPU, Pending)) then
   begin
     Inc(FCPUTime[CPU], 32);
     Exit;
   end;
 
-  var Cycles := Processor.Step(Pending and (FIME[CPU] <> 0));
+  if AllowJit and not Pending and RunBlock(CPU) then
+    Exit;
+  var Cycles := Processor.StepTwoStage(Pending and (FIME[CPU] <> 0));
   if Cycles < 1 then
     Cycles := 1;
   {$IFDEF CPUX86}
@@ -2223,13 +2268,45 @@ begin
     Result := FCPUTime[1] shr 1;
 end;
 
+function TNDSConsole.RunBlock(CPU: Integer): Boolean;
+begin
+  Result := False;
+  // Never run past the sibling core or a pending DMA, timer or display edge.
+  var Budget := FCPUTime[1 - CPU] - FCPUTime[CPU];
+  if (Budget < 3) or (FBusBudget < 2) then
+    Exit;
+  var Limit := (FBusTime + FBusBudget) * 2 - 1 - FCPUTime[CPU];
+  if Limit < Budget then
+    Budget := Limit;
+  if Budget < 3 then
+    Exit;
+  if CPU = 1 then
+    Budget := Budget shr 1;
+  if Budget < 3 then
+    Exit;
+  var Code := FCPU[CPU].CachedInstruction;
+  if Code = nil then
+    Exit;
+  var Cycles := FJit[CPU].Run(FCPU[CPU], Code, Integer(Budget));
+  if Cycles = 0 then
+    Exit;
+  Inc(FCPUTime[CPU], Cycles * (CPU + 1));
+  Result := True;
+end;
+
 procedure TNDSConsole.RunFrame;
 begin
   Sound.BeginFrame;
   FFrameComplete := False;
-  repeat
-    Step;
-  until FFrameComplete;
+  if FJit[0] = nil then
+    repeat
+      Step;
+    until FFrameComplete
+  else
+    repeat
+      StepCPU(FNextCPU, True);
+      SyncBus;
+    until FFrameComplete;
   Sound.Flush;
 end;
 
@@ -2353,6 +2430,7 @@ begin
         begin
           FillChar(FDTCM[$3E00], $200, 0);
           FCPControl := $12078;
+          InvalidatePages(0);
           C.VectorBase := $FFFF0000;
           C.SetStatus($D3);
           C.R[13] := $00803FC0;
@@ -2402,7 +2480,10 @@ begin
         if CPU = 0 then
           Address := (FDTCMControl and $FFFFF000) + $3FF8;
         if (C.R[0] <> 0) or (Number = 5) then
-          WriteBus(CPU, Address, ReadBus(CPU, Address, 4) and not Mask, 4);
+          WriteBus(CPU, Address, ReadBus(CPU, Address, 4) and not Mask, 4)
+        else if CPU = 0 then
+          // ARM9 IntrWait checks even previously latched flags only after an IRQ.
+          FHalted[CPU] := True;
         FWaitMask[CPU] := Mask;
         FIME[CPU] := 1;
       end;
@@ -2453,20 +2534,10 @@ begin
     $D:
       C.R[0] := Trunc(Sqrt(C.R[0]));
     $E:
-      begin
-        var CRC := C.R[0] and $FFFF;
-        if C.R[2] <> 0 then
-          for var i: Cardinal := 0 to C.R[2] - 1 do
-          begin
-            CRC := CRC xor ReadBus(CPU, C.R[1] + i, 1);
-            for var Bit := 0 to 7 do
-              if CRC and 1 <> 0 then
-                CRC := (CRC shr 1) xor $A001
-              else
-                CRC := CRC shr 1;
-          end;
-        C.R[0] := CRC;
-      end;
+      if CPU = 0 then
+        TNDSBIOS.CRC16(C, Read9)
+      else
+        TNDSBIOS.CRC16(C, Read7);
     $F:
       C.R[0] := 0;
     $10..$16, $18:
@@ -2475,20 +2546,11 @@ begin
       else
         TNDSBIOS.Unpack(Number, C, Read7, Write7, BIOSCall7);
     $1A:
-      C.R[0] := Trunc(Sin((C.R[0] and 63) * Pi / 128) * 32768);
+      C.R[0] := TNDSBIOS.Sine(C.R[0]);
     $1B:
-      C.R[0] := Trunc((Power(2, (C.R[0] mod 768) / 768) - 1) * 65536);
+      C.R[0] := TNDSBIOS.Pitch(C.R[0]);
     $1C:
-      begin
-        var Attenuation := 723 - Integer(Min(C.R[0], Cardinal(723)));
-        if Attenuation >= 240 then
-          Dec(Attenuation, 240)
-        else if Attenuation >= 120 then
-          Dec(Attenuation, 120)
-        else if Attenuation >= 60 then
-          Dec(Attenuation, 60);
-        C.R[0] := EnsureRange(Round(127 * Power(10, -Attenuation / 200.0)), 0, 127);
-      end;
+      C.R[0] := TNDSBIOS.Volume(C.R[0]);
     $1F:
       if CPU = 0 then
         WriteBus(0, $04000300, C.R[0], 1)
@@ -2614,6 +2676,12 @@ begin
     RefreshEventMasks(0);
     RefreshEventMasks(1);
     FNextCPU := Ord(FCPUTime[0] > FCPUTime[1]);
+    for var I := 0 to 1 do
+      if FJit[I] <> nil then
+      begin
+        FJit[I].Clear;
+        FJit[I].Map(FCPU[I]);
+      end;
     {$IFDEF CPUX86}
     UpdateClockWidth;
     {$ENDIF}

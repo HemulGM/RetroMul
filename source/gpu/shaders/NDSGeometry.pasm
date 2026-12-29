@@ -40,16 +40,16 @@ end;
 function FogDensity(Depth: Single): Cardinal;
 begin
   var Step := 1024 shr Integer((State.Control shr 8) and 15);
-  var Delta := (Depth + 1.0) * 16383.5 - Single(Bins[226]);
+  var Delta: Single := (Depth + 1.0) * 16383.5 - Single(Bins[226]);
   if Step = 0 then
   begin
     if Delta <= 0.0 then
       Exit(Bins[193] shr 16);
     Exit(Bins[224] shr 16);
   end;
-  var Position := Clamp(Delta / Single(Step) - 1.0, 0.0, 31.0);
+  var Position: Single := Clamp(Delta / Single(Step) - 1.0, 0.0, 31.0);
   var Slot := Cardinal(Position);
-  var Part := Position - Single(Slot);
+  var Part: Single := Position - Single(Slot);
   Result := Cardinal(Single(Bins[193 + Slot] shr 16) * (1.0 - Part) +
     Single(Bins[193 + Min(Slot + 1, 31)] shr 16) * Part);
 end;
@@ -59,10 +59,10 @@ procedure Main;
 begin
   var X := GlobalInvocationID.X;
   var Y := GlobalInvocationID.Y;
-  var PX := (Single(X) + 0.5) / Single(State.Scale);
-  var PY := (Single(Y) + 0.5) / Single(State.Scale);
+  var PX: Single := (Single(X) + 0.5) / Single(State.Scale);
+  var PY: Single := (Single(Y) + 0.5) / Single(State.Scale);
   var Tile := (Y div State.Scale div 16) * 16 + X div State.Scale div 16;
-  var Depth := State.ClearZ;
+  var Depth: Single := State.ClearZ;
   var Color := State.Clear and $7FFF;
   var Alpha := (State.Clear shr 16) and 31;
   var TranslucentID := Cardinal(255);
@@ -74,17 +74,17 @@ begin
   begin
     var Base := Bins[I] * 32;
     I := I + 1;
-    var Inverse := F(Base + 27);
-    var A := ((PX - F(Base + 9)) * (F(Base + 19) - F(Base + 10)) -
+    var Inverse: Single := F(Base + 27);
+    var A: Single := ((PX - F(Base + 9)) * (F(Base + 19) - F(Base + 10)) -
       (PY - F(Base + 10)) * (F(Base + 18) - F(Base + 9))) * Inverse;
-    var B := ((PX - F(Base + 18)) * (F(Base + 1) - F(Base + 19)) -
+    var B: Single := ((PX - F(Base + 18)) * (F(Base + 1) - F(Base + 19)) -
       (PY - F(Base + 19)) * (F(Base) - F(Base + 18))) * Inverse;
-    var C := 1.0 - A - B;
+    var C: Single := 1.0 - A - B;
     if (A < 0.0) or (B < 0.0) or (C < 0.0) then
       Continue;
     var Attr := Triangles[Base + 28];
-    var Reciprocal := Interpolate(Base + 3, A, B, C);
-    var Z := Interpolate(Base + 2, A, B, C);
+    var Reciprocal: Single := Interpolate(Base + 3, A, B, C);
+    var Z: Single := Interpolate(Base + 2, A, B, C);
     if (Abs(Reciprocal) < 0.000001) or (Z < -1.0) or (Z > 1.0) then
       Continue;
     if State.WBuffer <> 0 then
@@ -110,8 +110,8 @@ begin
     var PA := (Attr shr 16) and 31;
     if PA = 0 then
     begin
-      var Width := Max(F(Base), Max(F(Base + 9), F(Base + 18))) - Min(F(Base), Min(F(Base + 9), F(Base + 18)));
-      var Height := Max(F(Base + 1), Max(F(Base + 10), F(Base + 19))) - Min(F(Base + 1), Min(F(Base + 10), F(Base + 19)));
+      var Width: Single := Max(F(Base), Max(F(Base + 9), F(Base + 18))) - Min(F(Base), Min(F(Base + 9), F(Base + 18)));
+      var Height: Single := Max(F(Base + 1), Max(F(Base + 10), F(Base + 19))) - Min(F(Base + 1), Min(F(Base + 10), F(Base + 19)));
       if Min(A, Min(B, C)) * (Min(Width, Height) + 1.0) > 1.0 then
         Continue;
       PA := 31;
@@ -124,8 +124,8 @@ begin
     begin
       var W := (8 shl Integer((Tex shr 20) and 7)) * Factor;
       var H := (8 shl Integer((Tex shr 23) and 7)) * Factor;
-      var U := Interpolate(Base + 4, A, B, C) / Reciprocal;
-      var V := Interpolate(Base + 5, A, B, C) / Reciprocal;
+      var U: Single := Interpolate(Base + 4, A, B, C) / Reciprocal;
+      var V: Single := Interpolate(Base + 5, A, B, C) / Reciprocal;
       var TX := Coord(U * Single(Factor), W, Integer(Tex shr 16));
       var TY := Coord(V * Single(Factor), H, Integer(Tex shr 17));
       RGBA := Textures[Triangles[Base + 30] + Cardinal(TY * W + TX)];

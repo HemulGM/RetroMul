@@ -49,10 +49,14 @@ begin
       Below := Fragment and $7FFF;
   end;
   case Mode of
-    1: Top := Mix555(Top, Below, A, B, 4);
-    2: Top := Mix555(Top, $7FFF, 16 - A, A, 4);
-    3: Top := Mix555(Top, 0, 16 - A, A, 4);
-    4: Top := Mix555(Top, Below, A, 32 - A, 5);
+    1:
+      Top := Mix555(Top, Below, A, B, 4);
+    2:
+      Top := Mix555(Top, $7FFF, 16 - A, A, 4);
+    3:
+      Top := Mix555(Top, 0, 16 - A, A, 4);
+    4:
+      Top := Mix555(Top, Below, A, 32 - A, 5);
   end;
   var Master := (Effects shr 16) and 3;
   var Gain := (Effects shr 18) and 31;

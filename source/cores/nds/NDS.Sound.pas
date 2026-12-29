@@ -27,6 +27,15 @@ type
     FSampleClock: Int64;
     FPendingCycles: Integer;
     FDeferredCycles, FClockDeadline: Integer;
+    FClockTime, FSampleDue: Integer;
+    FReadsRAMOnly: Boolean;
+    FFirstSamplePage, FLastSamplePage: Integer;
+    FChannelDue: array[1..31] of Integer;
+    {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    procedure SetChannelDue(Index, Value: Integer);
+    {$ENDIF}
+    procedure UpdateChannel(Index: Integer); inline;
+    procedure MaterializeClocks;
     procedure ScheduleClock;
     procedure ClockBoundary;
     procedure Clock(Cycles: Integer);
@@ -47,6 +56,9 @@ type
     procedure WriteRegister(Offset: Integer; Value: Byte);
     procedure BeginFrame;
     property PendingCycles: Integer read FPendingCycles;
+    property ReadsRAMOnly: Boolean read FReadsRAMOnly;
+    property FirstSamplePage: Integer read FFirstSamplePage;
+    property LastSamplePage: Integer read FLastSamplePage;
   end;
 
 implementation
@@ -256,13 +268,113 @@ begin
     ClockBoundary;
 end;
 
+{$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+procedure TNDSSound.SetChannelDue(Index, Value: Integer);
+asm
+  .NOFRAME
+  // The array starts at node 1. Fold each sibling into the new minimum
+  // without a data-dependent branch; the low four bits still break ties.
+  LEA RCX, [RCX].TNDSSound.FChannelDue
+  MOV EDX, EDX
+  MOV [RCX+RDX*4+60], R8D
+  XOR EDX, 1
+  MOV R9D, [RCX+RDX*4+60]
+  SHR EDX, 1
+  CMP R8D, R9D
+  CMOVG R8D, R9D
+  MOV [RCX+RDX*4+28], R8D
+  XOR EDX, 1
+  MOV R9D, [RCX+RDX*4+28]
+  SHR EDX, 1
+  CMP R8D, R9D
+  CMOVG R8D, R9D
+  MOV [RCX+RDX*4+12], R8D
+  XOR EDX, 1
+  MOV R9D, [RCX+RDX*4+12]
+  SHR EDX, 1
+  CMP R8D, R9D
+  CMOVG R8D, R9D
+  MOV [RCX+RDX*4+4], R8D
+  XOR EDX, 1
+  MOV R9D, [RCX+RDX*4+4]
+  CMP R8D, R9D
+  CMOVG R8D, R9D
+  MOV [RCX], R8D
+end;
+{$ENDIF}
+
+procedure TNDSSound.UpdateChannel(Index: Integer);
+begin
+  // The leaves hold (clock, channel). Replace only the four minima on the
+  // path to the root, retaining channel order for simultaneous reads.
+  var Value := MaxInt;
+  if Channels[Index].Started then
+  begin
+    var Period := 2 * (65536 - Integer(Channels[Index].Timer));
+    Value := (FClockTime + Max(1, Period - Integer(Channels[Index].Clock))) * 16 + Index;
+  end;
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  SetChannelDue(Index, Value);
+  {$ELSE}
+  var Slot := Index + 16;
+  FChannelDue[Slot] := Value;
+  for var Level := 1 to 4 do
+  begin
+    Value := Min(Value, FChannelDue[Slot xor 1]);
+    Slot := Slot shr 1;
+    FChannelDue[Slot] := Value;
+  end;
+  {$ENDIF}
+end;
+
+procedure TNDSSound.MaterializeClocks;
+begin
+  if FClockTime = 0 then
+    Exit;
+  for var I := 0 to 15 do
+    if Channels[I].Started then
+      Inc(Channels[I].Clock, FClockTime);
+  for var I := 1 to 31 do
+    if FChannelDue[I] <> MaxInt then
+      Dec(FChannelDue[I], FClockTime * 16);
+  Dec(FSampleDue, FClockTime);
+  FClockTime := 0;
+end;
+
 procedure TNDSSound.ScheduleClock;
 begin
-  FClockDeadline := (NDS_BUS_CLOCK - Integer(FSampleClock) + NDS_SAMPLE_RATE - 1) div NDS_SAMPLE_RATE;
+  FClockTime := 0;
+  FSampleDue := (NDS_BUS_CLOCK - Integer(FSampleClock) + NDS_SAMPLE_RATE - 1) div NDS_SAMPLE_RATE;
+  for var N := 1 to 31 do
+    FChannelDue[N] := MaxInt;
+  FReadsRAMOnly := True;
+  FFirstSamplePage := 1024;
+  FLastSamplePage := -1;
   for var i := 0 to 15 do
     if Channels[i].Started then
-      FClockDeadline := Min(FClockDeadline, 2 * (65536 - Integer(Channels[i].Timer)) - Integer(Channels[i].Clock));
-  FClockDeadline := Max(1, FClockDeadline);
+    begin
+      // RAM cannot change during a dual halt or a read-only VCOUNT loop.
+      // Device-backed samples must still observe every original bus edge.
+      var C: PNDSSoundChannel := @Channels[i];
+      if C.Control shr 29 and 3 <> 3 then
+      begin
+        var EndAddress := UInt64(C.Source) + (UInt64(C.Length) + C.Loop) * 4 + 8;
+        if (C.Source < $02000000) or (EndAddress > $03000000) then
+          FReadsRAMOnly := False
+        else if C.Source shr 22 <> EndAddress shr 22 then
+        begin
+          FFirstSamplePage := 0;
+          FLastSamplePage := 1023;
+        end
+        else
+        begin
+          FFirstSamplePage := Min(FFirstSamplePage, Integer(C.Source shr 12 and $3FF));
+          FLastSamplePage := Max(FLastSamplePage, Integer(EndAddress shr 12 and $3FF));
+        end;
+      end;
+      UpdateChannel(i);
+    end;
+  FClockDeadline := Min(FSampleDue, FChannelDue[1] shr 4);
 end;
 
 procedure TNDSSound.ClockBoundary;
@@ -286,37 +398,45 @@ begin
   FDeferredCycles := 0;
   if Cycles <> 0 then
     Clock(Cycles);
+  MaterializeClocks;
 end;
 
 procedure TNDSSound.Clock(Cycles: Integer);
 begin
-  while Cycles > 0 do
+  // Between register accesses keep the clocks relative to a common origin.
+  // Only a channel whose deadline was reached needs to touch sample RAM.
+  var Target := FClockTime + Cycles;
+  while True do
   begin
-    // The next sample/channel edge was already computed at the last edge
-    // or register write. Only rescan the timers when an edge is reached.
-    var Delta := Min(Cycles, FClockDeadline);
-    Dec(Cycles, Delta);
-    Dec(FClockDeadline, Delta);
-    for var i := 0 to 15 do
-      if Channels[i].Started then
-      begin
-        Inc(Channels[i].Clock, Delta);
-        var Period := 2 * (65536 - Integer(Channels[i].Timer));
-        if Channels[i].Clock >= Period then
-        begin
-          Dec(Channels[i].Clock, Period);
-          Advance(i);
-        end;
-      end;
-    Inc(FSampleClock, Delta * NDS_SAMPLE_RATE);
-    if FSampleClock >= NDS_BUS_CLOCK then
+    var Next := Min(FSampleDue, FChannelDue[1] shr 4);
+    if Next > Target then
+    begin
+      Inc(FSampleClock, (Target - FClockTime) * NDS_SAMPLE_RATE);
+      FClockTime := Target;
+      FClockDeadline := Next - Target;
+      Break;
+    end;
+    Inc(FSampleClock, (Next - FClockTime) * NDS_SAMPLE_RATE);
+    FClockTime := Next;
+    while FChannelDue[1] shr 4 = Next do
+    begin
+      var i := FChannelDue[1] and 15;
+      var C: PNDSSoundChannel := @Channels[i];
+      Inc(C.Clock, Next - 2 * (65536 - Integer(C.Timer)));
+      Advance(i);
+      UpdateChannel(i);
+      if C.Started then
+        Dec(C.Clock, Next);
+    end;
+    if Next = FSampleDue then
     begin
       Dec(FSampleClock, NDS_BUS_CLOCK);
       MixSample;
+      FSampleDue := Next + (NDS_BUS_CLOCK - Integer(FSampleClock) + NDS_SAMPLE_RATE - 1) div NDS_SAMPLE_RATE;
     end;
-    if FClockDeadline = 0 then
-      ScheduleClock;
   end;
+  if FClockTime >= $100000 then
+    MaterializeClocks;
 end;
 
 function TNDSSound.ReadRegister(Offset: Integer): Byte;
@@ -398,6 +518,8 @@ begin
     FDeferredCycles := 0;
     Clock(Cycles);
   end;
+  if not State.Loading then
+    MaterializeClocks;
   State.Field(FSampleClock, SizeOf(FSampleClock));
   State.Field(FPendingCycles, SizeOf(FPendingCycles));
   State.Field(Control, SizeOf(Control));

@@ -352,8 +352,9 @@ function CreateJitAsm(Size: NativeInt; ExtraSaved: Boolean = False; MixedKeep: B
 // Win64 buffer with separate write and execute phases. Nil where unavailable.
 function CreateJitSealableAsm(Size: NativeInt): TJitAsm;
 
-// AAPCS64 leaf routines: no calls or EnterJump; other hosts use the regular ABI.
-function CreateJitLeafAsm(Size: NativeInt): TJitAsm;
+// AAPCS64 leaf routines: no calls or EnterJump. On Win64, Compact uses only
+// Self, Ctx and T0..T3, with constant shifts and no calls or stack frame.
+function CreateJitLeafAsm(Size: NativeInt; Compact: Boolean = False): TJitAsm;
 
 // The model (every target), with Size bytes for its operations.
 function CreateJitModel(Size: NativeInt): TJitAsm;
@@ -3124,13 +3125,13 @@ type
   // The Win64 convention: arguments in RCX, RDX, R8, R9, the result in RAX;
   // RBX, RSI, RDI, R12..R15 kept by a callee (the fixed roles); 32 bytes of
   // shadow space above the return address, RSP 16-aligned at a call. Every
-  // function has Enter's frame, so one unwind entry covers the buffer.
+  // non-leaf function has Enter's frame, so one unwind entry covers the buffer.
   TJitAsmWin64 = class(TJitAsmX64)
   private
     FTable: array[0..0] of record
       BeginAddress, EndAddress, UnwindData: Cardinal;
     end;
-    FRegistered, FExtraSaved: Boolean;
+    FRegistered, FExtraSaved, FCompact: Boolean;
     // The host has SSE4.1 (BLENDPS for masked stores).
     FBlend, FMixedKeep: Boolean;
     FVectorMaskAt: array[0..15] of NativeInt;
@@ -3144,7 +3145,8 @@ type
     procedure FlushCode(P: PByte; Len: NativeInt); override;
     procedure MakeExecutable; override;
   public
-    constructor Create(Size: NativeInt; Sealable: Boolean = False; ExtraSaved: Boolean = False; MixedKeep: Boolean = False);
+    constructor Create(Size: NativeInt; Sealable: Boolean = False; ExtraSaved: Boolean = False; MixedKeep: Boolean = False;
+      Compact: Boolean = False);
     function HasS4: Boolean; override;
     procedure Enter; override;
     procedure Leave(const Value: TJitOp); override;
@@ -3211,7 +3213,7 @@ asm
         mov     rbx, r10
 end;
 
-constructor TJitAsmWin64.Create(Size: NativeInt; Sealable, ExtraSaved, MixedKeep: Boolean);
+constructor TJitAsmWin64.Create(Size: NativeInt; Sealable, ExtraSaved, MixedKeep, Compact: Boolean);
 const
   Phys: array[TJitReg] of Byte = (rBX, rSI, rDI, r12, r13, r14, rAX, rCX, rDX, r8, r9, r10, r11, r15);
 begin
@@ -3220,6 +3222,14 @@ begin
   FMixedKeep := MixedKeep and FBlend;
   for var R := Low(TJitReg) to High(TJitReg) do
     FPhys[R] := Phys[R];
+  FCompact := Compact;
+  if Compact then
+  begin
+    FPhys[jrSelf] := rCX;
+    FPhys[jrCtx] := rDX;
+    FPhys[jrT1] := r9;
+    FPhys[jrT2] := r10;
+  end;
   FArgs[0] := rCX;
   FArgs[1] := rDX;
   FArgs[2] := r8;
@@ -3244,6 +3254,12 @@ begin
   Result := VirtualAlloc(nil, Size, MEM_COMMIT or MEM_RESERVE, Protection);
   if Result = nil then
     RaiseLastOSError;
+  if FCompact then
+  begin
+    // The Windows unwinder treats an unregistered leaf as a plain return.
+    CodeStart := Win64CodeStart;
+    Exit;
+  end;
   if FExtraSaved then
     System.Move(ExtraUnwindInfo, Result^, SizeOf(ExtraUnwindInfo))
   else
@@ -3283,6 +3299,8 @@ end;
 
 procedure TJitAsmWin64.Enter;
 begin
+  if FCompact then
+    Exit;
   FillChar(FVectorMaskAt, SizeOf(FVectorMaskAt), 0);
   Emit([$53]);                // push rbx
   Emit([$56]);                // push rsi
@@ -3304,6 +3322,11 @@ end;
 procedure TJitAsmWin64.Leave(const Value: TJitOp);
 begin
   MoveX(jw64, X64Reg(rAX), X(Value));
+  if FCompact then
+  begin
+    Emit([$C3]);
+    Exit;
+  end;
   if FExtraSaved then
     // add rsp, 32; pop r15, rdi, r14, r13, r12, rsi, rbx; ret
     Emit([$48, $83, $C4, 32, $41, $5F, $5F, $41, $5E, $41, $5D, $41, $5C, $5E, $5B, $C3])
@@ -4788,8 +4811,20 @@ begin
   {$ENDIF}
 end;
 
-function CreateJitLeafAsm(Size: NativeInt): TJitAsm;
+function CreateJitLeafAsm(Size: NativeInt; Compact: Boolean): TJitAsm;
 begin
+  {$IF JitSupported and Defined(MSWINDOWS)}
+  if Compact then
+  begin
+    try
+      Result := TJitAsmWin64.Create(Size, False, False, False, True);
+    except
+      on EOSError do
+        Result := nil;
+    end;
+    Exit;
+  end;
+  {$ENDIF}
   {$IF JitSupported and Defined(ANDROID)}
   try
     Result := TJitAsmAndroid64.Create(Size, True);

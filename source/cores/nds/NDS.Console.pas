@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Math, HW.ARM, NDS.Cartridge, NDS.Video,
+  System.SysUtils, System.Classes, System.Math, HW.ARM, NDS.Cartridge, NDS.Video, NDS.Geometry,
   NDS.Sound, NDS.RTC, NDS.JIT, Core.Emulation.Types, Core.Microphone, Core.Snapshots;
 
 const
@@ -67,7 +67,7 @@ type
     FNarrowClocks: Boolean;
     {$ENDIF}
     FBusTime: Int64;
-    FBusPending, FBusBudget: Integer;
+    FBusPending, FBusBudget, FDeviceBudget: Integer;
     FCPControl, FDTCMControl, FITCMControl: Cardinal;
     FCPRegs: array[0..15, 0..7] of Cardinal;
     FWRAM: Byte;
@@ -104,6 +104,8 @@ type
     function DataPage7(Address: Cardinal; Writing: Boolean): PByte;
     function ReadCPU(CPU: Integer; Address: Cardinal; Size: Integer): Cardinal; inline;
     procedure WriteCPU(CPU: Integer; Address, Value: Cardinal; Size: Integer); inline;
+    function DTCMOverlapsIO: Boolean; inline;
+    procedure WriteGeometry(Address, Value: Cardinal); inline;
     procedure Write9(Address, Value: Cardinal; Size: Integer);
     procedure Write7(Address, Value: Cardinal; Size: Integer);
     function CP15(Op: Cardinal; var Value: Cardinal): Boolean;
@@ -144,11 +146,16 @@ type
     procedure UpdateSquareRoot;
     procedure Tick(Cycles: Integer);
     procedure ScheduleBus;
+    function DeviceBudget: Integer;
     procedure FlushBus;
     procedure AdvanceBus(Cycles: Integer); inline;
     procedure BIOSStub(CPU: Integer);
     procedure UndefinedInstruction(CPU: Integer);
     function WaitingForInterrupt(CPU: Integer; Pending: Boolean): Boolean;
+    function RunScanlinePoll(Processor: TARMProcessor): Boolean;
+    function RunVideoWords(Processor: TARMProcessor): Boolean;
+    procedure RetireLoop(Processor: TARMProcessor; Code: PByte; Loops: Integer; const RoundUp: array of Byte);
+    procedure RunHalted;
     procedure StepCPU(CPU: Integer; AllowJit: Boolean = False); inline;
     procedure InvalidatePages(CPU: Integer);
     function RunBlock(CPU: Integer): Boolean; inline;
@@ -225,16 +232,28 @@ end;
 
 function TNDSConsole.CodePage7(Address: Cardinal): PByte;
 begin
-  Result := nil;
-  if Address shr 24 = 2 then
-    Exit(@FMain[Address and $3FFFFF]);
-  if Address and $FF800000 = $03800000 then
-    Exit(@FPrivate[Address and $FFFF]);
+  // The ARM7 sound driver can execute in shared WRAM. Every WRAM
+  // configuration maps whole 16 KiB pages and WRAMCNT invalidates both CPUs.
+  if (Address = 0) or (Address shr 24 in [2, 3]) then
+    Result := DirectMemory(1, Address, False)
+  else
+    Result := nil;
+end;
+
+function TNDSConsole.DTCMOverlapsIO: Boolean;
+begin
+  var Base := FDTCMControl and $FFFFF000;
+  Result := (FCPControl and $10000 <> 0) and (Base >= $03FFD000) and (Base <= $04000000);
 end;
 
 function TNDSConsole.Read9(Address: Cardinal; Size: Integer): Cardinal;
 begin
   FCodeAccess[0] := False;
+  if (Address = $04000006) and (Size = 2) and (FJit[0] <> nil) and not DTCMOverlapsIO then
+  begin
+    FlushBus;
+    Exit(FLine);
+  end;
   Result := ReadCPU(0, Address, Size);
 end;
 
@@ -267,6 +286,16 @@ function TNDSConsole.ReadAudio(Address: Cardinal; Size: Integer): Cardinal;
 begin
   // The sound engine shares ARM7 memory, not its CPU instruction/data bus
   // phase. Keep that phase untouched, including in mid-frame snapshots.
+  if Address shr 24 = 2 then
+    case Size of
+      1:
+        Exit(FMain[Address and $3FFFFF]);
+      2:
+        Exit(PWord(@FMain[Address and $3FFFFE])^);
+      4:
+        if Address and 3 = 0 then
+          Exit(PCardinal(@FMain[Address and $3FFFFC])^);
+    end;
   Result := ReadBus(1, Address, Size);
 end;
 
@@ -282,9 +311,26 @@ begin
   Result := ReadBus(1, Address, Size);
 end;
 
+procedure TNDSConsole.WriteGeometry(Address, Value: Cardinal);
+begin
+  PCardinal(@FIO[0, Address and $FFF])^ := Value;
+  if Address < $04000440 then
+    Video.Geometry.FIFO(Value)
+  else
+    Video.Geometry.Direct((Address - $04000400) div 4, Value);
+end;
+
 procedure TNDSConsole.Write9(Address, Value: Cardinal; Size: Integer);
 begin
   FCodeAccess[0] := False;
+  // Command ports cannot change a scheduled deadline. Outstanding cycles
+  // predate the next bus event and can remain pending across port writes.
+  if (Size = 4) and (Address >= $04000400) and (Address <= $040005CB) and
+    (FJit[0] <> nil) and not DTCMOverlapsIO then
+  begin
+    WriteGeometry(Address and $FFFFFFFC, Value);
+    Exit;
+  end;
   WriteCPU(0, Address, Value, Size);
 end;
 
@@ -450,8 +496,8 @@ begin
       FreeAndNil(FJit[I])
     else if FJit[I] = nil then
     begin
-      FJit[I] := TNDSJit.Create;
-      FJit[I].Map(FCPU[I]);
+      FJit[I] := TNDSJit.Create(@FCPRegs[7, 0]);
+      FJit[I].Map(FCPU[I], (I = 0) and not DTCMOverlapsIO);
     end;
 end;
 
@@ -459,7 +505,7 @@ procedure TNDSConsole.InvalidatePages(CPU: Integer);
 begin
   FCPU[CPU].InvalidateMemoryPages;
   if FJit[CPU] <> nil then
-    FJit[CPU].Map(FCPU[CPU]);
+    FJit[CPU].Map(FCPU[CPU], (CPU = 0) and not DTCMOverlapsIO);
 end;
 
 procedure TNDSConsole.BIOSStub(CPU: Integer);
@@ -592,7 +638,7 @@ begin
     if FJit[C] <> nil then
     begin
       FJit[C].Clear;
-      FJit[C].Map(FCPU[C]);
+      FJit[C].Map(FCPU[C], (C = 0) and not DTCMOverlapsIO);
     end;
     FIO[C, $300] := 1;
     BIOSStub(C);
@@ -934,11 +980,7 @@ begin
   begin
     // Command ports have no byte-write side effects. Preserve their IO
     // mirror, then submit the word once instead of decoding four IO bytes.
-    PCardinal(@FIO[0, Address and $FFF])^ := Value;
-    if Address < $04000440 then
-      Video.Geometry.FIFO(Value)
-    else
-      Video.Geometry.Direct((Address - $04000400) div 4, Value);
+    WriteGeometry(Address, Value);
     Exit;
   end;
   if Address = $04000188 then
@@ -1758,11 +1800,26 @@ begin
   var SourceMode := (D.Control shr 23) and 3;
   var DestinationMode := (D.Control shr 21) and 3;
   var Bulk := (DestinationMode in [0, 3]) and (SourceMode <> 1) and (D.CurrentDestination shr 24 in [2, 3, 5, 6, 7]);
+  var Graphics := (CPU = 0) and (Size = 4) and (SourceMode = 0) and (DestinationMode = 2) and
+    (D.CurrentDestination and $FFFFFFC3 = $04000400) and (D.CurrentSource and 3 = 0);
   FDMABusy[CPU] := True;
   try
     var Remaining := Count;
     while Remaining <> 0 do
     begin
+      // The FIFO consumes commands in order without changing RAM. DMA sees
+      // the underlying RAM even under TCM. Stop at each physical mirror.
+      if Graphics and (D.CurrentSource shr 24 = 2) and (FBusPending = 0) then
+      begin
+        var Offset := D.CurrentSource and $3FFFFF;
+        var Words := Min(Remaining, ($400000 - Offset) shr 2);
+        FBusBudget := 0;
+        Video.Geometry.FIFOBlock(@FMain[Offset], Integer(Words));
+        PCardinal(@FIO[0, D.CurrentDestination and $FFF])^ := PCardinal(@FMain[Offset + Words * 4 - 4])^;
+        Inc(D.CurrentSource, Words * 4);
+        Dec(Remaining, Words);
+        Continue;
+      end;
       var Copied: Cardinal := 0;
       if Bulk and (Remaining > 1) then
         Copied := CopyDMABlock(CPU, D, Remaining, Size, SourceMode, DestinationMode);
@@ -1960,27 +2017,28 @@ begin
   TimerDeadline(CPU);
 end;
 
-procedure TNDSConsole.ScheduleBus;
+function TNDSConsole.DeviceBudget: Integer;
 begin
   // Level-sensitive FIFO/card DMA and geometry IRQs retain the old per-slice
   // service. Otherwise nothing observable happens before these boundaries.
   if ((FCardRemaining <> 0) and (FDMATimingMask[FCardOwner] and $20 <> 0)) or
     ((Video.Geometry.IRQMode <> 0) and (FIF[0] and $200000 = 0)) or
     (FDMATimingMask[0] and $80 <> 0) then
-  begin
-    FBusBudget := 1;
-    Exit;
-  end;
-
-  FBusBudget := 32 - Sound.PendingCycles;
+    Exit(1);
   if FLineClock < 1606 then
-    FBusBudget := Min(FBusBudget, 1606 - FLineClock)
+    Result := 1606 - FLineClock
   else
-    FBusBudget := Min(FBusBudget, 2130 - FLineClock);
+    Result := 2130 - FLineClock;
   for var C := 0 to 1 do
     if FTimerMask[C] <> 0 then
-      FBusBudget := Min(FBusBudget, FTimerDeadline[C]);
-  FBusBudget := Max(1, Min(FBusBudget, RTC.CyclesUntilTick));
+      Result := Min(Result, FTimerDeadline[C]);
+  Result := Max(1, Min(Result, RTC.CyclesUntilTick));
+end;
+
+procedure TNDSConsole.ScheduleBus;
+begin
+  FDeviceBudget := DeviceBudget;
+  FBusBudget := Min(32 - Sound.PendingCycles, FDeviceBudget);
 end;
 
 procedure TNDSConsole.FlushBus;
@@ -2089,6 +2147,218 @@ begin
   Result := (FWaitMask[CPU] <> 0) and (FCPU[CPU].PSR and 31 <> $12) and not (Pending and (FIME[CPU] <> 0));
 end;
 
+procedure TNDSConsole.RetireLoop(Processor: TARMProcessor; Code: PByte; Loops: Integer; const RoundUp: array of Byte);
+begin
+  // No live sample bytes change in these loops. Keep the mixer boundary at
+  // the earlier of the next ARM9 instruction and ARM7's next halt step.
+  var Phase := Integer(FCPUTime[0] and 1);
+  var Clocks := Length(RoundUp);
+  var Total := (Loops * Clocks + Phase) shr 1;
+  var Last := 0;
+  var Next := 32 - Sound.PendingCycles;
+  var Other := Integer((FCPUTime[1] - FCPUTime[0]) and 31);
+  while Next <= Total do
+  begin
+    var At := Next * 2 - Phase;
+    var Delay := Min(Integer(RoundUp[At mod Clocks]), (Other - At) and 31);
+    Last := Next + (Delay shr 1);
+    Next := Last + 32;
+  end;
+  Processor.FinishTwoStage(Processor.R[15], Code, True);
+  Inc(FCPUTime[0], Loops * Clocks);
+  if FCPUTime[1] < FCPUTime[0] then
+  begin
+    FCodeAccess[1] := False;
+    Inc(FCPUTime[1], (FCPUTime[0] - FCPUTime[1] + 31) and not Int64(31));
+  end;
+  FBusBudget := 0;
+  if Last > 0 then
+    Tick(Last);
+  if Total > Last then
+    Tick(Total - Last);
+  Inc(FBusTime, Total);
+end;
+
+function TNDSConsole.RunVideoWords(Processor: TARMProcessor): Boolean;
+const
+  // CMP, BLT, LDMIA, BLT, STMIA/STR, BLT: 1+3+3+3+2+3.
+  RoundUp: array[0..14] of Byte = (0, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 1, 0, 2, 1);
+  // CMP, BLT, STMIA, BLT: 1+3+2+3.
+  FillRoundUp: array[0..8] of Byte = (0, 0, 2, 1, 0, 1, 0, 2, 1);
+begin
+  Result := False;
+  var Code := Processor.CachedInstruction;
+  if (Code = nil) or (Processor.R[15] and $3FFF > $3FD8) or (Processor.PSR and $20 <> 0) or
+    (PCardinal(Code + 4)^ <> $BA000000) or not Processor.MatchesTwoStage(Code) then
+    Exit;
+  if not FHalted[1] or (FIE[1] and FIF[1] <> 0) or (FCPU[1].PSR and 31 = $1B) or
+    (FCPUTime[1] - FCPUTime[0] > 32) or not Sound.ReadsRAMOnly then
+    Exit;
+  var Src := Processor.R[0];
+  var Dst := Processor.R[1];
+  var Limit := Processor.R[12];
+  if (PCardinal(Code)^ = $E151000C) and (PCardinal(Code + 12)^ = $E8A10001) and
+    (PCardinal(Code + 16)^ = $BAFFFFFA) then
+  begin
+    if (Dst shr 24 <> 2) or (Dst >= Limit) or (Limit > $03000000) or ((Dst or Limit) and 3 <> 0) then
+      Exit;
+    var Page := Integer(Dst shr 12 and $3FF);
+    if (Page >= Sound.FirstSamplePage) and (Page <= Sound.LastSamplePage) then
+      Exit;
+    var Words := Min(Integer((Limit - Dst) shr 2), Integer(($1000 - (Dst and $FFF)) shr 2));
+    Words := Min(Words, ((DeviceBudget - FBusPending) * 2 - 1 - Integer(FCPUTime[0] and 1)) div 9);
+    if Words < 3 then
+      Exit;
+    var Memory := DirectMemory(0, Dst, True);
+    if (Memory = nil) or ((NativeUInt(Memory) < NativeUInt(Code + 28)) and
+      (NativeUInt(Memory + Words * 4) > NativeUInt(Code))) then
+      Exit;
+    if FBusPending <> 0 then
+      FlushBus;
+    for var I := 0 to Words - 1 do
+      PCardinal(Memory + I * 4)^ := Src;
+    Inc(Processor.R[1], Words * 4);
+    Processor.PSR := (Processor.PSR and $0FFFFFFF) or $80000000;
+    RetireLoop(Processor, Code, Words, FillRoundUp);
+    Exit(True);
+  end;
+  if (PCardinal(Code + 12)^ <> $E8B00004) or (PCardinal(Code + 16)^ <> $BA000000) or
+    (PCardinal(Code + 28)^ <> $BAFFFFF7) then
+    Exit;
+  if (Src shr 24 <> 2) or ((Src or Dst or Limit) and 3 <> 0) or (Limit > $08000000) then
+    Exit;
+  var Port := PCardinal(Code)^ = $E150000C;
+  var Cursor := Dst;
+  if Port then
+  begin
+    if (PCardinal(Code + 24)^ <> $E5812000) or (Dst <> $04000400) or DTCMOverlapsIO then
+      Exit;
+    Cursor := Src;
+  end
+  else if (PCardinal(Code + 24)^ <> $E8A10004) or not (Dst shr 24 in [5, 6, 7]) then
+    Exit;
+  if Cursor >= Limit then
+    Exit;
+  var Count := Min(Integer((Limit - Cursor) shr 2), Integer(($1000 - (Src and $FFF)) shr 2));
+  var Source := DirectMemory(0, Src, False);
+  if Source = nil then
+    Exit;
+  var Target: PByte := nil;
+  if not Port then
+  begin
+    Target := DirectMemory(0, Dst, True);
+    if Target = nil then
+      Exit;
+    Count := Min(Count, Integer(($800 - (Dst and $7FF)) shr 2));
+  end;
+  // The skipped branch destinations are never executed. Stop before DMA,
+  // timer, IRQ or display activity can change the inputs or observe a write.
+  var Budget := DeviceBudget - FBusPending;
+  Count := Min(Count, (Budget * 2 - 1 - Integer(FCPUTime[0] and 1)) div 15);
+  if Count < 3 then
+    Exit;
+  if FBusPending <> 0 then
+    FlushBus;
+  if Port then
+  begin
+    Video.Geometry.FIFOBlock(PCardinal(Source), Count);
+    PCardinal(@FIO[0, $400])^ := PCardinal(Source + (Count - 1) * 4)^;
+  end
+  else
+  begin
+    Move(Source^, Target^, Count * 4);
+    Inc(Processor.R[1], Count * 4);
+  end;
+  Processor.R[2] := PCardinal(Source + (Count - 1) * 4)^;
+  Inc(Processor.R[0], Count * 4);
+  Processor.PSR := (Processor.PSR and $0FFFFFFF) or $80000000;
+  RetireLoop(Processor, Code, Count, RoundUp);
+  Result := True;
+end;
+
+function TNDSConsole.RunScanlinePoll(Processor: TARMProcessor): Boolean;
+const
+  // Next instruction boundary in LDRH (3), CMP (1), BGT (3).
+  RoundUp: array[0..6] of Byte = (0, 2, 1, 0, 0, 2, 1);
+begin
+  // LDRH Rd,[Rn]; CMP Rd,#line; BGT back. Only coalesce complete taken
+  // iterations, with the original VCOUNT read and bus synchronization points.
+  Result := False;
+  var Code := Processor.CachedInstruction;
+  if (Code = nil) or (Processor.R[15] and $3FFF > $3FEC) or (Processor.PSR and $20 <> 0) or DTCMOverlapsIO then
+    Exit;
+  var Load := PCardinal(Code)^;
+  if (Load and $FFF00FFF <> $E1D000B0) or (PCardinal(Code + 8)^ <> $CAFFFFFC) then
+    Exit;
+  var Base := (Load shr 16) and 15;
+  var Dest := (Load shr 12) and 15;
+  if (Base = Dest) or (Base = 15) or (Dest = 15) or (Processor.R[Base] <> $04000006) or
+    not Processor.MatchesTwoStage(Code) then
+    Exit;
+  var Compare := PCardinal(Code + 4)^;
+  if (Compare and $FFFFFF00 <> ($E3500000 or (Dest shl 16))) or (FLine <= Integer(Compare and 255)) then
+    Exit;
+  if FBusPending <> 0 then
+    FlushBus;
+  var Edge := DeviceBudget;
+  FDeviceBudget := Edge;
+  FBusBudget := Min(32 - Sound.PendingCycles, Edge);
+  var Idle := FHalted[1] and (FIE[1] and FIF[1] = 0) and (FCPU[1].PSR and 31 <> $1B) and
+    (FCPUTime[1] - FCPUTime[0] <= 32);
+  var Phase := Integer(FCPUTime[0] and 1);
+  if Idle and Sound.ReadsRAMOnly and (Edge >= 40) then
+  begin
+    var Loops := (Edge * 2 - 1 - Phase) div 7;
+    Processor.R[Dest] := FLine;
+    Processor.PSR := (Processor.PSR and $0FFFFFFF) or $20000000;
+    RetireLoop(Processor, Code, Loops, RoundUp);
+    Exit(True);
+  end;
+  var Budget := Int64(FBusBudget) * 2 - 1 - Phase;
+  if not Idle then
+  begin
+    {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+    if (FJit[1] <> nil) and not FHalted[1] and (FWaitMask[1] = 0) and (FIE[1] and FIF[1] = 0) and
+      (FCPU[1].PSR and 31 <> $1B) and (Processor.R[15] shr 24 = 2) and (Processor.R[15] and $FFF <= $FEC) then
+    begin
+      var Available := Budget - (FCPUTime[1] - FCPUTime[0]);
+      if Available >= 6 then
+      begin
+        var Cycles := FJit[1].RunDuringPoll(FCPU[1], Integer(Available shr 1), Processor.R[15]);
+        Inc(FCPUTime[1], Cycles * 2);
+      end;
+    end;
+    {$ENDIF}
+    Budget := Min(Budget, FCPUTime[1] - FCPUTime[0]);
+  end;
+  var Count := Budget div 7;
+  if Count < 1 then
+    Exit;
+  // The final branch starts four clocks into its iteration. At equal
+  // timestamps ARM9 runs first, even if ARM7 is still halted.
+  if Idle then
+    while FCPUTime[1] < FCPUTime[0] + Count * 7 - 3 do
+    begin
+      FCodeAccess[1] := False;
+      Inc(FCPUTime[1], 32);
+    end;
+  Processor.R[Dest] := FLine;
+  Processor.PSR := (Processor.PSR and $0FFFFFFF) or $20000000;
+  Processor.FinishTwoStage(Processor.R[15], Code, True);
+  // Each VCOUNT read flushes preceding bus cycles. Leave the final
+  // iteration for the ordinary SyncBus in the frame loop.
+  if Count > 1 then
+  begin
+    Inc(FCPUTime[0], (Count - 1) * 7);
+    var Now := FCPUTime[0] shr 1;
+    Tick(Integer(Now - FBusTime));
+    FBusTime := Now;
+    FBusBudget := 0;
+  end;
+  Inc(FCPUTime[0], 7);
+  Result := True;
+end;
+
 procedure TNDSConsole.StepCPU(CPU: Integer; AllowJit: Boolean);
 begin
   var Processor := FCPU[CPU];
@@ -2105,6 +2375,12 @@ begin
     Exit;
   end;
 
+  if (CPU = 0) and (Processor.NextOpcode and $FFF00FFF = $E1D000B0) and not Pending and
+    (FWaitMask[0] = 0) and (FCallbackDepth = 0) and AllowJit and RunScanlinePoll(Processor) then
+    Exit;
+  if AllowJit and (CPU = 0) and (Processor.NextOpcode and $FFFEFFFF = $E150000C) and
+    not Pending and (FWaitMask[0] = 0) and RunVideoWords(Processor) then
+    Exit;
   if AllowJit and not Pending and RunBlock(CPU) then
     Exit;
   var Cycles := Processor.StepTwoStage(Pending and (FIME[CPU] <> 0));
@@ -2271,27 +2547,142 @@ end;
 function TNDSConsole.RunBlock(CPU: Integer): Boolean;
 begin
   Result := False;
-  // Never run past the sibling core or a pending DMA, timer or display edge.
-  var Budget := FCPUTime[1 - CPU] - FCPUTime[CPU];
-  if (Budget < 3) or (FBusBudget < 2) then
+  // A halted sibling advances in 32-clock steps. Before the next bus
+  // deadline no interrupt can wake it, so let the active CPU chain blocks.
+  if FBusBudget <= 0 then
+    ScheduleBus;
+  // ARM7 cannot start a block with fewer than three bus cycles available.
+  if (CPU = 1) and not FHalted[0] and (FCPUTime[0] - FCPUTime[1] < 6) then
     Exit;
-  var Limit := (FBusTime + FBusBudget) * 2 - 1 - FCPUTime[CPU];
-  if Limit < Budget then
-    Budget := Limit;
-  if Budget < 3 then
+  if not FJit[CPU].Ready(FCPU[CPU].R[15]) then
     Exit;
-  if CPU = 1 then
-    Budget := Budget shr 1;
-  if Budget < 3 then
+  var Peer := 1 - CPU;
+  var Lead := FCPUTime[Peer] - FCPUTime[CPU];
+  var Halted := FHalted[Peer] and (FIE[Peer] and FIF[Peer] = 0) and (FCPU[Peer].PSR and 31 <> $1B);
+  var Window := FBusBudget;
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  // When the second CPU is asleep, a protected RAM view allows the JIT
+  // to retire across mixer boundaries, even one clock before an audio tick.
+  if Halted and (Lead <= 32) and Sound.ReadsRAMOnly and ((CPU = 0) or not Odd(FCPUTime[CPU])) then
+    Window := FDeviceBudget - FBusPending;
+  {$ENDIF}
+  var Limit := (FBusTime + Window) * 2 - 1 - FCPUTime[CPU];
+  // When the peer is already ahead of the event, even the final instruction
+  // may finish across it. Only extending a slice needs strict retirement.
+  var Idle := Halted and (Lead < Limit);
+  if not Halted and (Lead < Limit) then
+    Limit := Lead;
+  if Limit < (3 shl CPU) then
     Exit;
+  var Budget := Integer(Limit) shr CPU;
   var Code := FCPU[CPU].CachedInstruction;
   if Code = nil then
     Exit;
-  var Cycles := FJit[CPU].Run(FCPU[CPU], Code, Integer(Budget));
+  var Cycles: Integer;
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  var MixAt := 0;
+  if Window > FBusBudget then
+  begin
+    var Shift := 1 - CPU;
+    var Phase := Integer(FCPUTime[CPU] and 1);
+    var Due := (FBusBudget shl Shift) - Phase;
+    var First := Due;
+    Cycles := FJit[CPU].RunToDevice(FCPU[CPU], Code, Budget,
+      Sound.FirstSamplePage, Sound.LastSamplePage, Integer(Lead) shr CPU, Due);
+    if Due <> First then
+      MixAt := ((Due + Phase) shr Shift) - 32;
+    Idle := True;
+  end
+  else
+  {$ENDIF}
+    Cycles := FJit[CPU].Run(FCPU[CPU], Code, Budget, Idle);
   if Cycles = 0 then
     Exit;
+  if CPU = 0 then
+  begin
+    var Compiler := FJit[0];
+    for var I := 0 to Integer(Compiler.WriteCount) - 1 do
+    begin
+      var Command := Compiler.GeometryWrite(I);
+      WriteGeometry(Cardinal(Command), Cardinal(Command shr 32));
+    end;
+    if Compiler.Port <> 0 then
+      WriteGeometry(Compiler.Port, Compiler.PortValue);
+  end;
   Inc(FCPUTime[CPU], Cycles * (CPU + 1));
+  if Idle and (FCPUTime[Peer] < FCPUTime[CPU]) then
+  begin
+    FCodeAccess[Peer] := False;
+    Inc(FCPUTime[Peer], (FCPUTime[CPU] - FCPUTime[Peer] + 31) and not Int64(31));
+  end;
+  {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  if MixAt > 0 then
+  begin
+    Inc(FBusPending, MixAt);
+    FlushBus;
+    Inc(FBusTime, MixAt);
+  end;
+  {$ENDIF}
   Result := True;
+end;
+
+procedure TNDSConsole.RunHalted;
+begin
+  // Both halted CPUs advance in steps of 32 clocks. Each pair advances
+  // the bus by 16, preserving the phase between the two instruction clocks.
+  repeat
+    var First := FNextCPU;
+    var Delta := FCPUTime[1 - First] - FCPUTime[First];
+    if (Delta >= 32) or (FCPU[0].PSR and 31 = $1B) or (FCPU[1].PSR and 31 = $1B) then
+    begin
+      StepCPU(First);
+      SyncBus;
+      Exit;
+    end;
+    if FBusBudget <= 0 then
+    begin
+      var Edge := DeviceBudget;
+      if (Edge > 32) and (Sound.PendingCycles = 0) and Sound.ReadsRAMOnly then
+      begin
+        // Two pairs of halted CPU steps always span exactly 32 bus clocks.
+        var Bulk := (Edge - 1) and not 31;
+        FCodeAccess[0] := False;
+        FCodeAccess[1] := False;
+        Inc(FCPUTime[0], Bulk * 2);
+        Inc(FCPUTime[1], Bulk * 2);
+        Tick(Bulk);
+        Inc(FBusTime, Bulk);
+        Dec(Edge, Bulk);
+      end;
+      FDeviceBudget := Edge;
+      FBusBudget := Min(32 - Sound.PendingCycles, Edge);
+    end;
+    // Stop at the same half-step that crosses the first peripheral edge.
+    var Pairs := (FBusBudget - 1) shr 4;
+    var Phase := Integer((FCPUTime[1 - First] shr 1) - FBusTime);
+    if Pairs <> 0 then
+    begin
+      Inc(FCPUTime[0], Pairs * 32);
+      Inc(FCPUTime[1], Pairs * 32);
+      FCodeAccess[0] := False;
+      FCodeAccess[1] := False;
+    end;
+    FCodeAccess[First] := False;
+    Inc(FCPUTime[First], 32);
+    var Elapsed := Pairs * 16 + Phase;
+    if Elapsed < FBusBudget then
+    begin
+      FCodeAccess[1 - First] := False;
+      Inc(FCPUTime[1 - First], 32);
+      Elapsed := Pairs * 16 + 16;
+    end
+    else
+      FNextCPU := 1 - First;
+    Inc(FBusPending, Elapsed);
+    FlushBus;
+    Inc(FBusTime, Elapsed);
+  until FFrameComplete or not FHalted[0] or not FHalted[1] or
+    (FIE[0] and FIF[0] <> 0) or (FIE[1] and FIF[1] <> 0);
 end;
 
 procedure TNDSConsole.RunFrame;
@@ -2304,7 +2695,15 @@ begin
     until FFrameComplete
   else
     repeat
-      StepCPU(FNextCPU, True);
+      if FHalted[0] and FHalted[1] and (FIE[0] and FIF[0] = 0) and (FIE[1] and FIF[1] = 0) then
+      begin
+        RunHalted;
+        Continue;
+      end;
+      if FNextCPU = 0 then
+        StepCPU(0, True)
+      else
+        StepCPU(1, True);
       SyncBus;
     until FFrameComplete;
   Sound.Flush;
@@ -2680,7 +3079,7 @@ begin
       if FJit[I] <> nil then
       begin
         FJit[I].Clear;
-        FJit[I].Map(FCPU[I]);
+        FJit[I].Map(FCPU[I], (I = 0) and not DTCMOverlapsIO);
       end;
     {$IFDEF CPUX86}
     UpdateClockWidth;
